@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString};
 use std::sync::Arc;
 
-use crate::platform::gui::{CursorIcon, Ime, PhysicalPosition, PhysicalSize, RawHandle, WindowEvent, WindowSpec};
+use crate::platform::gui::{CursorIcon, Ime, LogicalSize, PhysicalPosition, PhysicalSize, RawHandle, WindowEvent, WindowSpec};
 use super::sym;
 use super::xim::{with_xlib_locale, XimContext};
 use super::events::{wm_state_event, wm_state_hidden, OcclusionTracker, WmStateAtoms, convert_linux_key, keysym_char, mods_after_key, mods_from_state, x11_button_event, HeldKeys};
@@ -150,6 +150,8 @@ pub struct XErrorEvent {
 const PROP_MODE_REPLACE: c_int = 0;
 /// Predefined `CARDINAL` atom.
 const XA_CARDINAL: c_ulong = 6;
+/// Predefined atom for the screen-zero resource database.
+const XA_RESOURCE_MANAGER: c_ulong = 23;
 /// Predefined `STRING` atom.
 const XA_STRING: c_ulong = 31;
 /// Predefined atom `WM_NAME`.
@@ -239,7 +241,8 @@ pub struct XVisualInfo {
 /// VisibilityChange (65536, whether another window covers this one),
 /// StructureNotify (131072, which includes map and unmap), FocusChange
 /// (2097152) and PropertyChange (4194304) for the WM's `_NET_WM_STATE`.
-const BASE_EVENT_MASK: c_long = 1 | 2 | 4 | 8 | 64 | 32768 | 65536 | 131072 | 2097152 | 4194304;
+const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
+const BASE_EVENT_MASK: c_long = 1 | 2 | 4 | 8 | 64 | 32768 | 65536 | 131072 | 2097152 | PROPERTY_CHANGE_MASK;
 
 /// Pseudo shape for the invisible cursor (outside the cursor font).
 const BLANK_CURSOR: u32 = XC_NUM_GLYPHS;
@@ -436,7 +439,7 @@ pub struct X11Lib {
     pub XSendEvent: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut XEvent) -> c_int,
     pub XIconifyWindow: unsafe extern "C" fn(*mut c_void, c_ulong, c_int) -> c_int,
     pub XUngrabPointer: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
-    pub XResourceManagerString: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    pub XResizeWindow: unsafe extern "C" fn(*mut c_void, c_ulong, u32, u32) -> c_int,
     pub XLookupString: unsafe extern "C" fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int,
     pub XRefreshKeyboardMapping: unsafe extern "C" fn(*mut XEvent) -> c_int,
     #[allow(clippy::type_complexity)]
@@ -523,7 +526,7 @@ impl X11Lib {
                 XUngrabPointer: sym(handle, c"XUngrabPointer")?,
                 XQueryPointer: sym(handle, c"XQueryPointer")?,
                 XTranslateCoordinates: sym(handle, c"XTranslateCoordinates")?,
-                XResourceManagerString: sym(handle, c"XResourceManagerString")?,
+                XResizeWindow: sym(handle, c"XResizeWindow")?,
                 XLookupString: sym(handle, c"XLookupString")?,
                 XRefreshKeyboardMapping: sym(handle, c"XRefreshKeyboardMapping")?,
                 XGetWindowProperty: sym(handle, c"XGetWindowProperty")?,
@@ -564,7 +567,8 @@ pub struct X11WindowInner {
     pub screen: c_int,
     /// Colormap of the ARGB visual, freed with the window; 0 for the default.
     pub colormap: c_ulong,
-    pub scale: f64,
+    resources_root: c_ulong,
+    geometry: parking_lot::Mutex<WindowGeometry>,
     /// Where the window was created, in root coordinates.
     pub origin: PhysicalPosition<i32>,
     /// Last modifiers reported to the app, packed by `pack_mods`.
@@ -704,6 +708,58 @@ fn scale_from_resources(resources: &str) -> f64 {
         .map_or(1.0, |dpi| dpi / 96.0)
 }
 
+/// Read the root property directly: XResourceManagerString is a snapshot
+/// from when XOpenDisplay connected.
+///
+/// # Safety
+/// `display` is open and `root` is its screen-zero root window.
+unsafe fn read_scale(lib: &X11Lib, display: *mut c_void, root: c_ulong) -> f64 {
+    const MAX_RESOURCE_WORDS: c_long = 256 * 1024;
+    let (mut actual_type, mut format, mut count, mut after) = (0, 0, 0, 0);
+    let mut data: *mut u8 = std::ptr::null_mut();
+    unsafe {
+        let status = (lib.XGetWindowProperty)(
+            display, root, XA_RESOURCE_MANAGER, 0, MAX_RESOURCE_WORDS, 0, XA_STRING,
+            &mut actual_type, &mut format, &mut count, &mut after, &mut data,
+        );
+        if data.is_null() {
+            return 1.0;
+        }
+        let scale = if status == 0 && actual_type == XA_STRING && format == 8 && after == 0 {
+            let resources = std::slice::from_raw_parts(data, count as usize);
+            scale_from_resources(&String::from_utf8_lossy(resources))
+        } else {
+            1.0
+        };
+        (lib.XFree)(data.cast());
+        scale
+    }
+}
+
+/// Keep the logical size across DPI changes, including successive changes
+/// before the server reports the new physical size back.
+struct WindowGeometry {
+    logical: LogicalSize<f64>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+}
+
+impl WindowGeometry {
+    fn pixels(logical: LogicalSize<f64>, scale: f64) -> PhysicalSize<u32> {
+        PhysicalSize::new(
+            (logical.width * scale).round().max(1.0) as u32,
+            (logical.height * scale).round().max(1.0) as u32,
+        )
+    }
+
+    fn observe_size(&mut self, size: PhysicalSize<u32>) {
+        if size != self.size {
+            self.size = size;
+            self.logical = size.to_logical(self.scale);
+        }
+    }
+}
+
 /// The screen's 32-bit TrueColor visual, if it has one (any compositing
 /// X server, XWayland included). Only a window of this visual carries the
 /// alpha the renderer writes for `background-opacity` and rounded corners.
@@ -761,16 +817,16 @@ impl X11Window {
             let screen = (lib.XDefaultScreen)(display);
             let root = (lib.XRootWindow)(display, screen);
 
-            let resources = (lib.XResourceManagerString)(display);
-            let scale = if resources.is_null() {
-                1.0
-            } else {
-                scale_from_resources(&CStr::from_ptr(resources).to_string_lossy())
-            };
+            // Select before reading so a desktop that sets DPI during
+            // startup cannot slip an update between the read and the watch.
+            let resources_root = (lib.XRootWindow)(display, 0);
+            (lib.XSelectInput)(display, resources_root, PROPERTY_CHANGE_MASK);
+            let scale = read_scale(&lib, display, resources_root);
 
             // The spec is in logical pixels; X11 windows are physical.
-            let width = (spec.inner_size.width.max(100.0) * scale).round() as c_int;
-            let height = (spec.inner_size.height.max(100.0) * scale).round() as c_int;
+            let logical = LogicalSize::new(spec.inner_size.width.max(100.0), spec.inner_size.height.max(100.0));
+            let size = WindowGeometry::pixels(logical, scale);
+            let (width, height) = (size.width as c_int, size.height as c_int);
             let (x, y) = match spec.position {
                 Some(p) => ((p.x * scale).round() as c_int, (p.y * scale).round() as c_int),
                 None => {
@@ -865,7 +921,8 @@ impl X11Window {
                 root,
                 screen,
                 colormap,
-                scale,
+                resources_root,
+                geometry: parking_lot::Mutex::new(WindowGeometry { logical, size, scale }),
                 origin: PhysicalPosition::new(x, y),
                 mods: AtomicU8::new(0),
                 held: HeldKeys::default(),
@@ -880,8 +937,9 @@ impl X11Window {
         }
     }
 
-    pub fn scale(&self) -> f64 {
-        self.0.scale
+    pub fn geometry(&self) -> (PhysicalSize<u32>, f64) {
+        let geometry = self.0.geometry.lock();
+        (geometry.size, geometry.scale)
     }
 
     /// Where the window was created, in root coordinates.
@@ -1181,8 +1239,34 @@ impl X11Window {
         }
     }
 
+    fn update_scale(&self, events: &mut Vec<WindowEvent>) {
+        let w = &self.0;
+        let scale = unsafe { read_scale(&w.lib, w.display, w.resources_root) };
+        let mut geometry = w.geometry.lock();
+        if scale == geometry.scale {
+            return;
+        }
+        geometry.scale = scale;
+        let (state, _) = self.read_wm_state();
+        if matches!(state, WindowEvent::StateChanged { maximized: true, .. } | WindowEvent::StateChanged { fullscreen: true, .. }) {
+            geometry.logical = geometry.size.to_logical(scale);
+        } else {
+            let size = WindowGeometry::pixels(geometry.logical, scale);
+            if size != geometry.size {
+                geometry.size = size;
+                unsafe {
+                    (w.lib.XResizeWindow)(w.display, w.window, size.width, size.height);
+                    (w.lib.XFlush)(w.display);
+                }
+            }
+        }
+        // The normal ConfigureNotify reports the size the WM grants.
+        events.push(WindowEvent::ScaleFactorChanged(scale));
+    }
+
     /// Append this connection's queued events to `events`.
     pub fn poll_events(&self, events: &mut Vec<WindowEvent>) {
+        let mut resources_changed = false;
         unsafe {
             while (self.0.lib.XPending)(self.0.display) > 0 {
                 let mut xev: XEvent = std::mem::zeroed();
@@ -1238,7 +1322,9 @@ impl X11Window {
                     // ConfigureNotify = 22
                     22 => {
                         let cev: &XConfigureEvent = std::mem::transmute(&xev);
-                        events.push(WindowEvent::Resized(PhysicalSize::new(cev.width as u32, cev.height as u32)));
+                        let size = PhysicalSize::new(cev.width as u32, cev.height as u32);
+                        self.0.geometry.lock().observe_size(size);
+                        events.push(WindowEvent::Resized(size));
                     }
                     // FocusIn = 9, FocusOut = 10
                     9 | 10 => {
@@ -1247,11 +1333,12 @@ impl X11Window {
                         self.with_xim(|xim| xim.set_focused(xev.type_ == 9));
                         events.push(WindowEvent::Focused(xev.type_ == 9));
                     }
-                    // PropertyNotify = 28: the WM changed `_NET_WM_STATE`
-                    // (maximize via title-bar drag, Super+Up, tiling).
+                    // PropertyNotify = 28
                     28 => {
                         let pev: &XPropertyEvent = std::mem::transmute(&xev);
-                        if pev.atom == self.0.net_wm_state {
+                        if pev.window == self.0.resources_root && pev.atom == XA_RESOURCE_MANAGER {
+                            resources_changed = true;
+                        } else if pev.window == self.0.window && pev.atom == self.0.net_wm_state {
                             let (state, hidden) = self.read_wm_state();
                             events.push(state);
                             events.extend(self.0.occlusion.lock().set_hidden(hidden));
@@ -1283,6 +1370,9 @@ impl X11Window {
                     _ => {}
                 }
             }
+        }
+        if resources_changed {
+            self.update_scale(events);
         }
     }
 }
@@ -1713,8 +1803,8 @@ mod tests {
         assert_eq!((hints[1], hints[2]), (c_long::from(origin.x), c_long::from(origin.y)));
         // Centered, when RandR names a monitor to center on: the window's
         // centre is the monitor's centre (to the pixel the halving rounds).
-        // The 200x100 logical spec is physical pixels times the scale.
-        let (width, height) = ((200.0 * win.scale()).round() as u32, (100.0 * win.scale()).round() as u32);
+        let (size, _) = win.geometry();
+        let (width, height) = (size.width, size.height);
         if let Some(monitor) = win.current_monitor(PhysicalSize::new(width, height)) {
             let (cx, cy) = (origin.x + width as i32 / 2, origin.y + height as i32 / 2);
             let (mx, my) = (monitor.position.x + monitor.size.width as i32 / 2, monitor.position.y + monitor.size.height as i32 / 2);
