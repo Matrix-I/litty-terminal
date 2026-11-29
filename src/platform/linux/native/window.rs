@@ -100,12 +100,7 @@ impl NativeWindow {
                     std::io::Error::other("could not open an X11 window (is libX11 installed and DISPLAY set?)")
                 })?;
                 super::app::register_display_fd(x11_win.fd());
-                // Same physical size and position `X11Window::create` used.
-                let scale = x11_win.scale();
-                let inner_size = PhysicalSize::new(
-                    (spec.inner_size.width.max(100.0) * scale).round() as u32,
-                    (spec.inner_size.height.max(100.0) * scale).round() as u32,
-                );
+                let (inner_size, scale) = x11_win.geometry();
                 let position = x11_win.origin();
                 // X11 window managers frame a window unless the spec's Motif
                 // hints ask them not to.
