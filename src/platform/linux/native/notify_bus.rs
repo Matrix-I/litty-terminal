@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -17,6 +18,12 @@ use super::dbus::{
 };
 
 const NOTIFY_DEST: &CStr = c"org.freedesktop.Notifications";
+/// How long quitting waits for a `Notify` reply still on its way, so the
+/// notification it shows can be withdrawn too. Short enough that a missing
+/// or hung server never makes quitting feel stuck; a reply normally takes
+/// well under a millisecond.
+const WITHDRAW_REPLY_WAIT: Duration = Duration::from_millis(100);
+
 const NOTIFY_PATH: &CStr = c"/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &CStr = c"org.freedesktop.Notifications";
 /// Only the notification server's own broadcasts are routed here.
@@ -95,6 +102,11 @@ impl Tracker {
     fn abandon(&mut self, effects: &mut Vec<Effect>) {
         effects.extend(self.sent.drain(..).map(|sent| Effect::Fallback { title: sent.title, body: sent.body }));
         self.live.clear();
+    }
+
+    /// Whether a `Notify` call has not been answered yet.
+    fn has_unanswered(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     /// Ids of the notifications still shown, forgetting them: their clicks no
@@ -361,7 +373,13 @@ impl Bus {
     }
 
     fn dispatch(&mut self, effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
-        unsafe { (self.lib.dbus_connection_read_write)(self.conn, 0) };
+        self.dispatch_within(Duration::ZERO, effects)
+    }
+
+    /// Like `dispatch`, but waits up to `timeout` for the socket to be readable.
+    fn dispatch_within(&mut self, timeout: Duration, effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
+        let millis = timeout.as_millis().min(i32::MAX as u128) as std::ffi::c_int;
+        unsafe { (self.lib.dbus_connection_read_write)(self.conn, millis) };
         loop {
             let msg = unsafe { (self.lib.dbus_connection_pop_message)(self.conn) };
             if msg.is_null() {
@@ -380,10 +398,26 @@ impl Bus {
     /// Ask the server to close every notification this process still shows,
     /// without waiting for replies, so quitting never blocks on the server.
     fn withdraw_shown(&mut self) {
-        // `Notify` replies already on the socket carry ids of notifications
-        // shown just now; read them first so those are withdrawn too.
+        // Effects are dropped: a click routed or a `notify-send` fallback
+        // started after quit would outlive this process.
         let mut ignored = Vec::new();
-        if self.dispatch(&mut ignored).is_err() {
+        // `Notify` replies already on the socket, or still on their way,
+        // carry ids of notifications shown just now: read them first so
+        // those are withdrawn too.
+        let started = Instant::now();
+        let pending = self.dispatch(&mut ignored).map(|()| self.tracker.has_unanswered());
+        let waited = pending.and_then(|pending| {
+            wait_for_replies(
+                pending,
+                |timeout| {
+                    self.dispatch_within(timeout, &mut ignored)?;
+                    Ok(self.tracker.has_unanswered())
+                },
+                || started.elapsed(),
+            )
+        });
+        if waited.is_err() {
+            eprintln!("litty: notification withdrawal skipped: the notification bus is gone");
             return;
         }
         for id in self.tracker.take_shown() {
@@ -494,10 +528,31 @@ pub(super) fn dispatch(effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
     }
 }
 
+/// Keep reading while a call is unanswered, until its reply arrives or
+/// `WITHDRAW_REPLY_WAIT` has passed on `elapsed`. `pending` is whether a
+/// call is unanswered now; `read` waits up to the given time for the bus and
+/// returns whether one still is. Never reads when nothing is pending.
+fn wait_for_replies(
+    mut pending: bool,
+    mut read: impl FnMut(Duration) -> Result<bool, Disconnected>,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), Disconnected> {
+    while pending {
+        let Some(left) = WITHDRAW_REPLY_WAIT.checked_sub(elapsed()).filter(|left| !left.is_zero()) else {
+            break;
+        };
+        pending = read(left)?;
+    }
+    Ok(())
+}
+
 /// Withdraw this process's shown notifications and close the bus, at quit.
 pub(in crate::platform::linux) fn withdraw_shown() {
-    let mut state = BUS.lock();
-    if let State::Open(bus) = &mut *state {
+    withdraw_in(&mut BUS.lock());
+}
+
+fn withdraw_in(state: &mut State) {
+    if let State::Open(bus) = state {
         bus.withdraw_shown();
     }
     *state = State::Closed;
@@ -721,6 +776,61 @@ mod tests {
             assert_eq!(lib.u32_at(&mut iter), Some(42));
             (lib.dbus_message_unref)(msg);
         }
+    }
+
+    #[test]
+    fn an_idle_quit_does_not_wait_for_replies() {
+        let mut reads = 0;
+        let waited = wait_for_replies(false, |_| { reads += 1; Ok(false) }, || Duration::ZERO);
+        assert_eq!((waited, reads), (Ok(()), 0));
+    }
+
+    #[test]
+    fn waiting_stops_when_the_reply_arrives() {
+        let mut reads = Vec::new();
+        let mut now = Duration::ZERO;
+        let waited = wait_for_replies(
+            true,
+            |timeout| { reads.push(timeout); Ok(reads.len() < 2) },
+            || { now += Duration::from_millis(10); now },
+        );
+        assert_eq!(waited, Ok(()));
+        assert_eq!(reads, [WITHDRAW_REPLY_WAIT - Duration::from_millis(10), WITHDRAW_REPLY_WAIT - Duration::from_millis(20)]);
+    }
+
+    #[test]
+    fn waiting_stops_at_the_deadline() {
+        let mut reads = 0;
+        let mut now = Duration::ZERO;
+        let waited = wait_for_replies(
+            true,
+            |timeout| { reads += 1; assert!(timeout <= WITHDRAW_REPLY_WAIT); Ok(true) },
+            || { now += WITHDRAW_REPLY_WAIT / 4; now },
+        );
+        assert_eq!((waited, reads), (Ok(()), 3));
+    }
+
+    #[test]
+    fn waiting_reports_a_lost_bus() {
+        assert_eq!(wait_for_replies(true, |_| Err(Disconnected), || Duration::ZERO), Err(Disconnected));
+    }
+
+    /// Quitting after the bus went away skips the withdrawal, leaves the
+    /// state closed, and does not panic.
+    #[test]
+    fn withdrawing_on_a_lost_bus_closes_it() {
+        if lib().is_none() {
+            return;
+        }
+        let Some(mut daemon) = PrivateBus::start() else { return };
+        let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+        bus.tracker.sent(1000, route(1), "unanswered".into(), "b".into());
+        let mut state = State::Open(Box::new(bus));
+        daemon.stop();
+
+        withdraw_in(&mut state);
+
+        assert!(matches!(state, State::Closed));
     }
 
     fn lib() -> Option<DBusLib> {
