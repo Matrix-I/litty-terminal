@@ -97,6 +97,12 @@ impl Tracker {
         self.live.clear();
     }
 
+    /// Ids of the notifications still shown, forgetting them: their clicks no
+    /// longer route once they are withdrawn.
+    fn take_shown(&mut self) -> Vec<u32> {
+        self.live.drain(..).map(|l| l.id).collect()
+    }
+
     fn take_sent(&mut self, serial: u32) -> Option<Sent> {
         let at = self.sent.iter().position(|s| s.serial == serial)?;
         self.sent.remove(at)
@@ -204,6 +210,25 @@ impl DBusLib {
                 && self.append_hints(&mut args)
                 && self.append_i32(&mut args, -1); // expire_timeout: the server's default
             if !complete {
+                (self.dbus_message_unref)(msg);
+                return std::ptr::null_mut();
+            }
+            msg
+        }
+    }
+
+    /// `CloseNotification(u id)`; null when libdbus runs out of memory.
+    unsafe fn close_call(&self, id: u32) -> *mut Msg {
+        unsafe {
+            let msg = (self.dbus_message_new_method_call)(
+                NOTIFY_DEST.as_ptr(), NOTIFY_PATH.as_ptr(), NOTIFY_IFACE.as_ptr(), c"CloseNotification".as_ptr(),
+            );
+            if msg.is_null() {
+                return msg;
+            }
+            let mut args = DBusMessageIter::new();
+            (self.dbus_message_iter_init_append)(msg, &mut args);
+            if !self.append_u32(&mut args, id) {
                 (self.dbus_message_unref)(msg);
                 return std::ptr::null_mut();
             }
@@ -352,6 +377,31 @@ impl Bus {
         Ok(())
     }
 
+    /// Ask the server to close every notification this process still shows,
+    /// without waiting for replies, so quitting never blocks on the server.
+    fn withdraw_shown(&mut self) {
+        // `Notify` replies already on the socket carry ids of notifications
+        // shown just now; read them first so those are withdrawn too.
+        let mut ignored = Vec::new();
+        if self.dispatch(&mut ignored).is_err() {
+            return;
+        }
+        for id in self.tracker.take_shown() {
+            unsafe {
+                let msg = self.lib.close_call(id);
+                if msg.is_null() {
+                    eprintln!("litty: notification withdrawal message could not be built");
+                    continue;
+                }
+                if (self.lib.dbus_connection_send)(self.conn, msg, std::ptr::null_mut()) == 0 {
+                    eprintln!("litty: notification bus refused a withdrawal");
+                }
+                (self.lib.dbus_message_unref)(msg);
+            }
+        }
+        unsafe { (self.lib.dbus_connection_flush)(self.conn) };
+    }
+
     fn connected(&self) -> bool {
         unsafe { (self.lib.dbus_connection_get_is_connected)(self.conn) != 0 }
     }
@@ -442,6 +492,15 @@ pub(super) fn dispatch(effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
         State::Open(bus) => bus.dispatch(effects),
         _ => Err(Disconnected),
     }
+}
+
+/// Withdraw this process's shown notifications and close the bus, at quit.
+pub(in crate::platform::linux) fn withdraw_shown() {
+    let mut state = BUS.lock();
+    if let State::Open(bus) = &mut *state {
+        bus.withdraw_shown();
+    }
+    *state = State::Closed;
 }
 
 /// Drop the connection; later notifications use `notify-send`. Calls the
@@ -632,6 +691,36 @@ mod tests {
         assert_eq!(sent.map_err(|e| e.kind()), Err(io::ErrorKind::Unsupported));
         assert_eq!(effects, [Effect::Fallback { title: "earlier".into(), body: "unanswered".into() }]);
         assert!(matches!(state, State::Closed));
+    }
+
+    #[test]
+    fn shown_notifications_are_taken_once_for_withdrawal() {
+        let mut tracker = Tracker::default();
+        tracker.sent(1, route(5), "t".into(), "b".into());
+        tracker.sent(2, route(6), "t".into(), "b".into());
+        tracker.sent(3, route(7), "t".into(), "b".into());
+        tracker.on(Incoming::Shown { serial: 1, id: 10 });
+        tracker.on(Incoming::Shown { serial: 2, id: 11 });
+        tracker.on(Incoming::Closed { id: 10 }); // closed by the user: nothing to withdraw
+        assert_eq!(tracker.take_shown(), vec![11]);
+        assert_eq!(tracker.take_shown(), Vec::<u32>::new());
+        // A click after withdrawal no longer routes.
+        assert_eq!(tracker.on(Incoming::Invoked { id: 11, action: "default".into() }), None);
+    }
+
+    #[test]
+    fn close_calls_have_the_spec_signature() {
+        let Some(lib) = lib() else { return };
+        unsafe {
+            let msg = lib.close_call(42);
+            assert!(!msg.is_null());
+            assert_eq!(CStr::from_ptr((lib.dbus_message_get_signature)(msg)), c"u");
+            assert_eq!(CStr::from_ptr((lib.dbus_message_get_member)(msg)), c"CloseNotification");
+            let mut iter = DBusMessageIter::new();
+            (lib.dbus_message_iter_init)(msg, &mut iter);
+            assert_eq!(lib.u32_at(&mut iter), Some(42));
+            (lib.dbus_message_unref)(msg);
+        }
     }
 
     fn lib() -> Option<DBusLib> {

@@ -429,6 +429,7 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
         }
 
         // Cleanup
+        crate::platform::shutdown_notifications();
         *WAKE_EVENTFD.lock() = None;
         *EPOLL_FD.lock() = None;
         libc::close(timer_fd);

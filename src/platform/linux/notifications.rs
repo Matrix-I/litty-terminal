@@ -14,8 +14,8 @@ pub(crate) fn deliver_notification_click(origin: String, pane: u64) {
 }
 #[allow(dead_code)] // Native launch initialization is macOS-only.
 pub fn init_notifications() -> io::Result<()> { Ok(()) }
-#[allow(dead_code)] // Native notification cleanup is macOS-only.
-pub fn shutdown_notifications() {}
+/// Withdraws the notifications this process still shows on quit, like macOS.
+pub fn shutdown_notifications() { super::native::notify_bus::withdraw_shown() }
 /// A click on a Linux notification never relaunches the app.
 pub fn startup_is_notification() -> bool { false }
 #[allow(dead_code)] // Linux has no AppKit reopen callback.
