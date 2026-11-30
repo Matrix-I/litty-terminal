@@ -25,6 +25,8 @@ Multi-step suggestions still require Enter for every command. Editing a pending 
 
 Everything sent to the provider (queries, continuation output, scrollback the model requests, recorded executed commands and compaction requests) is first filtered. Matches are replaced with `[REDACTED:kind]` and the status line says how many were removed. Covered: PEM private key blocks (a truncated block is cut to the end), AWS access key ids, GitHub tokens, `Bearer` tokens, and `name=value` / `name: value` assignments whose name contains password, passwd, secret, token, api key or access key and whose value has at least four characters. This is a bounded safety net: other secret shapes, values passed as `--flag value`, and short values are not detected, so do not rely on it for sensitive output.
 
+Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
+
 ---
 
 Back to the [README](../../README.md).

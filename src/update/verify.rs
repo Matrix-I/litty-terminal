@@ -255,7 +255,7 @@ pub(crate) fn verify_signature(sums_path: &Path, sig_path: &Path) -> Result<(), 
             .status()
             .map_err(|e| format!("failed to execute minisign: {e}"))?;
         if !status.success() {
-            return Err(format!("minisign signature verification failed (exit code: {:?})", status.code()));
+            return Err(format!("minisign signature verification failed ({status})"));
         }
         Ok(())
     } else if ext.eq_ignore_ascii_case("sig") || ext.eq_ignore_ascii_case("asc") {
@@ -282,8 +282,8 @@ pub(crate) fn verify_signature(sums_path: &Path, sig_path: &Path) -> Result<(), 
         });
         if !out.status.success() || !pinned_ok {
             return Err(format!(
-                "GPG signature verification failed (exit code: {:?}, pinned key {})",
-                out.status.code(),
+                "GPG signature verification failed ({}, pinned key {})",
+                out.status,
                 if pinned_ok { "matched" } else { "not matched" }
             ));
         }

@@ -70,7 +70,7 @@ fn poc_cwe494_unsigned_release_is_rejected() {
     std::fs::create_dir_all(&rdir).unwrap();
     std::fs::write(rdir.join("litty-test"), b"evil binary").unwrap();
     std::fs::write(rdir.join(SUMS_NAME), format!("{}  litty-test\n", update::sha256_digest(b"evil binary"))).unwrap();
-    let res = update::download_and_verify_in(&dir, &release, &["litty-test".to_string()]);
+    let res = update::download_and_verify_in(&dir, &release, &["litty-test".to_string()], || {});
     assert!(res.is_err(), "a release without a signature must not be installed");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -8,6 +8,7 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
   - `litty +update` (or `--update`): Download and install the newest release directly in your terminal (use `--force` to reinstall current version).
   - `litty --version` (or `-V`, `+version`): Print the version and exit.
   - `litty --help` (or `-h`, `+help`): Print the list of commands and exit.
+- **Install folder must be writable**: if Litty's install folder is not writable by you (for example a `.deb` / `.rpm` install in `/usr/bin`), `litty +update` and **Update Now** refuse before downloading (a system package install under `/usr` is pointed to its package manager; other folders are told to update manually), and `auto-update = download` only notifies.
 - **Background checks** (at most once a day, at startup): `auto-update = check` notifies when a release is out; `auto-update = download` also downloads and verifies it, and the next **Check for Updates…** / `litty +update` installs that copy without downloading again. Nothing is installed without asking.
 - **Channels**: `stable` follows the latest release; `tip` also considers prereleases and picks the highest version.
 - **Architecture-safe**: the updater picks the asset for this machine's CPU (`litty-macos-<arch>`, `Litty-macos-<arch>.zip`, `litty-linux-<arch>`, with `<arch>` = `aarch64` or `x86_64`; the unsuffixed names of older releases count as arm64 on macOS and x86_64 on Linux) and refuses a binary whose Mach-O / ELF header is built for another CPU.
