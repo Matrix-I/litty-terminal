@@ -512,33 +512,45 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Major version of the bash running in `session`.
-fn bash_major(session: &mut Session) -> u32 {
-    session.write(b"echo litty-bashv=${BASH_VERSINFO[0]}\r");
+/// Whether the bash in `session` titles commands through PS0 (4.4+). Older
+/// bash takes litty.bash's DEBUG-trap path, which mirrors this condition.
+fn bash_has_ps0(session: &mut Session) -> bool {
+    session.write(b"echo litty-bashv=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}\r");
     let output = session.read_command();
     let tag = b"litty-bashv=";
-    // The typed line is echoed too, so take the occurrence followed by digits.
     let mut at = 0;
+    // The typed line is echoed too, so take the occurrence followed by digits.
     while let Some(i) = find(&output[at..], tag) {
         let rest = &output[at + i + tag.len()..];
-        let n: Vec<u8> = rest.iter().copied().take_while(u8::is_ascii_digit).collect();
-        if !n.is_empty() {
-            return String::from_utf8_lossy(&n).parse().expect("bash major version");
+        let number = |bytes: &[u8]| -> Vec<u8> { bytes.iter().copied().take_while(u8::is_ascii_digit).collect() };
+        let major = number(rest);
+        if !major.is_empty() && rest.get(major.len()) == Some(&b'.') {
+            let minor = number(&rest[major.len() + 1..]);
+            let parse = |digits: &[u8]| -> u32 { String::from_utf8_lossy(digits).parse().expect("bash version") };
+            return (parse(&major), parse(&minor)) >= (4, 4);
         }
         at += i + tag.len();
     }
     panic!("no bash version in {}", text(&output));
 }
 
+/// The bytes the command itself printed: between its start and end marks, so
+/// the working-directory title of the next prompt is left out.
+fn command_span(output: &[u8]) -> &[u8] {
+    let start = find(output, b"133;C").expect("command start mark");
+    let end = find(output, b"133;D").expect("command end mark");
+    &output[start..end]
+}
+
 /// With the `title` feature the window title names each command while it
-/// runs. zsh and bash 4.4+ title commands history leaves out too, never with
-/// an older command's title. bash 3.2 (macOS /bin/bash) has no READLINE_LINE
-/// or PS0 and titles from the newest history entry, so a command history skips
-/// gets no title at all, and still never a stale one.
+/// runs. zsh and bash with PS0 (4.4+) title commands history leaves out too,
+/// never with an older command's title. Older bash (macOS /bin/bash 3.2) has
+/// no READLINE_LINE or PS0 and titles from the newest history entry, so a
+/// command history skips gets no title at all, and still never a stale one.
 fn run_command_title(shell: &str) {
     let env = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title"))];
     let Some((mut session, _)) = launch(shell, &env) else { return };
-    let titles_hidden = shell != "bash" || bash_major(&mut session) >= 4;
+    let titles_hidden = shell != "bash" || bash_has_ps0(&mut session);
     let title: &[u8] = b"\x1b]2;echo litty-title-probe\x07";
     session.write(b"echo litty-title-probe\r");
     let output = session.read_command();
@@ -556,16 +568,19 @@ fn run_command_title(shell: &str) {
         let hidden: &[u8] = if shell == "bash" { b"\x1b]2;echo litty-hidden-probe\x07" } else { b"echo litty-hidden-probe\x07" };
         assert!(find(&output, hidden).is_some(), "{shell}: hidden command untitled: {}", text(&output));
     } else {
-        assert!(!has(&output, b"\x1b]2;"), "{shell}: hidden command titled: {}", text(&output));
+        assert!(!has(command_span(&output), b"\x1b]2;"), "{shell}: hidden command titled: {}", text(&output));
     }
     assert!(find(&output, title).is_none(), "{shell}: stale title: {}", text(&output));
-    for _ in 0..2 {
+    for round in 0..2 {
         session.write(b"echo litty-title-probe\r");
         let output = session.read_command();
-        if titles_hidden {
-            assert!(find(&output, title).is_some(), "{shell}: repeated command untitled: {}", text(&output));
+        // With the DEBUG trap, history saved neither the hidden line nor a
+        // dup of the saved probe: round 0 is a new entry (the previous one is
+        // the HISTCONTROL setup), round 1 repeats it and is skipped.
+        if titles_hidden || round == 0 {
+            assert!(find(&output, title).is_some(), "{shell}: command untitled in round {round}: {}", text(&output));
         } else {
-            assert!(find(&output, title).is_none(), "{shell}: stale title: {}", text(&output));
+            assert!(!has(command_span(&output), b"\x1b]2;"), "{shell}: skipped repeat titled: {}", text(&output));
         }
     }
 }
