@@ -502,6 +502,22 @@ impl Grid {
         self.reveal_search_current();
     }
 
+    /// Replace the matches after new output: keep the focused match (same
+    /// start) and the viewport where they are, unlike `set_search_matches`.
+    pub fn update_search_matches(&mut self, matches: Vec<Selection>) {
+        let focused = self.search_current.and_then(|i| self.search_matches.get(i)).map(|m| m.start);
+        let bottom = if self.rows > 0 { self.abs_line(self.rows - 1) } else { 0 };
+        self.search_current = match focused.and_then(|start| matches.iter().position(|m| m.start == start)) {
+            Some(i) => Some(i),
+            None if matches.is_empty() => None,
+            None => Some(matches.partition_point(|m| m.start.0 <= bottom).saturating_sub(1)),
+        };
+        if !(matches.is_empty() && self.search_matches.is_empty()) {
+            self.all_dirty = true;
+        }
+        self.search_matches = matches;
+    }
+
     pub fn clear_search(&mut self) {
         if !self.search_matches.is_empty() {
             self.search_matches = Vec::new();

@@ -7,6 +7,15 @@ use super::*;
 /// `extras_witness` value for a slot no scan has seen in a cell.
 pub(super) const NO_WITNESS: u32 = u32::MAX;
 
+/// URI schemes Litty opens, from OSC 8 links and from plain text.
+const LINK_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
+/// How a link in plain text starts: one of `LINK_SCHEMES` and its separator.
+/// Longer prefixes first, so `https://` is not read as `http`.
+const TEXT_LINK_PREFIXES: [&str; 5] = ["https://", "http://", "ftps://", "ftp://", "mailto:"];
+/// Most rows a link detected in text may span (a 4096-byte path at 64
+/// columns), so a pathological wrapped line costs a bounded scan.
+const LINK_MAX_ROWS: usize = 64;
+
 impl Grid {
     #[inline]
     pub(super) fn is_path_char(ch: char) -> bool {
@@ -46,17 +55,39 @@ impl Grid {
             }));
         }
 
-        let chars: Vec<char> = r.iter().map(|c| self.cell_char(c)).collect();
+        // The logical line the hovered row belongs to: soft-wrapped rows
+        // before and after it, so a wrapped URL or path is read whole.
+        let line = self.abs_line(row);
+        let mut first = line;
+        while first > self.first_line() && line - first < LINK_MAX_ROWS / 2 && self.line_wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = line;
+        while last - first + 1 < LINK_MAX_ROWS && self.line_wrapped(last) && self.line_cells(last + 1).is_some() {
+            last += 1;
+        }
+        let mut chars: Vec<char> = Vec::with_capacity((last - first + 1) * self.cols);
+        for l in first..=last {
+            match self.line_cells(l) {
+                Some(cells) => chars.extend(cells.iter().map(|c| self.cell_char(c))),
+                None => chars.extend(r.iter().map(|c| self.cell_char(c))),
+            }
+        }
+        // Offset of the hovered row in `chars`; spans are reported on that row.
+        let row_start = (line - first) * self.cols;
+        let col = row_start + col;
+        let on_row = |start: usize, end: usize| {
+            (start.max(row_start) - row_start, end.min(row_start + self.cols) - 1 - row_start)
+        };
 
         // 2. Try URL matching
         let mut idx = 0;
         while idx < chars.len() {
             let starts_with = |pat: &str| pat.chars().enumerate().all(|(k, p)| chars.get(idx + k) == Some(&p));
-            let is_https = starts_with("https://");
-            let is_http = !is_https && starts_with("http://");
-            if is_https || is_http {
+            if let Some(prefix) = TEXT_LINK_PREFIXES.iter().find(|p| starts_with(p)) {
                 let start = idx;
-                let mut end = if is_https { idx + 8 } else { idx + 7 };
+                let prefix_len = prefix.chars().count();
+                let mut end = idx + prefix_len;
                 while end < chars.len() {
                     let ch = chars[end];
                     if ch.is_ascii_whitespace()
@@ -71,10 +102,11 @@ impl Grid {
                 let end = trim_trailing_punctuation(&chars, start, end);
                 if col >= start && col < end && end > start + 7 {
                     let url_str: String = chars[start..end].iter().collect();
+                    let (start_col, end_col) = on_row(start, end);
                     return Some(HyperlinkCandidate::Resolved(Hyperlink {
                         row,
-                        start_col: start,
-                        end_col: end - 1,
+                        start_col,
+                        end_col,
                         url: url_str,
                         is_path: false,
                     }));
@@ -111,10 +143,11 @@ impl Grid {
             return None;
         }
 
+        let (start_col, end_col) = on_row(start, end);
         Some(HyperlinkCandidate::ImplicitPath {
             row,
-            start_col: start,
-            end_col: end - 1,
+            start_col,
+            end_col,
             token: token_str,
         })
     }
@@ -466,8 +499,7 @@ pub(super) fn osc8_target_on(uri: &str, local_host: &str) -> Option<(String, boo
         return is_local.then(|| parse_osc7_path(uri.as_bytes())).flatten().map(|path| (path, true));
     }
     let (scheme, _) = uri.split_once(':')?;
-    const SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
-    SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)).then(|| (uri.to_string(), false))
+    LINK_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)).then(|| (uri.to_string(), false))
 }
 
 /// This machine's hostname as `gethostname` reports it (what `ls --hyperlink`

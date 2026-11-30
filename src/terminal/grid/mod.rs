@@ -153,6 +153,8 @@ pub struct Grid {
     search_matches: Vec<Selection>,
     /// Index of the focused match in `search_matches`.
     search_current: Option<usize>,
+    /// Bumped by every byte batch fed from the PTY; the find box re-runs when it changes.
+    pub output_seq: u64,
 
     /// Per visible row dirty flags (up to 512 rows on stack), plus a "everything changed" shortcut.
     pub dirty: BitSet512,
@@ -214,6 +216,7 @@ impl Grid {
             top: 0,
             history: 0,
             display_offset: 0,
+            output_seq: 0,
             scroll_fraction: 0.0,
             viewport_dirty: false,
             alt: Vec::new(),
@@ -543,6 +546,7 @@ impl Grid {
     /// written in one batch.
     #[inline]
     pub fn feed_bytes(&mut self, parser: &mut vte::Parser, bytes: &[u8]) -> usize {
+        self.output_seq = self.output_seq.wrapping_add(1);
         if self.ground
             && self.osc_len.is_none()
             && self.apc_state == 0
@@ -770,6 +774,7 @@ impl Grid {
     /// are handled here, because vte drops them; everything else goes to `parser`.
     #[inline]
     pub fn feed_byte(&mut self, parser: &mut vte::Parser, b: u8) {
+        self.output_seq = self.output_seq.wrapping_add(1);
         if b == 0x1b || b >= 0x80 {
             self.ground = false;
         }

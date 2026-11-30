@@ -22,12 +22,27 @@ _litty_loaded=1
 _litty_feats="${LITTY_SHELL_INTEGRATION_FEATURES-}"
 _litty_has() { [[ ",${_litty_feats}," == *",$1,"* ]]; }
 
+# Title sequence for the command being run, set when Enter accepts a line
+# (bash 4+) and printed by PS0; cleared at every prompt.
+_litty_cmd_title=
+# Record an accepted line (several for a multi-line command) as the title.
+_litty_record_title() {
+  [[ -n ${1//[[:space:]]/} ]] || return 0
+  local line="${1//[[:cntrl:]]/ }"
+  # Drop the leading space an ignorespace line starts with.
+  line="${line#"${line%%[![:space:]]*}"}"
+  local prev="${_litty_cmd_title#$'\e]2;'}"
+  prev="${prev%$'\a'}"
+  builtin printf -v _litty_cmd_title '\e]2;%s\a' "${prev:+$prev }$line"
+}
+
 _litty_yo_redraw=
 _litty_yo_query=
 
 _litty_prompt_command() {
   local ret=$?
   _litty_armed=
+  _litty_cmd_title=
   local _litty_yo_pending=$_litty_yo_redraw
   _litty_yo_redraw=
   printf '\e]133;D;%s\a' "$ret"
@@ -49,6 +64,9 @@ _litty_prompt_command() {
 
 # PS0 (bash 4.4+) runs after a command is read, before it executes.
 if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+  if _litty_has title; then
+    PS0='${_litty_cmd_title}'"$PS0"
+  fi
   if _litty_has cursor; then
     PS0='\[\e[0 q\e]133;C\a\]'"$PS0"
   else
@@ -64,12 +82,36 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
   # of PROMPT_COMMAND marks the first command the user runs. Skipped when
   # something else (bash-preexec, ...) already owns the trap.
   _litty_armed=
-  _litty_arm() { _litty_armed=1; }
+  # No READLINE_LINE or PS0: title from the newest history entry, skipped
+  # when its number did not advance (the command was not recorded).
+  _litty_histno=
+  _litty_history_number() {
+    local n="${1#"${1%%[![:space:]]*}"}"
+    builtin printf '%s' "${n%%[!0-9]*}"
+  }
+  _litty_arm() {
+    _litty_armed=1
+    # `if`, not `&&`: this is the last PROMPT_COMMAND entry and must leave $? at 0.
+    if _litty_has title; then
+      _litty_histno=$(_litty_history_number "$(HISTTIMEFORMAT= builtin history 1)")
+    fi
+  }
+  _litty_history_title() {
+    local cmd
+    cmd=$(HISTTIMEFORMAT= builtin history 1)
+    [[ $(_litty_history_number "$cmd") != "$_litty_histno" ]] || return 0
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    cmd="${cmd#*[0-9][* ] }"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    builtin printf '\e]2;%s\a' "${cmd//[[:cntrl:]]/}"
+  }
   _litty_debug() {
     [[ -n $_litty_armed && $BASH_COMMAND != _litty_prompt_command* ]] || return 0
     _litty_armed=
     _litty_has cursor && printf '\e[0 q'
     printf '\e]133;C\a'
+    # A non-zero DEBUG trap status skips the command under `shopt -s extdebug`.
+    if _litty_has title; then _litty_history_title; fi
   }
   PROMPT_COMMAND="_litty_prompt_command${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _litty_arm"
   trap '_litty_debug' DEBUG
@@ -89,7 +131,10 @@ if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
 _litty_yo_accept() {
-  [[ -n $_litty_trigger ]] || return 0
+  if [[ -z $_litty_trigger ]]; then
+    _litty_has title && _litty_record_title "$READLINE_LINE"
+    return 0
+  fi
   case $READLINE_LINE in
     "$_litty_trigger"|"$_litty_trigger"[[:space:]]*)
       local original="$READLINE_LINE" query="${READLINE_LINE#"$_litty_trigger"}"
@@ -101,6 +146,9 @@ _litty_yo_accept() {
       # accepts the empty line; defer the query to the next prompt command.
       _litty_yo_redraw=1
       _litty_yo_query=$query
+      ;;
+    *)
+      if _litty_has title; then _litty_record_title "$READLINE_LINE"; fi
       ;;
   esac
 }

@@ -31,7 +31,7 @@ Severity S1–S4 as defined in the issue note.
 | 2 | Test tooling | L–M | 8 | 6 |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
-| 5 | Search, links, text, render | L–H | 10 | 0 |
+| 5 | Search, links, text, render | L–H | 10 | 8 (fix/search-links-render; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 0 |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
 | 8 | Performance | M–H | 5 | 0 |
@@ -53,10 +53,15 @@ Answer these before the items that depend on them.
   GNOME, or only document the clash?
 - [ ] **D5** — ISSUE-029: modified F1 as xterm `CSI 1;nP` or keep rxvt
   `CSI 11;n~`?
-- [ ] **D6** — ISSUE-034: reply `EINVAL` to an unknown kitty delete
+- [x] **D6** — ISSUE-034: reply `EINVAL` to an unknown kitty delete
   selector, like kitty?
-- [ ] **D7** — ISSUE-042: fix the scanlines example to keep alpha, or force
+  Answer: no change; Litty already replies `EINVAL` when the command has
+  `i=`/`I=`, and the kitty spec sends no reply without them. Closed as
+  matching the spec (2026-11-30).
+- [x] **D7** — ISSUE-042: fix the scanlines example to keep alpha, or force
   an opaque result in the post-process pass?
+  Answer: fix the example shader; the post-process pass is unchanged
+  (2026-11-30).
 - [ ] **D8** — ISSUE-003 / ISSUE-015: should macOS drive ProMotion at
   120 Hz, and which `+bench-perf` / `+bench-stress` limits apply to Linux?
 
@@ -213,26 +218,65 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 5. Search, links, text, render — `fix/search-links-render`
 
-- [ ] **ISSUE-038** (S3, L) — history popup drops Space
+- [x] **ISSUE-038** (S3, L) — history popup drops Space
   (`handle_history_search_key`, `src/app/search_ui.rs:14`).
-- [ ] **ISSUE-034** (S4, L) — kitty delete with an unknown selector.
-  Needs decision D6.
-- [ ] **ISSUE-042** (S4, L) — scanlines example shader makes the window
-  translucent. Needs decision D7.
-- [ ] **ISSUE-041** (S4, L–M) — plain-text links recognise only http(s);
-  match the schemes OSC 8 accepts.
-- [ ] **ISSUE-037** (S4, L–M) — bash title shows only the cwd
+  (fix/search-links-render, 77a5d64)
+- [x] **ISSUE-034** (S4, L) — kitty delete with an unknown selector.
+  Needs decision D6. Closed, not a bug: matches the kitty spec (D6).
+- [x] **ISSUE-042** (S4, L) — scanlines example shader makes the window
+  translucent. Needs decision D7. (fix/search-links-render, 24ef0ec)
+- [x] **ISSUE-041** (S4, L–M) — plain-text links recognise only http(s);
+  match the schemes OSC 8 accepts. (fix/search-links-render, 6df7e4c)
+- [x] **ISSUE-037** (S4, L–M) — bash title shows only the cwd
   (`src/shell/litty.bash`); add the running command like zsh.
-- [ ] **ISSUE-039** (S3, M) — find box does not refresh while output
+  (fix/search-links-render, ca113f9, 9d558ad)
+- [x] **ISSUE-039** (S3, M) — find box does not refresh while output
   streams; refresh on grid change, not only on keys.
-- [ ] **ISSUE-040** (S4, M) — Ctrl+Click on a soft-wrapped path opens a
+  (fix/search-links-render, 19fb3ab, 1a89ef0)
+- [x] **ISSUE-040** (S4, M) — Ctrl+Click on a soft-wrapped path opens a
   prefix; join wrapped rows when extracting the path.
-- [ ] **ISSUE-032** (S3, M) — `window-width` / `window-height` give 2 rows
+  (fix/search-links-render, 110791e)
+- [x] **ISSUE-032** (S3, M) — `window-width` / `window-height` give 2 rows
   fewer on Linux (`src/app/window.rs:71` sizing vs decorations/padding).
+  (fix/search-links-render, e8d9dac)
 - [ ] **ISSUE-036** (S4, M) — Unicode-placeholder images show 1 px seams
-  between rows on Wayland (fractional scale).
+  between rows on Wayland (fractional scale). Open, pending a
+  reproduction (it reproduces on the headless GNOME Wayland harness).
 - [ ] **ISSUE-033** (S4, H) — Devanagari and some combining marks are not
-  shaped (complex script shaping).
+  shaped (complex script shaping). Moved to its own ADR (shaping engine).
+- [ ] **Follow-up** (S4, M) — multi-row hover underline: hover underlines
+  only the hovered row of a wrapped link.
+- [ ] **Follow-up** (S3, M) — SSD window size (ISSUE-032): on compositors
+  that draw the frame themselves (KDE, sway tiled) a new window opens 2
+  rows taller than configured, because the platform layer has no resize
+  call. Needs a platform `request_inner_size` (X11 + Wayland, macOS
+  no-op). User decision 2026-11-30.
+- [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
+  bash-preexec users.
+- [ ] **Follow-up** (S4, L) — nushell title check (`src/shell/litty.nu`).
+- [ ] **Follow-up** (S4, L) — short plain-text links such as `ftp://a`
+  (7 characters or fewer) are not detected.
+- [ ] **Follow-up** (S4, M) — wide (CJK) characters that wrap with
+  padding split a path across rows.
+- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
+  box, so live-find cost is measured manually only.
+- [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
+  cursor, not in the find box.
+- [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
+  input parameter" when `XDG_RUNTIME_DIR` is a long path; investigate
+  whether it is a path-length limit.
+- [ ] **Follow-up** (S4, L) — bash 3.2 (macOS DEBUG-trap) title path not
+  verified at runtime (ISSUE-037).
+- [ ] **Follow-up** (S4, M) — bash < 4.4: the DEBUG trap also fires for
+  Litty's own key hooks (`bind -x` Enter on 4.0–4.3, the AI repaint chord
+  on all < 4.4) and disarms early, so `133;C` comes too soon and on
+  4.0–4.3 the running command is never titled (pre-existing; fix: skip
+  `_litty_*` commands in `_litty_debug`).
+- [ ] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
+  (`MAX_MATCHES`), so a long live stream stops counting and highlighting
+  new output; keep the newest when the cap is hit (pre-existing).
+- [ ] **Follow-up** (S4, L) — zsh titles an ignorespace command with its
+  leading space.
 
 ## 6. Linux input and IME — `fix/linux-input`
 
