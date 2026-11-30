@@ -311,14 +311,15 @@ fn self_update_blocker_for(exe: &Path, bundle: Option<&Path>, writable: impl Fn(
     (!writable(dir)).then(|| SelfUpdateBlocker::NotWritable { target: target.to_path_buf(), dir: dir.to_path_buf() })
 }
 
-/// Whether this user may create and rename entries in `dir`.
+/// Whether this user may create and rename entries in `dir`, checked with the
+/// effective uid/gid, as the later create and rename are.
 fn dir_writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `path` is a valid NUL-terminated string for the whole call.
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
 }
 
 /// Download, verify and install `release`, then drop its cached download.
