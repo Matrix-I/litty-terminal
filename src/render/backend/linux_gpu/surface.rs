@@ -240,6 +240,12 @@ impl Surface {
         self.premultiplied
     }
 
+    /// The current swapchain handle, so tests can tell whether it was rebuilt.
+    #[cfg(test)]
+    pub(crate) fn swapchain_for_test(&self) -> u64 {
+        self.swapchain
+    }
+
     #[inline]
     pub fn default_format(&self) -> TextureFormat {
         TextureFormat::Bgra8Unorm

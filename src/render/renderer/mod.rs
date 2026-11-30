@@ -526,12 +526,18 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        let before = self.extent;
         if !self.extent.resize(width, height) {
             return;
         }
-        (self.config.width, self.config.height) = self.extent.drawable_size();
-        self.configure_surface();
         self.force_full = true;
+        // The same size again (a window manager ending a drag, a focus
+        // change) keeps the swapchain: rebuilding it waits for the GPU to
+        // go idle, a visible stall. A shrunk window still gets it back.
+        if self.extent != before {
+            (self.config.width, self.config.height) = self.extent.drawable_size();
+            self.configure_surface();
+        }
     }
 
     /// Configure the surface and lay frames out for the size its drawables
