@@ -2,6 +2,10 @@
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// Print the version and exit.
+    Version,
+    /// Print the usage text and exit.
+    Help,
     Reuse,
     ListThemes,
     /// `+toggle-quick-terminal` from before the Quick Terminal was removed.
@@ -37,10 +41,45 @@ fn count_arg(args: &[String], i: usize, max: usize) -> Option<usize> {
     args.get(i)?.parse().ok().filter(|n| (1..=max).contains(n))
 }
 
+pub(crate) const VERSION_LINE: &str = concat!("litty ", env!("CARGO_PKG_VERSION"));
+
+/// Printed lines start at column 0, so the text is built from one literal per line.
+pub(crate) const HELP: &str = concat!(
+    "litty ", env!("CARGO_PKG_VERSION"), " — GPU terminal emulator\n",
+    "\n",
+    "Usage: litty [COMMAND]\n",
+    "\n",
+    "With no command, Litty opens a terminal window.\n",
+    "\n",
+    "Commands:\n",
+    "  +reuse                    Open a window in the newest running Litty, or start one\n",
+    "  +list-themes              List the bundled themes\n",
+    "  +check-update             Check whether a newer release is available\n",
+    "  +update [--force|-f]      Download and install the newest release\n",
+    "  +bench-ram                Measure idle memory with windows and tabs\n",
+    "  +bench-all                Run the latency, render and feature benchmarks, then +bench-ram\n",
+    "  +bench-perf               Run the latency, render and feature benchmarks\n",
+    "  +bench-stress [LINES]     Render stress benchmark\n",
+    "  +bench-features           Critical features benchmark\n",
+    "  +bench-dsr [N]            Device status report round trips\n",
+    "  +bench-input-latency [N]  Keystroke to GPU-completed frame\n",
+    "  +bench-first-frame [N]    Launch to first GPU-completed frame\n",
+    "  +bench-pty-throughput [MIB]  Bytes per second through PTY, parser and drawing\n",
+    "  +bench-scroll-fps         Scrolling frame rate in a window\n",
+    "  +version, -V              Print the version\n",
+    "  +help, -h                 Print this help\n",
+    "\n",
+    "Each +command can also be written --command.\n",
+);
+
 pub(crate) fn parse(args: &[String]) -> Command {
     let first = args.get(1).map(String::as_str).unwrap_or("");
     let is = |names: &[&str]| names.contains(&first);
-    if is(&["+reuse", "--reuse"]) {
+    if is(&["--version", "-V", "+version"]) {
+        Command::Version
+    } else if is(&["--help", "-h", "+help"]) {
+        Command::Help
+    } else if is(&["+reuse", "--reuse"]) {
         Command::Reuse
     } else if is(&["+list-themes", "--list-themes"]) {
         Command::ListThemes
@@ -204,5 +243,27 @@ mod tests {
         assert_eq!(parse(&argv(&["+bench-all"])), Command::Run { bench_ram: true, bench_all: true, scroll_fps: false });
         assert_eq!(parse(&argv(&["--bench-ram"])), Command::Run { bench_ram: true, bench_all: false, scroll_fps: false });
         assert_eq!(parse(&argv(&["+bench-scroll-fps"])), Command::Run { bench_ram: false, bench_all: false, scroll_fps: true });
+    }
+
+    #[test]
+    fn version_and_help_spellings() {
+        for a in ["--version", "-V", "+version"] { assert_eq!(parse(&argv(&[a])), Command::Version, "{a}"); }
+        for a in ["--help", "-h", "+help"] { assert_eq!(parse(&argv(&[a])), Command::Help, "{a}"); }
+    }
+
+    #[test]
+    fn help_lists_every_user_command_and_each_parses() {
+        for cmd in ["+reuse", "+list-themes", "+check-update", "+update", "+bench-ram", "+bench-all",
+                    "+bench-perf", "+bench-stress", "+bench-features", "+bench-dsr", "+bench-input-latency",
+                    "+bench-first-frame", "+bench-pty-throughput", "+bench-scroll-fps", "+version", "+help"] {
+            assert!(HELP.contains(cmd), "help misses {cmd}");
+            assert_ne!(parse(&argv(&[cmd])), parse(&argv(&[])), "{cmd} is not a command");
+        }
+        assert!(!HELP.contains("child"), "internal flags stay hidden");
+    }
+
+    #[test]
+    fn version_line_names_the_crate_version() {
+        assert_eq!(VERSION_LINE, concat!("litty ", env!("CARGO_PKG_VERSION")));
     }
 }

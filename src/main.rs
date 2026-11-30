@@ -52,6 +52,14 @@ fn main() {
     bench_startup::mark_main();
     let args: Vec<String> = std::env::args().collect();
     match cli::parse(&args) {
+        cli::Command::Version => {
+            // A closed pipe (`litty --version | true`) is not an error worth a panic.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), "{}", cli::VERSION_LINE);
+        }
+        cli::Command::Help => {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), cli::HELP.as_bytes());
+        }
         cli::Command::Reuse => {
             if let Err(error) = app::run_reuse() {
                 eprintln!("litty: reuse failed: {error}");

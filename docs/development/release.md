@@ -170,7 +170,8 @@ its integrity is covered by the signed release checksum manifest.
 
 ### Verify the artifacts
 
-Do not run the binary with `--version`: it starts the GUI. Inspect instead:
+A binary that runs on this machine prints its version with `--version`. Inspect
+the others (the other platform's build) instead:
 
 ```bash
 VER=${VERSION#v}
