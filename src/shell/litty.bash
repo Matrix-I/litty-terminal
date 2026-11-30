@@ -29,6 +29,8 @@ _litty_cmd_title=
 _litty_record_title() {
   [[ -n ${1//[[:space:]]/} ]] || return 0
   local line="${1//[[:cntrl:]]/ }"
+  # Drop the leading space an ignorespace line starts with.
+  line="${line#"${line%%[![:space:]]*}"}"
   local prev="${_litty_cmd_title#$'\e]2;'}"
   prev="${prev%$'\a'}"
   builtin printf -v _litty_cmd_title '\e]2;%s\a' "${prev:+$prev }$line"

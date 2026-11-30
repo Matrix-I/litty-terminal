@@ -512,11 +512,33 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Major version of the bash running in `session`.
+fn bash_major(session: &mut Session) -> u32 {
+    session.write(b"echo litty-bashv=${BASH_VERSINFO[0]}\r");
+    let output = session.read_command();
+    let tag = b"litty-bashv=";
+    // The typed line is echoed too, so take the occurrence followed by digits.
+    let mut at = 0;
+    while let Some(i) = find(&output[at..], tag) {
+        let rest = &output[at + i + tag.len()..];
+        let n: Vec<u8> = rest.iter().copied().take_while(u8::is_ascii_digit).collect();
+        if !n.is_empty() {
+            return String::from_utf8_lossy(&n).parse().expect("bash major version");
+        }
+        at += i + tag.len();
+    }
+    panic!("no bash version in {}", text(&output));
+}
+
 /// With the `title` feature the window title names each command while it
-/// runs, whether or not history records it.
+/// runs. zsh and bash 4.4+ title commands history leaves out too, never with
+/// an older command's title. bash 3.2 (macOS /bin/bash) has no READLINE_LINE
+/// or PS0 and titles from the newest history entry, so a command history skips
+/// gets no title at all, and still never a stale one.
 fn run_command_title(shell: &str) {
     let env = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title"))];
     let Some((mut session, _)) = launch(shell, &env) else { return };
+    let titles_hidden = shell != "bash" || bash_major(&mut session) >= 4;
     let title: &[u8] = b"\x1b]2;echo litty-title-probe\x07";
     session.write(b"echo litty-title-probe\r");
     let output = session.read_command();
@@ -524,18 +546,27 @@ fn run_command_title(shell: &str) {
     let done = find(&output, b"133;D").expect("completion mark");
     assert!(at < done, "{shell}: title after the command ended: {}", text(&output));
 
-    // Commands history leaves out are titled too, never with an older one.
     let setup: &[u8] = if shell == "zsh" { b"setopt hist_ignore_space hist_ignore_dups\r" } else { b"HISTCONTROL=ignoreboth\r" };
     session.write(setup);
     session.read_command();
     session.write(b" echo litty-hidden-probe\r");
     let output = session.read_command();
-    assert!(has(&output, b"echo litty-hidden-probe\x07"), "{shell}: hidden command untitled: {}", text(&output));
+    if titles_hidden {
+        // bash trims the leading space; zsh's title is left as it was.
+        let hidden: &[u8] = if shell == "bash" { b"\x1b]2;echo litty-hidden-probe\x07" } else { b"echo litty-hidden-probe\x07" };
+        assert!(find(&output, hidden).is_some(), "{shell}: hidden command untitled: {}", text(&output));
+    } else {
+        assert!(!has(&output, b"\x1b]2;"), "{shell}: hidden command titled: {}", text(&output));
+    }
     assert!(find(&output, title).is_none(), "{shell}: stale title: {}", text(&output));
     for _ in 0..2 {
         session.write(b"echo litty-title-probe\r");
         let output = session.read_command();
-        assert!(find(&output, title).is_some(), "{shell}: repeated command untitled: {}", text(&output));
+        if titles_hidden {
+            assert!(find(&output, title).is_some(), "{shell}: repeated command untitled: {}", text(&output));
+        } else {
+            assert!(find(&output, title).is_none(), "{shell}: stale title: {}", text(&output));
+        }
     }
 }
 
