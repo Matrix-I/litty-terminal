@@ -30,7 +30,7 @@ Severity S1–S4 as defined in the issue note.
 | 1 | Docs | L | 7 (+3 after decisions) | 6 (#105) |
 | 2 | Test tooling | L–M | 8 | 6 |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
-| 4 | Update and AI | L–M | 4 | 4 (`fix/update-ai-errors`) |
+| 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 0 |
 | 6 | Linux input and IME | M–H | 7 | 0 |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
@@ -191,14 +191,14 @@ ISSUE-014, host heap corruption in `cargo test`.
 ## 4. Update and AI — `fix/update-ai-errors`
 
 - [x] **ISSUE-045** (S4, L) — AI transport error shows Rust `Debug`
-  formatting (`curl exit Some(7)`). (fix/update-ai-errors)
+  formatting (`curl exit Some(7)`). (#109, e3e05db)
 - [x] **ISSUE-052** (S4, L) — `+update` from a cached download still says
-  "Downloading". (fix/update-ai-errors)
+  "Downloading". (#109, e3e05db)
 - [x] **ISSUE-044** (S3, L–M) — `yo` retries a refused connection for
-  4 minutes; do not retry non-transient curl errors. (fix/update-ai-errors)
+  4 minutes; do not retry non-transient curl errors. (#109, e3e05db)
 - [x] **ISSUE-018** (S4, M) — `+update` on a package install downloads,
   then fails; detect a package-managed binary before downloading.
-  (fix/update-ai-errors)
+  (#109, e3e05db)
 - [ ] **Follow-up** (S4, L) — `auto-update = check` notification and
   `litty +check-update` could carry the same package-manager hint as
   `auto-update = download`.
