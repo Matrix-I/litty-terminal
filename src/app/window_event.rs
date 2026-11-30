@@ -258,6 +258,11 @@ impl App {
                 } else if s.pointer.tab_drag.as_ref().is_some_and(|drag| drag.is_detached()) {
                     end_tab_drag(s);
                 }
+                // Before the scrollbar and mouse reporting, which reach the
+                // window edge: the pointer shows the resize cursor there.
+                if begin_edge_resize(s) {
+                    return;
+                }
             }
             if btn_state == ButtonState::Released {
                 let follower = s.pointer.tab_drag.as_ref().and_then(|drag| drag.follower());
@@ -362,9 +367,6 @@ impl App {
         }
         match btn_state {
             ButtonState::Pressed => {
-                if begin_edge_resize(s) {
-                    return;
-                }
                 #[cfg(target_os = "macos")]
                 let cmd_pressed = s.mods.sup;
                 #[cfg(not(target_os = "macos"))]
