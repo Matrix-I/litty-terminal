@@ -143,13 +143,14 @@ ISSUE-014, host heap corruption in `cargo test`.
 - [x] **ISSUE-055** (S3, L, unconfirmed) — cap OSC 0/2 titles in the grid
   (`src/terminal/grid/perform.rs:392`). (fix/lifecycle-config, a093aa6)
 - [x] **ISSUE-017** (S3, L–M) — missing `SHELL` exits silently; fall back
-  to the passwd shell or `/bin/sh` and report errors. (fix/lifecycle-config, 296d9b3)
+  to the passwd shell or `/bin/sh` and report errors. (fix/lifecycle-config, 296d9b3, cb70cb7, 80272cc)
 - [x] **ISSUE-004 / REV-08** (S4, M) — `--version` / `--help`. Needs
-  decision D1. (fix/lifecycle-config, 02e658f)
+  decision D1. (fix/lifecycle-config, 02e658f, a0c0df8)
 - [x] **ISSUE-046** (S4, M) — SIGTERM / SIGHUP leave the reuse-registry
   entry; handle the signals and clean up on exit. (fix/lifecycle-config, 9e44dbc)
 - [x] **ISSUE-047** (S4, M) — Linux never withdraws a notification on
-  focus; send `CloseNotification` (both platforms keep the same API). (fix/lifecycle-config, 34ff716, 96ce932)
+  focus; send `CloseNotification` (both platforms keep the same API).
+  Fixed as withdraw on quit, like macOS (see the issue note). (fix/lifecycle-config, 34ff716, 96ce932, 4440a78, 617fb9f)
 - [ ] **Follow-up** (S4, L) — other `$SHELL` readers
   (`src/terminal/history.rs`, `src/app/ai_bridge.rs`) read the raw value, not
   the shell that runs; with an unusable `$SHELL` history import picks no
@@ -161,6 +162,31 @@ ISSUE-014, host heap corruption in `cargo test`.
 - [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
+- [ ] **Follow-up** (S4, L) — `+list-themes` prints with `println!`
+  (`src/main.rs`) and panics on a closed pipe
+  (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
+  found in the `fix/lifecycle-config` review.
+- [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
+  on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
+  `wait_exec`); a shell on a hung filesystem delays a new window or tab.
+  On macOS `pipe()` is not atomically close-on-exec, so a concurrent
+  helper fork can hold the write end and cause that delay. Found in the
+  `fix/lifecycle-config` review.
+- [ ] **Follow-up** (S4, L) — the `ShellScript` test fixture in
+  `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
+  exec-fallback tests fail on their precondition. Use
+  `CARGO_TARGET_TMPDIR`. Found in the `fix/lifecycle-config` review.
+- [ ] **Follow-up** (S4, L) — polish from the `fix/lifecycle-config`
+  review: `wait_for_replies` busy-spins for < 1 ms (`as_millis`
+  truncation, `notify_bus.rs`); stale doc comment on
+  `Bus::withdraw_shown`; the quit-time `dbus_connection_flush` is
+  unbounded; `exit_signals.rs` "retry" comment is wrong (the install error
+  is cached); a signal in the slot CAS window leaves one tombstone (pruned
+  on next start); `is_executable_file` runs twice on `$SHELL` and the
+  `needs_passwd` rule is untested; the Shell section of
+  `docs/guide/updates-and-cli.md` omits the passwd and `/bin/sh` fallback
+  when the default shell is missing; the `+bench-pty-throughput` help
+  line is misaligned; no macOS test of `register_signal_cleanup` wiring.
 
 ## 4. Update and AI — `fix/update-ai-errors`
 
