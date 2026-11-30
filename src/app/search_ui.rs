@@ -4,6 +4,7 @@ use super::state::State;
 use super::terminal_io::write_pane_input;
 
 use crate::keymap;
+use crate::terminal::search::LiveRefresh;
 
 use crate::input::{Key, NamedKey};
 
@@ -112,6 +113,31 @@ pub(super) fn handle_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bo
 /// Re-run the find query on the active pane, moving the matches off a pane that
 /// lost focus.
 pub(super) fn refresh_search(s: &mut State) {
+    rerun_search(s, false);
+}
+
+/// Re-run the find query when the searched pane printed more output, at most
+/// every `LIVE_REFRESH_INTERVAL`. Returns when to look again while a refresh
+/// is held back.
+pub(super) fn refresh_search_on_output(s: &mut State, now: std::time::Instant) -> Option<std::time::Instant> {
+    let tab = s.tabs.get(s.active)?;
+    // `render_active` re-runs the query when focus moves to another pane.
+    if !s.search.is_open || s.search.pane_id != Some(tab.active_pane_id) {
+        return None;
+    }
+    let seq = tab.active_pane()?.grid.lock().output_seq;
+    match s.search.live_refresh(seq, now) {
+        LiveRefresh::Idle => None,
+        LiveRefresh::At(at) => Some(at),
+        LiveRefresh::Now => {
+            rerun_search(s, true);
+            None
+        }
+    }
+}
+
+/// `live`: new output arrived, so keep the focused match and the viewport.
+fn rerun_search(s: &mut State, live: bool) {
     let Some(tab) = s.tabs.get(s.active) else { return };
     let Some(pane) = tab.active_pane() else { return };
     if let Some(old) = s.search.pane_id.filter(|&id| id != pane.id)
@@ -121,28 +147,32 @@ pub(super) fn refresh_search(s: &mut State) {
     if s.search.pane_id != Some(pane.id) { s.search.snapshot = None; }
     s.search.pane_id = Some(pane.id);
     // Copy the text under the lock, match outside it.
-    let matches = match s.search.compile() {
+    let (matches, seq) = match s.search.compile() {
         Some(re) => {
             let snapshot = s.search.snapshot.take();
-            let text = {
+            let (text, seq) = {
                 let grid = pane.grid.lock();
-                match snapshot { Some(snapshot) => grid.search_text_reusing(snapshot), None => grid.search_text() }
+                let text = match snapshot { Some(snapshot) => grid.search_text_reusing(snapshot), None => grid.search_text() };
+                (text, grid.output_seq)
             };
             let matches = text.find(&re);
             if text.reusable() { s.search.snapshot = Some(text); }
-            matches
+            (matches, seq)
         }
-        None => Vec::new(),
+        None => (Vec::new(), pane.grid.lock().output_seq),
     };
     {
         let mut g = pane.grid.lock();
-        if matches.is_empty() {
+        if live {
+            g.update_search_matches(matches);
+        } else if matches.is_empty() {
             g.clear_search();
         } else {
             g.set_search_matches(matches);
         }
         (s.search.current, s.search.total) = g.search_status();
     }
+    s.search.mark_refreshed(seq, std::time::Instant::now());
     s.renderer.invalidate();
     s.window.request_redraw();
 }

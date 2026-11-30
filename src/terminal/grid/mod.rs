@@ -123,6 +123,8 @@ pub struct Grid {
     /// 1 after ESC, 2 inside `ESC _`, 3 ESC inside it.
     apc_state: u8,
     apc_buf: Vec<u8>,
+    /// Bumped by every byte batch fed from the PTY; the find box re-runs when it changes.
+    pub output_seq: u64,
     apc_start: Option<std::time::Instant>,
 
     /// Window/tab title set via OSC 0 / OSC 2 (e.g. `user@host:~/dir` or running command).
@@ -214,6 +216,7 @@ impl Grid {
             top: 0,
             history: 0,
             display_offset: 0,
+            output_seq: 0,
             scroll_fraction: 0.0,
             viewport_dirty: false,
             alt: Vec::new(),
@@ -543,6 +546,7 @@ impl Grid {
     /// written in one batch.
     #[inline]
     pub fn feed_bytes(&mut self, parser: &mut vte::Parser, bytes: &[u8]) -> usize {
+        self.output_seq = self.output_seq.wrapping_add(1);
         if self.ground
             && self.osc_len.is_none()
             && self.apc_state == 0
@@ -770,6 +774,7 @@ impl Grid {
     /// are handled here, because vte drops them; everything else goes to `parser`.
     #[inline]
     pub fn feed_byte(&mut self, parser: &mut vte::Parser, b: u8) {
+        self.output_seq = self.output_seq.wrapping_add(1);
         if b == 0x1b || b >= 0x80 {
             self.ground = false;
         }

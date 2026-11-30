@@ -510,12 +510,20 @@ impl EventHandler<AppEvent> for App {
             event_loop.set_flow(Flow::WaitUntil(run.next));
             return;
         }
+        // The find box follows streaming output even while wake-ups keep
+        // the loop polling (ISSUE-039).
+        let now = std::time::Instant::now();
+        let mut search_due: Option<std::time::Instant> = None;
+        for s in self.windows.iter_mut().filter(|s| !s.occluded) {
+            if let Some(at) = search_ui::refresh_search_on_output(s, now) {
+                search_due = Some(search_due.map_or(at, |d| d.min(at)));
+            }
+        }
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
             return;
         }
-        let mut deadline: Option<std::time::Instant> = None;
-        let now = std::time::Instant::now();
+        let mut deadline: Option<std::time::Instant> = search_due;
         if let Some(gui_bench::GuiBench::InputLatency(run)) = &mut self.gui_bench {
             let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
             match run.tick(s, &self.waker, now) {
