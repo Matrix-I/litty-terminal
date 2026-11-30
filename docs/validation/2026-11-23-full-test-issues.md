@@ -553,6 +553,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: nothing is damaged, but the message does not say the binary is
   managed by a package manager (use `apt`/`dnf`), and the download happens
   first. Checked on the v0.14.0 package only.
+- Status: fixed on fix/update-ai-errors: `litty +update`, the app's Update Now and `auto-update = download` check `access(W_OK)` on the directory the update replaces into before downloading; under `/usr/` but not `/usr/local/` the message names `apt` / `dnf`. `auto-update = download` only notifies. No `dpkg`/`rpm` subprocess (decided 2026-11-30)
 
 ### ISSUE-019 — `scripts/manual-test.sh` assumes macOS
 
@@ -983,6 +984,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: A refused connection is not transient.
+- Status: fixed on fix/update-ai-errors: curl exit 7 (any connect failure) is not retried, because curl prints the same code and text for refused and unreachable. DNS, timeout, TLS and other network codes and HTTP 408/429/5xx are still retried (decided 2026-11-30)
 
 ### ISSUE-045 — AI transport error shows Rust Debug formatting
 
@@ -996,6 +998,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: `AI transport failed (curl exit Some(7))`.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/update-ai-errors: the error shows curl's own error line instead of the exit status
 
 ### ISSUE-046 — SIGTERM / SIGHUP leave the reuse-registry entry behind
 
@@ -1115,6 +1118,7 @@ rejected by its plan case on a real machine, then either becomes an
   trace shows only the releases API call; installs v0.14.1 correctly.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/update-ai-errors: `litty +update` prints "Using the v… build downloaded earlier." when it installs from the cache and "Downloading…" only when it downloads
 
 ### ISSUE-053 — Wayland without a keymap: F-keys and modifiers are unnamed (unconfirmed)
 

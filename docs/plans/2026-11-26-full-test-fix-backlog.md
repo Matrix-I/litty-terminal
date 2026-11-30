@@ -29,8 +29,8 @@ Severity S1–S4 as defined in the issue note.
 | --- | --- | --- | --- | --- |
 | 1 | Docs | L | 7 (+3 after decisions) | 6 (#105) |
 | 2 | Test tooling | L–M | 8 | 6 |
-| 3 | Lifecycle, config, CLI | L–M | 6 | 6 (`fix/lifecycle-config`) |
-| 4 | Update and AI | L–M | 4 | 0 |
+| 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
+| 4 | Update and AI | L–M | 4 | 4 (`fix/update-ai-errors`) |
 | 5 | Search, links, text, render | L–H | 10 | 0 |
 | 6 | Linux input and IME | M–H | 7 | 0 |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
@@ -190,14 +190,26 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 4. Update and AI — `fix/update-ai-errors`
 
-- [ ] **ISSUE-045** (S4, L) — AI transport error shows Rust `Debug`
-  formatting (`curl exit Some(7)`).
-- [ ] **ISSUE-052** (S4, L) — `+update` from a cached download still says
-  "Downloading".
-- [ ] **ISSUE-044** (S3, L–M) — `yo` retries a refused connection for
-  4 minutes; do not retry non-transient curl errors.
-- [ ] **ISSUE-018** (S4, M) — `+update` on a package install downloads,
+- [x] **ISSUE-045** (S4, L) — AI transport error shows Rust `Debug`
+  formatting (`curl exit Some(7)`). (fix/update-ai-errors)
+- [x] **ISSUE-052** (S4, L) — `+update` from a cached download still says
+  "Downloading". (fix/update-ai-errors)
+- [x] **ISSUE-044** (S3, L–M) — `yo` retries a refused connection for
+  4 minutes; do not retry non-transient curl errors. (fix/update-ai-errors)
+- [x] **ISSUE-018** (S4, M) — `+update` on a package install downloads,
   then fails; detect a package-managed binary before downloading.
+  (fix/update-ai-errors)
+- [ ] **Follow-up** (S4, L) — `auto-update = check` notification and
+  `litty +check-update` could carry the same package-manager hint as
+  `auto-update = download`.
+- [ ] **Follow-up** (S4, L) — the macOS Check for Updates dialog does not
+  warn before offering Update Now when the install folder is not
+  writable (the install itself now refuses before downloading).
+- [ ] **Follow-up** (S4, M) — a root-run `litty +update` on a package
+  install is not detected as package-managed (root can write `/usr/bin`)
+  and would overwrite the package's file.
+- [ ] **Follow-up** (S4, M) — user-writable package installs (for example
+  a Homebrew Cellar) pass the write check and are still replaced in place.
 
 ## 5. Search, links, text, render — `fix/search-links-render`
 
