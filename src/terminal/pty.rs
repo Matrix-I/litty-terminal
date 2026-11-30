@@ -336,6 +336,13 @@ fn is_exec_failure(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<ExecFailed>())
 }
 
+/// Whether a failed exec-status wait ends the spawn. A lenient spawn never
+/// waited before the pipe existed, so a timeout keeps its shell (it may
+/// still be exec'ing); only a reported exec failure triggers the fallback.
+fn exec_wait_fails_spawn(error: &io::Error, strict: bool) -> bool {
+    strict || is_exec_failure(error) || error.kind() != io::ErrorKind::TimedOut
+}
+
 const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
 
 struct ShellChoice { path: String, rejected: Option<String> }
@@ -721,7 +728,9 @@ impl Pty {
                 let StrictSetup { directory, read, write } = setup;
                 drop(directory);
                 drop(write);
-                if let Err(error) = wait_exec(read.as_raw_fd()) {
+                if let Err(error) = wait_exec(read.as_raw_fd())
+                    && exec_wait_fails_spawn(&error, strict)
+                {
                     libc::close(master);
                     libc::kill(pid, libc::SIGKILL);
                     reap_child(pid);
@@ -1496,6 +1505,22 @@ mod tests {
         }
         pty.write(b"exit\r").ok();
         (warning, found)
+    }
+
+    #[test]
+    fn a_lenient_spawn_keeps_its_shell_when_the_exec_status_times_out() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "shell setup timed out");
+        assert!(!exec_wait_fails_spawn(&timed_out, false), "lenient: the shell may still be starting");
+        assert!(exec_wait_fails_spawn(&timed_out, true), "strict keeps its timeout");
+        // A reported exec failure always ends the spawn, even one whose errno is ETIMEDOUT.
+        for errno in [libc::ENOEXEC, libc::ETIMEDOUT] {
+            let error = io::Error::from_raw_os_error(errno);
+            let failed = io::Error::new(error.kind(), ExecFailed(error));
+            assert!(exec_wait_fails_spawn(&failed, false), "errno {errno}");
+            assert!(exec_wait_fails_spawn(&failed, true), "errno {errno}");
+        }
+        let incomplete = io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete shell setup error");
+        assert!(exec_wait_fails_spawn(&incomplete, false));
     }
 
     #[test]
