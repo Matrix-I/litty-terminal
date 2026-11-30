@@ -50,7 +50,7 @@ pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mod
             _ => return true,
         },
         Key::Character(ch) if m.alt && ch.eq_ignore_ascii_case("s") => hs.toggle_sort(),
-        Key::Character(ch) if !m.sup && !m.alt => ch.chars().for_each(|c| hs.append_char(c)),
+        _ if hs.type_key(key, m) => {}
         Key::Character(_) => return false,
         _ => return true,
     }

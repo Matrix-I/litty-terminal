@@ -127,6 +127,19 @@ impl HistorySearch {
         self.refilter();
     }
 
+    /// Type `key` into the query when it is text: a character key or Space
+    /// without Ctrl, Cmd or Alt. Returns whether it was typed.
+    pub(super) fn type_key(&mut self, key: &crate::input::Key, m: crate::keymap::Mods) -> bool {
+        use crate::input::Key;
+        let text = match key {
+            Key::Named(crate::input::NamedKey::Space) if !m.ctrl && !m.sup && !m.alt => " ",
+            Key::Character(ch) if !m.ctrl && !m.sup && !m.alt => ch.as_str(),
+            _ => return false,
+        };
+        text.chars().for_each(|c| self.append_char(c));
+        true
+    }
+
     /// Remove the last character of the search query.
     pub(super) fn backspace(&mut self) {
         if self.query.pop().is_some() {
@@ -235,6 +248,25 @@ mod tests {
         s.is_open = true;
         s.refilter();
         s
+    }
+
+    #[test]
+    fn space_is_typed_into_the_query() {
+        use crate::input::{Key, NamedKey};
+        let mut s = search(&["zeta neg", "zeta ok"]);
+        for c in "zeta !neg".chars() {
+            let key = if c == ' ' { Key::Named(NamedKey::Space) } else { Key::Character(c.to_string()) };
+            assert!(s.type_key(&key, crate::keymap::Mods::default()), "{c:?} not typed");
+        }
+        assert_eq!(s.query, "zeta !neg");
+        assert_eq!(s.view().match_count(), 1);
+        assert_eq!(s.selected_command(), Some("zeta ok"));
+        // Shortcuts are not text.
+        let cmd = crate::keymap::Mods { sup: true, ..Default::default() };
+        assert!(!s.type_key(&Key::Character("v".into()), cmd));
+        let ctrl = crate::keymap::Mods { ctrl: true, ..Default::default() };
+        assert!(!s.type_key(&Key::Named(NamedKey::Space), ctrl));
+        assert_eq!(s.query, "zeta !neg");
     }
 
     #[test]
