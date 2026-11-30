@@ -290,7 +290,7 @@ impl Config {
         let mut cfg = Config::default();
         let mut errors = Vec::new();
         let mut entries = Vec::new();
-        for (i, raw) in text.lines().enumerate() {
+        for (i, raw) in config_text(text).lines().enumerate() {
             match parse_line(raw) {
                 Some(Ok(entry)) => entries.push((i + 1, entry)),
                 Some(Err(line)) => {
@@ -683,15 +683,26 @@ fn bundled_theme(name: &str) -> Option<&'static str> {
     find_theme(THEME_INDEX.get_or_init(|| index_themes(BUNDLED_THEMES)), name)
 }
 
+/// Config text without a leading UTF-8 BOM, which Windows editors such as
+/// Notepad write by default (ISSUE-023).
+fn config_text(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 impl Config {
+    /// Apply the `key = value` lines of a theme body; unsupported keys are skipped.
+    fn apply_theme_text(&mut self, text: &str) {
+        for (key, value) in config_text(text).lines().filter_map(parse_line).filter_map(Result::ok) {
+            let _ = self.set(key, value);
+        }
+    }
+
     /// Apply theme `name`: a file in a themes directory, a bundled theme, or a
     /// built-in alias. Unsupported keys in a theme (e.g. `cursor-text`) are skipped.
     fn apply_theme(&mut self, name: &str) -> bool {
         let text = theme_file_text(name).map(std::borrow::Cow::Owned).or_else(|| bundled_theme(name).map(Into::into));
         if let Some(text) = text {
-            for (key, value) in text.lines().filter_map(parse_line).filter_map(Result::ok) {
-                let _ = self.set(key, value);
-            }
+            self.apply_theme_text(&text);
             return true;
         }
         if let Some(t) = lookup_theme(name) {
@@ -1046,6 +1057,31 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leading_bom_is_ignored() {
+        let (cfg, errors) = Config::parse("\u{feff}background\t=\t\"#405060\"\r\nforeground = \"#a0b0c0\"\r\n");
+        assert!(errors.is_empty(), "{errors:?}");
+        // Colors are stored as 0xRRGGBB00 (`parse_color`).
+        assert_eq!(cfg.background, 0x4050_6000);
+        assert_eq!(cfg.foreground, 0xA0B0_C000);
+    }
+
+    #[test]
+    fn only_one_leading_bom_is_stripped() {
+        assert_eq!(config_text("\u{feff}a = 1"), "a = 1");
+        assert_eq!(config_text("a = 1"), "a = 1");
+        // A BOM elsewhere is content, not an encoding mark.
+        assert_eq!(config_text("a\u{feff} = 1"), "a\u{feff} = 1");
+    }
+
+    #[test]
+    fn a_theme_body_with_a_bom_applies() {
+        let mut cfg = Config::default();
+        cfg.apply_theme_text("\u{feff}background = #405060\nforeground = #a0b0c0\n");
+        assert_eq!(cfg.background, 0x4050_6000);
+        assert_eq!(cfg.foreground, 0xA0B0_C000);
+    }
 
     #[test]
     fn load_from_reports_problems_and_still_applies_good_lines() {
