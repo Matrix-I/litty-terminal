@@ -212,6 +212,27 @@ mod tests {
         device.destroy_postfx_pipeline(&pipeline);
     }
 
+    /// The shipped scanlines example darkens rows but keeps an opaque
+    /// window opaque (`Blend::Replace` writes the shader's alpha as is).
+    #[test]
+    fn scanlines_example_keeps_alpha() {
+        let src = include_str!("../../../../examples/shaders/scanlines.glsl");
+        let Some(pixels) = shade(src, [0.2, 0.4, 0.6, 1.0], false) else { return };
+        for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px[3], 255, "pixel {i}: {px:?}");
+        }
+    }
+
+    #[test]
+    fn example_shaders_compile() {
+        for (name, src) in [
+            ("invert", include_str!("../../../../examples/shaders/invert.glsl")),
+            ("scanlines", include_str!("../../../../examples/shaders/scanlines.glsl")),
+        ] {
+            validate_postfx(&postfx::wrap(src)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
     /// Run `user` as one pass over a `source` cleared to `clear`, with
     /// `to_screen` set as for the last pass, and read back the 8x4 result
     /// (BGRA rows, top first).
