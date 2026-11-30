@@ -3,6 +3,7 @@
 
 use super::*;
 use super::colors::{default_bg, default_fg, palette, parse_x11_color, palette_with};
+use super::control::cut_at_char;
 use super::links::osc8_target;
 use super::clusters::APPEND_MEMO;
 use super::storage::{MAX_SCROLLBACK, SCROLLBACK_BYTES_DEFAULT, lines_for_bytes};
@@ -15,6 +16,36 @@ fn feed(g: &mut Grid, s: &str) {
     for b in s.bytes() {
         g.feed_byte(&mut p, b);
     }
+}
+
+#[test]
+fn osc_titles_are_capped_at_a_char_boundary() {
+    let mut g = Grid::new(80, 24);
+    // 'ệ' is 3 bytes, so 2048 falls inside a character.
+    let long = "ệ".repeat(1000);
+    feed(&mut g, &format!("\x1b]2;{long}\x07"));
+    assert_eq!(g.title.len(), 2046);
+    assert!(long.starts_with(&g.title));
+}
+
+#[test]
+fn osc_titles_under_the_cap_are_kept_whole() {
+    let mut g = Grid::new(80, 24);
+    let title = "x".repeat(2048);
+    feed(&mut g, &format!("\x1b]0;{title}\x07"));
+    assert_eq!(g.title, title);
+}
+
+#[test]
+fn cut_at_char_keeps_whole_characters() {
+    assert_eq!(cut_at_char("abc", 0), "");
+    assert_eq!(cut_at_char("abc", 3), "abc");
+    assert_eq!(cut_at_char("abc", 10), "abc");
+    // '😀' is 4 bytes: any cut inside it drops the whole character.
+    for max in 2..5 {
+        assert_eq!(cut_at_char("a😀", max), "a");
+    }
+    assert_eq!(cut_at_char("a😀", 5), "a😀");
 }
 
 #[test]

@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// Longest OSC 0/2 title kept, in bytes; the Wayland title request has the
+/// same limit (ISSUE-021, ISSUE-055).
+pub(super) const MAX_TITLE_BYTES: usize = 2048;
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a char boundary.
+pub(super) fn cut_at_char(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // Includes OSC 52 command/target fields in addition to its 1 MiB base64 payload.
 pub(super) const MAX_OSC_BYTES: usize = (1 << 20) + 64;
 

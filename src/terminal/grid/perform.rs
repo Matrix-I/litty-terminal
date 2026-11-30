@@ -5,7 +5,7 @@ use std::io::Write;
 use vte::{Params, Perform};
 
 use super::*;
-use super::control::{decode_base64, lossy_join, parse_osc7_path};
+use super::control::{MAX_TITLE_BYTES, cut_at_char, decode_base64, lossy_join, parse_osc7_path};
 
 impl Perform for Grid {
     fn print(&mut self, c: char) {
@@ -400,7 +400,7 @@ impl Perform for Grid {
                     &joined
                 };
                 if let Ok(s) = std::str::from_utf8(payload) {
-                    let trimmed = s.trim();
+                    let trimmed = cut_at_char(s.trim(), MAX_TITLE_BYTES).trim_end();
                     if !trimmed.is_empty() && self.title != trimmed {
                         self.title.clear();
                         self.title.push_str(trimmed);
