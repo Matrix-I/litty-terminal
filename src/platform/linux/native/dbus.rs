@@ -89,6 +89,10 @@ pub(super) struct DBusLib {
     pub(super) dbus_message_get_signature: unsafe extern "C" fn(*mut Msg) -> *const c_char,
     #[cfg(test)]
     pub(super) dbus_message_get_member: unsafe extern "C" fn(*mut Msg) -> *const c_char,
+    #[cfg(test)]
+    pub(super) dbus_bus_request_name: unsafe extern "C" fn(*mut Conn, *const c_char, u32, *mut DBusError) -> c_int,
+    #[cfg(test)]
+    pub(super) dbus_bus_get_unique_name: unsafe extern "C" fn(*mut Conn) -> *const c_char,
     pub(super) dbus_message_iter_open_container: unsafe extern "C" fn(*mut DBusMessageIter, c_int, *const c_char, *mut DBusMessageIter) -> u32,
     pub(super) dbus_message_iter_close_container: unsafe extern "C" fn(*mut DBusMessageIter, *mut DBusMessageIter) -> u32,
 }
@@ -140,6 +144,10 @@ impl DBusLib {
                 dbus_message_get_signature: sym(handle, c"dbus_message_get_signature")?,
                 #[cfg(test)]
                 dbus_message_get_member: sym(handle, c"dbus_message_get_member")?,
+                #[cfg(test)]
+                dbus_bus_request_name: sym(handle, c"dbus_bus_request_name")?,
+                #[cfg(test)]
+                dbus_bus_get_unique_name: sym(handle, c"dbus_bus_get_unique_name")?,
                 dbus_message_iter_open_container: sym(handle, c"dbus_message_iter_open_container")?,
                 dbus_message_iter_close_container: sym(handle, c"dbus_message_iter_close_container")?,
             })

@@ -573,6 +573,7 @@ pub(super) fn close(effects: &mut Vec<Effect>) {
 mod tests {
     use super::*;
     use std::ffi::c_char;
+    use std::sync::mpsc;
 
     const ORIGIN: &str = "0000000000000001-1-00000000000000000000000000000001";
 
@@ -831,6 +832,149 @@ mod tests {
         withdraw_in(&mut state);
 
         assert!(matches!(state, State::Closed));
+    }
+
+    /// When the fake server answers `Notify`.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// No notification is sent.
+        Idle,
+        /// Answered and read before quitting.
+        BeforeQuit,
+        /// Answered only after quitting has begun, still within the wait.
+        Late,
+    }
+
+    /// The id the fake server gives the notification.
+    const SHOWN_ID: u32 = 7;
+    /// How late a `Late` reply is: past the first, non-blocking read of the
+    /// bus and well inside `WITHDRAW_REPLY_WAIT`.
+    const LATE_REPLY: Duration = Duration::from_millis(30);
+    /// Bound for every test-side wait on the bus.
+    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// The next message on `conn` before `deadline`; `None` on timeout or loss.
+    unsafe fn next_message(lib: &DBusLib, conn: *mut Conn, deadline: Instant) -> Option<*mut Msg> {
+        loop {
+            let msg = unsafe { (lib.dbus_connection_pop_message)(conn) };
+            if !msg.is_null() {
+                return Some(msg);
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let millis = left.as_millis().clamp(1, i32::MAX as u128) as std::ffi::c_int;
+            if unsafe { (lib.dbus_connection_read_write)(conn, millis) } == 0 {
+                return None;
+            }
+        }
+    }
+
+    /// A fake `org.freedesktop.Notifications` on its own thread: it answers
+    /// `Notify` with `SHOWN_ID` as `reply` says, then returns the ids of the
+    /// `CloseNotification` calls `client` (a unique bus name) made before it
+    /// left the bus. `ready` fires once it owns the name.
+    fn fake_server(address: CString, client: CString, reply: Reply, ready: mpsc::SyncSender<()>) -> std::thread::JoinHandle<Vec<u32>> {
+        std::thread::spawn(move || unsafe {
+            let lib = DBusLib::load().expect("libdbus-1");
+            let (conn, _) = dbus::open_session(&lib, &address).expect("private bus");
+            // The client leaving is the barrier: the daemon delivers its
+            // messages before announcing that its name is gone.
+            let rule = CString::new(format!(
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
+                client.to_str().unwrap(),
+            )).unwrap();
+            (lib.dbus_bus_add_match)(conn, rule.as_ptr(), std::ptr::null_mut());
+            // Blocks for the reply, so the match above is in place too.
+            const DO_NOT_QUEUE: u32 = 4;
+            const PRIMARY_OWNER: std::ffi::c_int = 1;
+            let owned = (lib.dbus_bus_request_name)(conn, NOTIFY_DEST.as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(owned, PRIMARY_OWNER, "fake server owns the name");
+            ready.send(()).unwrap();
+            let deadline = Instant::now() + TEST_DEADLINE;
+            let mut closed = Vec::new();
+            while let Some(msg) = next_message(&lib, conn, deadline) {
+                let member = (lib.dbus_message_get_member)(msg);
+                let member = (!member.is_null()).then(|| CStr::from_ptr(member).to_owned());
+                if (lib.dbus_message_is_signal)(msg, c"org.freedesktop.DBus".as_ptr(), c"NameOwnerChanged".as_ptr()) != 0 {
+                    (lib.dbus_message_unref)(msg);
+                    break;
+                }
+                match member.as_deref() {
+                    Some(m) if m == c"Notify" && !matches!(reply, Reply::Idle) => {
+                        if matches!(reply, Reply::Late) {
+                            // Lateness is what this case tests, not a synchronization point.
+                            std::thread::sleep(LATE_REPLY);
+                        }
+                        let answer = (lib.dbus_message_new_method_return)(msg);
+                        let mut iter = DBusMessageIter::new();
+                        (lib.dbus_message_iter_init_append)(answer, &mut iter);
+                        assert!(lib.append_u32(&mut iter, SHOWN_ID));
+                        assert!((lib.dbus_connection_send)(conn, answer, std::ptr::null_mut()) != 0);
+                        (lib.dbus_message_unref)(answer);
+                        (lib.dbus_connection_flush)(conn);
+                    }
+                    Some(m) if m == c"CloseNotification" => {
+                        let mut iter = DBusMessageIter::new();
+                        (lib.dbus_message_iter_init)(msg, &mut iter);
+                        closed.push(lib.u32_at(&mut iter).expect("CloseNotification id"));
+                    }
+                    _ => {}
+                }
+                (lib.dbus_message_unref)(msg);
+            }
+            (lib.dbus_connection_close)(conn);
+            (lib.dbus_connection_unref)(conn);
+            closed
+        })
+    }
+
+    /// Quits with a notification answered as `reply` says, through a fake
+    /// server on a private bus. Returns the ids the server was asked to
+    /// close and how long `withdraw_in` took; `None` without dbus.
+    fn withdraw_with_server(reply: Reply) -> Option<(Vec<u32>, Duration)> {
+        lib()?;
+        let daemon = PrivateBus::start()?;
+        let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+        let client = unsafe { CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)) }.to_owned();
+        let (ready, started) = mpsc::sync_channel(1);
+        let server = fake_server(daemon.address.clone(), client, reply, ready);
+        started.recv_timeout(TEST_DEADLINE).expect("fake server ready");
+        if !matches!(reply, Reply::Idle) {
+            bus.send(route(1), "t", "b", c"t", c"b").expect("notify sent");
+        }
+        if matches!(reply, Reply::BeforeQuit) {
+            let deadline = Instant::now() + TEST_DEADLINE;
+            let mut effects = Vec::new();
+            while bus.tracker.has_unanswered() {
+                let left = deadline.checked_duration_since(Instant::now()).expect("Notify answered in time");
+                bus.dispatch_within(left, &mut effects).expect("bus stays up");
+            }
+            assert!(effects.is_empty());
+        }
+        let mut state = State::Open(Box::new(bus));
+        let started = Instant::now();
+        withdraw_in(&mut state);
+        let took = started.elapsed();
+        assert!(matches!(state, State::Closed));
+        Some((server.join().expect("fake server"), took))
+    }
+
+    #[test]
+    fn quitting_closes_a_shown_notification_by_its_id() {
+        let Some((closed, _)) = withdraw_with_server(Reply::BeforeQuit) else { return };
+        assert_eq!(closed, [SHOWN_ID]);
+    }
+
+    #[test]
+    fn quitting_closes_a_notification_whose_reply_is_late() {
+        let Some((closed, _)) = withdraw_with_server(Reply::Late) else { return };
+        assert_eq!(closed, [SHOWN_ID], "a reply within the wait is still withdrawn");
+    }
+
+    #[test]
+    fn quitting_without_notifications_closes_nothing_and_does_not_wait() {
+        let Some((closed, took)) = withdraw_with_server(Reply::Idle) else { return };
+        assert_eq!(closed, Vec::<u32>::new());
+        assert!(took < WITHDRAW_REPLY_WAIT, "an idle quit waited {took:?}");
     }
 
     fn lib() -> Option<DBusLib> {
