@@ -507,6 +507,48 @@ fn ai_capture_includes_a_late_duplicate_prompt() {
     assert_eq!(count(&output, b"133;B"), 2, "{}", text(&output));
 }
 
+/// Position of `needle` in `data`, if any.
+fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
+    data.windows(needle.len()).position(|w| w == needle)
+}
+
+/// With the `title` feature the window title names each command while it
+/// runs, whether or not history records it.
+fn run_command_title(shell: &str) {
+    let env = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title"))];
+    let Some((mut session, _)) = launch(shell, &env) else { return };
+    let title: &[u8] = b"\x1b]2;echo litty-title-probe\x07";
+    session.write(b"echo litty-title-probe\r");
+    let output = session.read_command();
+    let at = find(&output, title).unwrap_or_else(|| panic!("{shell}: no command title in {}", text(&output)));
+    let done = find(&output, b"133;D").expect("completion mark");
+    assert!(at < done, "{shell}: title after the command ended: {}", text(&output));
+
+    // Commands history leaves out are titled too, never with an older one.
+    let setup: &[u8] = if shell == "zsh" { b"setopt hist_ignore_space hist_ignore_dups\r" } else { b"HISTCONTROL=ignoreboth\r" };
+    session.write(setup);
+    session.read_command();
+    session.write(b" echo litty-hidden-probe\r");
+    let output = session.read_command();
+    assert!(has(&output, b"echo litty-hidden-probe\x07"), "{shell}: hidden command untitled: {}", text(&output));
+    assert!(find(&output, title).is_none(), "{shell}: stale title: {}", text(&output));
+    for _ in 0..2 {
+        session.write(b"echo litty-title-probe\r");
+        let output = session.read_command();
+        assert!(find(&output, title).is_some(), "{shell}: repeated command untitled: {}", text(&output));
+    }
+}
+
+#[test]
+fn command_title_bash() {
+    run_command_title("bash");
+}
+
+#[test]
+fn command_title_zsh() {
+    run_command_title("zsh");
+}
+
 #[test]
 fn strip_ansi_joins_highlighted_tokens() {
     let raw = b"\x1b7\x1b[1;36myo\x1b[0m \x1b[32mfind\x1b[0m\x1b]133;P;k=r\x1b\\\x1b]778;x\x07 a\x1b[1;98H\x1b8";
