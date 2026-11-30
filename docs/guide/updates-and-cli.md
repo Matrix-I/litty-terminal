@@ -27,8 +27,11 @@ New panes run `$SHELL` when it is an absolute path to an executable file. If
 it is set but unusable, Litty falls back to your login shell from the passwd
 database, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, and prints
 one warning (`litty: SHELL=<value> cannot be executed; starting <shell>`) on
-stderr. The fallback shell also gets the corrected `SHELL` value. An unset or
-empty `$SHELL` uses `/bin/bash` (`/bin/zsh` on macOS) without a warning.
+stderr. A `$SHELL` that passes this check but still fails to start (for example
+a script without a `#!` line) is reported the same way, with the reason, and
+the next shell is started. The fallback shell also gets the corrected `SHELL`
+value. An unset or empty `$SHELL` uses `/bin/bash` (`/bin/zsh` on macOS)
+without a warning.
 
 ## Reuse an existing process
 

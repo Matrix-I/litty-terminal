@@ -183,9 +183,17 @@ fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(high) })
 }
 
-/// Owned before fork; only raw descriptors are used in the child.
-struct StrictSetup { directory: OwnedFd, read: OwnedFd, write: OwnedFd }
+/// Owned before fork; only raw descriptors are used in the child. The
+/// close-on-exec pipe reports a failed setup step or exec back to the parent;
+/// `directory` is the strict working directory, `None` keeps the lenient one.
+struct StrictSetup { directory: Option<OwnedFd>, read: OwnedFd, write: OwnedFd }
 impl StrictSetup {
+    /// Exec-status reporting only, without the strict directory checks.
+    fn exec_status() -> io::Result<Self> {
+        let (read, write) = exec_status_pipe()?;
+        Ok(Self { directory: None, read, write })
+    }
+
     fn open(cwd: &str) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         // A cwd needs search permission, not permission to enumerate entries.
@@ -207,21 +215,27 @@ impl StrictSetup {
         #[cfg(not(target_os = "macos"))]
         let directory = open(SEARCH)?;
         let directory = above_stdio(directory.into())?;
-        let mut fds = [-1; 2];
-        // SAFETY: pipe writes two fresh descriptors; OwnedFd closes them on all errors.
-        // Linux sets close-on-exec atomically, so a concurrent spawn on another
-        // thread cannot inherit the write end and stall the exec handshake.
-        // Darwin has no pipe2; above_stdio sets FD_CLOEXEC right after.
-        #[cfg(target_os = "linux")]
-        let opened = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        #[cfg(not(target_os = "linux"))]
-        let opened = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        if opened != 0 { return Err(io::Error::last_os_error()); }
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let read = above_stdio(read)?;
-        let write = above_stdio(write)?;
-        Ok(Self { directory, read, write })
+        let (read, write) = exec_status_pipe()?;
+        Ok(Self { directory: Some(directory), read, write })
     }
+}
+
+/// The close-on-exec pipe a child reports its setup or exec errno through.
+fn exec_status_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: pipe writes two fresh descriptors; OwnedFd closes them on all errors.
+    // Linux sets close-on-exec atomically, so a concurrent spawn on another
+    // thread cannot inherit the write end and stall the exec handshake.
+    // Darwin has no pipe2; above_stdio sets FD_CLOEXEC right after.
+    #[cfg(target_os = "linux")]
+    let opened = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let opened = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if opened != 0 { return Err(io::Error::last_os_error()); }
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let read = above_stdio(read)?;
+    let write = above_stdio(write)?;
+    Ok((read, write))
 }
 
 /// The parent bounds child setup to two seconds, including repeated EINTR.
@@ -246,6 +260,18 @@ unsafe fn child_setup_failure(fd: RawFd) -> ! {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let errno = libc::EIO;
     unsafe { child_setup_failure_code(fd, errno) }
+}
+
+/// Like `child_setup_failure`, but marks the errno as an exec failure by
+/// sending it negated (errno values are positive).
+unsafe fn child_exec_failure(fd: RawFd) -> ! {
+    #[cfg(target_os = "macos")]
+    let errno = unsafe { *libc::__error() };
+    #[cfg(target_os = "linux")]
+    let errno = unsafe { *libc::__errno_location() };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let errno = libc::EIO;
+    unsafe { child_setup_failure_code(fd, -errno) }
 }
 
 unsafe fn child_setup_failure_code(fd: RawFd, errno: i32) -> ! {
@@ -287,8 +313,27 @@ fn wait_exec(fd: RawFd) -> io::Result<()> {
             return Err(error);
         }
         filled += read as usize;
-        if filled == bytes.len() { return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(bytes))); }
+        if filled == bytes.len() {
+            let code = i32::from_ne_bytes(bytes);
+            if code >= 0 { return Err(io::Error::from_raw_os_error(code)); }
+            let error = io::Error::from_raw_os_error(code.saturating_neg());
+            return Err(io::Error::new(error.kind(), ExecFailed(error)));
+        }
     }
+}
+
+/// The program itself could not be executed, as opposed to a failed setup step.
+#[derive(Debug)]
+struct ExecFailed(io::Error);
+impl std::fmt::Display for ExecFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+impl std::error::Error for ExecFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+}
+
+fn is_exec_failure(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ExecFailed>())
 }
 
 const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
@@ -353,25 +398,66 @@ impl Pty {
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
     ) -> io::Result<Pty> {
         let env_shell = std::env::var("SHELL").ok();
+        Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("{warning}"));
+        })
+    }
+
+    /// `spawn_shell` with `$SHELL`, the passwd lookup and the warning sink passed in.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_first_shell(
+        env_shell: Option<&str>, passwd: impl Fn() -> Option<String>,
+        (cols, rows): (u16, u16), (cell_w, cell_h): (u32, u32), cwd: Option<&str>,
+        integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
+        warn: impl FnOnce(String),
+    ) -> io::Result<Pty> {
+        let env_shell = env_shell.filter(|s| !s.is_empty());
         // The passwd lookup (NSS, maybe LDAP) only runs when it can matter.
-        let needs_passwd = match env_shell.as_deref().filter(|s| !s.is_empty()) {
+        let needs_passwd = match env_shell {
             Some(env) => !is_executable_file(env),
             None => !is_executable_file(DEFAULT_SHELL),
         };
-        let passwd = needs_passwd.then(passwd_shell).flatten();
-        let choice = resolve_shell(env_shell.as_deref(), passwd.as_deref(), is_executable_file);
-        let shell = choice.path.as_str();
-        // Children must see the shell that actually runs, not the unusable one.
-        let shell_env = [("SHELL", shell)];
-        let extra_env: &[(&str, &str)] = match &choice.rejected {
-            Some(bad) => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| eprintln!("litty: SHELL={bad} cannot be executed; starting {shell}"));
-                &shell_env
+        let mut passwd_shell = needs_passwd.then(&passwd);
+        // Shells that passed the pre-check but failed at exec (at most one per candidate).
+        let mut failed: Vec<String> = Vec::new();
+        let mut env_exec_error = None;
+        let mut last_error = None;
+        loop {
+            let choice = resolve_shell(env_shell, passwd_shell.as_ref().and_then(|p| p.as_deref()),
+                |p| !failed.iter().any(|f| f == p) && is_executable_file(p));
+            if failed.contains(&choice.path) {
+                // Even the `/bin/sh` fallback failed.
+                return Err(last_error.unwrap_or_else(|| io::Error::other("no shell can be executed")));
             }
-            None => &[],
-        };
-        Self::spawn_command(shell, None, extra_env, cols, rows, cell_w, cell_h, cwd, integration, strict)
+            let shell = choice.path.as_str();
+            // Children must see the shell that actually runs, not the unusable one.
+            let shell_env = [("SHELL", shell)];
+            let extra_env: &[(&str, &str)] = if choice.rejected.is_some() { &shell_env } else { &[] };
+            let setup = match cwd.filter(|_| strict) {
+                Some(dir) => StrictSetup::open(dir)?,
+                None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
+                None => StrictSetup::exec_status()?,
+            };
+            match Self::spawn_prepared_command(shell, None, extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
+                Ok(pty) => {
+                    if let Some(bad) = &choice.rejected {
+                        warn(match &env_exec_error {
+                            Some(error) => format!("litty: SHELL={bad} cannot be executed: {error}; starting {shell}"),
+                            None => format!("litty: SHELL={bad} cannot be executed; starting {shell}"),
+                        });
+                    }
+                    return Ok(pty);
+                }
+                Err(error) if is_exec_failure(&error) => {
+                    if env_shell == Some(shell) { env_exec_error = Some(error.to_string()); }
+                    failed.push(choice.path);
+                    if passwd_shell.is_none() { passwd_shell = Some(passwd()); }
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Run `program` with `args` (argv[0] included) on a fresh PTY through the same
@@ -412,10 +498,10 @@ impl Pty {
         cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&str>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, setup: Option<StrictSetup>,
     ) -> io::Result<Pty> {
-        let strict = setup.is_some();
+        let strict = setup.as_ref().is_some_and(|s| s.directory.is_some());
         let setup_write = setup.as_ref().map_or(-1, |s| s.write.as_raw_fd());
         let setup_read = setup.as_ref().map_or(-1, |s| s.read.as_raw_fd());
-        let setup_dir = setup.as_ref().map_or(-1, |s| s.directory.as_raw_fd());
+        let setup_dir = setup.as_ref().and_then(|s| s.directory.as_ref()).map_or(-1, |d| d.as_raw_fd());
         let shell_name = shell.rsplit('/').next().unwrap_or("sh").to_string();
 
         // Everything the child needs is prepared before fork(): after fork only
@@ -551,8 +637,8 @@ impl Pty {
                     libc::close(slave);
                 }
                 libc::close(master);
+                if setup_read >= 0 { libc::close(setup_read); }
                 if setup_dir >= 0 {
-                    libc::close(setup_read);
                     let mut directory_stat: libc::stat = std::mem::zeroed();
                     if libc::fstat(setup_dir, &mut directory_stat) != 0 { child_setup_failure(setup_write); }
                     if directory_stat.st_nlink == 0 { child_setup_failure_code(setup_write, libc::ENOENT); }
@@ -625,7 +711,7 @@ impl Pty {
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 if setup_dir < 0 { libc::chdir(start_dir.as_ptr()); }
                 libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                if setup_write >= 0 { child_setup_failure(setup_write); }
+                if setup_write >= 0 { child_exec_failure(setup_write); }
                 libc::_exit(127);
             }
 
@@ -1365,6 +1451,73 @@ mod tests {
         assert!(wait_for("READY"), "the trap is installed");
         pty.resignal_winch();
         assert!(wait_for("WINCHED"), "SIGWINCH delivered without a size change");
+    }
+
+    /// An executable `$SHELL` script with `body`, removed on drop.
+    struct ShellScript(std::path::PathBuf);
+    impl ShellScript {
+        fn new(name: &str, body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::path::PathBuf::from(format!("/tmp/litty-shell-{name}-{}", std::process::id()));
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &str { self.0.to_str().unwrap() }
+    }
+    impl Drop for ShellScript {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_file(&self.0) { eprintln!("shell script fixture cleanup failed: {}", error.kind()); }
+        }
+    }
+
+    /// Spawns `script` as `$SHELL` with `/bin/sh` as the login shell and
+    /// returns the warning and whether the pane printed the `SHELL` it got.
+    fn shell_exec_fallback(script: &ShellScript) -> (Option<String>, bool) {
+        assert!(is_executable_file(script.path()), "the pre-check must pass so only exec fails");
+        let mut warning = None;
+        let pty = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), (80, 24), (8, 16),
+            None, None, false, |w| warning = Some(w)).expect("spawn a shell");
+        // `%s` keeps the marker out of the echoed command line.
+        pty.write(b"printf 'ran%s:%s\\n' '' \"$SHELL\"\r").ok();
+        let wanted = b"ran:/bin/sh";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut captured = Vec::new();
+        let mut found = false;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            let mut poll = libc::pollfd { fd: pty.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut poll, 1, left.as_millis().max(1) as i32) } <= 0 { break; }
+            let mut bytes = [0; 256];
+            let read = unsafe { libc::read(pty.master.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+            if read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock { continue; }
+            if read <= 0 { break; }
+            captured.extend_from_slice(&bytes[..read as usize]);
+            if captured.windows(wanted.len()).any(|text| text == wanted) { found = true; break; }
+        }
+        pty.write(b"exit\r").ok();
+        (warning, found)
+    }
+
+    #[test]
+    fn a_shell_without_a_shebang_falls_back_when_exec_fails() {
+        let script = ShellScript::new("no-shebang", "echo never\n");
+        let (warning, ran) = shell_exec_fallback(&script);
+        assert!(ran, "the fallback shell must run in the pane");
+        let warning = warning.expect("the exec failure must be reported");
+        assert!(warning.starts_with(&format!("litty: SHELL={} cannot be executed", script.path())), "{warning}");
+        assert!(warning.ends_with("; starting /bin/sh"), "{warning}");
+        assert!(warning.contains(&io::Error::from_raw_os_error(libc::ENOEXEC).to_string()), "{warning}");
+    }
+
+    #[test]
+    fn a_shell_with_a_missing_interpreter_falls_back_when_exec_fails() {
+        let script = ShellScript::new("missing-interpreter", "#!/nonexistent/interp\n");
+        let (warning, ran) = shell_exec_fallback(&script);
+        assert!(ran, "the fallback shell must run in the pane");
+        let warning = warning.expect("the exec failure must be reported");
+        assert!(warning.starts_with(&format!("litty: SHELL={} cannot be executed", script.path())), "{warning}");
+        assert!(warning.ends_with("; starting /bin/sh"), "{warning}");
+        assert!(warning.contains(&io::Error::from_raw_os_error(libc::ENOENT).to_string()), "{warning}");
     }
 
     /// Spawns a non-login POSIX `/bin/sh`, which reads only `$ENV` (unset in the
