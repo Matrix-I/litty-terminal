@@ -86,6 +86,9 @@ pub struct Pty {
     shutdown_rx: Arc<OwnedFd>,
     /// Write end of the shutdown pipe: closing it (on drop) signals shutdown.
     _shutdown_tx: OwnedFd,
+    /// Set by a size change, taken by the reader: the program is about to
+    /// clear and redraw the screen, so its output is gathered before a frame.
+    resized: Arc<std::sync::atomic::AtomicBool>,
     /// Must stay the last field: fields drop in declaration order, so the master,
     /// the writer's channel and the shutdown pipe are released before it waits.
     reaper: ReapOnDrop,
@@ -787,6 +790,7 @@ impl Pty {
                 tx,
                 shutdown_rx,
                 _shutdown_tx: shutdown_tx,
+                resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 reaper: ReapOnDrop { pid, reader_spawned: std::sync::atomic::AtomicBool::new(false), reader_failed: std::sync::atomic::AtomicBool::new(false), #[cfg(test)] failure_reaped: Mutex::new(None) },
             })
         }
@@ -830,6 +834,7 @@ impl Pty {
         unsafe {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
         }
+        self.resized.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Queue bytes for the shell. Uses WritePayload to avoid heap allocation on keystrokes.
@@ -848,7 +853,7 @@ impl Pty {
         notify: impl Fn() + Send + 'static,
         on_exit: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
-        self.spawn_reader_using(grid, notify, on_exit, dup_cloexec, |task| {
+        self.spawn_reader_using(grid, notify, on_exit, OutputBatching::DEFAULT, dup_cloexec, |task| {
             std::thread::Builder::new().name("pty-reader".into()).stack_size(256 * 1024).spawn(task)
         })
     }
@@ -858,6 +863,7 @@ impl Pty {
         grid: Arc<Mutex<Grid>>,
         notify: impl Fn() + Send + 'static,
         on_exit: impl FnOnce() + Send + 'static,
+        batching: OutputBatching,
         duplicate: impl FnOnce(RawFd) -> io::Result<OwnedFd>,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>,
     ) -> io::Result<()> {
@@ -872,6 +878,7 @@ impl Pty {
         };
         let shutdown = self.shutdown_rx.clone();
         let tx = self.tx.clone();
+        let resized = self.resized.clone();
         let pid = self.pid;
         struct ChildReaper(libc::pid_t);
         impl Drop for ChildReaper {
@@ -904,6 +911,9 @@ impl Pty {
 
                     let mut chunk_len = n as usize;
                     let batch_start = std::time::Instant::now();
+                    // The first output after a size change is usually the
+                    // program's full redraw: wait for it to go quiet.
+                    let redraw = resized.swap(false, std::sync::atomic::Ordering::Acquire);
                     const FEED_CHUNK_SIZE: usize = 8192;
                     loop {
                         let mut sync_active = false;
@@ -922,12 +932,18 @@ impl Pty {
                         // Never hold output back waiting for the next prompt: prompt themes take
                         // anywhere from a few ms to hundreds (e.g. git status), and holding the
                         // newline after Enter until then makes typing feel uneven. Only an
-                        // application's synchronized-output frame (DECSET 2026) is waited for.
-                        let max_batch_ms = if sync_active { 45 } else { 3 };
+                        // application's synchronized-output frame (DECSET 2026) and the redraw
+                        // that follows a size change are waited for.
+                        let (wait_ms, max_batch_ms) = if sync_active {
+                            (6, 45)
+                        } else if redraw {
+                            (batching.redraw_idle_ms, batching.redraw_max_ms)
+                        } else {
+                            (0, 3)
+                        };
                         if batch_start.elapsed().as_millis() >= max_batch_ms {
                             break;
                         }
-                        let wait_ms = if sync_active { 6 } else { 0 };
                         let mut pfd = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
                         let pr = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
                         if pr <= 0 || (pfd.revents & libc::POLLIN) == 0 {
@@ -955,6 +971,24 @@ impl Pty {
         self.reaper.reader_spawned.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// How long the reader keeps gathering output into one batch before it
+/// wakes the renderer.
+#[derive(Clone, Copy, Debug)]
+struct OutputBatching {
+    /// Quiet gap that ends the batch after a size change.
+    redraw_idle_ms: i32,
+    /// Upper bound on that batch, so a program streaming output still shows.
+    redraw_max_ms: u128,
+}
+
+impl OutputBatching {
+    /// A full-screen program clears the screen on SIGWINCH and redraws it in
+    /// several writes (htop: about 30 KB, flushed in pieces); a frame between
+    /// them shows a half-black screen. 8 ms covers the gaps seen under load,
+    /// and the cap keeps a drag responsive at well under two frames' delay.
+    const DEFAULT: Self = Self { redraw_idle_ms: 8, redraw_max_ms: 40 };
 }
 
 fn set_cloexec(fd: RawFd) {
@@ -1379,6 +1413,7 @@ mod tests {
             let pid = pty.pid;
             let error = pty.spawn_reader_using(
                 Arc::new(Mutex::new(Grid::new(80, 24))), || {}, || {},
+                OutputBatching::DEFAULT,
                 |fd| if fail_dup { Err(io::Error::from_raw_os_error(libc::EMFILE)) } else { dup_cloexec(fd) },
                 |_| Err(io::Error::from_raw_os_error(libc::EAGAIN)),
             ).unwrap_err();
@@ -1460,6 +1495,40 @@ mod tests {
         assert!(wait_for("READY"), "the trap is installed");
         pty.resignal_winch();
         assert!(wait_for("WINCHED"), "SIGWINCH delivered without a size change");
+    }
+
+    #[test]
+    fn a_redraw_after_a_resize_is_shown_whole_not_half_drawn() {
+        // Like htop on SIGWINCH: clear and redraw the screen in more than one
+        // write. The gap (a `sleep`) stands in for the pauses between its
+        // flushes; the test widens the batching so load cannot outlast it.
+        let script = "set -m; sh -c \"trap 'printf %s%s TO P; sleep 0.2; printf %s%s BOT TOM' WINCH; printf %s%s REA DY; while :; do sleep 0.02; done\"";
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (80, 24), (8, 16)).expect("spawn sh");
+        let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify_grid = grid.clone();
+        let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
+        pty.spawn_reader_using(grid, move || {
+            let g = notify_grid.lock();
+            let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
+        }, || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+        .expect("spawn reader");
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = deadline();
+        while let Ok(row) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            if row.contains("READY") { break; }
+        }
+        pty.resize(100, 30, 8, 16);
+        let until = deadline();
+        let mut frames = Vec::new();
+        while let Ok(row) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            let done = row.contains("BOTTOM");
+            frames.push(row);
+            if done { break; }
+        }
+        assert!(frames.last().is_some_and(|row| row.contains("BOTTOM")), "the redraw never finished: {frames:?}");
+        assert!(!frames.iter().any(|row| row.contains("TOP") && !row.contains("BOTTOM")),
+            "a frame showed the redraw half done: {frames:?}");
     }
 
     /// An executable `$SHELL` script with `body`, removed on drop.
