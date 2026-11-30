@@ -21,6 +21,15 @@ The update client reads `GITHUB_TOKEN`, or `GH_TOKEN` if `GITHUB_TOKEN` is unset
 
 The token is optional. If the API request fails for any reason, with or without a token (for example a 403 rate limit), the updater falls back to the web redirect, which only knows the latest stable release. On the `tip` channel (`auto-update-channel = tip`), a rate-limited updater without a token may therefore miss prereleases.
 
+## Shell
+
+New panes run `$SHELL` when it is an absolute path to an executable file. If
+it is set but unusable, Litty falls back to your login shell from the passwd
+database, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, and prints
+one warning (`litty: SHELL=<value> cannot be executed; starting <shell>`) on
+stderr. The fallback shell also gets the corrected `SHELL` value. An unset or
+empty `$SHELL` uses `/bin/bash` (`/bin/zsh` on macOS) without a warning.
+
 ## Reuse an existing process
 
 Run `litty +reuse` (or `litty --reuse`) to open a new window in the most

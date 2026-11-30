@@ -66,6 +66,15 @@ Litty falls back to `notify-send`, without click routing, when there is no
 session bus or notification server, or when the server refuses the
 notification.
 
+A clean quit withdraws the notifications that process still shows, as on
+macOS: Litty asks the server to close them (`CloseNotification`) and waits at
+most 100 ms for the ids of notifications that were only just sent. The
+`notify-send` fallback cannot be withdrawn, and a notification that was
+dismissed, forgotten past the 32 Litty tracks, or still unanswered after the
+wait stays. Exits caused by SIGTERM, SIGHUP or SIGINT, and crashes, do not
+withdraw. Focusing a window does not withdraw on either platform; the GNOME
+behavior above is the shell's own.
+
 Checked on GNOME (Wayland session, 2026-11-17) with both the default X11
 backend and `LITTY_BACKEND=wayland`: with three windows open, a click raised
 the window that sent the notification, dismissing a notification changed
