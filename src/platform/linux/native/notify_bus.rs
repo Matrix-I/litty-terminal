@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -17,6 +18,12 @@ use super::dbus::{
 };
 
 const NOTIFY_DEST: &CStr = c"org.freedesktop.Notifications";
+/// How long quitting waits for a `Notify` reply still on its way, so the
+/// notification it shows can be withdrawn too. Short enough that a missing
+/// or hung server never makes quitting feel stuck; a reply normally takes
+/// well under a millisecond.
+const WITHDRAW_REPLY_WAIT: Duration = Duration::from_millis(100);
+
 const NOTIFY_PATH: &CStr = c"/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &CStr = c"org.freedesktop.Notifications";
 /// Only the notification server's own broadcasts are routed here.
@@ -95,6 +102,17 @@ impl Tracker {
     fn abandon(&mut self, effects: &mut Vec<Effect>) {
         effects.extend(self.sent.drain(..).map(|sent| Effect::Fallback { title: sent.title, body: sent.body }));
         self.live.clear();
+    }
+
+    /// Whether a `Notify` call has not been answered yet.
+    fn has_unanswered(&self) -> bool {
+        !self.sent.is_empty()
+    }
+
+    /// Ids of the notifications still shown, forgetting them: their clicks no
+    /// longer route once they are withdrawn.
+    fn take_shown(&mut self) -> Vec<u32> {
+        self.live.drain(..).map(|l| l.id).collect()
     }
 
     fn take_sent(&mut self, serial: u32) -> Option<Sent> {
@@ -204,6 +222,25 @@ impl DBusLib {
                 && self.append_hints(&mut args)
                 && self.append_i32(&mut args, -1); // expire_timeout: the server's default
             if !complete {
+                (self.dbus_message_unref)(msg);
+                return std::ptr::null_mut();
+            }
+            msg
+        }
+    }
+
+    /// `CloseNotification(u id)`; null when libdbus runs out of memory.
+    unsafe fn close_call(&self, id: u32) -> *mut Msg {
+        unsafe {
+            let msg = (self.dbus_message_new_method_call)(
+                NOTIFY_DEST.as_ptr(), NOTIFY_PATH.as_ptr(), NOTIFY_IFACE.as_ptr(), c"CloseNotification".as_ptr(),
+            );
+            if msg.is_null() {
+                return msg;
+            }
+            let mut args = DBusMessageIter::new();
+            (self.dbus_message_iter_init_append)(msg, &mut args);
+            if !self.append_u32(&mut args, id) {
                 (self.dbus_message_unref)(msg);
                 return std::ptr::null_mut();
             }
@@ -336,7 +373,13 @@ impl Bus {
     }
 
     fn dispatch(&mut self, effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
-        unsafe { (self.lib.dbus_connection_read_write)(self.conn, 0) };
+        self.dispatch_within(Duration::ZERO, effects)
+    }
+
+    /// Like `dispatch`, but waits up to `timeout` for the socket to be readable.
+    fn dispatch_within(&mut self, timeout: Duration, effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
+        let millis = timeout.as_millis().min(i32::MAX as u128) as std::ffi::c_int;
+        unsafe { (self.lib.dbus_connection_read_write)(self.conn, millis) };
         loop {
             let msg = unsafe { (self.lib.dbus_connection_pop_message)(self.conn) };
             if msg.is_null() {
@@ -350,6 +393,49 @@ impl Bus {
             return Err(Disconnected);
         }
         Ok(())
+    }
+
+    /// Ask the server to close every notification this process still shows,
+    /// without waiting for replies, so quitting never blocks on the server.
+    /// `window` bounds the wait for `Notify` replies still on their way.
+    fn withdraw_shown(&mut self, window: Duration) {
+        // Effects are dropped: a click routed or a `notify-send` fallback
+        // started after quit would outlive this process.
+        let mut ignored = Vec::new();
+        // `Notify` replies already on the socket, or still on their way,
+        // carry ids of notifications shown just now: read them first so
+        // those are withdrawn too.
+        let started = Instant::now();
+        let pending = self.dispatch(&mut ignored).map(|()| self.tracker.has_unanswered());
+        let waited = pending.and_then(|pending| {
+            wait_for_replies(
+                window,
+                pending,
+                |timeout| {
+                    self.dispatch_within(timeout, &mut ignored)?;
+                    Ok(self.tracker.has_unanswered())
+                },
+                || started.elapsed(),
+            )
+        });
+        if waited.is_err() {
+            eprintln!("litty: notification withdrawal skipped: the notification bus is gone");
+            return;
+        }
+        for id in self.tracker.take_shown() {
+            unsafe {
+                let msg = self.lib.close_call(id);
+                if msg.is_null() {
+                    eprintln!("litty: notification withdrawal message could not be built");
+                    continue;
+                }
+                if (self.lib.dbus_connection_send)(self.conn, msg, std::ptr::null_mut()) == 0 {
+                    eprintln!("litty: notification bus refused a withdrawal");
+                }
+                (self.lib.dbus_message_unref)(msg);
+            }
+        }
+        unsafe { (self.lib.dbus_connection_flush)(self.conn) };
     }
 
     fn connected(&self) -> bool {
@@ -444,6 +530,38 @@ pub(super) fn dispatch(effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
     }
 }
 
+/// Keep reading while a call is unanswered, until its reply arrives or
+/// `window` has passed on `elapsed`. `pending` is whether a
+/// call is unanswered now; `read` waits up to the given time for the bus and
+/// returns whether one still is. Never reads when nothing is pending.
+fn wait_for_replies(
+    window: Duration,
+    mut pending: bool,
+    mut read: impl FnMut(Duration) -> Result<bool, Disconnected>,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), Disconnected> {
+    while pending {
+        let Some(left) = window.checked_sub(elapsed()).filter(|left| !left.is_zero()) else {
+            break;
+        };
+        pending = read(left)?;
+    }
+    Ok(())
+}
+
+/// Withdraw this process's shown notifications and close the bus, at quit.
+pub(in crate::platform::linux) fn withdraw_shown() {
+    withdraw_in(&mut BUS.lock(), WITHDRAW_REPLY_WAIT);
+}
+
+/// `window` bounds the wait for unanswered `Notify` calls (see `Bus::withdraw_shown`).
+fn withdraw_in(state: &mut State, window: Duration) {
+    if let State::Open(bus) = state {
+        bus.withdraw_shown(window);
+    }
+    *state = State::Closed;
+}
+
 /// Drop the connection; later notifications use `notify-send`. Calls the
 /// server never answered become `Fallback` effects, so they are still shown.
 pub(super) fn close(effects: &mut Vec<Effect>) {
@@ -459,6 +577,7 @@ pub(super) fn close(effects: &mut Vec<Effect>) {
 mod tests {
     use super::*;
     use std::ffi::c_char;
+    use std::sync::mpsc;
 
     const ORIGIN: &str = "0000000000000001-1-00000000000000000000000000000001";
 
@@ -632,6 +751,239 @@ mod tests {
         assert_eq!(sent.map_err(|e| e.kind()), Err(io::ErrorKind::Unsupported));
         assert_eq!(effects, [Effect::Fallback { title: "earlier".into(), body: "unanswered".into() }]);
         assert!(matches!(state, State::Closed));
+    }
+
+    #[test]
+    fn shown_notifications_are_taken_once_for_withdrawal() {
+        let mut tracker = Tracker::default();
+        tracker.sent(1, route(5), "t".into(), "b".into());
+        tracker.sent(2, route(6), "t".into(), "b".into());
+        tracker.sent(3, route(7), "t".into(), "b".into());
+        tracker.on(Incoming::Shown { serial: 1, id: 10 });
+        tracker.on(Incoming::Shown { serial: 2, id: 11 });
+        tracker.on(Incoming::Closed { id: 10 }); // closed by the user: nothing to withdraw
+        assert_eq!(tracker.take_shown(), vec![11]);
+        assert_eq!(tracker.take_shown(), Vec::<u32>::new());
+        // A click after withdrawal no longer routes.
+        assert_eq!(tracker.on(Incoming::Invoked { id: 11, action: "default".into() }), None);
+    }
+
+    #[test]
+    fn close_calls_have_the_spec_signature() {
+        let Some(lib) = lib() else { return };
+        unsafe {
+            let msg = lib.close_call(42);
+            assert!(!msg.is_null());
+            assert_eq!(CStr::from_ptr((lib.dbus_message_get_signature)(msg)), c"u");
+            assert_eq!(CStr::from_ptr((lib.dbus_message_get_member)(msg)), c"CloseNotification");
+            let mut iter = DBusMessageIter::new();
+            (lib.dbus_message_iter_init)(msg, &mut iter);
+            assert_eq!(lib.u32_at(&mut iter), Some(42));
+            (lib.dbus_message_unref)(msg);
+        }
+    }
+
+    #[test]
+    fn an_idle_quit_does_not_wait_for_replies() {
+        let mut reads = 0;
+        let waited = wait_for_replies(WITHDRAW_REPLY_WAIT, false, |_| { reads += 1; Ok(false) }, || Duration::ZERO);
+        assert_eq!((waited, reads), (Ok(()), 0));
+    }
+
+    #[test]
+    fn waiting_stops_when_the_reply_arrives() {
+        let mut reads = Vec::new();
+        let mut now = Duration::ZERO;
+        let waited = wait_for_replies(
+            WITHDRAW_REPLY_WAIT,
+            true,
+            |timeout| { reads.push(timeout); Ok(reads.len() < 2) },
+            || { now += Duration::from_millis(10); now },
+        );
+        assert_eq!(waited, Ok(()));
+        assert_eq!(reads, [WITHDRAW_REPLY_WAIT - Duration::from_millis(10), WITHDRAW_REPLY_WAIT - Duration::from_millis(20)]);
+    }
+
+    #[test]
+    fn waiting_stops_at_the_deadline() {
+        let mut reads = 0;
+        let mut now = Duration::ZERO;
+        let waited = wait_for_replies(
+            WITHDRAW_REPLY_WAIT,
+            true,
+            |timeout| { reads += 1; assert!(timeout <= WITHDRAW_REPLY_WAIT); Ok(true) },
+            || { now += WITHDRAW_REPLY_WAIT / 4; now },
+        );
+        assert_eq!((waited, reads), (Ok(()), 3));
+    }
+
+    #[test]
+    fn waiting_reports_a_lost_bus() {
+        assert_eq!(wait_for_replies(WITHDRAW_REPLY_WAIT, true, |_| Err(Disconnected), || Duration::ZERO), Err(Disconnected));
+    }
+
+    /// Quitting after the bus went away skips the withdrawal, leaves the
+    /// state closed, and does not panic.
+    #[test]
+    fn withdrawing_on_a_lost_bus_closes_it() {
+        if lib().is_none() {
+            return;
+        }
+        let Some(mut daemon) = PrivateBus::start() else { return };
+        let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+        bus.tracker.sent(1000, route(1), "unanswered".into(), "b".into());
+        let mut state = State::Open(Box::new(bus));
+        daemon.stop();
+
+        withdraw_in(&mut state, WITHDRAW_REPLY_WAIT);
+
+        assert!(matches!(state, State::Closed));
+    }
+
+    /// When the fake server answers `Notify`.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// No notification is sent.
+        Idle,
+        /// Answered and read before quitting.
+        BeforeQuit,
+        /// Answered only after quitting has begun, still within the wait.
+        Late,
+    }
+
+    /// The id the fake server gives the notification.
+    const SHOWN_ID: u32 = 7;
+    /// The reply wait these tests quit with: generous, so a slow machine
+    /// cannot push the `Late` reply past it.
+    const TEST_WINDOW: Duration = Duration::from_secs(5);
+    /// How late a `Late` reply is: past the first, non-blocking read of the
+    /// bus and well inside `TEST_WINDOW`.
+    const LATE_REPLY: Duration = Duration::from_millis(200);
+    /// Bound for every test-side wait on the bus, beyond `TEST_WINDOW`.
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// The next message on `conn` before `deadline`; `None` on timeout or loss.
+    unsafe fn next_message(lib: &DBusLib, conn: *mut Conn, deadline: Instant) -> Option<*mut Msg> {
+        loop {
+            let msg = unsafe { (lib.dbus_connection_pop_message)(conn) };
+            if !msg.is_null() {
+                return Some(msg);
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let millis = left.as_millis().clamp(1, i32::MAX as u128) as std::ffi::c_int;
+            if unsafe { (lib.dbus_connection_read_write)(conn, millis) } == 0 {
+                return None;
+            }
+        }
+    }
+
+    /// A fake `org.freedesktop.Notifications` on its own thread: it answers
+    /// `Notify` with `SHOWN_ID` as `reply` says, then returns the ids of the
+    /// `CloseNotification` calls `client` (a unique bus name) made before it
+    /// left the bus. `ready` fires once it owns the name.
+    fn fake_server(address: CString, client: CString, reply: Reply, ready: mpsc::SyncSender<()>) -> std::thread::JoinHandle<Vec<u32>> {
+        std::thread::spawn(move || unsafe {
+            let lib = DBusLib::load().expect("libdbus-1");
+            let (conn, _) = dbus::open_session(&lib, &address).expect("private bus");
+            // The client leaving is the barrier: the daemon delivers its
+            // messages before announcing that its name is gone.
+            let rule = CString::new(format!(
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
+                client.to_str().unwrap(),
+            )).unwrap();
+            (lib.dbus_bus_add_match)(conn, rule.as_ptr(), std::ptr::null_mut());
+            // Blocks for the reply, so the match above is in place too.
+            const DO_NOT_QUEUE: u32 = 4;
+            const PRIMARY_OWNER: std::ffi::c_int = 1;
+            let owned = (lib.dbus_bus_request_name)(conn, NOTIFY_DEST.as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(owned, PRIMARY_OWNER, "fake server owns the name");
+            ready.send(()).unwrap();
+            let deadline = Instant::now() + TEST_DEADLINE;
+            let mut closed = Vec::new();
+            while let Some(msg) = next_message(&lib, conn, deadline) {
+                let member = (lib.dbus_message_get_member)(msg);
+                let member = (!member.is_null()).then(|| CStr::from_ptr(member).to_owned());
+                if (lib.dbus_message_is_signal)(msg, c"org.freedesktop.DBus".as_ptr(), c"NameOwnerChanged".as_ptr()) != 0 {
+                    (lib.dbus_message_unref)(msg);
+                    break;
+                }
+                match member.as_deref() {
+                    Some(m) if m == c"Notify" && !matches!(reply, Reply::Idle) => {
+                        if matches!(reply, Reply::Late) {
+                            // Lateness is what this case tests, not a synchronization point.
+                            std::thread::sleep(LATE_REPLY);
+                        }
+                        let answer = (lib.dbus_message_new_method_return)(msg);
+                        let mut iter = DBusMessageIter::new();
+                        (lib.dbus_message_iter_init_append)(answer, &mut iter);
+                        assert!(lib.append_u32(&mut iter, SHOWN_ID));
+                        assert!((lib.dbus_connection_send)(conn, answer, std::ptr::null_mut()) != 0);
+                        (lib.dbus_message_unref)(answer);
+                        (lib.dbus_connection_flush)(conn);
+                    }
+                    Some(m) if m == c"CloseNotification" => {
+                        let mut iter = DBusMessageIter::new();
+                        (lib.dbus_message_iter_init)(msg, &mut iter);
+                        closed.push(lib.u32_at(&mut iter).expect("CloseNotification id"));
+                    }
+                    _ => {}
+                }
+                (lib.dbus_message_unref)(msg);
+            }
+            (lib.dbus_connection_close)(conn);
+            (lib.dbus_connection_unref)(conn);
+            closed
+        })
+    }
+
+    /// Quits with a notification answered as `reply` says, through a fake
+    /// server on a private bus. Returns the ids the server was asked to
+    /// close and how long `withdraw_in` took; `None` without dbus.
+    fn withdraw_with_server(reply: Reply) -> Option<(Vec<u32>, Duration)> {
+        lib()?;
+        let daemon = PrivateBus::start()?;
+        let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+        let client = unsafe { CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)) }.to_owned();
+        let (ready, started) = mpsc::sync_channel(1);
+        let server = fake_server(daemon.address.clone(), client, reply, ready);
+        started.recv_timeout(TEST_DEADLINE).expect("fake server ready");
+        if !matches!(reply, Reply::Idle) {
+            bus.send(route(1), "t", "b", c"t", c"b").expect("notify sent");
+        }
+        if matches!(reply, Reply::BeforeQuit) {
+            let deadline = Instant::now() + TEST_DEADLINE;
+            let mut effects = Vec::new();
+            while bus.tracker.has_unanswered() {
+                let left = deadline.checked_duration_since(Instant::now()).expect("Notify answered in time");
+                bus.dispatch_within(left, &mut effects).expect("bus stays up");
+            }
+            assert!(effects.is_empty());
+        }
+        let mut state = State::Open(Box::new(bus));
+        let started = Instant::now();
+        withdraw_in(&mut state, TEST_WINDOW);
+        let took = started.elapsed();
+        assert!(matches!(state, State::Closed));
+        Some((server.join().expect("fake server"), took))
+    }
+
+    #[test]
+    fn quitting_closes_a_shown_notification_by_its_id() {
+        let Some((closed, _)) = withdraw_with_server(Reply::BeforeQuit) else { return };
+        assert_eq!(closed, [SHOWN_ID]);
+    }
+
+    #[test]
+    fn quitting_closes_a_notification_whose_reply_is_late() {
+        let Some((closed, _)) = withdraw_with_server(Reply::Late) else { return };
+        assert_eq!(closed, [SHOWN_ID], "a reply within the wait is still withdrawn");
+    }
+
+    #[test]
+    fn quitting_without_notifications_closes_nothing_and_does_not_wait() {
+        let Some((closed, took)) = withdraw_with_server(Reply::Idle) else { return };
+        assert_eq!(closed, Vec::<u32>::new());
+        assert!(took < TEST_WINDOW / 5, "an idle quit waited {took:?}");
     }
 
     fn lib() -> Option<DBusLib> {

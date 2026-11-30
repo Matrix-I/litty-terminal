@@ -52,6 +52,15 @@ fn main() {
     bench_startup::mark_main();
     let args: Vec<String> = std::env::args().collect();
     match cli::parse(&args) {
+        cli::Command::Version => {
+            let line = format!("{}\n", cli::VERSION_LINE);
+            let code = cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), &line);
+            std::process::exit(code);
+        }
+        cli::Command::Help => {
+            let code = cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), cli::HELP);
+            std::process::exit(code);
+        }
         cli::Command::Reuse => {
             if let Err(error) = app::run_reuse() {
                 eprintln!("litty: reuse failed: {error}");

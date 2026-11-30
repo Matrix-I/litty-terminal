@@ -62,7 +62,7 @@ Press <kbd>Cmd</kbd> + <kbd>,</kbd> (macOS) or <kbd>Ctrl</kbd> + <kbd>,</kbd> (L
 | [Configuration](docs/guide/configuration.md) | Config file location, option reference, example config |
 | [Keybinding Actions](docs/guide/keybinding-actions.md) | Actions available to `keybind = trigger=action` |
 | [AI Shell Assistance (`yo`)](docs/guide/ai-assistant.md) | Providers, keys and workflow |
-| [Auto-Update & CLI Commands](docs/guide/updates-and-cli.md) | `litty +update`, channels, background checks |
+| [Auto-Update & CLI Commands](docs/guide/updates-and-cli.md) | `litty +update`, `--version`, `--help`, channels, background checks |
 | [Installation](docs/guide/installation.md) | Pre-built macOS and Linux binaries |
 | [Building & Packaging](docs/development/building.md) | Build from source, macOS app bundle and DMG, Linux .deb/.rpm |
 | [Release process](docs/development/release.md) | Maintainer release checklist |

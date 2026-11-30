@@ -6,6 +6,8 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
 - **CLI Commands**:
   - `litty +check-update` (or `--check-update`): Check if a new version is available without installing.
   - `litty +update` (or `--update`): Download and install the newest release directly in your terminal (use `--force` to reinstall current version).
+  - `litty --version` (or `-V`, `+version`): Print the version and exit.
+  - `litty --help` (or `-h`, `+help`): Print the list of commands and exit.
 - **Background checks** (at most once a day, at startup): `auto-update = check` notifies when a release is out; `auto-update = download` also downloads and verifies it, and the next **Check for Updates…** / `litty +update` installs that copy without downloading again. Nothing is installed without asking.
 - **Channels**: `stable` follows the latest release; `tip` also considers prereleases and picks the highest version.
 - **Architecture-safe**: the updater picks the asset for this machine's CPU (`litty-macos-<arch>`, `Litty-macos-<arch>.zip`, `litty-linux-<arch>`, with `<arch>` = `aarch64` or `x86_64`; the unsuffixed names of older releases count as arm64 on macOS and x86_64 on Linux) and refuses a binary whose Mach-O / ELF header is built for another CPU.
@@ -18,6 +20,18 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
 The update client reads `GITHUB_TOKEN`, or `GH_TOKEN` if `GITHUB_TOKEN` is unset. If the chosen variable is empty, no token is sent (an empty `GITHUB_TOKEN` does not fall through to `GH_TOKEN`). A token is sent as an authorization header on GitHub API release requests, so they are not limited to the anonymous rate limit.
 
 The token is optional. If the API request fails for any reason, with or without a token (for example a 403 rate limit), the updater falls back to the web redirect, which only knows the latest stable release. On the `tip` channel (`auto-update-channel = tip`), a rate-limited updater without a token may therefore miss prereleases.
+
+## Shell
+
+New panes run `$SHELL` when it is an absolute path to an executable file. If
+it is set but unusable, Litty falls back to your login shell from the passwd
+database, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, and prints
+one warning (`litty: SHELL=<value> cannot be executed; starting <shell>`) on
+stderr. A `$SHELL` that passes this check but still fails to start (for example
+a script without a `#!` line) is reported the same way, with the reason, and
+the next shell is started. The fallback shell also gets the corrected `SHELL`
+value. An unset or empty `$SHELL` uses `/bin/bash` (`/bin/zsh` on macOS)
+without a warning.
 
 ## Reuse an existing process
 
