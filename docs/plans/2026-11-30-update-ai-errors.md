@@ -513,9 +513,10 @@ fn download_step(version: &Version, blocker: Result<Option<SelfUpdateBlocker>, S
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         // root bypasses permission bits, so the expectation follows the user.
-        // SAFETY: geteuid has no preconditions.
-        assert_eq!(dir_writable(&locked), unsafe { libc::geteuid() } == 0);
+        let locked_writable = dir_writable(&locked);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(locked_writable, unsafe { libc::geteuid() } == 0);
         assert!(!dir_writable(&dir.join("missing")));
         fs::remove_dir_all(dir).unwrap();
     }
