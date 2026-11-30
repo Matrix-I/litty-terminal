@@ -160,18 +160,21 @@ impl UpdateLock {
 
 /// Download (or reuse) the release asset for `candidates` into `dir/<tag>/` and verify it.
 /// Returns the verified file and its asset name. The caller holds the `UpdateLock`.
+/// `on_download` runs once before the first network request; a verified cached copy skips it.
 pub(crate) fn download_and_verify_in(
     dir: &Path,
     release: &ReleaseInfo,
     candidates: &[String],
+    on_download: impl FnOnce(),
 ) -> Result<(PathBuf, String), String> {
-    download_and_verify_with(dir, release, candidates, download_file, verify_signature)
+    download_and_verify_with(dir, release, candidates, on_download, download_file, verify_signature)
 }
 
 fn download_and_verify_with(
     dir: &Path,
     release: &ReleaseInfo,
     candidates: &[String],
+    on_download: impl FnOnce(),
     download: impl Fn(&str, &Path) -> Result<(), String>,
     verify: impl Fn(&Path, &Path) -> Result<(), String>,
 ) -> Result<(PathBuf, String), String> {
@@ -202,6 +205,7 @@ fn download_and_verify_with(
     let sig_asset = signature_asset(release).ok_or_else(|| {
         format!("release {} is not signed (no {SUMS_NAME}.minisig / .sig / .asc); refusing to install it", release.tag_name)
     })?;
+    on_download();
     fs::create_dir_all(&release_dir).map_err(|e| format!("cannot create {}: {e}", release_dir.display()))?;
     download(&sums_asset.download_url, &sums_path)?;
     let sums = fs::read_to_string(&sums_path).map_err(|e| format!("cannot read {SUMS_NAME}: {e}"))?;
@@ -244,7 +248,7 @@ pub(super) fn prune_other_releases(dir: &Path, keep: &str) {
 pub(super) fn install_release(release: &ReleaseInfo) -> Result<(), String> {
     let dir = updates_dir();
     let _lock = UpdateLock::acquire(&dir)?;
-    let (file, name) = download_and_verify_in(&dir, release, &platform_asset_candidates())?;
+    let (file, name) = download_and_verify_in(&dir, release, &platform_asset_candidates(), || {})?;
     apply_update(&file, &name)?;
     let _ = fs::remove_dir_all(dir.join(&release.tag_name));
     Ok(())
@@ -255,7 +259,7 @@ pub(super) fn prefetch_release(release: &ReleaseInfo) -> Result<(), String> {
     let dir = updates_dir();
     let _lock = UpdateLock::acquire(&dir)?;
     prune_other_releases(&dir, &release.tag_name);
-    download_and_verify_in(&dir, release, &platform_asset_candidates()).map(drop)
+    download_and_verify_in(&dir, release, &platform_asset_candidates(), || {}).map(drop)
 }
 
 /// Apply verified update to the current binary or macOS app bundle.
@@ -481,7 +485,8 @@ mod tests {
                 }
                 let downloads = Cell::new(0);
                 let verifications = Cell::new(0);
-                let result = download_and_verify_with(&dir, &release, &["litty-test".into()], |_, path| {
+                let announced = Cell::new(0);
+                let result = download_and_verify_with(&dir, &release, &["litty-test".into()], || announced.set(announced.get() + 1), |_, path| {
                     downloads.set(downloads.get() + 1);
                     let data = match path.file_name().unwrap().to_str().unwrap() {
                         SUMS_NAME => sums.as_bytes(),
@@ -503,6 +508,7 @@ mod tests {
                     assert_eq!(name, "litty-test");
                     assert_eq!(fs::read(path).unwrap(), b"binary");
                     assert_eq!(downloads.get(), if cached { 0 } else { 3 });
+                    assert_eq!(announced.get(), if cached { 0 } else { 1 });
                 }
                 assert!(verifications.get() >= 1);
                 fs::remove_dir_all(dir).unwrap();
@@ -599,7 +605,7 @@ mod tests {
         fs::write(release_dir.join(SUMS_NAME), format!("{}  litty-test\n", sha256_digest(b"binary"))).unwrap();
 
         // Unsigned release in cache must be rejected (fail closed).
-        assert!(download_and_verify_in(&dir, &r, &["litty-test".to_string()]).is_err());
+        assert!(download_and_verify_in(&dir, &r, &["litty-test".to_string()], || {}).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

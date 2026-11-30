@@ -286,9 +286,16 @@ pub fn cli_update(force: bool) {
         std::process::exit(1);
     });
 
-    println!("Downloading the {}/{} build...", std::env::consts::OS, std::env::consts::ARCH);
-    let (dest_file, name) = match download_and_verify_in(&dir, &release, &platform_asset_candidates()) {
+    let downloaded = std::cell::Cell::new(false);
+    let fetched = download_and_verify_in(&dir, &release, &platform_asset_candidates(), || {
+        downloaded.set(true);
+        println!("Downloading the {}/{} build...", std::env::consts::OS, std::env::consts::ARCH);
+    });
+    let (dest_file, name) = match fetched {
         Ok(res) => {
+            if !downloaded.get() {
+                println!("Using the v{} build downloaded earlier.", release.version);
+            }
             println!("✓ `{}` ready. SHA-256 checksum verified.", res.1);
             res
         }
