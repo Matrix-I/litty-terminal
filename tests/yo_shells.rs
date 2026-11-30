@@ -549,6 +549,18 @@ fn command_title_zsh() {
     run_command_title("zsh");
 }
 
+/// Hook functions must leave `$?` at 0 when the `title` feature is off: a
+/// non-zero status from the Enter binding or the DEBUG trap changes what bash
+/// does (`shopt -s extdebug` skips the command).
+#[test]
+fn accept_hook_status_is_zero_without_title() {
+    let env = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new(""))];
+    let Some((mut session, _)) = launch("bash", &env) else { return };
+    session.write(b"READLINE_LINE='ls'; _litty_yo_accept; echo hook-status=$?\r");
+    let output = session.read_command();
+    assert!(has(&output, b"hook-status=0\r"), "non-zero hook status: {}", text(&output));
+}
+
 #[test]
 fn strip_ansi_joins_highlighted_tokens() {
     let raw = b"\x1b7\x1b[1;36myo\x1b[0m \x1b[32mfind\x1b[0m\x1b]133;P;k=r\x1b\\\x1b]778;x\x07 a\x1b[1;98H\x1b8";

@@ -89,7 +89,10 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
   }
   _litty_arm() {
     _litty_armed=1
-    _litty_has title && _litty_histno=$(_litty_history_number "$(HISTTIMEFORMAT= builtin history 1)")
+    # `if`, not `&&`: this is the last PROMPT_COMMAND entry and must leave $? at 0.
+    if _litty_has title; then
+      _litty_histno=$(_litty_history_number "$(HISTTIMEFORMAT= builtin history 1)")
+    fi
   }
   _litty_history_title() {
     local cmd
@@ -105,7 +108,8 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     _litty_armed=
     _litty_has cursor && printf '\e[0 q'
     printf '\e]133;C\a'
-    _litty_has title && _litty_history_title
+    # A non-zero DEBUG trap status skips the command under `shopt -s extdebug`.
+    if _litty_has title; then _litty_history_title; fi
   }
   PROMPT_COMMAND="_litty_prompt_command${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _litty_arm"
   trap '_litty_debug' DEBUG
@@ -142,7 +146,7 @@ _litty_yo_accept() {
       _litty_yo_query=$query
       ;;
     *)
-      _litty_has title && _litty_record_title "$READLINE_LINE"
+      if _litty_has title; then _litty_record_title "$READLINE_LINE"; fi
       ;;
   esac
 }
