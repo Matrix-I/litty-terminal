@@ -69,21 +69,10 @@ fn build_window(
     // A torn-off tab keeps the font size (zoom) of the window it came from.
     let font_pt = adopt.as_ref().map_or_else(|| cfg.font_size.clamp(6.0, 72.0), |torn| torn.font_pt);
 
-    let initial_inner_size = if let (Some(w_cols), Some(w_rows)) = (cfg.window_width, cfg.window_height) {
-        let (cw_pt, ch_pt) = atlas::Atlas::cell_size_pt(&font, font_pt);
-        let pad_x = cfg.window_padding_x as f64;
-        let pad_y = cfg.window_padding_y as f64;
-        LogicalSize::new(
-            w_cols as f64 * cw_pt + 2.0 * pad_x,
-            w_rows as f64 * ch_pt + 2.0 * pad_y,
-        )
-    } else {
-        LogicalSize::new(960.0, 600.0)
-    };
-
     // Linux draws its own title bar in the terminal's colors (the native frame
     // cannot be recolored); macOS makes its native title bar transparent instead.
     let own_frame = cfg!(target_os = "linux");
+    let initial_inner_size = initial_inner_size(&cfg, atlas::Atlas::cell_size_pt(&font, font_pt), own_frame);
     let (inner_size, position) = match adopt.as_ref() {
         // A torn-off tab keeps the size of its old window, so its grids do not reflow.
         Some(torn) => (torn.size, torn.position),
@@ -686,6 +675,23 @@ pub(super) fn apply_system_appearance(s: &mut State) {
     }
 }
 
+/// Rows of each band drawn above the grid (title bar, tab strip): see
+/// `State::bands_for` and `Renderer::tab_strip_top`.
+const BAND_ROWS: f64 = 2.0;
+
+/// The window's first inner size: `window-width` x `window-height` cells
+/// plus padding, or the default window.
+fn initial_inner_size(cfg: &config::Config, (cw_pt, ch_pt): (f64, f64), own_frame: bool) -> LogicalSize<f64> {
+    match (cfg.window_width, cfg.window_height) {
+        (Some(cols), Some(rows)) => LogicalSize::new(
+            f64::from(cols) * cw_pt + 2.0 * f64::from(cfg.window_padding_x),
+            // Linux draws its title bar inside the window, above the grid.
+            f64::from(rows) * ch_pt + 2.0 * f64::from(cfg.window_padding_y) + if own_frame { BAND_ROWS * ch_pt } else { 0.0 },
+        ),
+        _ => LogicalSize::new(960.0, 600.0),
+    }
+}
+
 #[cfg(test)]
 mod title_tests {
     use super::{title_with_host, window_title_stale};
@@ -750,5 +756,33 @@ mod resize_tests {
         assert!(!resize_tab(&shown, (100, 30), (8, 16), &mut winch, now), "already at that size");
         assert!(resize_tab(&hidden, (100, 30), (8, 16), &mut winch, now));
         assert_eq!(size(&hidden), (100, 30));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::initial_inner_size;
+    use crate::config::Config;
+
+    fn sized(cols: u32, rows: u32) -> Config {
+        Config { window_width: Some(cols), window_height: Some(rows), window_padding_x: 2.0, window_padding_y: 3.0, ..Config::default() }
+    }
+
+    #[test]
+    fn window_size_in_cells_includes_the_title_bar_litty_draws() {
+        let size = initial_inner_size(&sized(100, 30), (8.0, 16.0), true);
+        assert_eq!((size.width, size.height), (100.0 * 8.0 + 4.0, 30.0 * 16.0 + 6.0 + 2.0 * 16.0));
+    }
+
+    #[test]
+    fn a_native_title_bar_adds_nothing() {
+        let size = initial_inner_size(&sized(100, 30), (8.0, 16.0), false);
+        assert_eq!((size.width, size.height), (804.0, 486.0));
+    }
+
+    #[test]
+    fn without_a_size_in_cells_the_default_window_is_used() {
+        let size = initial_inner_size(&Config::default(), (8.0, 16.0), true);
+        assert_eq!((size.width, size.height), (960.0, 600.0));
     }
 }
