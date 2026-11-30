@@ -291,6 +291,43 @@ fn wait_exec(fd: RawFd) -> io::Result<()> {
     }
 }
 
+const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+
+struct ShellChoice { path: String, rejected: Option<String> }
+
+/// The shell a new pane runs (ISSUE-017): `$SHELL` when it can be executed.
+/// A set but unusable `$SHELL` falls back to the passwd login shell, the
+/// platform default, then `/bin/sh`, and is returned in `rejected` to be
+/// reported. An unset `$SHELL` keeps the old order: default, passwd, `/bin/sh`.
+fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable: impl Fn(&str) -> bool) -> ShellChoice {
+    let env_shell = env_shell.filter(|s| !s.is_empty());
+    let passwd_shell = passwd_shell.filter(|s| !s.is_empty());
+    let order = match env_shell {
+        Some(env) => [Some(env), passwd_shell, Some(DEFAULT_SHELL)],
+        None => [Some(DEFAULT_SHELL), passwd_shell, None],
+    };
+    let path = order.into_iter().flatten().find(|p| executable(p)).unwrap_or("/bin/sh").to_string();
+    let rejected = env_shell.filter(|s| *s != path).map(String::from);
+    ShellChoice { path, rejected }
+}
+
+/// `execve` does not search `PATH`, so only an absolute runnable file works.
+fn is_executable_file(path: &str) -> bool {
+    let Ok(c) = CString::new(path) else { return false };
+    path.starts_with('/') && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
+}
+
+/// The user's login shell from the passwd database.
+fn passwd_shell() -> Option<String> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = [0 as libc::c_char; 4096];
+    let mut out = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || pwd.pw_shell.is_null() { return None; }
+    unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }.to_str().ok().map(String::from)
+}
+
 impl Pty {
     /// A requested activation directory must not silently fall back to home.
     pub(crate) fn spawn_in_checked(
@@ -315,11 +352,26 @@ impl Pty {
         cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&str>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
     ) -> io::Result<Pty> {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/bash".into() });
-        Self::spawn_command(&shell, None, &[], cols, rows, cell_w, cell_h, cwd, integration, strict)
+        let env_shell = std::env::var("SHELL").ok();
+        // The passwd lookup (NSS, maybe LDAP) only runs when it can matter.
+        let needs_passwd = match env_shell.as_deref().filter(|s| !s.is_empty()) {
+            Some(env) => !is_executable_file(env),
+            None => !is_executable_file(DEFAULT_SHELL),
+        };
+        let passwd = needs_passwd.then(passwd_shell).flatten();
+        let choice = resolve_shell(env_shell.as_deref(), passwd.as_deref(), is_executable_file);
+        let shell = choice.path.as_str();
+        // Children must see the shell that actually runs, not the unusable one.
+        let shell_env = [("SHELL", shell)];
+        let extra_env: &[(&str, &str)] = match &choice.rejected {
+            Some(bad) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| eprintln!("litty: SHELL={bad} cannot be executed; starting {shell}"));
+                &shell_env
+            }
+            None => &[],
+        };
+        Self::spawn_command(shell, None, extra_env, cols, rows, cell_w, cell_h, cwd, integration, strict)
     }
 
     /// Run `program` with `args` (argv[0] included) on a fresh PTY through the same
@@ -391,6 +443,7 @@ impl Pty {
                     k.as_str(),
                     "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "PWD" | "OLDPWD"
                 ) && !injected_env.iter().any(|(ik, _)| ik == k)
+                    && !extra_env.iter().any(|(ek, _)| ek == k)
                     && !k.starts_with("GHOSTTY_")
                     && !k.starts_with("KITTY_")
                     && !k.starts_with("ITERM_")
@@ -984,6 +1037,78 @@ pub(crate) fn pid_cwd(pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_executable_shell_env_is_used_as_given() {
+        let c = resolve_shell(Some("/usr/bin/fish"), Some("/bin/bash"), |_| true);
+        assert_eq!(c.path, "/usr/bin/fish");
+        assert_eq!(c.rejected, None);
+    }
+
+    #[test]
+    fn an_unusable_shell_env_falls_back_to_the_login_shell_and_is_reported() {
+        let ok = |p: &str| p != "/nonexistent/shell";
+        let c = resolve_shell(Some("/nonexistent/shell"), Some("/bin/bash"), ok);
+        assert_eq!(c.path, "/bin/bash");
+        assert_eq!(c.rejected.as_deref(), Some("/nonexistent/shell"));
+    }
+
+    #[test]
+    fn without_usable_shells_bin_sh_is_last() {
+        let only_sh = |p: &str| p == "/bin/sh";
+        let c = resolve_shell(Some("zsh"), Some("/missing"), only_sh);
+        assert_eq!(c.path, "/bin/sh");
+        assert_eq!(c.rejected.as_deref(), Some("zsh"));
+    }
+
+    #[test]
+    fn an_unset_shell_env_keeps_the_platform_default_silently() {
+        // Unchanged from before the fix: the default wins over passwd.
+        let c = resolve_shell(None, Some("/usr/bin/zsh"), |_| true);
+        assert_eq!(c.path, DEFAULT_SHELL);
+        assert_eq!(c.rejected, None);
+        let c = resolve_shell(Some(""), Some("/usr/bin/zsh"), |_| true);
+        assert_eq!(c.path, DEFAULT_SHELL);
+        assert_eq!(c.rejected, None);
+        // Only a missing default falls through to the login shell.
+        let c = resolve_shell(None, Some("/usr/bin/zsh"), |p| p != DEFAULT_SHELL);
+        assert_eq!(c.path, "/usr/bin/zsh");
+        assert_eq!(c.rejected, None);
+    }
+
+    #[test]
+    fn executable_check_needs_an_absolute_runnable_file() {
+        assert!(is_executable_file("/bin/sh"));
+        assert!(!is_executable_file("sh"));
+        assert!(!is_executable_file("/"));
+        assert!(!is_executable_file("/nonexistent/shell"));
+    }
+
+    #[test]
+    fn extra_env_replaces_an_inherited_variable() {
+        // `/usr/bin/env` prints every copy (a shell would dedupe them), and
+        // HOME is always inherited, so a missing filter shows two lines.
+        // Upper bound on display rows: each variable takes one row per 200
+        // columns (a tab expands to at most 8), plus one per embedded newline
+        // (bash `BASH_FUNC_*%%` exports), plus slack for the trailing newline.
+        let rows = 16 + std::env::vars().map(|(k, v)| {
+            let width = k.len() + 1 + v.len() + 7 * v.matches('\t').count();
+            1 + width / 200 + v.matches('\n').count()
+        }).sum::<usize>();
+        let rows = u16::try_from(rows).expect("environment fits a u16 grid");
+        let pty = Pty::spawn_program("/usr/bin/env", &["env"], &[("HOME", "/litty-test-home")], (200, rows), (8, 16))
+            .expect("spawn env");
+        let grid = Arc::new(Mutex::new(Grid::new(200, rows as usize)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(grid.clone(), || {}, move || { let _ = tx.send(()); }).expect("spawn reader");
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("env exits");
+        let g = grid.lock();
+        let rows: Vec<String> = (0..rows as usize).map(|r| g.display_row(r).iter()
+            .map(|c| char::from_u32(c.codepoint).filter(|&c| c != '\0').unwrap_or(' ')).collect::<String>()
+            .trim_end().to_string()).collect();
+        let homes: Vec<&String> = rows.iter().filter(|r| r.starts_with("HOME=")).collect();
+        assert_eq!(homes, vec!["HOME=/litty-test-home"], "{rows:#?}");
+    }
 
     fn shutdown_pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1; 2];
