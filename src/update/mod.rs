@@ -386,6 +386,11 @@ mod tests {
             Ok(DownloadStep::Notify(text)) => assert_eq!(text, "v9.9.9 is available. Update it with your package manager."),
             _ => panic!("a blocked install must not prefetch"),
         }
+        let dev = install::SelfUpdateBlocker::DevBuild("/src/target/release/litty".into());
+        match download_step(&v, Ok(Some(dev))) {
+            Ok(DownloadStep::Notify(text)) => assert_eq!(text, "v9.9.9 is available. Rebuild it from source."),
+            _ => panic!("a dev build must not prefetch"),
+        }
         assert!(matches!(download_step(&v, Ok(None)), Ok(DownloadStep::Prefetch)));
         assert!(matches!(download_step(&v, Err("x".into())), Err(e) if e == "x"));
     }
