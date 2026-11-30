@@ -7,6 +7,12 @@ use super::*;
 /// `extras_witness` value for a slot no scan has seen in a cell.
 pub(super) const NO_WITNESS: u32 = u32::MAX;
 
+/// URI schemes Litty opens, from OSC 8 links and from plain text.
+const LINK_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
+/// How a link in plain text starts: one of `LINK_SCHEMES` and its separator.
+/// Longer prefixes first, so `https://` is not read as `http`.
+const TEXT_LINK_PREFIXES: [&str; 5] = ["https://", "http://", "ftps://", "ftp://", "mailto:"];
+
 impl Grid {
     #[inline]
     pub(super) fn is_path_char(ch: char) -> bool {
@@ -52,11 +58,10 @@ impl Grid {
         let mut idx = 0;
         while idx < chars.len() {
             let starts_with = |pat: &str| pat.chars().enumerate().all(|(k, p)| chars.get(idx + k) == Some(&p));
-            let is_https = starts_with("https://");
-            let is_http = !is_https && starts_with("http://");
-            if is_https || is_http {
+            if let Some(prefix) = TEXT_LINK_PREFIXES.iter().find(|p| starts_with(p)) {
                 let start = idx;
-                let mut end = if is_https { idx + 8 } else { idx + 7 };
+                let prefix_len = prefix.chars().count();
+                let mut end = idx + prefix_len;
                 while end < chars.len() {
                     let ch = chars[end];
                     if ch.is_ascii_whitespace()
@@ -466,8 +471,7 @@ pub(super) fn osc8_target_on(uri: &str, local_host: &str) -> Option<(String, boo
         return is_local.then(|| parse_osc7_path(uri.as_bytes())).flatten().map(|path| (path, true));
     }
     let (scheme, _) = uri.split_once(':')?;
-    const SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
-    SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)).then(|| (uri.to_string(), false))
+    LINK_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)).then(|| (uri.to_string(), false))
 }
 
 /// This machine's hostname as `gethostname` reports it (what `ls --hyperlink`

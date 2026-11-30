@@ -1658,6 +1658,26 @@ fn double_click_selects_block_then_line() {
 }
 
 #[test]
+fn plain_text_links_use_the_osc8_schemes() {
+    let mut g = Grid::new(80, 3);
+    feed(
+        &mut g,
+        "mail mailto:someone@example.com.\r\n\
+         get ftp://ftp.example.com/file and ftps://x.example/f\r\n\
+         bare mailto: here",
+    );
+    let mail = g.find_hyperlink_at(0, 10, None).expect("mailto link");
+    assert_eq!((mail.url.as_str(), mail.start_col, mail.end_col, mail.is_path), ("mailto:someone@example.com", 5, 30, false));
+    let ftp = g.find_hyperlink_at(1, 10, None).expect("ftp link");
+    assert_eq!((ftp.url.as_str(), ftp.start_col, ftp.end_col, ftp.is_path), ("ftp://ftp.example.com/file", 4, 29, false));
+    let ftps = g.find_hyperlink_at(1, 40, None).expect("ftps link");
+    assert_eq!((ftps.url.as_str(), ftps.start_col, ftps.end_col), ("ftps://x.example/f", 35, 52));
+    // A scheme with nothing after it is not a link (`mailto:` has no `/`,
+    // so no path is found either).
+    assert_eq!(g.find_hyperlink_at(2, 7, None), None);
+}
+
+#[test]
 fn url_detection() {
     let mut g = Grid::new(80, 5);
     feed(
