@@ -267,6 +267,16 @@ ISSUE-014, host heap corruption in `cargo test`.
   whether it is a path-length limit.
 - [ ] **Follow-up** (S4, L) — bash 3.2 (macOS DEBUG-trap) title path not
   verified at runtime (ISSUE-037).
+- [ ] **Follow-up** (S4, M) — bash < 4.4: the DEBUG trap also fires for
+  Litty's own key hooks (`bind -x` Enter on 4.0–4.3, the AI repaint chord
+  on all < 4.4) and disarms early, so `133;C` comes too soon and on
+  4.0–4.3 the running command is never titled (pre-existing; fix: skip
+  `_litty_*` commands in `_litty_debug`).
+- [ ] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
+  (`MAX_MATCHES`), so a long live stream stops counting and highlighting
+  new output; keep the newest when the cap is hit (pre-existing).
+- [ ] **Follow-up** (S4, L) — zsh titles an ignorespace command with its
+  leading space.
 
 ## 6. Linux input and IME — `fix/linux-input`
 
