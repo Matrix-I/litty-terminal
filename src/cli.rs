@@ -1,5 +1,7 @@
 //! Command-line dispatch for `litty +<command>` / `--<command>`.
 
+use std::io::{self, Write};
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     /// Print the version and exit.
@@ -71,6 +73,21 @@ pub(crate) const HELP: &str = concat!(
     "\n",
     "Each +command can also be written --command.\n",
 );
+
+/// Writes `text` to `out` and flushes it, returning the process exit status.
+/// A closed reader (`litty --version | true`) is not an error; any other
+/// write error is reported on `err` and fails the command.
+pub(crate) fn print_text(out: &mut impl Write, err: &mut impl Write, text: &str) -> i32 {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => 0,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            // Nothing more can be reported if stderr fails too; the exit status still says so.
+            let _ = writeln!(err, "litty: cannot write to stdout: {e}");
+            1
+        }
+    }
+}
 
 pub(crate) fn parse(args: &[String]) -> Command {
     let first = args.get(1).map(String::as_str).unwrap_or("");
@@ -265,5 +282,48 @@ mod tests {
     #[test]
     fn version_line_names_the_crate_version() {
         assert_eq!(VERSION_LINE, concat!("litty ", env!("CARGO_PKG_VERSION")));
+    }
+
+    /// Fails every write or flush with `kind`.
+    struct FailingWriter { kind: io::ErrorKind, at_flush: bool }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.at_flush { Ok(buf.len()) } else { Err(io::Error::from(self.kind)) }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(self.kind))
+        }
+    }
+
+    #[test]
+    fn print_text_writes_the_text_and_succeeds() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(print_text(&mut out, &mut err, "litty 1\n"), 0);
+        assert_eq!(out, b"litty 1\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn print_text_ignores_a_closed_pipe() {
+        for at_flush in [false, true] {
+            let mut err = Vec::new();
+            let mut out = FailingWriter { kind: io::ErrorKind::BrokenPipe, at_flush };
+            assert_eq!(print_text(&mut out, &mut err, "x\n"), 0, "at_flush={at_flush}");
+            assert!(err.is_empty(), "at_flush={at_flush}");
+        }
+    }
+
+    #[test]
+    fn print_text_reports_other_write_errors() {
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::Other] {
+            for at_flush in [false, true] {
+                let mut err = Vec::new();
+                let mut out = FailingWriter { kind, at_flush };
+                assert_eq!(print_text(&mut out, &mut err, "x\n"), 1, "{kind:?} at_flush={at_flush}");
+                let msg = String::from_utf8(err).unwrap();
+                assert_eq!(msg, format!("litty: cannot write to stdout: {}\n", io::Error::from(kind)));
+            }
+        }
     }
 }

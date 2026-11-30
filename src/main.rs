@@ -53,12 +53,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match cli::parse(&args) {
         cli::Command::Version => {
-            // A closed pipe (`litty --version | true`) is not an error worth a panic.
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stdout(), "{}", cli::VERSION_LINE);
+            let line = format!("{}\n", cli::VERSION_LINE);
+            let code = cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), &line);
+            std::process::exit(code);
         }
         cli::Command::Help => {
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), cli::HELP.as_bytes());
+            let code = cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), cli::HELP);
+            std::process::exit(code);
         }
         cli::Command::Reuse => {
             if let Err(error) = app::run_reuse() {
