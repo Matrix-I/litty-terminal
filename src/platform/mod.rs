@@ -3,6 +3,7 @@
 
 pub(crate) mod activation;
 pub(crate) mod clipboard;
+pub(crate) mod exit_signals;
 pub(crate) mod gui;
 pub(crate) mod input;
 pub(crate) mod process;

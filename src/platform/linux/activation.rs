@@ -451,6 +451,7 @@ pub struct ActivationServer {
     root: PathBuf,
     stop: UnixStream,
     worker: Option<JoinHandle<()>>,
+    signal_cleanup: Option<crate::platform::exit_signals::ExitSignalCleanup>,
 }
 impl ActivationServer {
     pub fn origin(&self) -> &str {
@@ -463,6 +464,9 @@ impl ActivationServer {
 }
 impl Drop for ActivationServer {
     fn drop(&mut self) {
+        // Forget the paths before removing them, so a late signal cannot
+        // unlink an endpoint a later instance reuses.
+        self.signal_cleanup.take();
         if let Err(e) = self.stop.write_all(&[1]) {
             eprintln!("litty: activation shutdown signal failed: {}", e.kind());
         }
@@ -479,7 +483,18 @@ impl Drop for ActivationServer {
     }
 }
 pub fn start_activation(sink: ActivationSink) -> io::Result<ActivationServer> {
-    start_at(root(true)?, sink)
+    let mut server = start_at(root(true)?, sink)?;
+    register_signal_cleanup(&mut server);
+    Ok(server)
+}
+/// SIGTERM, SIGHUP and SIGINT skip `Drop`; without this they leave the
+/// endpoint behind until the next start prunes it (ISSUE-046).
+fn register_signal_cleanup(server: &mut ActivationServer) {
+    let dir = server.root.join(&server.origin.name);
+    match crate::platform::exit_signals::remove_on_exit_signal(&dir.join("s"), &dir) {
+        Ok(cleanup) => server.signal_cleanup = Some(cleanup),
+        Err(e) => eprintln!("litty: activation signal cleanup unavailable: {}", e.kind()),
+    }
 }
 fn start_at(root: PathBuf, sink: ActivationSink) -> io::Result<ActivationServer> {
     // Tombstones of crashed or killed instances are otherwise reaped only by a
@@ -555,6 +570,7 @@ fn start_with_origin(
             root,
             stop,
             worker: Some(worker),
+            signal_cleanup: None,
         }),
         Err(e) => {
             match fs::remove_file(directory.join("s")) {
@@ -1016,6 +1032,23 @@ mod tests {
         assert!(!tombstone.exists(), "dead instance tombstone survived advertising");
         assert!(f.0.join(server.origin()).join("s").exists());
         drop(server);
+    }
+    #[test]
+    fn started_server_owns_the_exit_signal_slot_until_dropped() {
+        use crate::platform::exit_signals::{SLOT_TEST_LOCK, remove_on_exit_signal};
+        let _slot = SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = Fixture::new();
+        let mut server =
+            start_at(f.0.clone(), Arc::new(|_, reply| reply.send(Ok(())).unwrap())).unwrap();
+        register_signal_cleanup(&mut server);
+        let dir = f.0.join(server.origin());
+        assert_eq!(
+            remove_on_exit_signal(&dir.join("s"), &dir).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists,
+            "start_activation's registration did not take the slot"
+        );
+        drop(server);
+        drop(remove_on_exit_signal(&dir.join("s"), &dir).expect("drop must free the slot"));
     }
     #[test]
     fn late_acknowledgement_is_an_error_without_fallback_or_second_admission() {
