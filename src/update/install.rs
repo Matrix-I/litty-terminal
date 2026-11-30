@@ -302,7 +302,7 @@ pub fn apply_update(downloaded_file: &Path, asset_name: &str) -> Result<(), Stri
             .status()
             .map_err(|e| format!("failed to execute codesign on {temp_dest:?}: {e}"))?;
         if !sign_status.success() {
-            return Err(format!("codesign failed on {temp_dest:?} with exit code {:?}", sign_status.code()));
+            return Err(format!("codesign failed on {temp_dest:?} ({sign_status})"));
         }
     }
 

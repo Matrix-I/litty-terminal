@@ -57,13 +57,7 @@ pub(super) fn run_curl_with_stdin(cmd: &mut Command, what: &str, input: Option<&
     if output.status.success() {
         return Ok(output.stdout);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reason = stderr.trim();
-    if reason.is_empty() {
-        Err(format!("{what} failed (curl exit code {:?})", output.status.code()))
-    } else {
-        Err(format!("{what} failed: {reason}"))
-    }
+    Err(format!("{what} failed: {}", crate::curl_config::failure_reason(output.status, &output.stderr)))
 }
 
 /// A tag is used as a cache directory name, so allow only plain version-like characters.
@@ -220,6 +214,16 @@ pub(super) fn download_file(url: &str, dest: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::json::MAX_JSON_DEPTH;
+
+    #[test]
+    fn curl_failure_shows_curls_error_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let error = run_curl(curl().arg(format!("https://127.0.0.1:{port}/")), "probe").unwrap_err();
+        assert!(error.starts_with("probe failed: (7) Failed to connect to 127.0.0.1"), "{error}");
+        assert!(!error.contains("curl: ") && !error.contains("Some("), "{error}");
+    }
 
     #[test]
     fn token_cannot_break_out_of_the_curl_header_line() {

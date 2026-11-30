@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crate::curl_config::quote;
+use crate::curl_config::{failure_reason, quote};
 
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 pub struct Reply {
@@ -135,11 +135,13 @@ fn once(
         .join()
         .map_err(|_| fatal("curl reader failed"))?
         .map_err(|_| fatal("Cannot read curl response"))?;
-    let _ = errors.join();
+    let errors = errors.join().ok().and_then(Result::ok).unwrap_or_default();
     cancelled(cancel).map_err(|e| fatal(&e))?;
     if !status.success() || written.is_err() {
+        // curl exiting 0 while its stdin config could not be written is not a curl error.
+        let reason = if status.success() { "cannot send the request to curl".to_string() } else { failure_reason(status, &errors) };
         return Err(Failure {
-            message: format!("AI transport failed (curl exit {:?})", status.code()),
+            message: format!("AI transport failed: {reason}"),
             retry: transient_curl_exit(status.code()),
         });
     }
@@ -356,6 +358,22 @@ mod retry_tests {
         server.join().unwrap();
         assert_eq!(result.err().as_deref(), Some("AI response is not UTF-8"));
         assert!(statuses.lock().unwrap().is_empty(), "a retry was announced: {:?}", statuses.lock().unwrap());
+    }
+
+    /// A local URL where nothing listens: connecting is refused at once.
+    fn refused_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        url
+    }
+
+    #[test]
+    fn transport_failure_shows_curls_error() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let message = once(&refused_url(), &[], None, &cancel).err().unwrap().message;
+        assert!(message.starts_with("AI transport failed: (7) Failed to connect to 127.0.0.1"), "{message}");
+        assert!(!message.contains("Some("), "{message}");
     }
 
     #[test]
