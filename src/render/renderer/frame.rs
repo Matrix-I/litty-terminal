@@ -238,7 +238,7 @@ impl Renderer {
         if let Some(frame) = self.surface.acquire_frame() {
             return Some(frame);
         }
-        self.surface.configure(&self.device, &self.config);
+        self.configure_surface();
         self.force_full = true;
         self.surface.acquire_frame()
     }

@@ -252,3 +252,34 @@ fn the_title_bar_band_stays_clickable_with_a_lone_tab() {
     assert_eq!(hit.action(79, 10.0), Some(super::TabBarAction::Control(super::WindowControl::Close)));
     assert_eq!(hit.action(30, 50.0), None, "no strip under the title bar with one tab");
 }
+
+/// On X11 the surface dictates the swapchain size, which can differ from the
+/// size the last `Resized` event reported (the window moves on during a drag
+/// resize). The frame must be laid out for the swapchain it is drawn into, or
+/// its pixels are stretched over the viewport.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size() {
+    use std::sync::Arc;
+    use crate::render::window::RenderWindow;
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    if std::env::var_os("DISPLAY").is_none() || std::env::var("LITTY_BACKEND").is_ok_and(|b| b == "wayland") {
+        eprintln!("no X11 surface; skipping");
+        return;
+    }
+    let Some(window) = crate::test_window::native_window("litty-extent-test", 200.0, 100.0) else {
+        eprintln!("no X11 window; skipping");
+        return;
+    };
+    let window: Arc<dyn RenderWindow> = Arc::from(window);
+    let real = window.inner_size();
+    let font = crate::render::atlas::load_font(&[]);
+    let mut renderer = super::Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
+    if (renderer.config.width, renderer.config.height) != real {
+        eprintln!("no presentable swapchain here; skipping");
+        return;
+    }
+    renderer.resize(real.0 + 120, real.1 + 40);
+    assert_eq!((renderer.config.width, renderer.config.height), real,
+        "the frame must use the swapchain's extent, which X11 keeps at the window's real size");
+}
