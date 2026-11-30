@@ -527,7 +527,11 @@ impl EventHandler<AppEvent> for App {
         if let Some(gui_bench::GuiBench::InputLatency(run)) = &mut self.gui_bench {
             let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
             match run.tick(s, &self.waker, now) {
-                gui_bench::Step::Continue(at) => deadline = at,
+                gui_bench::Step::Continue(at) => {
+                    if let Some(at) = at {
+                        deadline = Some(deadline.map_or(at, |d| d.min(at)));
+                    }
+                }
                 gui_bench::Step::Done(result) => {
                     finish_gui_bench(event_loop, result);
                     return;

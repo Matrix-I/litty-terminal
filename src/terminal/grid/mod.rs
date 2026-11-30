@@ -123,8 +123,6 @@ pub struct Grid {
     /// 1 after ESC, 2 inside `ESC _`, 3 ESC inside it.
     apc_state: u8,
     apc_buf: Vec<u8>,
-    /// Bumped by every byte batch fed from the PTY; the find box re-runs when it changes.
-    pub output_seq: u64,
     apc_start: Option<std::time::Instant>,
 
     /// Window/tab title set via OSC 0 / OSC 2 (e.g. `user@host:~/dir` or running command).
@@ -155,6 +153,8 @@ pub struct Grid {
     search_matches: Vec<Selection>,
     /// Index of the focused match in `search_matches`.
     search_current: Option<usize>,
+    /// Bumped by every byte batch fed from the PTY; the find box re-runs when it changes.
+    pub output_seq: u64,
 
     /// Per visible row dirty flags (up to 512 rows on stack), plus a "everything changed" shortcut.
     pub dirty: BitSet512,
