@@ -25,12 +25,14 @@ fn fatal(message: &str) -> Failure {
     Failure { message: message.into(), retry: false }
 }
 /// curl exit codes that describe the network at this moment: name resolution
-/// (5, 6), connect (7), HTTP/2 framing (16), partial transfer (18), timeout
-/// (28), TLS handshake (35), empty reply (52), send / receive (55, 56), HTTP/2
-/// stream reset (92). Anything else (bad URL, `--proto`, `--max-filesize`, a
-/// signal) fails the same way on every attempt.
+/// (5, 6), HTTP/2 framing (16), partial transfer (18), timeout (28), TLS
+/// handshake (35), empty reply (52), send / receive (55, 56), HTTP/2 stream
+/// reset (92). Anything else (bad URL, `--proto`, `--max-filesize`, a signal)
+/// fails the same way on every attempt. Connect failures (7) are not retried:
+/// curl reports a refused and an unreachable host the same way, and a refused
+/// one never recovers within the backoff.
 fn transient_curl_exit(code: Option<i32>) -> bool {
-    matches!(code, Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
+    matches!(code, Some(5 | 6 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
 }
 fn cancelled(flag: &AtomicBool) -> Result<(), String> {
     if flag.load(Ordering::Acquire) {
@@ -377,13 +379,36 @@ mod retry_tests {
     }
 
     #[test]
+    fn refused_connection_is_not_retried() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let statuses = std::sync::Mutex::new(Vec::new());
+        let mut last = String::new();
+        let result = request(
+            &refused_url(),
+            &[],
+            None,
+            &cancel,
+            &|text| {
+                statuses.lock().unwrap().push(text);
+                // A retry would back off for seconds; cancel so unfixed code fails fast.
+                cancel.store(true, Ordering::Release);
+            },
+            &mut last,
+        );
+        let error = result.err().unwrap();
+        assert!(error.starts_with("AI transport failed: (7) "), "{error}");
+        assert!(statuses.lock().unwrap().is_empty(), "a retry was announced: {:?}", statuses.lock().unwrap());
+    }
+
+    #[test]
     fn only_network_curl_exits_are_transient() {
-        for code in [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92] {
+        for code in [5, 6, 16, 18, 28, 35, 52, 55, 56, 92] {
             assert!(transient_curl_exit(Some(code)), "{code}");
         }
         // Success with a failed stdin write, unsupported protocol, malformed
-        // URL, write error, --max-filesize, killed by a signal.
-        for code in [Some(0), Some(1), Some(3), Some(23), Some(63), None] {
+        // URL, connect failed (refused or unreachable: curl cannot tell them
+        // apart), write error, --max-filesize, killed by a signal.
+        for code in [Some(0), Some(1), Some(3), Some(7), Some(23), Some(63), None] {
             assert!(!transient_curl_exit(code), "{code:?}");
         }
     }
