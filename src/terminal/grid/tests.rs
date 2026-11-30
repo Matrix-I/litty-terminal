@@ -2761,3 +2761,28 @@ fn append_memo_misses_fall_back_to_interning() {
     feed(&mut g, "👍\u{1F3FD}");
     assert_eq!(cluster_line(&g, 0), "👍\u{1F3FD}", "a memo entry naming a missing id is ignored");
 }
+
+#[test]
+fn soft_wrapped_links_are_found_whole_from_every_row() {
+    let path = format!("/tmp/{}/file.txt", "d".repeat(60)); // 74 chars: rows 0-2
+    let url = format!("https://example.com/{}", "u".repeat(50)); // 70 chars: rows 3-5
+    let mut g = Grid::new(30, 8);
+    feed(&mut g, &format!("{path}\r\n{url}\r\n/tmp/a\r\nb/c"));
+    for (row, col, span) in [(0, 3, (0, 29)), (1, 10, (0, 29)), (2, 5, (0, path.len() - 61))] {
+        match g.find_hyperlink_candidate_at(row, col) {
+            Some(HyperlinkCandidate::ImplicitPath { row: r, start_col, end_col, token }) => {
+                assert_eq!((r, start_col, end_col, token.as_str()), (row, span.0, span.1, path.as_str()), "row {row}");
+            }
+            other => panic!("row {row}: {other:?}"),
+        }
+    }
+    for (row, col, span) in [(3, 0, (0, 29)), (4, 12, (0, 29)), (5, 4, (0, 9))] {
+        let link = g.find_hyperlink_at(row, col, None).unwrap_or_else(|| panic!("url row {row}"));
+        assert_eq!((link.row, link.start_col, link.end_col, link.url.as_str()), (row, span.0, span.1, url.as_str()));
+    }
+    // A hard line break still ends a path.
+    match g.find_hyperlink_candidate_at(7, 0) {
+        Some(HyperlinkCandidate::ImplicitPath { token, .. }) => assert_eq!(token, "b/c"),
+        other => panic!("{other:?}"),
+    }
+}
