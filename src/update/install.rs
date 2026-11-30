@@ -244,11 +244,94 @@ pub(super) fn prune_other_releases(dir: &Path, keep: &str) {
     }
 }
 
+/// Why this Litty cannot replace itself. Checked before anything is
+/// downloaded, so a refused update leaves nothing behind (ISSUE-018).
+#[derive(Debug, PartialEq)]
+pub(super) enum SelfUpdateBlocker {
+    /// Running from a `cargo` target directory.
+    DevBuild(PathBuf),
+    /// `dir` (where `target` is replaced) is not writable by this user.
+    NotWritable { target: PathBuf, dir: PathBuf },
+}
+
+impl SelfUpdateBlocker {
+    /// `/usr` outside `/usr/local` belongs to the system package manager.
+    fn package_managed(&self) -> bool {
+        matches!(self, Self::NotWritable { dir, .. } if dir.starts_with("/usr") && !dir.starts_with("/usr/local"))
+    }
+
+    /// Short advice for a notification.
+    pub(super) fn hint(&self) -> &'static str {
+        match self {
+            Self::DevBuild(_) => "Rebuild it from source.",
+            Self::NotWritable { .. } if self.package_managed() => "Update it with your package manager.",
+            Self::NotWritable { .. } => "Its install folder is not writable; update it manually.",
+        }
+    }
+}
+
+impl std::fmt::Display for SelfUpdateBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DevBuild(exe) => write!(
+                f,
+                "Litty is running from a build target ({}).\nSelf-update is disabled for dev builds. Run `cargo build --release` instead.",
+                exe.display()
+            ),
+            Self::NotWritable { target, dir } => {
+                write!(f, "Litty at {} cannot update itself: {} is not writable by this user.", target.display(), dir.display())?;
+                if self.package_managed() {
+                    write!(f, "\nIt looks installed by a package manager; update it with that instead (for example `sudo apt upgrade litty` or `sudo dnf upgrade litty`).")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The blocker for the running executable, if any.
+pub(super) fn self_update_blocker() -> Result<Option<SelfUpdateBlocker>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot determine current executable: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let bundle = find_macos_app_bundle();
+    #[cfg(not(target_os = "macos"))]
+    let bundle: Option<PathBuf> = None;
+    Ok(self_update_blocker_for(&exe, bundle.as_deref(), dir_writable))
+}
+
+/// `bundle` is the `.app` that replaces as a whole (macOS); else `exe` is
+/// replaced through `<exe>.new` + `rename` in its own directory.
+fn self_update_blocker_for(exe: &Path, bundle: Option<&Path>, writable: impl Fn(&Path) -> bool) -> Option<SelfUpdateBlocker> {
+    let exe_str = exe.to_string_lossy();
+    if exe_str.contains("/target/debug/") || exe_str.contains("/target/release/") {
+        return Some(SelfUpdateBlocker::DevBuild(exe.to_path_buf()));
+    }
+    let target = bundle.unwrap_or(exe);
+    let dir = target.parent()?;
+    (!writable(dir)).then(|| SelfUpdateBlocker::NotWritable { target: target.to_path_buf(), dir: dir.to_path_buf() })
+}
+
+/// Whether this user may create and rename entries in `dir`.
+fn dir_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// Download, verify and install `release`, then drop its cached download.
 pub(super) fn install_release(release: &ReleaseInfo) -> Result<(), String> {
-    let dir = updates_dir();
-    let _lock = UpdateLock::acquire(&dir)?;
-    let (file, name) = download_and_verify_in(&dir, release, &platform_asset_candidates(), || {})?;
+    install_release_in(&updates_dir(), release, self_update_blocker())
+}
+
+fn install_release_in(dir: &Path, release: &ReleaseInfo, blocker: Result<Option<SelfUpdateBlocker>, String>) -> Result<(), String> {
+    if let Some(blocker) = blocker? {
+        return Err(blocker.to_string());
+    }
+    let _lock = UpdateLock::acquire(dir)?;
+    let (file, name) = download_and_verify_in(dir, release, &platform_asset_candidates(), || {})?;
     apply_update(&file, &name)?;
     let _ = fs::remove_dir_all(dir.join(&release.tag_name));
     Ok(())
@@ -267,11 +350,8 @@ pub fn apply_update(downloaded_file: &Path, asset_name: &str) -> Result<(), Stri
     let current_exe = std::env::current_exe().map_err(|e| format!("cannot determine current executable: {e}"))?;
     let exe_str = current_exe.to_string_lossy();
 
-    // Prevent overwriting local development/debug binaries
-    if exe_str.contains("/target/debug/") || exe_str.contains("/target/release/") {
-        return Err(format!(
-            "Litty is running from a build target ({exe_str}).\nSelf-update is disabled for dev builds. Run `cargo build --release` instead."
-        ));
+    if let Some(blocker) = self_update_blocker()? {
+        return Err(blocker.to_string());
     }
 
     #[cfg(target_os = "macos")]
@@ -422,6 +502,66 @@ mod tests {
     use super::*;
     use crate::update::verify::sha256_digest;
     use crate::update::{release, temp_dir};
+
+    #[test]
+    fn self_update_blocker_names_the_reason() {
+        let never = |_: &Path| -> bool { panic!("dev builds are refused before any access check") };
+        assert_eq!(
+            self_update_blocker_for(Path::new("/src/litty/target/release/litty"), None, never),
+            Some(SelfUpdateBlocker::DevBuild("/src/litty/target/release/litty".into()))
+        );
+
+        let package = self_update_blocker_for(Path::new("/usr/bin/litty"), None, |_| false).unwrap();
+        assert_eq!(package, SelfUpdateBlocker::NotWritable { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() });
+        let text = package.to_string();
+        assert!(text.contains("/usr/bin is not writable") && text.contains("package manager") && text.contains("apt"), "{text}");
+        assert_eq!(package.hint(), "Update it with your package manager.");
+
+        let local = self_update_blocker_for(Path::new("/usr/local/bin/litty"), None, |_| false).unwrap();
+        assert!(!local.to_string().contains("package manager"), "{local}");
+
+        let checked = std::cell::RefCell::new(Vec::new());
+        assert_eq!(self_update_blocker_for(Path::new("/home/u/.local/bin/litty"), None, |d| {
+            checked.borrow_mut().push(d.to_path_buf());
+            true
+        }), None);
+        assert_eq!(*checked.borrow(), [PathBuf::from("/home/u/.local/bin")]);
+
+        let bundle = Path::new("/Applications/Litty.app");
+        let blocked = self_update_blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |d| d != Path::new("/Applications"));
+        assert_eq!(blocked, Some(SelfUpdateBlocker::NotWritable { target: bundle.into(), dir: "/Applications".into() }));
+    }
+
+    #[test]
+    fn dir_writable_follows_the_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("writable");
+        assert!(dir_writable(&dir));
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        // root bypasses permission bits, so the expectation follows the user.
+        let locked_writable = dir_writable(&locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(locked_writable, unsafe { libc::geteuid() } == 0);
+        assert!(!dir_writable(&dir.join("missing")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_install_downloads_nothing() {
+        let dir = temp_dir("blocked-install");
+        let updates = dir.join("updates");
+        let r = release("v9.9.9", &["litty-linux-x86_64", SUMS_NAME, "SHA256SUMS.txt.minisig"]);
+        let blocker = SelfUpdateBlocker::NotWritable { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() };
+        let error = install_release_in(&updates, &r, Ok(Some(blocker))).unwrap_err();
+        assert!(error.contains("/usr/bin is not writable"), "{error}");
+        assert!(!updates.exists(), "the refusal must come before the lock and the download");
+        assert_eq!(install_release_in(&updates, &r, Err("cannot determine current executable: x".into())).unwrap_err(), "cannot determine current executable: x");
+        assert!(!updates.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[cfg(target_os = "macos")]

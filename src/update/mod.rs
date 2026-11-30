@@ -11,7 +11,7 @@ mod verify;
 pub use client::fetch_latest_release;
 pub use install::apply_update;
 pub(crate) use install::download_and_verify_in;
-use install::{install_release, platform_asset_candidates, prefetch_release, UpdateLock};
+use install::{install_release, platform_asset_candidates, prefetch_release, self_update_blocker, SelfUpdateBlocker, UpdateLock};
 
 // Exercised by the integration-style checks in `security_poc`.
 #[cfg(test)]
@@ -158,6 +158,20 @@ fn install_hint() -> &'static str {
     }
 }
 
+/// What `auto-update = download` does with an available update.
+enum DownloadStep {
+    /// Only announce it, like `check`: this Litty cannot replace itself (ISSUE-018).
+    Notify(String),
+    Prefetch,
+}
+
+fn download_step(version: &Version, blocker: Result<Option<SelfUpdateBlocker>, String>) -> Result<DownloadStep, String> {
+    Ok(match blocker? {
+        Some(blocker) => DownloadStep::Notify(format!("v{version} is available. {}", blocker.hint())),
+        None => DownloadStep::Prefetch,
+    })
+}
+
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
@@ -218,11 +232,17 @@ pub fn check_on_startup(mode: AutoUpdateMode, channel: AutoUpdateChannel) {
                     &format!("v{} is available. {}", release.version, install_hint()),
                 );
             }
-            AutoUpdateMode::Download => match prefetch_release(&release) {
-                Ok(()) => crate::platform::process::show_notification(
-                    "Litty Update Ready",
-                    &format!("v{} has been downloaded and verified. {}", release.version, install_hint()),
-                ),
+            AutoUpdateMode::Download => match download_step(&release.version, self_update_blocker()) {
+                Ok(DownloadStep::Notify(text)) => {
+                    crate::platform::process::show_notification("Litty Update Available", &text);
+                }
+                Ok(DownloadStep::Prefetch) => match prefetch_release(&release) {
+                    Ok(()) => crate::platform::process::show_notification(
+                        "Litty Update Ready",
+                        &format!("v{} has been downloaded and verified. {}", release.version, install_hint()),
+                    ),
+                    Err(e) => eprintln!("litty: background update download failed: {e}"),
+                },
                 Err(e) => eprintln!("litty: background update download failed: {e}"),
             },
             AutoUpdateMode::Off => {}
@@ -278,6 +298,18 @@ pub fn cli_update(force: bool) {
         println!("✓ Litty is already up to date (v{current}).");
         println!("(To reinstall anyway, run `litty +update --force`)");
         return;
+    }
+
+    match self_update_blocker() {
+        Ok(None) => {}
+        Ok(Some(blocker)) => {
+            eprintln!("Error: {blocker}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
     }
 
     let dir = updates_dir();
@@ -345,6 +377,18 @@ fn temp_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_background_download_only_announces() {
+        let v = Version::parse("v9.9.9").unwrap();
+        let blocker = install::SelfUpdateBlocker::NotWritable { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() };
+        match download_step(&v, Ok(Some(blocker))) {
+            Ok(DownloadStep::Notify(text)) => assert_eq!(text, "v9.9.9 is available. Update it with your package manager."),
+            _ => panic!("a blocked install must not prefetch"),
+        }
+        assert!(matches!(download_step(&v, Ok(None)), Ok(DownloadStep::Prefetch)));
+        assert!(matches!(download_step(&v, Err("x".into())), Err(e) if e == "x"));
+    }
 
     #[test]
     fn test_version_parse() {
