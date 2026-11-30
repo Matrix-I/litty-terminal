@@ -397,7 +397,8 @@ impl Bus {
 
     /// Ask the server to close every notification this process still shows,
     /// without waiting for replies, so quitting never blocks on the server.
-    fn withdraw_shown(&mut self) {
+    /// `window` bounds the wait for `Notify` replies still on their way.
+    fn withdraw_shown(&mut self, window: Duration) {
         // Effects are dropped: a click routed or a `notify-send` fallback
         // started after quit would outlive this process.
         let mut ignored = Vec::new();
@@ -408,6 +409,7 @@ impl Bus {
         let pending = self.dispatch(&mut ignored).map(|()| self.tracker.has_unanswered());
         let waited = pending.and_then(|pending| {
             wait_for_replies(
+                window,
                 pending,
                 |timeout| {
                     self.dispatch_within(timeout, &mut ignored)?;
@@ -529,16 +531,17 @@ pub(super) fn dispatch(effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
 }
 
 /// Keep reading while a call is unanswered, until its reply arrives or
-/// `WITHDRAW_REPLY_WAIT` has passed on `elapsed`. `pending` is whether a
+/// `window` has passed on `elapsed`. `pending` is whether a
 /// call is unanswered now; `read` waits up to the given time for the bus and
 /// returns whether one still is. Never reads when nothing is pending.
 fn wait_for_replies(
+    window: Duration,
     mut pending: bool,
     mut read: impl FnMut(Duration) -> Result<bool, Disconnected>,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), Disconnected> {
     while pending {
-        let Some(left) = WITHDRAW_REPLY_WAIT.checked_sub(elapsed()).filter(|left| !left.is_zero()) else {
+        let Some(left) = window.checked_sub(elapsed()).filter(|left| !left.is_zero()) else {
             break;
         };
         pending = read(left)?;
@@ -548,12 +551,13 @@ fn wait_for_replies(
 
 /// Withdraw this process's shown notifications and close the bus, at quit.
 pub(in crate::platform::linux) fn withdraw_shown() {
-    withdraw_in(&mut BUS.lock());
+    withdraw_in(&mut BUS.lock(), WITHDRAW_REPLY_WAIT);
 }
 
-fn withdraw_in(state: &mut State) {
+/// `window` bounds the wait for unanswered `Notify` calls (see `Bus::withdraw_shown`).
+fn withdraw_in(state: &mut State, window: Duration) {
     if let State::Open(bus) = state {
-        bus.withdraw_shown();
+        bus.withdraw_shown(window);
     }
     *state = State::Closed;
 }
@@ -782,7 +786,7 @@ mod tests {
     #[test]
     fn an_idle_quit_does_not_wait_for_replies() {
         let mut reads = 0;
-        let waited = wait_for_replies(false, |_| { reads += 1; Ok(false) }, || Duration::ZERO);
+        let waited = wait_for_replies(WITHDRAW_REPLY_WAIT, false, |_| { reads += 1; Ok(false) }, || Duration::ZERO);
         assert_eq!((waited, reads), (Ok(()), 0));
     }
 
@@ -791,6 +795,7 @@ mod tests {
         let mut reads = Vec::new();
         let mut now = Duration::ZERO;
         let waited = wait_for_replies(
+            WITHDRAW_REPLY_WAIT,
             true,
             |timeout| { reads.push(timeout); Ok(reads.len() < 2) },
             || { now += Duration::from_millis(10); now },
@@ -804,6 +809,7 @@ mod tests {
         let mut reads = 0;
         let mut now = Duration::ZERO;
         let waited = wait_for_replies(
+            WITHDRAW_REPLY_WAIT,
             true,
             |timeout| { reads += 1; assert!(timeout <= WITHDRAW_REPLY_WAIT); Ok(true) },
             || { now += WITHDRAW_REPLY_WAIT / 4; now },
@@ -813,7 +819,7 @@ mod tests {
 
     #[test]
     fn waiting_reports_a_lost_bus() {
-        assert_eq!(wait_for_replies(true, |_| Err(Disconnected), || Duration::ZERO), Err(Disconnected));
+        assert_eq!(wait_for_replies(WITHDRAW_REPLY_WAIT, true, |_| Err(Disconnected), || Duration::ZERO), Err(Disconnected));
     }
 
     /// Quitting after the bus went away skips the withdrawal, leaves the
@@ -829,7 +835,7 @@ mod tests {
         let mut state = State::Open(Box::new(bus));
         daemon.stop();
 
-        withdraw_in(&mut state);
+        withdraw_in(&mut state, WITHDRAW_REPLY_WAIT);
 
         assert!(matches!(state, State::Closed));
     }
@@ -847,11 +853,14 @@ mod tests {
 
     /// The id the fake server gives the notification.
     const SHOWN_ID: u32 = 7;
+    /// The reply wait these tests quit with: generous, so a slow machine
+    /// cannot push the `Late` reply past it.
+    const TEST_WINDOW: Duration = Duration::from_secs(5);
     /// How late a `Late` reply is: past the first, non-blocking read of the
-    /// bus and well inside `WITHDRAW_REPLY_WAIT`.
-    const LATE_REPLY: Duration = Duration::from_millis(30);
-    /// Bound for every test-side wait on the bus.
-    const TEST_DEADLINE: Duration = Duration::from_secs(5);
+    /// bus and well inside `TEST_WINDOW`.
+    const LATE_REPLY: Duration = Duration::from_millis(200);
+    /// Bound for every test-side wait on the bus, beyond `TEST_WINDOW`.
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
 
     /// The next message on `conn` before `deadline`; `None` on timeout or loss.
     unsafe fn next_message(lib: &DBusLib, conn: *mut Conn, deadline: Instant) -> Option<*mut Msg> {
@@ -952,7 +961,7 @@ mod tests {
         }
         let mut state = State::Open(Box::new(bus));
         let started = Instant::now();
-        withdraw_in(&mut state);
+        withdraw_in(&mut state, TEST_WINDOW);
         let took = started.elapsed();
         assert!(matches!(state, State::Closed));
         Some((server.join().expect("fake server"), took))
@@ -974,7 +983,7 @@ mod tests {
     fn quitting_without_notifications_closes_nothing_and_does_not_wait() {
         let Some((closed, took)) = withdraw_with_server(Reply::Idle) else { return };
         assert_eq!(closed, Vec::<u32>::new());
-        assert!(took < WITHDRAW_REPLY_WAIT, "an idle quit waited {took:?}");
+        assert!(took < TEST_WINDOW / 5, "an idle quit waited {took:?}");
     }
 
     fn lib() -> Option<DBusLib> {
