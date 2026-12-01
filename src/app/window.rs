@@ -503,12 +503,7 @@ pub(super) fn render_active(s: &mut State) {
             (s.search.current, s.search.total) = pane.grid.lock().search_status();
         }
     }
-    // Synchronized output (DECSET 2026): wait for the application to finish its
-    // frame, but never longer than 150ms.
-    let syncing = s.tabs[s.active].panes.iter().any(|p| {
-        let g = p.grid.lock();
-        g.modes.sync_output && g.modes.sync_started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
-    }) || s.tabs[s.active].panes.iter().any(|p| s.ai.get(&p.id).is_some_and(|ai| ai.holds_render()));
+    let syncing = s.tabs[s.active].panes.iter().any(|p| grid_defers_frame(&p.grid.lock())) || s.tabs[s.active].panes.iter().any(|p| s.ai.get(&p.id).is_some_and(|ai| ai.holds_render()));
     s.sync_pending = syncing;
     if syncing {
         return;
@@ -689,6 +684,43 @@ fn initial_inner_size(cfg: &config::Config, (cw_pt, ch_pt): (f64, f64), own_fram
             f64::from(rows) * ch_pt + 2.0 * f64::from(cfg.window_padding_y) + if own_frame { BAND_ROWS * ch_pt } else { 0.0 },
         ),
         _ => LogicalSize::new(960.0, 600.0),
+    }
+}
+
+/// Whether a frame now would show a pane's screen half updated: during an
+/// application's synchronized-output frame (DECSET 2026, at most 150ms), or
+/// while the PTY reader gathers its redraw after a size change (it lets go
+/// once the output goes quiet, within its batching cap).
+fn grid_defers_frame(g: &crate::terminal::grid::Grid) -> bool {
+    g.holding_redraw
+        || g.modes.sync_output && g.modes.sync_started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
+}
+
+#[cfg(test)]
+mod frame_gate_tests {
+    use super::grid_defers_frame;
+    use crate::terminal::grid::Grid;
+
+    #[test]
+    fn a_redraw_held_after_a_resize_defers_the_frame() {
+        let mut g = Grid::new(80, 24);
+        assert!(!grid_defers_frame(&g));
+        g.holding_redraw = true;
+        assert!(grid_defers_frame(&g));
+    }
+
+    #[test]
+    fn a_synchronized_output_frame_defers_the_frame() {
+        let mut g = Grid::new(80, 24);
+        let mut parser = vte::Parser::new();
+        let mut feed = |g: &mut Grid, bytes: &[u8]| {
+            let mut offset = 0;
+            while offset < bytes.len() { offset += g.feed_bytes(&mut parser, &bytes[offset..]); }
+        };
+        feed(&mut g, b"\x1b[?2026h");
+        assert!(grid_defers_frame(&g));
+        feed(&mut g, b"\x1b[?2026l");
+        assert!(!grid_defers_frame(&g));
     }
 }
 

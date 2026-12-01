@@ -821,6 +821,8 @@ impl Pty {
         // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if pgrp > 0 {
+            // A program may redraw on it as on a size change.
+            self.resized.store(true, std::sync::atomic::Ordering::Release);
             // SAFETY: plain signal send; a group that just exited makes it fail with ESRCH.
             unsafe {
                 libc::kill(-pgrp, libc::SIGWINCH);
@@ -830,11 +832,12 @@ impl Pty {
 
     pub fn resize(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
         let ws = winsize(cols, rows, cell_w, cell_h);
+        // Before the ioctl: its SIGWINCH may get the redraw read at once.
+        self.resized.store(true, std::sync::atomic::Ordering::Release);
         // SAFETY: valid fd and pointer; the kernel sends SIGWINCH to the shell.
         unsafe {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
         }
-        self.resized.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Queue bytes for the shell. Uses WritePayload to avoid heap allocation on keystrokes.
@@ -914,6 +917,11 @@ impl Pty {
                     // The first output after a size change is usually the
                     // program's full redraw: wait for it to go quiet.
                     let redraw = resized.swap(false, std::sync::atomic::Ordering::Acquire);
+                    if redraw {
+                        // Frames the reader does not drive (the next step of a
+                        // drag) must not show it half done either.
+                        grid.lock().holding_redraw = true;
+                    }
                     const FEED_CHUNK_SIZE: usize = 8192;
                     loop {
                         let mut sync_active = false;
@@ -925,6 +933,7 @@ impl Pty {
                             notify();
                             if let Err(e) = queue_reply_buffer(&tx, &mut reply, shutdown.as_raw_fd()) {
                                 eprintln!("litty: terminal reply failed: {e}");
+                                grid.lock().holding_redraw = false;
                                 break 'read;
                             }
                         }
@@ -954,6 +963,9 @@ impl Pty {
                             break;
                         }
                         chunk_len = n2 as usize;
+                    }
+                    if redraw {
+                        grid.lock().holding_redraw = false;
                     }
                     notify();
                 }
@@ -1529,6 +1541,61 @@ mod tests {
         assert!(frames.last().is_some_and(|row| row.contains("BOTTOM")), "the redraw never finished: {frames:?}");
         assert!(!frames.iter().any(|row| row.contains("TOP") && !row.contains("BOTTOM")),
             "a frame showed the redraw half done: {frames:?}");
+    }
+
+    #[test]
+    fn a_half_done_redraw_after_a_resize_holds_frames() {
+        half_done_redraw_holds_frames(|pty| pty.resize(100, 30, 8, 16));
+    }
+
+    #[test]
+    fn a_half_done_redraw_after_a_resignal_holds_frames() {
+        half_done_redraw_holds_frames(Pty::resignal_winch);
+    }
+
+    fn half_done_redraw_holds_frames(signal: impl FnOnce(&Pty)) {
+        // Frames not driven by the reader (the next Resized of a drag) look at
+        // the grid directly: while it holds the redraw half done, it says so.
+        let script = "set -m; sh -c \"trap 'printf %s%s TO P; sleep 0.2; printf %s%s BOT TOM' WINCH; printf %s%s REA DY; while :; do sleep 0.02; done\"";
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (80, 24), (8, 16)).expect("spawn sh");
+        let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
+        let row = |g: &Grid| g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify_grid = grid.clone();
+        let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
+        pty.spawn_reader_using(grid.clone(), move || { let _ = tx.send(row(&notify_grid.lock())); },
+            || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+        .expect("spawn reader");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Ok(text) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            if text.contains("READY") { break; }
+        }
+        signal(&pty);
+        // Watch the grid as a frame would until the redraw completes.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (mut saw_half_done, mut unheld) = (false, Vec::new());
+        loop {
+            let g = grid.lock();
+            let text = row(&g);
+            if text.contains("BOTTOM") {
+                break;
+            }
+            if text.contains("TOP") {
+                saw_half_done = true;
+                if !g.holding_redraw { unheld.push(text); }
+            }
+            drop(g);
+            assert!(std::time::Instant::now() < until, "the redraw never finished");
+            std::thread::yield_now();
+        }
+        assert!(saw_half_done, "the test never observed the half-done redraw");
+        assert!(unheld.is_empty(), "a half-done redraw was drawable: {unheld:?}");
+        // The reader lets go once the batch ends, before it wakes the renderer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Ok(text) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            if text.contains("BOTTOM") { break; }
+        }
+        assert!(!grid.lock().holding_redraw, "the hold outlived the redraw");
     }
 
     /// An executable `$SHELL` script with `body`, removed on drop.

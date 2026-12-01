@@ -63,6 +63,9 @@ pub struct Grid {
     osc_discard: bool,
     osc_start: Option<std::time::Instant>,
     pub(crate) defer_images: bool,
+    /// The PTY reader is gathering a program's redraw after a size change;
+    /// a frame drawn now would show it half done.
+    pub holding_redraw: bool,
     pub(crate) image_job: Option<ImageJob>,
     pub(crate) image_epoch: u64,
     /// AI bridge state (see `AiTrack`).
@@ -255,6 +258,7 @@ impl Grid {
             osc_discard: false,
             osc_start: None,
             defer_images: false,
+            holding_redraw: false,
             image_job: None,
             image_epoch: 0,
             dcs: None,
