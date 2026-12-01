@@ -58,9 +58,25 @@ pub(super) fn edge_at_pointer(s: &State) -> Option<ResizeDirection> {
     resize_edge(f64::from(size.width), f64::from(size.height), s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, border)
 }
 
-/// Start a resize when the press landed on a window edge. Returns whether it did.
-pub(super) fn begin_edge_resize(s: &State) -> bool {
-    edge_at_pointer(s).is_some_and(|direction| s.window.drag_resize_window(direction).is_ok())
+/// Where a left press goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeftPress {
+    Resize(ResizeDirection),
+    /// Drag the scrollbar of this pane.
+    Scrollbar(u64),
+    /// The pane: selection, links, or the program's mouse reporting.
+    Pane,
+}
+
+/// The invisible resize border lies over the scrollbar and the pane, where a
+/// program such as htop takes mouse presses; the pointer already shows the
+/// resize cursor there, so the border wins.
+pub(super) fn left_press_target(edge: Option<ResizeDirection>, scrollbar: Option<u64>) -> LeftPress {
+    match (edge, scrollbar) {
+        (Some(direction), _) => LeftPress::Resize(direction),
+        (None, Some(pane_id)) => LeftPress::Scrollbar(pane_id),
+        (None, None) => LeftPress::Pane,
+    }
 }
 
 /// Show the resize cursor over an edge; returns whether the pointer is on one.
@@ -124,6 +140,16 @@ pub(super) fn run_control(s: &State, control: WindowControl) {
 mod tests {
     use super::*;
     use ResizeDirection::*;
+
+    #[test]
+    fn a_press_on_the_border_resizes_before_the_scrollbar_or_the_pane() {
+        // The right border overlaps the scrollbar: that press used to drag
+        // the scrollbar, or went to htop's mouse reporting, instead.
+        assert_eq!(left_press_target(Some(East), Some(7)), LeftPress::Resize(East));
+        assert_eq!(left_press_target(Some(South), None), LeftPress::Resize(South));
+        assert_eq!(left_press_target(None, Some(7)), LeftPress::Scrollbar(7));
+        assert_eq!(left_press_target(None, None), LeftPress::Pane);
+    }
 
     #[test]
     fn edges_and_corners_are_detected() {
