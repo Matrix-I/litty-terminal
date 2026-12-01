@@ -1098,6 +1098,12 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Not re-run: killing ibus made the headless GNOME Shell rewrite
   the input-source order in the shared user dconf.
+- Status: not reproduced 2026-12-01 on fix/linux-input, closed: X11 on a
+  rootful Xwayland with its own D-Bus and IBus (`ibus-daemon --xim`,
+  XMODIFIERS=@im=ibus, no GNOME Shell input sources, so no dconf write);
+  `echo before` typed, then `ibus-x11` and `ibus-daemon` killed, then
+  `echo after` typed and ran (screenshot). Not verified: killing the XIM
+  server of a full GNOME X11 session
 
 ### ISSUE-051 — Ctrl+, opens the config with xdg-open, not `$EDITOR`
 
