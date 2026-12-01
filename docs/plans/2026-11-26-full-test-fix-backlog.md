@@ -28,12 +28,12 @@ Severity S1–S4 as defined in the issue note.
 | # | Group | Effort | Items | Done |
 | --- | --- | --- | --- | --- |
 | 1 | Docs | L | 7 (+3 after decisions) | 6 (#105) |
-| 2 | Test tooling | L–M | 8 | 6 |
+| 2 | Test tooling | L–M | 8 | 6 (#106) |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
-| 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
+| 7 | Windows, tabs, dialogs | M–H | 6 | 2 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 deferred) |
 | 8 | Performance | M–H | 5 | 0 |
 
 ## Decisions
@@ -102,7 +102,7 @@ the verification of every later group.
 - [x] **ISSUE-056** (S3, L) — two X11 tests fail with an ibus XIM; tests
   should clear `XMODIFIERS` or open no input context.
 - [ ] **ISSUE-002** (S4, L) — `poc_cwe22_macos_library_is_blocked` must
-  create `~/Library/Caches` itself. Fixed on fix/test-tooling (`5b6218e`);
+  create `~/Library/Caches` itself. Fixed in #106 (`7e87de9`; branch `5b6218e`);
   tick after a Mac run with a fresh `HOME`.
 - [x] **ISSUE-012** (S4, L) — PTY test depends on the user's `$SHELL` and
   `HOME`; pin a shell in the test.
@@ -153,18 +153,18 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 3. Lifecycle, config, CLI — `fix/lifecycle-config`
 
-- [x] **ISSUE-023** (S3, L) — strip a UTF-8 BOM before parsing the config. (fix/lifecycle-config, d93d0a5)
+- [x] **ISSUE-023** (S3, L) — strip a UTF-8 BOM before parsing the config. (#108, 93aaf01; branch d93d0a5)
 - [x] **ISSUE-055** (S3, L, unconfirmed) — cap OSC 0/2 titles in the grid
-  (`src/terminal/grid/perform.rs:392`). (fix/lifecycle-config, a093aa6)
+  (`src/terminal/grid/perform.rs:392`). (#108, 93aaf01; branch a093aa6)
 - [x] **ISSUE-017** (S3, L–M) — missing `SHELL` exits silently; fall back
-  to the passwd shell or `/bin/sh` and report errors. (fix/lifecycle-config, 296d9b3, cb70cb7, 80272cc)
+  to the passwd shell or `/bin/sh` and report errors. (#108, 93aaf01; branch 296d9b3, cb70cb7, 80272cc)
 - [x] **ISSUE-004 / REV-08** (S4, M) — `--version` / `--help`. Needs
-  decision D1. (fix/lifecycle-config, 02e658f, a0c0df8)
+  decision D1. (#108, 93aaf01; branch 02e658f, a0c0df8)
 - [x] **ISSUE-046** (S4, M) — SIGTERM / SIGHUP leave the reuse-registry
-  entry; handle the signals and clean up on exit. (fix/lifecycle-config, 9e44dbc)
+  entry; handle the signals and clean up on exit. (#108, 93aaf01; branch 9e44dbc)
 - [x] **ISSUE-047** (S4, M) — Linux never withdraws a notification on
   focus; send `CloseNotification` (both platforms keep the same API).
-  Fixed as withdraw on quit, like macOS (see the issue note). (fix/lifecycle-config, 34ff716, 96ce932, 4440a78, 617fb9f)
+  Fixed as withdraw on quit, like macOS (see the issue note). (#108, 93aaf01; branch 34ff716, 96ce932, 4440a78, 617fb9f)
 - [ ] **Follow-up** (S4, L) — other `$SHELL` readers
   (`src/terminal/history.rs`, `src/app/ai_bridge.rs`) read the raw value, not
   the shell that runs; with an unusable `$SHELL` history import picks no
@@ -321,15 +321,17 @@ ISSUE-014, host heap corruption in `cargo test`.
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
 - [ ] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
-  the line count (one line plus newline). Fixed on the branch (2d8e715).
+  the line count (one line plus newline). Fixed in #113 (ff353c3; branch
+  2d8e715); tick after an end-to-end paste check.
 - [ ] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
   cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
-  the packages (branch e7803d8); without it the paste is still cancelled.
-- [ ] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
-  makes a new window instead of moving it there. Fixed on the branch
-  (bd21a1f: X11 window position was cached at creation).
-- [ ] **ISSUE-024** (S3, M–H) — tab tear-off unreliable on X11
-  (straight-down drags never tear out). Fixed on the branch (d088461).
+  the packages (#113, ff353c3; branch e7803d8); without it the paste is
+  still cancelled. `test-package-rpm.sh` not run yet.
+- [x] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
+  makes a new window instead of moving it there. X11 window position was
+  cached at creation. (#113, ff353c3; branch bd21a1f)
+- [x] **ISSUE-024** (S3, M–H) — tab tear-off unreliable on X11
+  (straight-down drags never tear out). (#113, ff353c3; branch d088461)
 - [ ] **ISSUE-048** (S3, H) — a confirm dialog freezes every window
   (`zenity … .status()` on the main thread); make dialogs async.
   Deferred 2026-12-01 (user decision), not in this branch.

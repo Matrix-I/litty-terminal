@@ -103,15 +103,15 @@ Status after the automated macOS and Linux runs:
 | REV | Status |
 | --- | --- |
 | REV-01 | Open: E-26 blocked on X11 (no file manager in the headless session); Wayland drops pass (P2-10) |
-| REV-02 | Open: Linux only |
+| REV-02 | Open: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`); without zenity the paste is still cancelled |
 | REV-03 | Confirmed → ISSUE-006; fixed on main in #105 (`de11e29`; branch commit `09fa9d5`) |
 | REV-04 | Confirmed → ISSUE-008; fixed on main in #105 (`de11e29`; branch commit `00ed170`) |
 | REV-05 | Confirmed → ISSUE-005; fixed on main in #105 (`de11e29`; branch commit `1807f26`) |
 | REV-06 | Confirmed and extended → ISSUE-007; fixed on main in #105 (`de11e29`; branch commit `ce02d3b`) |
 | REV-07 | Confirmed → ISSUE-009; fixed on main in #105 (`de11e29`; branch commit `d7ebfa0`) |
 | REV-08 | Confirmed → ISSUE-004 |
-| REV-09 | Open: U-02 ran on Linux with a 2-line paste; the single line plus newline count was not checked |
-| REV-10 | Confirmed → ISSUE-019; fixed on fix/test-tooling (`c5d79bb`) |
+| REV-09 | Fixed on main in #113 (`ff353c3`; branch commit `2d8e715`); not verified end to end (no clipboard tool in the harness) |
+| REV-10 | Confirmed → ISSUE-019; fixed on main in #106 (`7e87de9`; branch commit `c5d79bb`) |
 
 Found while writing the plan, by reading the source and documentation at
 `9fd8ab4`. These are **not test results**: each one must be confirmed or
@@ -150,7 +150,7 @@ rejected by its plan case on a real machine, then either becomes an
   (`resources/linux/litty.spec`).
 - Confirm: remove zenity, copy two lines, paste into `cat`; expected per
   design: a confirmation, or the paste. Record what happens.
-- Status: mitigated by packaging on fix/linux-windows-dialogs (`e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host)
+- Status: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host)
 
 ### REV-03 — `open_config` does not use `$EDITOR`
 
@@ -207,7 +207,7 @@ rejected by its plan case on a real machine, then either becomes an
 - `src/app/actions.rs:239` (and `:178`) uses
   `text.lines().count().max(2)`: a single line with a trailing newline
   (`"abc\n"`) is reported as "Pasting 2 lines".
-- Status: fixed on fix/linux-windows-dialogs (`2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Not verified end to end: the harness has no clipboard tool to paste from
+- Status: fixed on main in #113 (`ff353c3`; branch commit `2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Not verified end to end: the harness has no clipboard tool to paste from
 
 ### REV-10 — `scripts/manual-test.sh` assumes macOS in places
 
@@ -257,7 +257,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: `run/p3/P3-01.log`, `run/p3/P3-01-rerun.log`.
 - Notes: the test writes into `$HOME/Library/Caches` and assumes it
   exists, which is not true on a fresh CI user or a clean `HOME`.
-- Status: fix on fix/test-tooling (`5b6218e`), not yet verified: the test is macOS-only; run `HOME=$(mktemp -d) cargo test security_poc` on a Mac (the CI macOS runner's HOME already has Library/Caches, so CI only proves it compiles)
+- Status: fix on main in #106 (`7e87de9`; branch commit `5b6218e`), not yet verified: the test is macOS-only; run `HOME=$(mktemp -d) cargo test security_poc` on a Mac (the CI macOS runner's HOME already has Library/Caches, so CI only proves it compiles)
 
 ### ISSUE-003 — macOS reports no monitor refresh rate; scroll runs at 60 fps
 
@@ -291,7 +291,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: there is no command-line way to print the version.
 - Decision D1: print the version / help text and exit 0. Agreed fix; still
   open.
-- Status: fixed on fix/lifecycle-config (`02e658f`): `--version`, `-V`, `+version` print `litty <version>` and `--help`, `-h`, `+help` print the command list; both exit 0 without starting the terminal
+- Status: fixed on main in #108 (`93aaf01`; branch commit `02e658f`): `--version`, `-V`, `+version` print `litty <version>` and `--help`, `-h`, `+help` print the command list; both exit 0 without starting the terminal
 
 ### ISSUE-005 — default shortcuts missing from `shortcuts.md`
 
@@ -410,7 +410,7 @@ rejected by its plan case on a real machine, then either becomes an
   say to build with the pinned key (as `bundle_macos.sh` does). The
   updater output names only the SHA-256 check; the minisign check is
   implied by the code path above, not printed.
-- Status: fixed on fix/test-tooling (`9f316b0`), R-02 of the full test plan now says to build with `LITTY_MINISIGN_PUBKEY="$(tail -n 1 resources/minisign.pub)"`
+- Status: fixed on main in #106 (`7e87de9`; branch commit `9f316b0`), R-02 of the full test plan now says to build with `LITTY_MINISIGN_PUBKEY="$(tail -n 1 resources/minisign.pub)"`
 
 ### ISSUE-012 — PTY test fails under a fresh `HOME` when `SHELL` is zsh
 
@@ -431,7 +431,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: the test spawns the user's `$SHELL` (`Pty::spawn_in`), so its
   result depends on the developer's shell and dotfiles. Same family as
   ISSUE-002.
-- Status: fixed on fix/test-tooling (`bf08bc1`), `HOME=<fresh> SHELL=/usr/bin/zsh cargo test shell_exit_is_reported_and_reaped` timed out before (pty.rs:1255) and passes after; `cargo test pty::` under the same env 21 passed. The two tests that type into the shell now use `/bin/sh`
+- Status: fixed on main in #106 (`7e87de9`; branch commit `bf08bc1`), `HOME=<fresh> SHELL=/usr/bin/zsh cargo test shell_exit_is_reported_and_reaped` timed out before (pty.rs:1255) and passes after; `cargo test pty::` under the same env 21 passed. The two tests that type into the shell now use `/bin/sh`
 
 ### ISSUE-013 — `linux_xdg_open_dispatch_smoke` opens real apps on a desktop
 
@@ -454,7 +454,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: the test is marked "run via `scripts/linux/run.sh`" (container,
   no desktop); the plan lists it as a real-hardware case. Either run it
   only in the container or isolate it from the desktop session.
-- Status: fixed on fix/test-tooling (`aa026e8`, `96c6ac5`), the smoke runs only with `LITTY_XDG_OPEN_SMOKE=1`, which `scripts/linux/run.sh` sets; on the host without it the test prints a skip line and opens nothing; in the container image the smoke run alone passed (the full `run.sh` stops earlier on ISSUE-020); P2-05 in the full test plan now says container only
+- Status: fixed on main in #106 (`7e87de9`; branch commits `aa026e8`, `96c6ac5`), the smoke runs only with `LITTY_XDG_OPEN_SMOKE=1`, which `scripts/linux/run.sh` sets; on the host without it the test prints a skip line and opens nothing; in the container image the smoke run alone passed (the full `run.sh` stops earlier on ISSUE-020); P2-05 in the full test plan now says container only
 
 ### ISSUE-014 — heap corruption abort in the `cargo test` step of `pre-release-check.sh`
 
@@ -537,7 +537,7 @@ rejected by its plan case on a real machine, then either becomes an
   given; the child's exec error goes to the PTY and the child exits 127,
   so the only tab closes and the app quits. Not checked by eye whether the
   window flashes.
-- Status: fixed on fix/lifecycle-config (`296d9b3`): a set but unusable `SHELL` falls back to the passwd login shell, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, with one `litty: SHELL=… cannot be executed; starting …` line on stderr and the corrected `SHELL` in the child
+- Status: fixed on main in #108 (`93aaf01`; branch commit `296d9b3`): a set but unusable `SHELL` falls back to the passwd login shell, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, with one `litty: SHELL=… cannot be executed; starting …` line on stderr and the corrected `SHELL` in the child
 
 ### ISSUE-018 — `+update` on a package install downloads, then fails with a raw error
 
@@ -566,7 +566,7 @@ rejected by its plan case on a real machine, then either becomes an
   `/System/Library/Sounds/Glass.aiff` (`:256`), `Cmd` wording in about 25
   prompts (for example `:154`, `:198`, `:275`); only group 26 checks `$OS`.
   No Linux substitutions are documented.
-- Status: fixed on fix/test-tooling (`c5d79bb`), clipboard via `wl-paste`/`xclip`, bell sound, `ls` colour flag and macOS wording chosen per OS, macOS-only groups 15 and 18 skip on Linux, a start note maps Cmd/Option to Linux keys; group 23 clipboard check auto-passed on Wayland in headless GNOME. Not verified: the xclip (X11) branch (xclip not installed), the bell sound (paplay missing), the macOS branches
+- Status: fixed on main in #106 (`7e87de9`; branch commit `c5d79bb`), clipboard via `wl-paste`/`xclip`, bell sound, `ls` colour flag and macOS wording chosen per OS, macOS-only groups 15 and 18 skip on Linux, a start note maps Cmd/Option to Linux keys; group 23 clipboard check auto-passed on Wayland in headless GNOME. Not verified: the xclip (X11) branch (xclip not installed), the bell sound (paplay missing), the macOS branches
 
 ### ISSUE-020 — `rounded_corners_fade_a_premultiplied_frame` fails in the container's full suite
 
@@ -641,7 +641,7 @@ rejected by its plan case on a real machine, then either becomes an
   with CRLF, spaces and quotes applies (`rgb:a0a0/b0b0/c0c0`). Without the
   BOM, `background\t=\t"#405060"` with CRLF applies (`rgb:4040/5050/6060`).
 - Notes: Windows editors (Notepad) save UTF-8 with a BOM by default.
-- Status: fixed on fix/lifecycle-config (`d93d0a5`): a leading BOM is ignored in the config and in theme files; a BOM config with `background = "#405060"` gives no error and OSC 11 answers `rgb:4040/5050/6060`
+- Status: fixed on main in #108 (`93aaf01`; branch commit `d93d0a5`): a leading BOM is ignored in the config and in theme files; a BOM config with `background = "#405060"` gives no error and OSC 11 answers `rgb:4040/5050/6060`
 
 
 ### ISSUE-024 — dragging a tab out does not reliably tear it off on X11
@@ -660,7 +660,7 @@ rejected by its plan case on a real machine, then either becomes an
   times in three.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/linux-windows-dialogs (`d088461`): the press threshold only measured x, so a straight-down drag never started and the release did not tear the tab off; it now measures both axes (unit test `a_vertical_drag_passes_the_threshold_too`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager), 2 tabs, 2nd tab dragged 300 px straight down: main 0 of 3 tear-offs, the branch 3 of 3. Not re-run: the sideways drags that failed 1 time in 3 under GNOME Shell
+- Status: fixed on main in #113 (`ff353c3`; branch commit `d088461`): the press threshold only measured x, so a straight-down drag never started and the release did not tear the tab off; it now measures both axes (unit test `a_vertical_drag_passes_the_threshold_too`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager), 2 tabs, 2nd tab dragged 300 px straight down: main 0 of 3 tear-offs, the branch 3 of 3. Not re-run: the sideways drags that failed 1 time in 3 under GNOME Shell
 
 ### ISSUE-025 — dropping a tab on another window’s tab strip makes a new window
 
@@ -675,7 +675,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: A still has 2 tabs; the tab is torn out into a 3rd window.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/linux-windows-dialogs (`bd21a1f`): X11 `outer_position` returned the position cached at creation, so a window placed or moved by anyone else had the wrong screen position and the drop missed its tab bar; it now asks the server (`XTranslateCoordinates`; X11 test `root_position_follows_a_move_the_app_did_not_make`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager, windows moved with XMoveWindow), B's 2nd tab dragged onto A's tab bar: main opens a 3rd window, the branch leaves A with 3 tabs and B with 1. Not verified: under a window manager, as in the original run
+- Status: fixed on main in #113 (`ff353c3`; branch commit `bd21a1f`): X11 `outer_position` returned the position cached at creation, so a window placed or moved by anyone else had the wrong screen position and the drop missed its tab bar; it now asks the server (`XTranslateCoordinates`; X11 test `root_position_follows_a_move_the_app_did_not_make`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager, windows moved with XMoveWindow), B's 2nd tab dragged onto A's tab bar: main opens a 3rd window, the branch leaves A with 3 tabs and B with 1. Not verified: under a window manager, as in the original run
 
 ### ISSUE-026 — GNOME default shortcuts take Ctrl+Alt+arrows and Alt+`
 
@@ -845,7 +845,7 @@ rejected by its plan case on a real machine, then either becomes an
   name. Group 24 "under" also expects red cells to cover a z = −1 image,
   but by the kitty spec only z < −1073741824 goes under non-default
   backgrounds, which Litty does.
-- Status: fixed on fix/test-tooling (`349b6e4`), the script names the segment `/litty-<pid>`; in a private headless GNOME, `scripts/manual-test.sh 24` showed the shm image
+- Status: fixed on main in #106 (`7e87de9`; branch commit `349b6e4`), the script names the segment `/litty-<pid>`; in a private headless GNOME, `scripts/manual-test.sh 24` showed the shm image
 
 ### ISSUE-036 — Unicode-placeholder images show seams between rows on Wayland
 
@@ -1031,7 +1031,7 @@ rejected by its plan case on a real machine, then either becomes an
   impact is clutter.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/lifecycle-config (`9e44dbc`): SIGTERM, SIGHUP and SIGINT remove the reuse endpoint (socket and directory) and the process still dies of the signal; a signal ignored at startup (`nohup`) stays ignored; SIGKILL and crashes still leave a tombstone that the next start prunes
+- Status: fixed on main in #108 (`93aaf01`; branch commit `9e44dbc`): SIGTERM, SIGHUP and SIGINT remove the reuse endpoint (socket and directory) and the process still dies of the signal; a signal ignored at startup (`nohup`) stays ignored; SIGKILL and crashes still leave a tombstone that the next start prunes
 
 ### ISSUE-047 — Linux never withdraws a notification when the window regains focus
 
@@ -1050,7 +1050,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: on quit (O-09) GNOME Shell closes the notification itself
   (`NotificationClosed`, reason 2) as Litty exits; Litty still sends no
   `CloseNotification`.
-- Status: fixed on fix/lifecycle-config (`34ff716`, `96ce932`) with a corrected expectation: macOS does not withdraw on focus either (only on quit), so the "as on macOS, on focus" expectation was wrong. Linux now sends `CloseNotification` for its bus notifications on a clean quit, like macOS; `notify-send` fallbacks are not withdrawn; at quit Litty waits at most 100 ms for replies to notifications still awaiting their id; exits by TERM/HUP/INT do not withdraw; focus behavior is unchanged on both platforms
+- Status: fixed on main in #108 (`93aaf01`; branch commits `34ff716`, `96ce932`) with a corrected expectation: macOS does not withdraw on focus either (only on quit), so the "as on macOS, on focus" expectation was wrong. Linux now sends `CloseNotification` for its bus notifications on a clean quit, like macOS; `notify-send` fallbacks are not withdrawn; at quit Litty waits at most 100 ms for replies to notifications still awaiting their id; exits by TERM/HUP/INT do not withdraw; focus behavior is unchanged on both platforms
 
 ### ISSUE-048 — a confirm dialog freezes every window
 
@@ -1200,7 +1200,7 @@ rejected by its plan case on a real machine, then either becomes an
   2048 bytes (ISSUE-021), but the grid copy is not.
 - Evidence: source reading at `da6a81a`
 - Notes: Related: ISSUE-021.
-- Status: confirmed, then fixed on fix/lifecycle-config (`a093aa6`): the new test stored 3000 bytes before the cap; OSC 0/2 titles are now cut to 2048 bytes at a UTF-8 character boundary
+- Status: confirmed, then fixed on main in #108 (`93aaf01`; branch commit `a093aa6`): the new test stored 3000 bytes before the cap; OSC 0/2 titles are now cut to 2048 bytes at a UTF-8 character boundary
 
 ### ISSUE-056 — two X11 unit tests fail when an ibus XIM is active
 
@@ -1220,4 +1220,4 @@ rejected by its plan case on a real machine, then either becomes an
   `XMODIFIERS= cargo test`, 880 passed
 - Notes: The tests depend on the host's input method; they should clear
   `XMODIFIERS` or not open an input context.
-- Status: fixed on fix/test-tooling (`2407d58`, `347132b`), with the Unikey (ibus) input source active and XMODIFIERS=@im=ibus, `keycode_zero_presses_are_not_keys` and `a_window_after_a_closed_one_still_looks_up_text` failed before (`[Ime(Preedit("a"))]`, x11.rs:1905) and pass after; the tests now pin Xlib's built-in method and assert it opened; full host `cargo test` 882 + 1 + 14 passed
+- Status: fixed on main in #106 (`7e87de9`; branch commits `2407d58`, `347132b`), with the Unikey (ibus) input source active and XMODIFIERS=@im=ibus, `keycode_zero_presses_are_not_keys` and `a_window_after_a_closed_one_still_looks_up_text` failed before (`[Ime(Preedit("a"))]`, x11.rs:1905) and pass after; the tests now pin Xlib's built-in method and assert it opened; full host `cargo test` 882 + 1 + 14 passed
