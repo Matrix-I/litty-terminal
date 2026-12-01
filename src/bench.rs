@@ -15,6 +15,23 @@ use crate::terminal::history;
 /// tight budgets are not tripped by one-off scheduler noise.
 const BEST_OF_PASSES: usize = 10;
 
+/// Stress throughput floor. 350,000 lines/s was set on an Apple M1 Pro
+/// (610,940 lines/s, docs/development/performance.md); an i5-8365U on the
+/// `performance` power profile gives 297k–351k, so Linux uses 280,000
+/// (ISSUE-015, decision D8).
+#[cfg(target_os = "linux")]
+const STRESS_MIN_LINES_PER_SEC: f64 = 280_000.0;
+#[cfg(target_os = "linux")]
+const STRESS_MIN_LABEL: &str = "280,000";
+#[cfg(not(target_os = "linux"))]
+const STRESS_MIN_LINES_PER_SEC: f64 = 350_000.0;
+#[cfg(not(target_os = "linux"))]
+const STRESS_MIN_LABEL: &str = "350,000";
+
+fn stress_throughput_ok(lines_per_sec: f64) -> bool {
+    lines_per_sec >= STRESS_MIN_LINES_PER_SEC
+}
+
 #[derive(Debug, Clone)]
 pub enum BenchCommand {
     OpenTabInLastWindow,
@@ -605,11 +622,11 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     println!("      • Post-stress reaction : {:>8.3} ms (Instant)", probe_ms);
 
     // SLAs:
-    // - Throughput >= 20,000 lines/sec
+    // - Throughput >= STRESS_MIN_LINES_PER_SEC
     // - Worst stall <= 25.0 ms
     // - Probe <= 1.0 ms
     // - Scrollback lines >= 10,000
-    let pass_throughput = throughput_lines_s >= 350_000.0;
+    let pass_throughput = stress_throughput_ok(throughput_lines_s);
     let pass_stall = worst_stall_ms <= 3.0;
     let pass_probe = probe_ms <= 0.05;
     let scrollback_count = grid.scroll_position().0;
@@ -617,7 +634,7 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let passed = pass_throughput && pass_stall && pass_probe && pass_scrollback;
 
     println!("\n{bold}Render Stress SLA Evaluation:{reset}");
-    println!("  • Throughput        >= 350,000 lines/s : {}", if pass_throughput { format!("{green}PASS ({:.0} lines/s){reset}", throughput_lines_s) } else { format!("{red}FAIL ({:.0} < 350,000){reset}", throughput_lines_s) });
+    println!("  • Throughput        >= {STRESS_MIN_LABEL} lines/s : {}", if pass_throughput { format!("{green}PASS ({:.0} lines/s){reset}", throughput_lines_s) } else { format!("{red}FAIL ({:.0} < {STRESS_MIN_LABEL}){reset}", throughput_lines_s) });
     println!("  • Worst Frame Stall <= 3.0 ms       : {}", if pass_stall { format!("{green}PASS ({:.2} ms){reset}", worst_stall_ms) } else { format!("{red}FAIL ({:.2} ms > 3.0 ms){reset}", worst_stall_ms) });
     println!("  • Post-stress Probe <= 0.05 ms        : {}", if pass_probe { format!("{green}PASS ({:.3} ms){reset}", probe_ms) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", probe_ms) });
     println!("  • Ringbuffer Retained                : {green}PASS ({} lines buffered){reset}", scrollback_count);
@@ -795,4 +812,29 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
         paste_security_passed: paste_secure,
         passed,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D8: the slowest `performance`-profile run of c3c5860 on the
+    /// reference i5-8365U (297,153 lines/s) passes; the floor itself passes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stress_floor_is_280k() {
+        assert!(stress_throughput_ok(297_153.0));
+        assert!(stress_throughput_ok(280_000.0));
+        assert!(!stress_throughput_ok(279_999.0));
+        assert_eq!(STRESS_MIN_LABEL, "280,000");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_stress_floor_stays_350k() {
+        assert!(stress_throughput_ok(350_000.0));
+        assert!(!stress_throughput_ok(349_999.0));
+        assert_eq!(STRESS_MIN_LABEL, "350,000");
+    }
+
 }
