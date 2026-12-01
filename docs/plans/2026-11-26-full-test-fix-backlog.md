@@ -347,9 +347,12 @@ ISSUE-014, host heap corruption in `cargo test`.
   manager with server decorations, X11 `outer_position` is the client
   corner while `set_outer_position` places the frame, so cascaded new
   windows may also shift by the decoration size.
-- [ ] **Follow-up** (S4, L, unconfirmed) — the ISSUE-025 X11 test moves a
+- [x] **Follow-up** (S4, L) — the ISSUE-025 X11 test moves a
   managed window; under a window manager the move may land after
-  `XTranslateCoordinates` (use override-redirect or poll).
+  `XTranslateCoordinates` (use override-redirect or poll). Confirmed
+  2026-12-01 under GNOME Xwayland (fails 3 of 3; Mutter applies the move
+  about 0.1 ms after the query); the test window is now override-redirect
+  (fix/x11-position-test-wm).
 - [ ] **Follow-up** (S4, L) — `docs/development/building.md` does not name
   zenity as a runtime need of source builds.
 - [ ] **Follow-up** (S4, L) — zenity `--text` is Pango markup
