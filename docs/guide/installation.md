@@ -23,7 +23,9 @@ sudo apt install ./litty_*_amd64.deb
 Open your applications menu and search for **Litty Terminal**. The package installs
 `/usr/bin/litty`, the launcher, and the Litty icon. You can pin it to your dock or
 taskbar using your desktop's favorites/pin option. Requires x86_64, glibc 2.34+
-(Debian 12 or newer), and a working Vulkan driver.
+(Debian 12 or newer), and a working Vulkan driver. APT also installs the
+recommended `zenity`, which shows Litty's confirmation dialogs (multi-line
+paste, closing a running program).
 
 If you previously created `~/.local/share/applications/litty.desktop` manually,
 remove that old shortcut so it does not override the packaged launcher. A previous
@@ -44,7 +46,8 @@ sudo dnf install ./litty-*.x86_64.rpm
 
 Open the applications menu and search for **Litty Terminal**. The RPM includes
 `/usr/bin/litty`, the same launcher and icon as the Debian package, and requires
-a working Vulkan driver and glibc 2.34+. Use DNF to install future RPM updates;
+a working Vulkan driver and glibc 2.34+. DNF also installs the recommended
+`zenity` for the confirmation dialogs. Use DNF to install future RPM updates;
 the built-in updater cannot replace the root-owned executable as an ordinary
 user. Uninstall with `sudo dnf remove litty`.
 
@@ -66,6 +69,11 @@ validated by the Fedora installation check.
 chmod +x litty-linux-x86_64
 sudo mv litty-linux-x86_64 /usr/local/bin/litty
 ```
+
+3. Install `zenity` (for example `sudo apt install zenity` or
+   `sudo dnf install zenity`). Litty shows its confirmation dialogs with it;
+   without it, a multi-line paste into a program that does not use bracketed
+   paste is cancelled, and closing a running program does not ask first.
 
 ---
 

@@ -37,6 +37,8 @@ Recommends: dejavu-sans-mono-fonts
 Recommends: xdg-utils
 Recommends: wl-clipboard
 Recommends: xclip
+# Confirm dialogs (multi-line paste, closing a running program) run zenity.
+Recommends: zenity
 
 %description
 Litty renders terminal sessions with Vulkan and supports tabs, splits,

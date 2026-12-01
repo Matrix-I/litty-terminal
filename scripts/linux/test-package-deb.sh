@@ -16,6 +16,8 @@ package="$work/output/litty_0.8.0_amd64.deb"
 [[ $(dpkg-deb -f "$package" Version) == 0.8.0 ]]
 [[ $(dpkg-deb -f "$package" Architecture) == amd64 ]]
 dpkg-deb -f "$package" Depends | grep -Fq 'libc6 (>= 2.34)'
+# Confirm dialogs (multi-line paste, close) need it (REV-02).
+dpkg-deb -f "$package" Recommends | grep -Eq '(^|, )zenity(,|$)'
 dpkg-deb -x "$package" "$work/extracted"
 cmp "$binary" "$work/extracted/usr/bin/litty"
 cmp "$root/resources/icon.png" "$work/extracted/usr/share/icons/hicolor/512x512/apps/litty.png"
