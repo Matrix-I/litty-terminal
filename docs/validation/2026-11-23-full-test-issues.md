@@ -243,6 +243,10 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: the machine was not otherwise idle (normal desktop session), so a
   host scheduling hiccup is possible; the bench has no retry or warm-up
   guard. Rerun on an idle machine before triage.
+- Status: open, macOS deferred. Not reproduced on Linux 2026-12-02 at
+  `3de9a5e` (release, idle, load average 0.05): `+bench-perf` 12 of 12
+  pass, worst stall 1.89–2.68 ms; `+bench-stress 100000` 3 of 3 pass,
+  2.09–2.15 ms. Still to do: the idle re-run on macOS
 
 ### ISSUE-002 — `poc_cwe22_macos_library_is_blocked` needs `~/Library/Caches`
 

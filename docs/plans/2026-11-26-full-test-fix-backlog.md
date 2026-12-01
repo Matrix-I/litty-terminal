@@ -413,7 +413,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **ISSUE-010** (S4, M) — idle CPU time grows with cursor blink off
   (macOS; check focus state first).
 - [ ] **ISSUE-001** (S3, M) — benchmark worst frame stall sometimes > 3 ms
-  (re-run on an idle machine before treating as a bug).
+  (macOS; re-run on an idle Mac before treating as a bug). Not reproduced
+  on Linux 2026-12-02 (idle, 12 of 12 `+bench-perf`, 3 of 3
+  `+bench-stress 100000` pass); macOS part deferred.
 - [ ] **ISSUE-003** (S3, M–H) — macOS reports no refresh rate, scroll at
   60 fps. Needs decision D8.
 - [x] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
