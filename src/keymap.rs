@@ -432,13 +432,17 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 /// unshifted key, so `cmd+shift+[` matches whatever `[` produces with Shift.
 /// A character trigger without `shift` also matches the key that types that
 /// character with Shift, so `ctrl++` matches Ctrl+Shift+`=` on a US layout.
+/// Only when Shift is what types it: with Caps Lock on, Alt+Shift+X types
+/// `x` but is not `alt+x`.
 pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> bool {
+    let same_char = |s: &str, c: char| single_char(s).is_some_and(|k| k.to_lowercase().eq(c.to_lowercase()));
     if let TriggerKey::Char(c) = t.key
         && m.shift
         && !t.mods.shift
         && t.mods == (Mods { shift: false, ..m })
         && let Key::Character(s) = logical
         && single_char(s) == Some(c)
+        && !matches!(unshifted, Key::Character(u) if same_char(u, c))
     {
         return true;
     }
@@ -447,7 +451,7 @@ pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> 
     }
     match (&t.key, unshifted) {
         (TriggerKey::Named(n), Key::Named(k)) => n == k,
-        (TriggerKey::Char(c), Key::Character(s)) => single_char(s).is_some_and(|k| k.to_lowercase().eq(c.to_lowercase())),
+        (TriggerKey::Char(c), Key::Character(s)) => same_char(s, *c),
         (TriggerKey::Char(' '), Key::Named(NamedKey::Space)) => true,
         _ => false,
     }
@@ -1199,6 +1203,8 @@ mod tests {
         let t = parse_trigger("ctrl+shift+equal").unwrap();
         assert!(trigger_matches(&t, &ch("="), &ch("+"), ctrl_shift));
         assert!(!trigger_matches(&parse_trigger("ctrl+equal").unwrap(), &ch("="), &ch("+"), ctrl_shift));
+        // Caps Lock on: Shift gives back lowercase, so Alt+Shift+X is still not `alt+x`.
+        assert!(!trigger_matches(&parse_trigger("alt+x").unwrap(), &ch("x"), &ch("x"), Mods { shift: true, ..ALT }));
     }
 
     #[test]
