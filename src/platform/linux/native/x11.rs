@@ -1949,10 +1949,18 @@ mod tests {
     /// was created, or a tab dropped on its tab bar misses it.
     #[test]
     fn root_position_follows_a_move_the_app_did_not_make() {
+        /// `CWOverrideRedirect` value mask bit for `XChangeWindowAttributes`.
+        const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
         let Some(win) = hidden_test_window("litty-position-test") else { return };
         let created = win.origin();
         let (x, y) = (created.x + 37, created.y + 23);
+        // Under a window manager (GNOME's Xwayland) the move would become a
+        // ConfigureRequest that the manager applies after the query below;
+        // override-redirect makes the server apply it at once, so the test
+        // sees a finished move by "someone else" with or without a manager.
+        let mut attrs = XSetWindowAttributes { override_redirect: 1, ..Default::default() };
         unsafe {
+            (win.0.lib.XChangeWindowAttributes)(win.0.display, win.0.window, CW_OVERRIDE_REDIRECT, &mut attrs);
             (win.0.lib.XMoveWindow)(win.0.display, win.0.window, x, y);
         }
         assert_eq!(win.root_position(), Some(PhysicalPosition::new(x, y)));

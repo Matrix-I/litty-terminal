@@ -521,6 +521,14 @@ rejected by its plan case on a real machine, then either becomes an
   callback / present), not drawing. Wayland `+bench-input-latency` p95 is
   29.0 ms against 13.7 ms on X11 (echo p95 21.5 ms), possibly the same
   cause.
+- Status: not reproduced 2026-12-01, closed. `LITTY_BACKEND=wayland
+  litty +bench-scroll-fps`, two runs each of `fc3d1d4` (the reported
+  build) and `c3c5860`, GNOME 50: eDP 1920×1080 at 59.999 Hz, scale 1.25,
+  as the only monitor (window `scale_factor` 1.25): 56.8–60.0 fps,
+  interval p95 17.0–17.2 ms, 0–7 intervals over 25 ms per scenario. Same
+  on an HDMI 2560×1440 at 59.95 Hz monitor at scale 1.0 and 1.25. Not
+  verified: the Wayland `+bench-input-latency` p95 (not re-run); whether
+  eDP Panel Self Refresh was active in the original run (unchecked)
 
 ### ISSUE-017 — a missing `SHELL` makes Litty exit silently
 
