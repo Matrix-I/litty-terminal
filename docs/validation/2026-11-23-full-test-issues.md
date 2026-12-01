@@ -705,6 +705,7 @@ rejected by its plan case on a real machine, then either becomes an
   105) and nothing is sent.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-input (`ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). Not verified: e2e re-run of C-14
 
 ### ISSUE-028 — F1–F12 send no bytes on X11
 
@@ -737,6 +738,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: A `src/keymap.rs` test expects `\x1b[1;2P` on a different path.
+- Status: fixed on fix/linux-input (`3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). Not verified: e2e re-run of C-21
 
 ### ISSUE-030 — Copy leaves CLIPBOARD unchanged on X11
 
@@ -1149,6 +1151,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: X11 was fixed by naming keys from their keysym (ISSUE-028/030).
   Adding F1–F12 (evdev 59–68, 87, 88) and the modifiers (29, 42, 54, 56,
   97, 100, 125, 126) to the evdev table would cover both backends.
+- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on fix/linux-input (`e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
 
 ### ISSUE-054 — an AltGr press clears the selection and scrolls to the bottom (unconfirmed)
 
@@ -1170,6 +1173,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: source reading at `da6a81a`
 - Notes: Same mechanism as ISSUE-030; Caps Lock and Hyper may be affected
   the same way.
+- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on fix/linux-input (`cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr and Hyper alone are modifier presses. Caps Lock still resets the view (a lock key). Not verified: e2e with an AltGr layout
 
 ### ISSUE-055 — OSC 0/2 titles are not bounded in grid memory (unconfirmed)
 
