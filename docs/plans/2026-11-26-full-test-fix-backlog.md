@@ -32,7 +32,7 @@ Severity S1–S4 as defined in the issue note.
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
-| 6 | Linux input and IME | M–H | 7 | 0 |
+| 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
 | 8 | Performance | M–H | 5 | 0 |
 
@@ -289,20 +289,25 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 6. Linux input and IME — `fix/linux-input`
 
-- [ ] **ISSUE-029** (S4, L) — modified F1 encoding. Decided D5: xterm `CSI 1;nP`.
-- [ ] **ISSUE-027** (S4, L–M) — `keybind = ctrl++=…` parses but never
-  matches; match it or report a config error.
-- [ ] **ISSUE-031** (S3, M, rest) — X11 Shift+Click does not extend a
+- [x] **ISSUE-029** (S4, L) — modified F1 encoding. Decided D5: xterm `CSI 1;nP`.
+  (#112, 2b7f1b9; branch 3ba6f68)
+- [x] **ISSUE-027** (S4, L–M) — `keybind = ctrl++=…` parses but never
+  matches; match it or report a config error. (#112, 2b7f1b9; branch ff709c9)
+- [x] **ISSUE-031** (S3, M, rest) — X11 Shift+Click does not extend a
   selection; Ctrl+Shift+Up not re-tested (Shift snap already fixed).
-- [ ] **ISSUE-054** (S3, M, unconfirmed) — AltGr (maybe Caps Lock, Hyper)
+  Not reproduced on main 2026-12-01 (no window manager; see issue note).
+- [x] **ISSUE-054** (S3, M, unconfirmed) — AltGr (maybe Caps Lock, Hyper)
   clears the selection and scrolls to the bottom; same cause as ISSUE-030.
-- [ ] **ISSUE-053** (S3, M, unconfirmed) — Wayland without a keymap:
+  (#112, 2b7f1b9; branch cf1ac04, 4275c91, df92053)
+- [x] **ISSUE-053** (S3, M, unconfirmed) — Wayland without a keymap:
   F-keys and modifiers unnamed; name them like the X11 fix.
-- [ ] **ISSUE-049** (S3, M–H) — with an IME active, find box and history
+  (#112, 2b7f1b9; branch e4be7d2)
+- [x] **ISSUE-049** (S3, M–H) — with an IME active, find box and history
   popup input goes to the shell; route preedit/commit to the open popup.
-- [ ] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
+  Not reproduced on main 2026-12-01 (Wayland and X11; see issue note).
+- [x] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
   is killed; reproduce needs a user decision (it rewrites dconf input
-  sources).
+  sources). Not reproduced 2026-12-01, closed (see issue note).
 - [ ] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
   work for now): `cargo check --target aarch64-apple-darwin` with the new
   `NamedKey::AltGraph`; the shared `encode` change sends modified F1/F2/F4

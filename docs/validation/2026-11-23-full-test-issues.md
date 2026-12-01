@@ -705,7 +705,7 @@ rejected by its plan case on a real machine, then either becomes an
   105) and nothing is sent.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/linux-input (`ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). E2e 2026-12-01 with `keybind = ctrl++=text:S2`, Ctrl+Shift+=: main sends nothing, the branch sends `S2` (Wayland and X11)
+- Status: fixed on main in #112 (`2b7f1b9`; branch commit `ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). E2e 2026-12-01 with `keybind = ctrl++=text:S2`, Ctrl+Shift+=: main sends nothing, the branch sends `S2` (Wayland and X11)
 
 ### ISSUE-028 — F1–F12 send no bytes on X11
 
@@ -738,7 +738,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: A `src/keymap.rs` test expects `\x1b[1;2P` on a different path.
-- Status: fixed on fix/linux-input (`3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). E2e 2026-12-01, Shift/Alt/Ctrl+F1 and Ctrl+F2–F4: main sends `CSI 11;2~`, `CSI 11;3~`, `CSI 11;5~`…`CSI 14;5~`; the branch sends `CSI 1;2P`, `CSI 1;3P`, `CSI 1;5P`, `CSI 1;5Q`, `CSI 13;5~`, `CSI 1;5S` (Wayland and X11)
+- Status: fixed on main in #112 (`2b7f1b9`; branch commit `3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). E2e 2026-12-01, Shift/Alt/Ctrl+F1 and Ctrl+F2–F4: main sends `CSI 11;2~`, `CSI 11;3~`, `CSI 11;5~`…`CSI 14;5~`; the branch sends `CSI 1;2P`, `CSI 1;3P`, `CSI 1;5P`, `CSI 1;5Q`, `CSI 13;5~`, `CSI 1;5S` (Wayland and X11)
 
 ### ISSUE-030 — Copy leaves CLIPBOARD unchanged on X11
 
@@ -1158,7 +1158,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: X11 was fixed by naming keys from their keysym (ISSUE-028/030).
   Adding F1–F12 (evdev 59–68, 87, 88) and the modifiers (29, 42, 54, 56,
   97, 100, 125, 126) to the evdev table would cover both backends.
-- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on fix/linux-input (`e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
+- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on main in #112 (`2b7f1b9`; branch commit `e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
 
 ### ISSUE-054 — an AltGr press clears the selection and scrolls to the bottom (unconfirmed)
 
@@ -1180,7 +1180,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: source reading at `da6a81a`
 - Notes: Same mechanism as ISSUE-030; Caps Lock and Hyper may be affected
   the same way.
-- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on fix/linux-input (`cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr, Hyper and Caps Lock alone are modifier presses (Caps Lock: user decision 2026-12-01); X11 and xkb follow the keysym when a key is remapped (`4275c91`, `df92053`). E2e 2026-12-01, Wayland, select all then press the lone key: main clears the selection for AltGr and Caps Lock, the branch keeps it; X11: AltGr and Caps Lock keep it, AltGr+q (altgr-intl) types `ä`
+- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on main in #112 (`2b7f1b9`; branch commit `cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr, Hyper and Caps Lock alone are modifier presses (Caps Lock: user decision 2026-12-01); X11 and xkb follow the keysym when a key is remapped (`4275c91`, `df92053`). E2e 2026-12-01, Wayland, select all then press the lone key: main clears the selection for AltGr and Caps Lock, the branch keeps it; X11: AltGr and Caps Lock keep it, AltGr+q (altgr-intl) types `ä`
 
 ### ISSUE-055 — OSC 0/2 titles are not bounded in grid memory (unconfirmed)
 
