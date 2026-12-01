@@ -457,11 +457,21 @@ pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> 
     }
 }
 
-/// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super or Hyper pressed on its own.
+/// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
+/// its own: none of them types anything, so none resets the view.
 pub fn is_modifier_key(key: &Key) -> bool {
     matches!(
         key,
-        Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super | NamedKey::Meta | NamedKey::Hyper)
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::Hyper
+                | NamedKey::CapsLock
+        )
     )
 }
 
@@ -1209,7 +1219,7 @@ mod tests {
 
     #[test]
     fn modifier_keys_alone() {
-        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::AltGraph, NamedKey::Super, NamedKey::Meta, NamedKey::Hyper] {
+        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::AltGraph, NamedKey::Super, NamedKey::Meta, NamedKey::Hyper, NamedKey::CapsLock] {
             assert!(is_modifier_key(&Key::Named(k)), "{k:?}");
         }
         assert!(!is_modifier_key(&Key::Named(NamedKey::Enter)));
