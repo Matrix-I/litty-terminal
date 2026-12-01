@@ -317,6 +317,7 @@ pub(super) fn named_key(sym: xkb_keysym_t) -> Option<(NamedKey, Option<KeyLocati
         k::Super_R => Some((NamedKey::Super, right)),
         k::Meta_L => Some((NamedKey::Meta, left)),
         k::Meta_R => Some((NamedKey::Meta, right)),
+        k::ISO_Level3_Shift => named(NamedKey::AltGraph),
         k::Hyper_L => Some((NamedKey::Hyper, left)),
         k::Hyper_R => Some((NamedKey::Hyper, right)),
         k::Caps_Lock => named(NamedKey::CapsLock),
@@ -359,6 +360,14 @@ pub fn fallback_mods(depressed: u32, latched: u32, locked: u32) -> Mods {
 mod tests {
     use super::*;
     use crate::platform::input::{KeyCode, NamedKey, PhysicalKey};
+
+    /// AltGr is a modifier (ISSUE-054): pressed alone it must not reset the
+    /// view like a typed key.
+    #[test]
+    fn altgr_keysym_is_a_named_modifier() {
+        use xkbcommon_dl::keysyms as k;
+        assert_eq!(named_key(k::ISO_Level3_Shift), Some((NamedKey::AltGraph, None)));
+    }
 
     #[test]
     fn dead_key_survives_keymap_swap() {

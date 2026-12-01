@@ -453,9 +453,12 @@ pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> 
     }
 }
 
-/// Shift, Ctrl, Alt/Option or Cmd/Super pressed on its own.
+/// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super or Hyper pressed on its own.
 pub fn is_modifier_key(key: &Key) -> bool {
-    matches!(key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta))
+    matches!(
+        key,
+        Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super | NamedKey::Meta | NamedKey::Hyper)
+    )
 }
 
 /// Bytes the shell expects for a key press that is not a shortcut. `text` is the
@@ -1200,7 +1203,7 @@ mod tests {
 
     #[test]
     fn modifier_keys_alone() {
-        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::Super, NamedKey::Meta] {
+        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::AltGraph, NamedKey::Super, NamedKey::Meta, NamedKey::Hyper] {
             assert!(is_modifier_key(&Key::Named(k)), "{k:?}");
         }
         assert!(!is_modifier_key(&Key::Named(NamedKey::Enter)));
