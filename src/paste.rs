@@ -63,6 +63,25 @@ pub(crate) fn paste_preview(text: &str) -> String {
         .join("\n")
 }
 
+/// Lines a paste enters, counted as `paste_payload` sends them: each LF, CRLF
+/// or lone CR ends one, and text after the last break is one more.
+fn paste_line_count(text: &str) -> usize {
+    let breaks = text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count();
+    let trailing = !text.ends_with(['\n', '\r']);
+    breaks + usize::from(trailing && !text.is_empty())
+}
+
+/// Text of the confirmation shown before a multi-line paste into a program
+/// without bracketed paste.
+pub(crate) fn paste_confirm_message(text: &str) -> String {
+    let count = paste_line_count(text);
+    let lines = if count == 1 { "line" } else { "lines" };
+    format!(
+        "Pasting {count} {lines} into a shell without bracketed paste may execute commands immediately.\n\nPreview:\n{}\n\nDo you want to paste anyway?",
+        paste_preview(text)
+    )
+}
+
 /// Bytes that put a history entry on the shell's command line. Ctrl+E Ctrl+U
 /// clears the current line first; `run` appends Enter.
 ///
@@ -98,7 +117,20 @@ pub(crate) fn history_insert_payload(cmd: &str, run: bool, bracketed: bool) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::{paste_payload, paste_preview, shell_quote};
+    use super::{paste_confirm_message, paste_payload, paste_preview, shell_quote};
+
+    #[test]
+    fn confirm_message_counts_the_lines_the_paste_enters() {
+        // REV-09: one line with a trailing newline was reported as 2 lines.
+        let count = |text: &str| paste_confirm_message(text).lines().next().unwrap().to_string();
+        assert!(count("abc\n").starts_with("Pasting 1 line into"), "{}", count("abc\n"));
+        assert!(count("a\nb").starts_with("Pasting 2 lines"));
+        assert!(count("a\nb\n").starts_with("Pasting 2 lines"));
+        assert!(count("a\r\nb\r\n").starts_with("Pasting 2 lines"), "CRLF is one line break");
+        assert!(count("a\rb\rc").starts_with("Pasting 3 lines"), "a lone CR is Enter too");
+        assert!(count("\n\n").starts_with("Pasting 2 lines"), "empty lines are entered");
+        assert!(paste_confirm_message("a\nb").contains("Preview:\na\nb\n"));
+    }
 
     #[test]
     fn preview_cuts_on_a_char_boundary_not_a_byte_offset() {

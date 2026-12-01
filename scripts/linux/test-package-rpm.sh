@@ -17,6 +17,8 @@ rpm -qp --requires "$package" > "$work/requires"
 grep -Fxq 'libc.so.6()(64bit)' "$work/requires"
 grep -Fxq 'glibc >= 2.34' "$work/requires"
 grep -Fxq 'libvulkan.so.1()(64bit)' "$work/requires"
+# Confirm dialogs (multi-line paste, close) need it (REV-02).
+rpm -qp --recommends "$package" | grep -Fxq 'zenity'
 [[ -z $(rpm -qp --scripts "$package") ]]
 mkdir "$work/extracted"
 (cd "$work/extracted"; rpm2cpio "$package" | cpio -idm --quiet)

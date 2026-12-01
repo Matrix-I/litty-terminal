@@ -150,6 +150,7 @@ rejected by its plan case on a real machine, then either becomes an
   (`resources/linux/litty.spec`).
 - Confirm: remove zenity, copy two lines, paste into `cat`; expected per
   design: a confirmation, or the paste. Record what happens.
+- Status: mitigated by packaging on fix/linux-windows-dialogs (`e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host)
 
 ### REV-03 — `open_config` does not use `$EDITOR`
 
@@ -206,6 +207,7 @@ rejected by its plan case on a real machine, then either becomes an
 - `src/app/actions.rs:239` (and `:178`) uses
   `text.lines().count().max(2)`: a single line with a trailing newline
   (`"abc\n"`) is reported as "Pasting 2 lines".
+- Status: fixed on fix/linux-windows-dialogs (`2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Not verified end to end: the harness has no clipboard tool to paste from
 
 ### REV-10 — `scripts/manual-test.sh` assumes macOS in places
 
@@ -658,6 +660,7 @@ rejected by its plan case on a real machine, then either becomes an
   times in three.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-windows-dialogs (`d088461`): the press threshold only measured x, so a straight-down drag never started and the release did not tear the tab off; it now measures both axes (unit test `a_vertical_drag_passes_the_threshold_too`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager), 2 tabs, 2nd tab dragged 300 px straight down: main 0 of 3 tear-offs, the branch 3 of 3. Not re-run: the sideways drags that failed 1 time in 3 under GNOME Shell
 
 ### ISSUE-025 — dropping a tab on another window’s tab strip makes a new window
 
@@ -672,6 +675,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: A still has 2 tabs; the tab is torn out into a 3rd window.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-windows-dialogs (`bd21a1f`): X11 `outer_position` returned the position cached at creation, so a window placed or moved by anyone else had the wrong screen position and the drop missed its tab bar; it now asks the server (`XTranslateCoordinates`; X11 test `root_position_follows_a_move_the_app_did_not_make`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager, windows moved with XMoveWindow), B's 2nd tab dragged onto A's tab bar: main opens a 3rd window, the branch leaves A with 3 tabs and B with 1. Not verified: under a window manager, as in the original run
 
 ### ISSUE-026 — GNOME default shortcuts take Ctrl+Alt+arrows and Alt+`
 
@@ -705,7 +709,7 @@ rejected by its plan case on a real machine, then either becomes an
   105) and nothing is sent.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/linux-input (`ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). E2e 2026-12-01 with `keybind = ctrl++=text:S2`, Ctrl+Shift+=: main sends nothing, the branch sends `S2` (Wayland and X11)
+- Status: fixed on main in #112 (`2b7f1b9`; branch commit `ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). E2e 2026-12-01 with `keybind = ctrl++=text:S2`, Ctrl+Shift+=: main sends nothing, the branch sends `S2` (Wayland and X11)
 
 ### ISSUE-028 — F1–F12 send no bytes on X11
 
@@ -738,7 +742,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: A `src/keymap.rs` test expects `\x1b[1;2P` on a different path.
-- Status: fixed on fix/linux-input (`3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). E2e 2026-12-01, Shift/Alt/Ctrl+F1 and Ctrl+F2–F4: main sends `CSI 11;2~`, `CSI 11;3~`, `CSI 11;5~`…`CSI 14;5~`; the branch sends `CSI 1;2P`, `CSI 1;3P`, `CSI 1;5P`, `CSI 1;5Q`, `CSI 13;5~`, `CSI 1;5S` (Wayland and X11)
+- Status: fixed on main in #112 (`2b7f1b9`; branch commit `3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). E2e 2026-12-01, Shift/Alt/Ctrl+F1 and Ctrl+F2–F4: main sends `CSI 11;2~`, `CSI 11;3~`, `CSI 11;5~`…`CSI 14;5~`; the branch sends `CSI 1;2P`, `CSI 1;3P`, `CSI 1;5P`, `CSI 1;5Q`, `CSI 13;5~`, `CSI 1;5S` (Wayland and X11)
 
 ### ISSUE-030 — Copy leaves CLIPBOARD unchanged on X11
 
@@ -1158,7 +1162,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: X11 was fixed by naming keys from their keysym (ISSUE-028/030).
   Adding F1–F12 (evdev 59–68, 87, 88) and the modifiers (29, 42, 54, 56,
   97, 100, 125, 126) to the evdev table would cover both backends.
-- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on fix/linux-input (`e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
+- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on main in #112 (`2b7f1b9`; branch commit `e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
 
 ### ISSUE-054 — an AltGr press clears the selection and scrolls to the bottom (unconfirmed)
 
@@ -1180,7 +1184,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: source reading at `da6a81a`
 - Notes: Same mechanism as ISSUE-030; Caps Lock and Hyper may be affected
   the same way.
-- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on fix/linux-input (`cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr, Hyper and Caps Lock alone are modifier presses (Caps Lock: user decision 2026-12-01); X11 and xkb follow the keysym when a key is remapped (`4275c91`, `df92053`). E2e 2026-12-01, Wayland, select all then press the lone key: main clears the selection for AltGr and Caps Lock, the branch keeps it; X11: AltGr and Caps Lock keep it, AltGr+q (altgr-intl) types `ä`
+- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on main in #112 (`2b7f1b9`; branch commit `cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr, Hyper and Caps Lock alone are modifier presses (Caps Lock: user decision 2026-12-01); X11 and xkb follow the keysym when a key is remapped (`4275c91`, `df92053`). E2e 2026-12-01, Wayland, select all then press the lone key: main clears the selection for AltGr and Caps Lock, the branch keeps it; X11: AltGr and Caps Lock keep it, AltGr+q (altgr-intl) types `ä`
 
 ### ISSUE-055 — OSC 0/2 titles are not bounded in grid memory (unconfirmed)
 

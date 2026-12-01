@@ -32,7 +32,7 @@ Severity S1–S4 as defined in the issue note.
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
-| 6 | Linux input and IME | M–H | 7 | 0 |
+| 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
 | 8 | Performance | M–H | 5 | 0 |
 
@@ -289,20 +289,25 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 6. Linux input and IME — `fix/linux-input`
 
-- [ ] **ISSUE-029** (S4, L) — modified F1 encoding. Decided D5: xterm `CSI 1;nP`.
-- [ ] **ISSUE-027** (S4, L–M) — `keybind = ctrl++=…` parses but never
-  matches; match it or report a config error.
-- [ ] **ISSUE-031** (S3, M, rest) — X11 Shift+Click does not extend a
+- [x] **ISSUE-029** (S4, L) — modified F1 encoding. Decided D5: xterm `CSI 1;nP`.
+  (#112, 2b7f1b9; branch 3ba6f68)
+- [x] **ISSUE-027** (S4, L–M) — `keybind = ctrl++=…` parses but never
+  matches; match it or report a config error. (#112, 2b7f1b9; branch ff709c9)
+- [x] **ISSUE-031** (S3, M, rest) — X11 Shift+Click does not extend a
   selection; Ctrl+Shift+Up not re-tested (Shift snap already fixed).
-- [ ] **ISSUE-054** (S3, M, unconfirmed) — AltGr (maybe Caps Lock, Hyper)
+  Not reproduced on main 2026-12-01 (no window manager; see issue note).
+- [x] **ISSUE-054** (S3, M, unconfirmed) — AltGr (maybe Caps Lock, Hyper)
   clears the selection and scrolls to the bottom; same cause as ISSUE-030.
-- [ ] **ISSUE-053** (S3, M, unconfirmed) — Wayland without a keymap:
+  (#112, 2b7f1b9; branch cf1ac04, 4275c91, df92053)
+- [x] **ISSUE-053** (S3, M, unconfirmed) — Wayland without a keymap:
   F-keys and modifiers unnamed; name them like the X11 fix.
-- [ ] **ISSUE-049** (S3, M–H) — with an IME active, find box and history
+  (#112, 2b7f1b9; branch e4be7d2)
+- [x] **ISSUE-049** (S3, M–H) — with an IME active, find box and history
   popup input goes to the shell; route preedit/commit to the open popup.
-- [ ] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
+  Not reproduced on main 2026-12-01 (Wayland and X11; see issue note).
+- [x] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
   is killed; reproduce needs a user decision (it rewrites dconf input
-  sources).
+  sources). Not reproduced 2026-12-01, closed (see issue note).
 - [ ] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
   work for now): `cargo check --target aarch64-apple-darwin` with the new
   `NamedKey::AltGraph`; the shared `encode` change sends modified F1/F2/F4
@@ -316,17 +321,38 @@ ISSUE-014, host heap corruption in `cargo test`.
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
 - [ ] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
-  the line count (one line plus newline).
+  the line count (one line plus newline). Fixed on the branch (2d8e715).
 - [ ] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
-  cancelled; need a fallback.
+  cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
+  the packages (branch e7803d8); without it the paste is still cancelled.
 - [ ] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
-  makes a new window instead of moving it there.
+  makes a new window instead of moving it there. Fixed on the branch
+  (bd21a1f: X11 window position was cached at creation).
 - [ ] **ISSUE-024** (S3, M–H) — tab tear-off unreliable on X11
-  (straight-down drags never tear out).
+  (straight-down drags never tear out). Fixed on the branch (d088461).
 - [ ] **ISSUE-048** (S3, H) — a confirm dialog freezes every window
   (`zenity … .status()` on the main thread); make dialogs async.
+  Deferred 2026-12-01 (user decision), not in this branch.
 - [ ] **REV-01** (S3, H) — file drag-and-drop only on Wayland; X11 needs
-  XDND.
+  XDND. Deferred 2026-12-01 (user decision), not in this branch.
+- [ ] **Follow-up** (S4, L) — CI runs `cargo test` without `DISPLAY`, so
+  the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
+  skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the
+  `fix/linux-windows-dialogs` review.
+- [ ] **Follow-up** (S4, L, unconfirmed) — under a reparenting window
+  manager with server decorations, X11 `outer_position` is the client
+  corner while `set_outer_position` places the frame, so cascaded new
+  windows may also shift by the decoration size.
+- [ ] **Follow-up** (S4, L, unconfirmed) — the ISSUE-025 X11 test moves a
+  managed window; under a window manager the move may land after
+  `XTranslateCoordinates` (use override-redirect or poll).
+- [ ] **Follow-up** (S4, L) — `docs/development/building.md` does not name
+  zenity as a runtime need of source builds.
+- [ ] **Follow-up** (S4, L) — zenity `--text` is Pango markup
+  (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
+  garbled or empty; pass `--no-markup` or escape it (pre-existing).
+- [ ] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
+  lone-CR paste previews as one line (pre-existing).
 
 ## 8. Performance — `perf/<topic>`
 

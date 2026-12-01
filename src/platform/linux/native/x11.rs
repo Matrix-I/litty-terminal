@@ -961,6 +961,18 @@ impl X11Window {
         self.0.origin
     }
 
+    /// Where the window is now, in root coordinates, asked from the server:
+    /// the window manager or the user may have moved it since it was created.
+    /// `None` if the server cannot translate (the window is on another screen).
+    pub fn root_position(&self) -> Option<PhysicalPosition<i32>> {
+        let (mut x, mut y, mut child) = (0, 0, 0);
+        // SAFETY: `display`, `window` and `root` are live for `self`'s lifetime.
+        let ok = unsafe {
+            (self.0.lib.XTranslateCoordinates)(self.0.display, self.0.window, self.0.root, 0, 0, &mut x, &mut y, &mut child)
+        };
+        (ok != 0).then(|| PhysicalPosition::new(x, y))
+    }
+
     pub fn fd(&self) -> i32 {
         self.0.fd
     }
@@ -1930,6 +1942,20 @@ mod tests {
         // Xvfb's only mode has no timings (dot clock 0), so no rate is
         // reported there; `monitor.rs` tests the timing math.
         assert!(monitor.refresh_rate_millihertz.is_none_or(|hz| hz > 0), "{monitor:?}");
+    }
+
+    /// ISSUE-025: a window moved by someone else (the window manager, or the
+    /// user dragging its frame) must report where it is now, not where it
+    /// was created, or a tab dropped on its tab bar misses it.
+    #[test]
+    fn root_position_follows_a_move_the_app_did_not_make() {
+        let Some(win) = hidden_test_window("litty-position-test") else { return };
+        let created = win.origin();
+        let (x, y) = (created.x + 37, created.y + 23);
+        unsafe {
+            (win.0.lib.XMoveWindow)(win.0.display, win.0.window, x, y);
+        }
+        assert_eq!(win.root_position(), Some(PhysicalPosition::new(x, y)));
     }
 
     /// Needs a window manager and shows a fullscreen window for a moment,

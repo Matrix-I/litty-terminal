@@ -464,8 +464,8 @@ fn move_tab<T>(tabs: &mut [T], active: &mut usize, from: usize, to: usize) -> bo
 /// A drag follows the session ID even if tabs are inserted or closed meanwhile.
 pub(super) struct TabDrag {
     id: u64,
-    /// Pointer x at the press; `None` once the drag threshold has been passed.
-    start_x: Option<f64>,
+    /// Pointer position at the press; `None` once the drag threshold has been passed.
+    start: Option<(f64, f64)>,
     /// Columns between the tab's left edge and the pointer when it was grabbed.
     grab_col: f64,
     detach: Detach,
@@ -491,14 +491,14 @@ enum Detach {
 }
 
 impl TabDrag {
-    fn new(id: u64, x: f64, grab_col: f64) -> Self {
-        Self { id, start_x: Some(x), grab_col, detach: Detach::No, swap: None }
+    fn new(id: u64, at: (f64, f64), grab_col: f64) -> Self {
+        Self { id, start: Some(at), grab_col, detach: Detach::No, swap: None }
     }
 
     /// The drag continues in a window whose tab bar the tab entered, held `grab_col` columns
     /// from the tab's left edge. The press threshold was passed long ago.
     pub(super) fn resume(mut self, grab_col: f64) -> Self {
-        self.start_x = None;
+        self.start = None;
         self.grab_col = grab_col;
         self.detach = Detach::No;
         self.swap = None;
@@ -534,12 +534,15 @@ impl TabDrag {
         }
     }
 
-    fn update(&mut self, x: f64, scale: f64) -> bool {
+    /// Whether the pointer at `at` has moved far enough on either axis to drag;
+    /// a drag straight down must be able to tear the tab off (ISSUE-024).
+    fn update(&mut self, at: (f64, f64), scale: f64) -> bool {
         const DRAG_THRESHOLD: f64 = 5.0;
-        if self.start_x.is_some_and(|start| (x - start).abs() < DRAG_THRESHOLD * scale) {
+        let limit = DRAG_THRESHOLD * scale;
+        if self.start.is_some_and(|(x, y)| (at.0 - x).abs() < limit && (at.1 - y).abs() < limit) {
             return false;
         }
-        self.start_x = None;
+        self.start = None;
         true
     }
 }
@@ -591,7 +594,7 @@ pub(super) fn begin_tab_drag(s: &mut State, index: usize) {
     let total = s.renderer.tab_cols_total();
     let (c0, _) = tab_span(total, s.tabs.len(), index);
     let grab_col = s.renderer.column_at(s.pointer.mouse_pos.0) - c0 as f64;
-    s.pointer.tab_drag = Some(TabDrag::new(s.tabs[index].id, s.pointer.mouse_pos.0, grab_col));
+    s.pointer.tab_drag = Some(TabDrag::new(s.tabs[index].id, s.pointer.mouse_pos, grab_col));
 }
 
 /// Finish a drag: the tab slides from where it was dropped into its slot.
@@ -615,7 +618,7 @@ pub(super) fn end_tab_drag(s: &mut State) -> bool {
 pub(super) fn drag_tab(s: &mut State) {
     let Some(drag) = s.pointer.tab_drag.as_mut() else { return };
     let x = s.pointer.mouse_pos.0;
-    if !drag.update(x, s.window.scale_factor()) {
+    if !drag.update(s.pointer.mouse_pos, s.window.scale_factor()) {
         return;
     }
     if drag.is_detached() {
@@ -705,13 +708,13 @@ mod reorder_tests {
 
     #[test]
     fn a_resumed_drag_is_attached_and_active_at_once() {
-        let mut drag = TabDrag::new(7, 100.0, 3.0);
+        let mut drag = TabDrag::new(7, (100.0, 10.0), 3.0);
         drag.mark_detached();
         assert!(drag.is_detached());
         let mut drag = drag.resume(9.0);
         assert!(!drag.is_detached(), "the tab sits in a tab bar again");
         assert_eq!((drag.id(), drag.grab_col), (7, 9.0));
-        assert!(drag.update(100.0, 1.0), "no press threshold is applied again");
+        assert!(drag.update((100.0, 10.0), 1.0), "no press threshold is applied again");
     }
 
     #[test]
@@ -731,7 +734,7 @@ mod reorder_tests {
 
     #[test]
     fn a_drag_starts_attached_and_follows_only_after_it_is_detached() {
-        let mut drag = TabDrag::new(7, 0.0, 0.0);
+        let mut drag = TabDrag::new(7, (0.0, 0.0), 0.0);
         assert!(!drag.is_detached());
         assert_eq!(drag.follower(), None);
         drag.mark_detached();
@@ -743,11 +746,24 @@ mod reorder_tests {
     fn drag_threshold_scales_and_stays_started_when_returning_to_origin() {
         for scale in [1.0, 2.0] {
             for direction in [-1.0, 1.0] {
-                let mut drag = TabDrag::new(42, 100.0, 0.0);
-                assert!(!drag.update(100.0 + direction * 4.0 * scale, scale));
-                assert!(drag.update(100.0 + direction * 5.0 * scale, scale));
-                assert!(drag.update(100.0, scale));
+                let mut drag = TabDrag::new(42, (100.0, 20.0), 0.0);
+                assert!(!drag.update((100.0 + direction * 4.0 * scale, 20.0), scale));
+                assert!(drag.update((100.0 + direction * 5.0 * scale, 20.0), scale));
+                assert!(drag.update((100.0, 20.0), scale));
                 assert_eq!(drag.id, 42);
+            }
+        }
+    }
+
+    #[test]
+    fn a_vertical_drag_passes_the_threshold_too() {
+        // ISSUE-024: dragging a tab straight down never started the drag, so the
+        // tab could not be torn off.
+        for scale in [1.0, 2.0] {
+            for direction in [-1.0, 1.0] {
+                let mut drag = TabDrag::new(42, (100.0, 20.0), 0.0);
+                assert!(!drag.update((100.0, 20.0 + direction * 4.0 * scale), scale));
+                assert!(drag.update((100.0, 20.0 + direction * 5.0 * scale), scale));
             }
         }
     }
