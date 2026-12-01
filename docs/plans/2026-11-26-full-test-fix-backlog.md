@@ -139,6 +139,14 @@ the verification of every later group.
 - [ ] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
+- [ ] **Follow-up** (S4, L) — grid test
+  `test_kitty_apc_and_sixel_stream_ingestion` asserts a 100 ms wall-clock
+  bound and fails about 1 run in 8 on main ("128KB Sixel took too long:
+  104 ms"). Found in the `fix/linux-input` verification.
+- [ ] **Follow-up** (S4, M) — `tests/yo_shells.rs` fails 9 of 17 when run
+  from the main checkout ("timeout waiting for integration startup and
+  prompt", host prompt shown) but passes from a `/tmp` worktree, on main
+  too; cause not investigated. Found in the `fix/linux-input` verification.
 
 Deferred (not in this backlog until a real user report):
 ISSUE-014, host heap corruption in `cargo test`.
@@ -295,6 +303,15 @@ ISSUE-014, host heap corruption in `cargo test`.
 - [ ] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
   is killed; reproduce needs a user decision (it rewrites dconf input
   sources).
+- [ ] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
+  work for now): `cargo check --target aarch64-apple-darwin` with the new
+  `NamedKey::AltGraph`; the shared `encode` change sends modified F1/F2/F4
+  as `CSI 1;nP/Q/S` on macOS too; `cmd++` matching on Cmd+Shift+= is
+  untested there.
+- [ ] **Follow-up** (S4, L) — Kitty keyboard protocol: AltGr (`AltGraph`)
+  has no functional code yet (Kitty uses 57453 for ISO_Level3_Shift).
+- [ ] **Follow-up** (S4, L) — `Mode_switch` and `ISO_Level5_Shift` are still
+  unnamed keysyms, so pressed alone they are not modifier presses.
 
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
