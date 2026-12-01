@@ -456,6 +456,15 @@ impl Window {
         }
     }
 
+    pub fn request_inner_size(&self, size: LogicalSize<f64>) {
+        match &self.0 {
+            #[cfg(target_os = "macos")]
+            WindowInner::Native(w) => w.request_inner_size(size),
+            #[cfg(target_os = "linux")]
+            WindowInner::NativeLinux(w) => w.request_inner_size(size),
+        }
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         match &self.0 {
             #[cfg(target_os = "macos")]

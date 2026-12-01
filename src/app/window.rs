@@ -72,7 +72,8 @@ fn build_window(
     // Linux draws its own title bar in the terminal's colors (the native frame
     // cannot be recolored); macOS makes its native title bar transparent instead.
     let own_frame = cfg!(target_os = "linux");
-    let initial_inner_size = initial_inner_size(&cfg, atlas::Atlas::cell_size_pt(&font, font_pt), own_frame);
+    let cell_pt = atlas::Atlas::cell_size_pt(&font, font_pt);
+    let initial_inner_size = initial_inner_size(&cfg, cell_pt, own_frame);
     let (inner_size, position) = match adopt.as_ref() {
         // A torn-off tab keeps the size of its old window, so its grids do not reflow.
         Some(torn) => (torn.size, torn.position),
@@ -90,6 +91,9 @@ fn build_window(
     // A Wayland compositor may frame the window anyway (sway does for tiled
     // ones); a second title bar inside its frame would only waste a row.
     let csd = own_frame && !window.server_decorations();
+    if let Some(size) = framed_size_correction(&cfg, cell_pt, own_frame, csd, adopt.is_some()) {
+        window.request_inner_size(size);
+    }
     platform::init_clipboard(&window);
     platform::set_tabbing_allowed(&window, false);
     window.set_visible(true);
@@ -687,6 +691,14 @@ fn initial_inner_size(cfg: &config::Config, (cw_pt, ch_pt): (f64, f64), own_fram
     }
 }
 
+/// The size a config-sized window needs once the compositor turned out to
+/// draw its frame: `initial_inner_size` counted Litty's title bar, which
+/// is then not drawn. `None` when nothing needs correcting.
+fn framed_size_correction(cfg: &config::Config, cell: (f64, f64), own_frame: bool, csd: bool, adopted: bool) -> Option<LogicalSize<f64>> {
+    let sized = cfg.window_width.is_some() && cfg.window_height.is_some();
+    (sized && own_frame && !csd && !adopted).then(|| initial_inner_size(cfg, cell, false))
+}
+
 /// Whether a frame now would show a pane's screen half updated: during an
 /// application's synchronized-output frame (DECSET 2026, at most 150ms), or
 /// while the PTY reader gathers its redraw after a size change (it lets go
@@ -793,7 +805,7 @@ mod resize_tests {
 
 #[cfg(test)]
 mod size_tests {
-    use super::initial_inner_size;
+    use super::{framed_size_correction, initial_inner_size};
     use crate::config::Config;
 
     fn sized(cols: u32, rows: u32) -> Config {
@@ -816,5 +828,20 @@ mod size_tests {
     fn without_a_size_in_cells_the_default_window_is_used() {
         let size = initial_inner_size(&Config::default(), (8.0, 16.0), true);
         assert_eq!((size.width, size.height), (960.0, 600.0));
+    }
+
+    #[test]
+    fn a_config_sized_window_the_compositor_frames_drops_the_title_rows() {
+        let size = framed_size_correction(&sized(100, 30), (8.0, 16.0), true, false, false).expect("a correction");
+        assert_eq!((size.width, size.height), (100.0 * 8.0 + 4.0, 30.0 * 16.0 + 6.0));
+    }
+
+    #[test]
+    fn no_correction_when_litty_draws_the_frame_or_the_size_is_not_from_config() {
+        let cell = (8.0, 16.0);
+        assert_eq!(framed_size_correction(&sized(100, 30), cell, true, true, false), None, "Litty's own title bar");
+        assert_eq!(framed_size_correction(&sized(100, 30), cell, false, false, false), None, "no own frame (macOS)");
+        assert_eq!(framed_size_correction(&sized(100, 30), cell, true, false, true), None, "torn-off tab keeps its size");
+        assert_eq!(framed_size_correction(&Config::default(), cell, true, false, false), None, "default size");
     }
 }

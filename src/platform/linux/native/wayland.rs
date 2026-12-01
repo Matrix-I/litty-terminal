@@ -48,7 +48,8 @@ use smithay_client_toolkit::{
 
 use super::wayland_input::{Cursor, KeyRepeat, Keyboard, Pointer, RepeatTimer};
 use crate::platform::gui::{
-    CursorIcon, Monitor, PhysicalPosition, PhysicalSize, RawHandle, ResizeDirection, Unsupported, WindowEvent, WindowId, WindowSpec,
+    CursorIcon, LogicalSize, Monitor, PhysicalPosition, PhysicalSize, RawHandle, ResizeDirection, Unsupported, WindowEvent, WindowId,
+    WindowSpec,
 };
 
 /// Matches the `.desktop` file, so the shell shows Litty's name and icon.
@@ -214,6 +215,9 @@ struct Reported {
     fullscreen: bool,
     activated: bool,
     server_decorations: bool,
+    /// Per axis, whether the last configure left the size to the client
+    /// (no configure yet counts as left). Only those axes may be requested.
+    client_sized: (bool, bool),
 }
 
 impl Reported {
@@ -229,6 +233,7 @@ impl Reported {
             fullscreen: false,
             activated: false,
             server_decorations,
+            client_sized: (true, true),
         }
     }
 
@@ -267,6 +272,7 @@ impl Reported {
     /// (sway resizes as it floats or tiles a window), so the terminal is
     /// laid out once, for the right title band.
     fn apply(&mut self, c: Configure, out: &mut Vec<WindowEvent>) {
+        self.client_sized = (c.width.is_none(), c.height.is_none());
         self.logical = (c.width.unwrap_or(self.logical.0), c.height.unwrap_or(self.logical.1));
         let decorations = c.server_decorations != self.server_decorations;
         self.rescale(out, decorations);
@@ -282,6 +288,14 @@ impl Reported {
             self.server_decorations = c.server_decorations;
             out.push(WindowEvent::ServerDecorations(c.server_decorations));
         }
+    }
+
+    /// The app asks for a size (logical pixels). Only the axes the
+    /// compositor left to the client change; a new size is reported.
+    fn request(&mut self, logical: (u32, u32), out: &mut Vec<WindowEvent>) {
+        let (w, h) = self.client_sized;
+        self.logical = (if w { logical.0 } else { self.logical.0 }, if h { logical.1 } else { self.logical.1 });
+        self.rescale(out, false);
     }
 }
 
@@ -760,6 +774,18 @@ impl WaylandWindow {
         }
     }
 
+    /// Ask for a logical size. The compositor's size wins on any axis its
+    /// last configure fixed; the change is reported like a configure's.
+    pub fn request_inner_size(&self, size: LogicalSize<f64>) {
+        let logical = (size.width.max(100.0).round() as u32, size.height.max(100.0).round() as u32);
+        {
+            let mut st = self.0.shared.state.lock();
+            let SharedState { events, reported, .. } = &mut *st;
+            reported.request(logical, events);
+        }
+        super::app::wakeup_main_loop();
+    }
+
     pub fn set_fullscreen(&self, fullscreen: bool) {
         if fullscreen {
             self.0.window.set_fullscreen(None);
@@ -1032,6 +1058,44 @@ mod tests {
 
     fn configure(width: Option<u32>, height: Option<u32>) -> Configure {
         Configure { width, height, maximized: false, fullscreen: false, activated: false, server_decorations: false }
+    }
+
+    /// A request before any sized configure sets the window's own size and
+    /// reports it once.
+    #[test]
+    fn request_sets_a_client_sized_window() {
+        let mut r = reported(968, 652);
+        let mut out = Vec::new();
+        r.request((968, 620), &mut out);
+        assert!(matches!(out[..], [WindowEvent::Resized(s)] if s == PhysicalSize::new(968, 620)), "{out:?}");
+        assert_eq!(r.logical, (968, 620));
+        out.clear();
+        r.request((968, 620), &mut out);
+        assert!(out.is_empty(), "same size again: nothing to report: {out:?}");
+    }
+
+    /// An axis the compositor fixed (tiled, maximized) keeps its size.
+    #[test]
+    fn request_keeps_an_axis_the_compositor_fixed() {
+        let mut r = reported(968, 652);
+        let mut out = Vec::new();
+        r.apply(configure(None, Some(700)), &mut out);
+        out.clear();
+        r.request((900, 620), &mut out);
+        assert_eq!(r.logical, (900, 700));
+        assert!(matches!(out[..], [WindowEvent::Resized(s)] if s == PhysicalSize::new(900, 700)), "{out:?}");
+    }
+
+    /// An unsized configure after a sized one hands the size back to the client.
+    #[test]
+    fn unsized_configure_makes_the_window_client_sized_again() {
+        let mut r = reported(968, 652);
+        let mut out = Vec::new();
+        r.apply(configure(Some(800), Some(700)), &mut out);
+        r.apply(configure(None, None), &mut out);
+        out.clear();
+        r.request((968, 620), &mut out);
+        assert_eq!(r.logical, (968, 620));
     }
 
     /// Asked for its own frame, a window that the compositor frames anyway
