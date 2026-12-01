@@ -288,6 +288,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   gives `stty size` `30 94`, before and after fix/ssd-window-size; cause
   unknown, not investigated. ISSUE-032 measured `30 100` on headless
   GNOME X11.
+- [ ] **Follow-up** (S4, S) — Wayland logical size rounding: the
+  `LogicalSize` → `(u32, u32)` conversion (`.max(100.0).round()`) is
+  copied in `WaylandWindow::create` and `request_inner_size`
+  (`src/platform/linux/native/wayland.rs`); a shared helper keeps the
+  initial size and a request from drifting apart. Review finding on
+  fix/ssd-window-size, user decision 2026-12-01.
 - [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
   bash-preexec users.
 - [ ] **Follow-up** (S4, L) — nushell title check (`src/shell/litty.nu`).
