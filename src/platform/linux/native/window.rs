@@ -224,10 +224,16 @@ impl NativeWindow {
 
     /// Wayland clients cannot know where their window is.
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, Unsupported> {
-        let guard = self.inner.lock();
-        match guard.backend {
+        let (backend, cached) = {
+            let guard = self.inner.lock();
+            (guard.backend.clone(), guard.position)
+        };
+        match backend {
             Some(Backend::Wayland(_)) => Err(Unsupported),
-            _ => Ok(guard.position),
+            // The window manager places and moves X11 windows without the
+            // cache hearing of it (ISSUE-025); ask the server.
+            Some(Backend::X11(x11)) => Ok(x11.root_position().unwrap_or(cached)),
+            None => Ok(cached),
         }
     }
 
