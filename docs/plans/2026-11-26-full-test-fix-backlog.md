@@ -144,10 +144,14 @@ the verification of every later group.
 - [ ] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
-- [ ] **Follow-up** (S4, L) — grid test
+- [x] **Follow-up** (S4, L) — grid test
   `test_kitty_apc_and_sixel_stream_ingestion` asserts a 100 ms wall-clock
   bound and fails about 1 run in 8 on main ("128KB Sixel took too long:
-  104 ms"). Found in the `fix/linux-input` verification.
+  104 ms"). Found in the `fix/linux-input` verification. Not reproduced
+  2026-12-01 (0 of 40 alone, 0 of 72 under 3x CPU load, 0 of 7 full
+  suites); defensive fix with user approval on `fix/sixel-test-determinism`:
+  the test now asserts that each string ends at its ST and text after it
+  prints; speed stays checked by `+bench-stress` (release, `src/bench.rs`).
 - [x] **Follow-up** (S4, M) — `tests/yo_shells.rs` fails 9 of 17 when run
   from the main checkout ("timeout waiting for integration startup and
   prompt", host prompt shown) but passes from a `/tmp` worktree, on main
