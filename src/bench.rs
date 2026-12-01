@@ -32,6 +32,25 @@ fn stress_throughput_ok(lines_per_sec: f64) -> bool {
     lines_per_sec >= STRESS_MIN_LINES_PER_SEC
 }
 
+/// The line the CLI benchmarks print before their first section: the CPU
+/// power setting they ran under, with a warning when it is not
+/// `performance`, which their limits assume (ISSUE-015, decision D8). The
+/// warning does not change the verdict.
+fn cpu_power_note(setting: Option<&str>) -> Option<String> {
+    let setting = setting?;
+    Some(if setting == "performance" {
+        format!("CPU power setting: {setting}")
+    } else {
+        format!("CPU power setting: {setting} (WARNING: the limits assume 'performance', for example `powerprofilesctl set performance`)")
+    })
+}
+
+pub fn print_cpu_power_note() {
+    if let Some(note) = cpu_power_note(crate::platform::cpu_power_setting().as_deref()) {
+        println!("{note}");
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BenchCommand {
     OpenTabInLastWindow,
@@ -837,4 +856,24 @@ mod tests {
         assert_eq!(STRESS_MIN_LABEL, "350,000");
     }
 
+    #[test]
+    fn the_performance_setting_is_shown_without_a_warning() {
+        assert_eq!(cpu_power_note(Some("performance")).as_deref(), Some("CPU power setting: performance"));
+    }
+
+    #[test]
+    fn any_other_setting_is_shown_with_a_warning() {
+        for setting in ["balance_performance", "power", "powersave"] {
+            let note = cpu_power_note(Some(setting)).unwrap();
+            assert_eq!(
+                note,
+                format!("CPU power setting: {setting} (WARNING: the limits assume 'performance', for example `powerprofilesctl set performance`)")
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_setting_prints_nothing() {
+        assert_eq!(cpu_power_note(None), None);
+    }
 }

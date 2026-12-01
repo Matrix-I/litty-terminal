@@ -80,6 +80,7 @@ fn main() {
         cli::Command::CheckUpdate => update::cli_check_update(),
         cli::Command::Update { force } => update::cli_update(force),
         cli::Command::BenchPerf => {
+            bench::print_cpu_power_note();
             let lat = bench::run_latency_benchmark();
             let stress = bench::run_render_stress_benchmark(20_000);
             let feat = bench::run_critical_features_benchmark();
@@ -88,6 +89,7 @@ fn main() {
             }
         }
         cli::Command::BenchStress { lines } => {
+            bench::print_cpu_power_note();
             if !bench::run_render_stress_benchmark(lines).passed {
                 std::process::exit(1);
             }
@@ -132,12 +134,14 @@ fn main() {
             std::process::exit(bench_throughput::run_cat_child(&kind, mib, std::path::Path::new(&out)))
         }
         cli::Command::BenchFeatures => {
+            bench::print_cpu_power_note();
             if !bench::run_critical_features_benchmark().passed {
                 std::process::exit(1);
             }
         }
         cli::Command::Run { bench_ram, bench_all, scroll_fps } => {
             if bench_all {
+                bench::print_cpu_power_note();
                 let lat = bench::run_latency_benchmark();
                 let stress = bench::run_render_stress_benchmark(20_000);
                 let feat = bench::run_critical_features_benchmark();
