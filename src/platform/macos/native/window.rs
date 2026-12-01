@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{
-    CursorIcon, LogicalPosition, Monitor, PhysicalPosition, PhysicalSize,
+    CursorIcon, LogicalPosition, LogicalSize, Monitor, PhysicalPosition, PhysicalSize,
     RawHandle, ResizeDirection, Theme, Unsupported, WindowEvent, WindowId, WindowSpec,
 };
 use super::view::ensure_litty_view_class;
@@ -515,6 +515,10 @@ impl NativeWindow {
             msg_send!(self.inner.ns_window, c"zoom:", std::ptr::null_mut::<c_void>() => Id);
         }
     }
+
+    /// No-op: macOS sizes the window from `WindowSpec` with its native
+    /// title bar, which never changes the content rows.
+    pub fn request_inner_size(&self, _size: LogicalSize<f64>) {}
 
     pub fn is_fullscreen(&self) -> bool {
         unsafe {

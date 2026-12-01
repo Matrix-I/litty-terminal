@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 
 use crate::platform::gui::{
-    CursorIcon, LogicalPosition, WindowEvent, Monitor, PhysicalPosition, PhysicalSize,
+    CursorIcon, LogicalPosition, LogicalSize, WindowEvent, Monitor, PhysicalPosition, PhysicalSize,
     RawHandle, ResizeDirection, Theme, Unsupported, WindowId, WindowSpec,
 };
 use super::wayland::{BackendChoice, WaylandWindow};
@@ -315,6 +315,22 @@ impl NativeWindow {
         }
     }
 
+    /// Wayland only: X11 never reports a compositor-drawn frame, so there is
+    /// nothing to correct there (explicit no-op). The cached size follows
+    /// at once, so the caller's next `inner_size` (the first layout and
+    /// the shell's first size) already has it; the queued `Resized` then
+    /// changes nothing. Lock order as in `observe`: this window, then the
+    /// Wayland state.
+    pub fn request_inner_size(&self, size: LogicalSize<f64>) {
+        let mut guard = self.inner.lock();
+        let wl = match &guard.backend {
+            Some(Backend::Wayland(wl)) => wl.clone(),
+            _ => return,
+        };
+        wl.request_inner_size(size);
+        guard.inner_size = wl.inner_size();
+    }
+
     /// Ask the window manager for fullscreen. No app action calls this
     /// yet. The state is only recorded when the window manager reports it
     /// through `observe`: it may refuse or ignore the request.
@@ -513,6 +529,13 @@ pub(crate) fn detached(width: u32, height: u32) -> NativeWindow {
 mod tests {
     use super::*;
     use crate::platform::gui::WindowEvent;
+
+    #[test]
+    fn a_size_request_without_a_wayland_backend_changes_nothing() {
+        let win = detached(800, 600);
+        win.request_inner_size(LogicalSize::new(640.0, 480.0));
+        assert_eq!(win.inner_size(), PhysicalSize::new(800, 600));
+    }
 
     /// The app re-reads `inner_size()` on focus changes; a stale size makes
     /// the renderer draw the old layout over the resized swapchain.
