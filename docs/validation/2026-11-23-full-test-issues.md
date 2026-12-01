@@ -503,7 +503,8 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: `docs/development/performance.md` has no Linux numbers for these
   benches. Related to ISSUE-001 (macOS stall). Not checked: the
   `performance` governor.
-- Status: fixed on perf/linux-bench-limits, decision D8: the misses follow
+- Status: fixed on main in #115 (`bda838f`; branch commits `3684fb7`,
+  `768e40d`), decision D8: the misses follow
   the power profile (power-saver fails every CPU-bound limit 2–5x, balanced
   misses throughput and single-shot benches, performance passes all but
   throughput at 322k–351k); Linux floor 280,000 lines/s, benches print the

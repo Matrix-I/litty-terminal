@@ -34,7 +34,7 @@ Severity S1–S4 as defined in the issue note.
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 2 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 deferred) |
-| 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 perf/linux-bench-limits) |
+| 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 #115) |
 
 ## Decisions
 
@@ -374,10 +374,10 @@ ISSUE-014, host heap corruption in `cargo test`.
   frame on 60 Hz (frame pacing). Not reproduced 2026-12-01 on eDP or HDMI,
   scale 1.0 and 1.25, old and new builds; closed (see issue note).
 - [x] **ISSUE-015** (S3, H) — Linux misses several `+bench-perf` /
-  `+bench-stress` limits (perf/linux-bench-limits).
+  `+bench-stress` limits. (#115, bda838f; branch 3684fb7, 768e40d)
 - [ ] **Follow-up** (S4, L) — macOS: print the Low Power Mode state with the
   benchmark limits (the Linux power setting note has a no-op on macOS).
-- [ ] **Follow-up** (S4, L) — macOS pass for `perf/linux-bench-limits`:
+- [ ] **Follow-up** (S4, L) — macOS pass for #115 (`perf/linux-bench-limits`):
   build and run `cargo clippy --all-targets -- -D warnings` and
   `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
   `macos_stress_floor_stays_350k` were never compiled; this Linux host
