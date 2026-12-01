@@ -28,12 +28,12 @@ Severity S1–S4 as defined in the issue note.
 | # | Group | Effort | Items | Done |
 | --- | --- | --- | --- | --- |
 | 1 | Docs | L | 7 (+3 after decisions) | 7 (#105; ISSUE-026 on main) |
-| 2 | Test tooling | L–M | 8 | 6 (#106) |
+| 2 | Test tooling | L–M | 8 | 7 (#106; ISSUE-020 closed, not treated as a bug) |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
-| 7 | Windows, tabs, dialogs | M–H | 6 | 2 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 deferred) |
+| 7 | Windows, tabs, dialogs | M–H | 6 | 4 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 closed, not treated as bugs) |
 | 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 #115) |
 
 ## Decisions
@@ -117,8 +117,10 @@ the verification of every later group.
   key (plan/docs change; refusing is correct).
 - [x] **ISSUE-019 / REV-10** (S4, M) — `scripts/manual-test.sh` assumes
   macOS (`pbpaste`, …).
-- [ ] **ISSUE-020** (S3, M) — `rounded_corners_fade_a_premultiplied_frame`
-  is order-dependent in the container's full suite.
+- [x] **ISSUE-020** (S3, M) — `rounded_corners_fade_a_premultiplied_frame`
+  is order-dependent in the container's full suite. Not reproduced on the
+  host (lavapipe, full suite). Closed 2026-12-01 (user decision): not
+  treated as a bug, won't fix.
 
 - [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` reports ok
   when skipped, and its skip text says "unset" for any value other than 1
@@ -151,8 +153,9 @@ the verification of every later group.
   prompt", host prompt shown) but passes from a `/tmp` worktree, on main
   too; cause not investigated. Found in the `fix/linux-input` verification.
 
-Deferred (not in this backlog until a real user report):
-ISSUE-014, host heap corruption in `cargo test`.
+Closed 2026-12-01 (user decision): not treated as a bug, won't fix;
+reopen on a real user report: ISSUE-014, host heap corruption in
+`cargo test`.
 
 ## 3. Lifecycle, config, CLI — `fix/lifecycle-config`
 
@@ -335,11 +338,12 @@ ISSUE-014, host heap corruption in `cargo test`.
   cached at creation. (#113, ff353c3; branch bd21a1f)
 - [x] **ISSUE-024** (S3, M–H) — tab tear-off unreliable on X11
   (straight-down drags never tear out). (#113, ff353c3; branch d088461)
-- [ ] **ISSUE-048** (S3, H) — a confirm dialog freezes every window
+- [x] **ISSUE-048** (S3, H) — a confirm dialog freezes every window
   (`zenity … .status()` on the main thread); make dialogs async.
-  Deferred 2026-12-01 (user decision), not in this branch.
-- [ ] **REV-01** (S3, H) — file drag-and-drop only on Wayland; X11 needs
-  XDND. Deferred 2026-12-01 (user decision), not in this branch.
+  Closed 2026-12-01 (user decision): not treated as a bug, won't fix.
+- [x] **REV-01** (S3, H) — file drag-and-drop only on Wayland; X11 needs
+  XDND. Closed 2026-12-01 (user decision): not treated as a bug, won't
+  fix.
 - [ ] **Follow-up** (S4, L) — CI runs `cargo test` without `DISPLAY`, so
   the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
   skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the

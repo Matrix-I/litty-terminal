@@ -102,7 +102,7 @@ Status after the automated macOS and Linux runs:
 
 | REV | Status |
 | --- | --- |
-| REV-01 | Open: E-26 blocked on X11 (no file manager in the headless session); Wayland drops pass (P2-10) |
+| REV-01 | Closed 2026-12-01 (user decision): not treated as a bug, won't fix. E-26 blocked on X11 (no file manager in the headless session); Wayland drops pass (P2-10) |
 | REV-02 | Open: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`); without zenity the paste is still cancelled |
 | REV-03 | Confirmed → ISSUE-006; fixed on main in #105 (`de11e29`; branch commit `09fa9d5`) |
 | REV-04 | Confirmed → ISSUE-008; fixed on main in #105 (`de11e29`; branch commit `00ed170`) |
@@ -133,6 +133,9 @@ rejected by its plan case on a real machine, then either becomes an
   v0.10.0 may have dropped it.
 - Confirm: drop a file from Finder (M) and from Nautilus/Dolphin with the
   default X11 backend; expected per the docs: its shell-quoted path is pasted.
+- Status: closed 2026-12-01 (user decision): not treated as a bug,
+  won't fix. X11 file drops stay unsupported (no XDND); Wayland drops
+  pass (P2-10)
 
 ### REV-02 — Linux without zenity: multi-line paste is always cancelled
 
@@ -474,6 +477,8 @@ rejected by its plan case on a real machine, then either becomes an
   `ibus-x11` already recorded in
   [release-0.14.0](release-0.14.0.md) ("still unexplained"). Not seen
   outside tests.
+- Status: closed 2026-12-01 (user decision): not treated as a bug,
+  won't fix. Cause not found; reopen on a real user report
 
 ### ISSUE-015 — Linux misses several `+bench-perf` / `+bench-stress` limits
 
@@ -603,6 +608,18 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: the corner pixel's alpha changes between runs, so the frame
   depends on state left by earlier tests (shared device or pipelines) or
   on uninitialised memory. Test added in `42320d7`.
+- Status: closed 2026-12-01 (user decision): not treated as a bug,
+  won't fix. Not reproduced on the host. Build `bd20048`, host lavapipe
+  (Mesa 26.0.8, `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`): `cargo test
+  render:: -- --test-threads=1` passes, and the full suite with
+  `--test-threads=1` passes the test 2 of 2 (970 passed). The container
+  run could not start on this host: no `/etc/subuid` / `/etc/subgid`
+  range for the current user (`insufficient UIDs or GIDs … lchown
+  /etc/gshadow`). Read and found consistent: uniform slot choice
+  (`draw_corners` binds slot 0, the frame's first `draw_cells`), the
+  subpass dependencies between the two passes, the `Premultiply` and
+  `CornerFade` blend factors. Not verified: the root cause; whether it
+  depends on the Debian trixie Mesa version
 
 ### ISSUE-021 — a window title over about 4 KB kills Litty on Wayland
 
@@ -1092,6 +1109,9 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Confirm dialogs run `zenity … .status()` on the main thread
   (`src/app/tabs.rs`).
+- Status: closed 2026-12-01 (user decision): not treated as a bug,
+  won't fix. The freeze still reproduces; windows stay frozen while a
+  confirm dialog is open
 
 ### ISSUE-049 — with an IME active, find box and history popup input goes to the shell
 
