@@ -254,6 +254,15 @@ fn the_title_bar_band_stays_clickable_with_a_lone_tab() {
     assert_eq!(hit.action(30, 50.0), None, "no strip under the title bar with one tab");
 }
 
+/// Skip a test that needs an X11 window and a presentable swapchain. CI
+/// provides both (Xvfb, lavapipe) and sets `LITTY_REQUIRE_X11`, so there a
+/// missing one fails instead of passing unnoticed.
+#[cfg(target_os = "linux")]
+fn skip_x11_test(reason: &str) {
+    assert!(std::env::var_os("LITTY_REQUIRE_X11").is_none(), "LITTY_REQUIRE_X11 is set, but {reason}");
+    eprintln!("{reason}; skipping");
+}
+
 /// On X11 the surface dictates the swapchain size, which can differ from the
 /// size the last `Resized` event reported (the window moves on during a drag
 /// resize). The frame must be laid out for the swapchain it is drawn into, or
@@ -265,11 +274,11 @@ fn the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size() {
     use crate::render::window::RenderWindow;
     let _gpu = crate::render::backend::TEST_GPU.lock();
     if std::env::var_os("DISPLAY").is_none() || std::env::var("LITTY_BACKEND").is_ok_and(|b| b == "wayland") {
-        eprintln!("no X11 surface; skipping");
+        skip_x11_test("no X11 surface");
         return;
     }
     let Some(window) = crate::test_window::native_window("litty-extent-test", 200.0, 100.0) else {
-        eprintln!("no X11 window; skipping");
+        skip_x11_test("no X11 window");
         return;
     };
     let window: Arc<dyn RenderWindow> = Arc::from(window);
@@ -277,7 +286,7 @@ fn the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size() {
     let font = crate::render::atlas::load_font(&[]);
     let mut renderer = super::Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
     if (renderer.config.width, renderer.config.height) != real {
-        eprintln!("no presentable swapchain here; skipping");
+        skip_x11_test("no presentable swapchain here");
         return;
     }
     renderer.resize(real.0 + 120, real.1 + 40);
@@ -296,11 +305,11 @@ fn resizing_to_the_same_size_keeps_the_swapchain() {
     use crate::render::window::RenderWindow;
     let _gpu = crate::render::backend::TEST_GPU.lock();
     if std::env::var_os("DISPLAY").is_none() || std::env::var("LITTY_BACKEND").is_ok_and(|b| b == "wayland") {
-        eprintln!("no X11 surface; skipping");
+        skip_x11_test("no X11 surface");
         return;
     }
     let Some(window) = crate::test_window::native_window("litty-same-size-test", 200.0, 100.0) else {
-        eprintln!("no X11 window; skipping");
+        skip_x11_test("no X11 window");
         return;
     };
     let window: Arc<dyn RenderWindow> = Arc::from(window);
@@ -309,7 +318,7 @@ fn resizing_to_the_same_size_keeps_the_swapchain() {
     let mut renderer = super::Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
     let swapchain = renderer.surface.swapchain_for_test();
     if swapchain == 0 {
-        eprintln!("no presentable swapchain here; skipping");
+        skip_x11_test("no presentable swapchain here");
         return;
     }
     renderer.resize(real.0, real.1);

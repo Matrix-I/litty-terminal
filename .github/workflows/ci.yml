@@ -75,7 +75,8 @@ jobs:
     # required check, since a skipped matrix job never reports per-OS names.
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    # The Linux job also installs Xvfb and lavapipe.
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +95,26 @@ jobs:
         run: cargo test --no-run
       - name: cargo test
         run: cargo test
+      - name: Install Xvfb and lavapipe
+        if: runner.os == 'Linux'
+        # The renderer's X11 swapchain tests need a display and a Vulkan
+        # driver; the runner has no GPU, so Mesa's software one. Installed
+        # after the full run: there, GPU tests still skip, since some of the
+        # offscreen ones do not yet pass on lavapipe.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers
+      - name: X11 swapchain tests (Xvfb, lavapipe)
+        if: runner.os == 'Linux'
+        # LITTY_REQUIRE_X11 turns a skipped X11 test into a failure.
+        env:
+          LITTY_REQUIRE_X11: "1"
+        run: >-
+          xvfb-run -a -s "-screen 0 1280x800x24"
+          cargo test --bin litty --
+          render::renderer::tests::the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size
+          render::renderer::tests::resizing_to_the_same_size_keeps_the_swapchain
+          --exact
 
   ci-ok:
     name: CI ok
