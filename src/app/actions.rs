@@ -21,7 +21,7 @@ use crate::{config, keymap, update};
 use crate::platform;
 use crate::Waker;
 
-use crate::paste::{paste_payload, paste_preview};
+use crate::paste::{paste_confirm_message, paste_payload};
 use crate::platform::clipboard::{copy_to_clipboard, paste_from_clipboard};
 use crate::split::{Direction, SplitDirection};
 
@@ -174,15 +174,8 @@ pub(super) fn run_tab_action(
                         g.modes.bracketed_paste
                     };
                     let has_newlines = text.contains('\n') || text.contains('\r');
-                    if !bracketed && has_newlines {
-                        let line_count = text.lines().count().max(2);
-                        let preview = paste_preview(&text);
-                        let msg = format!(
-                            "Pasting {line_count} lines into a shell without bracketed paste may execute commands immediately.\n\nPreview:\n{preview}\n\nDo you want to paste anyway?"
-                        );
-                        if !platform::confirm("Confirm Multi-Line Paste", &msg, "Paste") {
-                            return true;
-                        }
+                    if !bracketed && has_newlines && !platform::confirm("Confirm Multi-Line Paste", &paste_confirm_message(&text), "Paste") {
+                        return true;
                     }
                     write_pane_input(pane,&mut s.ai,&paste_payload(&text, bracketed));
                     s.window.request_redraw();
@@ -235,15 +228,8 @@ pub(super) fn paste_text(s: &mut State, text: &str) -> bool {
             g.modes.bracketed_paste
         };
         let has_newlines = text.contains('\n') || text.contains('\r');
-        if !bracketed && has_newlines {
-            let line_count = text.lines().count().max(2);
-            let preview = paste_preview(text);
-            let msg = format!(
-                "Pasting {line_count} lines into a shell without bracketed paste may execute commands immediately.\n\nPreview:\n{preview}\n\nDo you want to paste anyway?"
-            );
-            if !platform::confirm("Confirm Multi-Line Paste", &msg, "Paste") {
-                return true;
-            }
+        if !bracketed && has_newlines && !platform::confirm("Confirm Multi-Line Paste", &paste_confirm_message(text), "Paste") {
+            return true;
         }
         write_pane_input(pane, &mut s.ai, &paste_payload(text, bracketed));
         s.window.request_redraw();
