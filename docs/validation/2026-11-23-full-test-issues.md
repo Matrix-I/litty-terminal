@@ -789,7 +789,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: `src/app/window.rs:71` sizes the window as rows × cell + padding,
   but Linux draws its own title bar inside that area.
-- Status: fixed on fix/search-links-render (`e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Frames drawn by the compositor (KDE, sway tiled) still add 2 rows: backlog follow-up (decided 2026-11-30)
+- Status: fixed on main in #110 (`85b612d`; branch commit `e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Frames drawn by the compositor (KDE, sway tiled) still add 2 rows: backlog follow-up (decided 2026-11-30)
 
 ### ISSUE-033 — Devanagari and some combining marks are not shaped
 
@@ -870,7 +870,7 @@ rejected by its plan case on a real machine, then either becomes an
   reports the cwd.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`ca113f9`, `9d558ad`): `sleep 5` titles `sleep 5`, then `~`, on X11 and Wayland; `$?` is kept. Not verified: bash 3.2 (no Mac)
+- Status: fixed on main in #110 (`85b612d`; branch commits `ca113f9`, `9d558ad`): `sleep 5` titles `sleep 5`, then `~`, on X11 and Wayland; `$?` is kept. Not verified: bash 3.2 (no Mac)
 
 ### ISSUE-038 — the history popup drops Space
 
@@ -888,7 +888,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: `handle_history_search_key` (`src/app/search_ui.rs:14`) has no
   `NamedKey::Space` arm; the find box has one.
-- Status: fixed on fix/search-links-render (`77a5d64`): Ctrl+R, `zeta word` gives query `zeta word`, 2 hits (X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `77a5d64`): Ctrl+R, `zeta word` gives query `zeta word`, 2 hits (X11)
 
 ### ISSUE-039 — the find box does not refresh while output streams
 
@@ -905,7 +905,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: `refresh_search` runs only on key input (`src/app/search_ui.rs`).
-- Status: fixed on fix/search-links-render (`19fb3ab`, `1a89ef0`): the count updates within about 1 s and keeps rising while output streams; Wayland typing stays responsive under `yes`, idle CPU returns to ~0.1%
+- Status: fixed on main in #110 (`85b612d`; branch commits `19fb3ab`, `1a89ef0`): the count updates within about 1 s and keeps rising while output streams; Wayland typing stays responsive under `yes`, idle CPU returns to ~0.1%
 
 ### ISSUE-040 — Ctrl+Click on a soft-wrapped path opens a prefix
 
@@ -920,7 +920,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: Its parent prefix (`…/homes`) opens, cut at the wrap.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`110791e`): Ctrl+Click on row 2 of a wrapped 211-character path opens the whole path (X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `110791e`): Ctrl+Click on row 2 of a wrapped 211-character path opens the whole path (X11)
 
 ### ISSUE-041 — plain-text links recognise only http(s)
 
@@ -937,7 +937,7 @@ rejected by its plan case on a real machine, then either becomes an
   knows only http(s).
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`6df7e4c`): Ctrl+Click calls `xdg-open` with both links (strace, X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `6df7e4c`): Ctrl+Click calls `xdg-open` with both links (strace, X11)
 
 ### ISSUE-042 — the scanlines example shader makes the window translucent
 
@@ -954,7 +954,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Either the example should keep alpha, or the post-process pass
   should force opaque output for an opaque window.
-- Status: fixed on fix/search-links-render (`24ef0ec`, D7): the example keeps the texture's alpha; window opaque on X11 and Wayland, scanlines still visible
+- Status: fixed on main in #110 (`85b612d`; branch commit `24ef0ec`, D7): the example keeps the texture's alpha; window opaque on X11 and Wayland, scanlines still visible
 
 ### ISSUE-043 — X11 input starves while a pane floods output
 
