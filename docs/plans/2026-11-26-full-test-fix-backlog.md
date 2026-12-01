@@ -148,10 +148,18 @@ the verification of every later group.
   `test_kitty_apc_and_sixel_stream_ingestion` asserts a 100 ms wall-clock
   bound and fails about 1 run in 8 on main ("128KB Sixel took too long:
   104 ms"). Found in the `fix/linux-input` verification.
-- [ ] **Follow-up** (S4, M) — `tests/yo_shells.rs` fails 9 of 17 when run
+- [x] **Follow-up** (S4, M) — `tests/yo_shells.rs` fails 9 of 17 when run
   from the main checkout ("timeout waiting for integration startup and
   prompt", host prompt shown) but passes from a `/tmp` worktree, on main
   too; cause not investigated. Found in the `fix/linux-input` verification.
+  Cause (2026-12-01): a stale test binary, not a code bug. A worktree
+  built into the main checkout's `target/`; cargo kept that binary for
+  the main checkout (same unit hash, sources older than the binary), and
+  its `env!("CARGO_MANIFEST_DIR")` still named the deleted worktree, so
+  bash and zsh sourced a missing `litty.bash` / integration script
+  (strace: `openat(".../scratchpad/wt/src/shell/litty.bash") = ENOENT`).
+  After `touch tests/yo_shells.rs`: 17 passed. Build a worktree with its
+  own target dir, never `--target-dir` of the main checkout.
 
 Closed 2026-12-01 (user decision): not treated as a bug, won't fix;
 reopen on a real user report: ISSUE-014, host heap corruption in
