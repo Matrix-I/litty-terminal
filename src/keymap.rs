@@ -430,7 +430,18 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 
 /// Whether a key event matches a trigger. Character keys compare the
 /// unshifted key, so `cmd+shift+[` matches whatever `[` produces with Shift.
-pub fn trigger_matches(t: &Trigger, unshifted: &Key, m: Mods) -> bool {
+/// A character trigger without `shift` also matches the key that types that
+/// character with Shift, so `ctrl++` matches Ctrl+Shift+`=` on a US layout.
+pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> bool {
+    if let TriggerKey::Char(c) = t.key
+        && m.shift
+        && !t.mods.shift
+        && t.mods == (Mods { shift: false, ..m })
+        && let Key::Character(s) = logical
+        && single_char(s) == Some(c)
+    {
+        return true;
+    }
     if t.mods != m {
         return false;
     }
@@ -1163,12 +1174,28 @@ mod tests {
     #[test]
     fn triggers_match_unshifted_keys_with_exact_modifiers() {
         let t = parse_trigger("cmd+shift+bracket_left").unwrap();
-        assert!(trigger_matches(&t, &ch("["), CMD_SHIFT));
-        assert!(!trigger_matches(&t, &ch("["), CMD));
+        assert!(trigger_matches(&t, &ch("["), &ch("{"), CMD_SHIFT));
+        assert!(!trigger_matches(&t, &ch("["), &ch("["), CMD));
         let t = parse_trigger("ctrl+K").unwrap();
-        assert!(trigger_matches(&t, &ch("k"), CTRL));
-        assert!(trigger_matches(&parse_trigger("ctrl+space").unwrap(), &Key::Named(NamedKey::Space), CTRL));
-        assert!(trigger_matches(&parse_trigger("alt+enter").unwrap(), &Key::Named(NamedKey::Enter), ALT));
+        assert!(trigger_matches(&t, &ch("k"), &ch("k"), CTRL));
+        assert!(trigger_matches(&parse_trigger("ctrl+space").unwrap(), &Key::Named(NamedKey::Space), &Key::Named(NamedKey::Space), CTRL));
+        assert!(trigger_matches(&parse_trigger("alt+enter").unwrap(), &Key::Named(NamedKey::Enter), &Key::Named(NamedKey::Enter), ALT));
+    }
+
+    #[test]
+    fn a_shifted_character_trigger_matches_the_key_that_types_it() {
+        let ctrl_shift = Mods { shift: true, ..CTRL };
+        let plus = parse_trigger("ctrl++").unwrap();
+        // US layout: `+` is Shift+`=`.
+        assert!(trigger_matches(&plus, &ch("="), &ch("+"), ctrl_shift));
+        // A layout with an unshifted `+` key.
+        assert!(trigger_matches(&plus, &ch("+"), &ch("+"), CTRL));
+        assert!(!trigger_matches(&plus, &ch("="), &ch("="), CTRL));
+        assert!(!trigger_matches(&plus, &ch("="), &ch("+"), Mods { shift: true, ..CTRL_ALT }));
+        // An explicit `shift` still names the unshifted key.
+        let t = parse_trigger("ctrl+shift+equal").unwrap();
+        assert!(trigger_matches(&t, &ch("="), &ch("+"), ctrl_shift));
+        assert!(!trigger_matches(&parse_trigger("ctrl+equal").unwrap(), &ch("="), &ch("+"), ctrl_shift));
     }
 
     #[test]
