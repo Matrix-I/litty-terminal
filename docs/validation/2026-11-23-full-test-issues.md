@@ -150,6 +150,7 @@ rejected by its plan case on a real machine, then either becomes an
   (`resources/linux/litty.spec`).
 - Confirm: remove zenity, copy two lines, paste into `cat`; expected per
   design: a confirmation, or the paste. Record what happens.
+- Status: mitigated by packaging on fix/linux-windows-dialogs (`e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host)
 
 ### REV-03 — `open_config` does not use `$EDITOR`
 
@@ -206,6 +207,7 @@ rejected by its plan case on a real machine, then either becomes an
 - `src/app/actions.rs:239` (and `:178`) uses
   `text.lines().count().max(2)`: a single line with a trailing newline
   (`"abc\n"`) is reported as "Pasting 2 lines".
+- Status: fixed on fix/linux-windows-dialogs (`2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Not verified end to end: the harness has no clipboard tool to paste from
 
 ### REV-10 — `scripts/manual-test.sh` assumes macOS in places
 
@@ -658,6 +660,7 @@ rejected by its plan case on a real machine, then either becomes an
   times in three.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-windows-dialogs (`d088461`): the press threshold only measured x, so a straight-down drag never started and the release did not tear the tab off; it now measures both axes (unit test `a_vertical_drag_passes_the_threshold_too`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager), 2 tabs, 2nd tab dragged 300 px straight down: main 0 of 3 tear-offs, the branch 3 of 3. Not re-run: the sideways drags that failed 1 time in 3 under GNOME Shell
 
 ### ISSUE-025 — dropping a tab on another window’s tab strip makes a new window
 
@@ -672,6 +675,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: A still has 2 tabs; the tab is torn out into a 3rd window.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-windows-dialogs (`bd21a1f`): X11 `outer_position` returned the position cached at creation, so a window placed or moved by anyone else had the wrong screen position and the drop missed its tab bar; it now asks the server (`XTranslateCoordinates`; X11 test `root_position_follows_a_move_the_app_did_not_make`). E2e 2026-12-01, X11 (rootful Xwayland, no window manager, windows moved with XMoveWindow), B's 2nd tab dragged onto A's tab bar: main opens a 3rd window, the branch leaves A with 3 tabs and B with 1. Not verified: under a window manager, as in the original run
 
 ### ISSUE-026 — GNOME default shortcuts take Ctrl+Alt+arrows and Alt+`
 

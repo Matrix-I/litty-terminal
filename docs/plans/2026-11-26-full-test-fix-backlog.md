@@ -321,17 +321,38 @@ ISSUE-014, host heap corruption in `cargo test`.
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
 - [ ] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
-  the line count (one line plus newline).
+  the line count (one line plus newline). Fixed on the branch (2d8e715).
 - [ ] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
-  cancelled; need a fallback.
+  cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
+  the packages (branch e7803d8); without it the paste is still cancelled.
 - [ ] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
-  makes a new window instead of moving it there.
+  makes a new window instead of moving it there. Fixed on the branch
+  (bd21a1f: X11 window position was cached at creation).
 - [ ] **ISSUE-024** (S3, M–H) — tab tear-off unreliable on X11
-  (straight-down drags never tear out).
+  (straight-down drags never tear out). Fixed on the branch (d088461).
 - [ ] **ISSUE-048** (S3, H) — a confirm dialog freezes every window
   (`zenity … .status()` on the main thread); make dialogs async.
+  Deferred 2026-12-01 (user decision), not in this branch.
 - [ ] **REV-01** (S3, H) — file drag-and-drop only on Wayland; X11 needs
-  XDND.
+  XDND. Deferred 2026-12-01 (user decision), not in this branch.
+- [ ] **Follow-up** (S4, L) — CI runs `cargo test` without `DISPLAY`, so
+  the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
+  skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the
+  `fix/linux-windows-dialogs` review.
+- [ ] **Follow-up** (S4, L, unconfirmed) — under a reparenting window
+  manager with server decorations, X11 `outer_position` is the client
+  corner while `set_outer_position` places the frame, so cascaded new
+  windows may also shift by the decoration size.
+- [ ] **Follow-up** (S4, L, unconfirmed) — the ISSUE-025 X11 test moves a
+  managed window; under a window manager the move may land after
+  `XTranslateCoordinates` (use override-redirect or poll).
+- [ ] **Follow-up** (S4, L) — `docs/development/building.md` does not name
+  zenity as a runtime need of source builds.
+- [ ] **Follow-up** (S4, L) — zenity `--text` is Pango markup
+  (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
+  garbled or empty; pass `--no-markup` or escape it (pre-existing).
+- [ ] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
+  lone-CR paste previews as one line (pre-existing).
 
 ## 8. Performance — `perf/<topic>`
 
