@@ -77,6 +77,38 @@ backend). Load average about 0.5.
 RSS counts shared pages, so it overstates the cost of a GUI process on Linux;
 use PSS when comparing with other terminals.
 
+### CLI benchmark limits (D8)
+
+The CLI benchmarks (`+bench-perf`, `+bench-stress`, `+bench-features`,
+`+bench-all`) assume the `performance` power profile and print the CPU power
+setting they ran under, with a warning when it is not `performance`. Linux
+uses a 280,000 lines/s stress throughput floor (macOS keeps 350,000; every
+other limit is the same on both), chosen below the slowest `performance` run
+of `c3c5860` (297,153 lines/s in 5 interleaved `+bench-stress 100000` runs).
+
+The printed setting is the cpufreq `energy_performance_preference` that each
+GNOME power profile sets, as measured on this laptop: `performance` gives
+`performance`, `power-saver` gives `power`, and `balanced` gives
+`balance_performance` on AC but `balance_power` on battery.
+
+Measured on 2026-12-01, build `c3c5860`, Intel Core i5-8365U, on AC, 3 runs
+of each benchmark per profile (isolated `HOME`):
+
+| Limit | `performance` | `balanced` | `power-saver` |
+| :--- | :---: | :---: | :---: |
+| Throughput ≥ 350k lines/s (old limit) | 322k–351k (4 of 6 fail) | 287k–350k (6 of 6 fail) | 68k–92k |
+| Worst stall ≤ 3 ms | 1.90–2.14 | 2.05–3.04 (1 fail) | 7.2–10.1 |
+| 64 KB read ≤ 3 ms | 2.37–2.39 | 2.30–3.73 (1 fail) | 9.98–10.87 |
+| 1 MB read ≤ 40 ms | 23.5–24.1 | 23.6–25.0 | 104–117 |
+| Kitty APC 256 KB ≤ 3 ms | 1.82–1.90 | 1.75–1.85 | 8.0–8.5 |
+| Sixel 256 KB ≤ 5 ms | 4.11–4.61 | 4.02–4.26 | 18.3–22.1 |
+| BiDi 500 ≤ 0.2 ms | 0.11 | 0.33–0.58 (fails) | 0.52–0.58 |
+| FZF 10k ≤ 2 ms | 1.46–1.48 | 1.46–1.48 | 5.05–6.89 |
+| Regex 5k ≤ 0.5 ms | 0.188–0.199 | 0.188–0.195 | 0.65–0.87 |
+
+The cpufreq governor stayed `powersave` in all three (intel_pstate), so the
+power profile, not the governor, is what matters.
+
 ### Merged Wayland preview validation
 
 The earlier table records the 2026-11-13 run. A separate release-build check

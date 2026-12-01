@@ -34,7 +34,7 @@ Severity S1–S4 as defined in the issue note.
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 2 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 deferred) |
-| 8 | Performance | M–H | 5 | 1 (ISSUE-016 not reproduced) |
+| 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 perf/linux-bench-limits) |
 
 ## Decisions
 
@@ -65,8 +65,9 @@ Answer these before the items that depend on them.
   (2026-11-30).
 - [ ] **D8** — ISSUE-003 / ISSUE-015: should macOS drive ProMotion at
   120 Hz, and which `+bench-perf` / `+bench-stress` limits apply to Linux?
-  Linux limits: measure first (`powersave` and `performance` governors),
-  then decide (2026-12-01). macOS part deferred with the macOS items.
+  Linux answer: Linux benches assume the performance profile and print the
+  setting; stress floor 280,000 lines/s on Linux, other limits unchanged
+  (2026-12-01). macOS part deferred.
 
 ## 1. Docs — `docs/<topic>`
 
@@ -372,8 +373,25 @@ ISSUE-014, host heap corruption in `cargo test`.
 - [x] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
   frame on 60 Hz (frame pacing). Not reproduced 2026-12-01 on eDP or HDMI,
   scale 1.0 and 1.25, old and new builds; closed (see issue note).
-- [ ] **ISSUE-015** (S3, H) — Linux misses several `+bench-perf` /
-  `+bench-stress` limits. Needs decision D8 for the limits.
+- [x] **ISSUE-015** (S3, H) — Linux misses several `+bench-perf` /
+  `+bench-stress` limits (perf/linux-bench-limits).
+- [ ] **Follow-up** (S4, L) — macOS: print the Low Power Mode state with the
+  benchmark limits (the Linux power setting note has a no-op on macOS).
+- [ ] **Follow-up** (S4, L) — macOS pass for `perf/linux-bench-limits`:
+  build and run `cargo clippy --all-targets -- -D warnings` and
+  `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
+  `macos_stress_floor_stays_350k` were never compiled; this Linux host
+  cannot cross-compile, `build.rs` panics).
+- [ ] **Follow-up** (S4, L) — print the CPU power setting in the other
+  benches (`+bench-dsr`, `+bench-input-latency`, `+bench-first-frame`,
+  `+bench-pty-throughput`, `+bench-scroll-fps`, `+bench-ram`) if their
+  results prove profile-sensitive.
+- [ ] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
+  read, APC, Sixel, stress stall); they jump 3–5x under `balanced`,
+  consistent with CPU frequency ramp-up.
+- [ ] **Follow-up** (S4, L) — the `// SLAs:` comment in
+  `run_render_stress_benchmark` (`src/bench.rs`) lists limits that no longer
+  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000).
 
 ## Already fixed
 
