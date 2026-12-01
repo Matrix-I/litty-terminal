@@ -35,7 +35,7 @@ use crate::paste::{history_insert_payload, paste_payload, shell_quote};
 use crate::platform::clipboard::{copy_to_clipboard, copy_to_primary, paste_from_primary};
 use crate::platform::process::open_target;
 use crate::render::renderer::{TabBarAction, WindowControl};
-use super::csd::{update_corner_radius, begin_edge_resize, run_control, set_server_decorations, toggle_maximized, update_edge_cursor};
+use super::csd::{update_corner_radius, edge_at_pointer, left_press_target, LeftPress, run_control, set_server_decorations, toggle_maximized, update_edge_cursor};
 
 
 impl App {
@@ -258,6 +258,19 @@ impl App {
                 } else if s.pointer.tab_drag.as_ref().is_some_and(|drag| drag.is_detached()) {
                     end_tab_drag(s);
                 }
+                let scrollbar = if s.history_search.is_open { None } else { scrollbar_at_mouse(s) };
+                let mut target = left_press_target(edge_at_pointer(s), scrollbar);
+                if let LeftPress::Resize(direction) = target {
+                    if s.window.drag_resize_window(direction).is_ok() {
+                        return;
+                    }
+                    target = left_press_target(None, scrollbar);
+                }
+                if let LeftPress::Scrollbar(pane_id) = target {
+                    s.pointer.scrollbar_drag = Some(pane_id);
+                    drag_scrollbar(s, pane_id);
+                    return;
+                }
             }
             if btn_state == ButtonState::Released {
                 let follower = s.pointer.tab_drag.as_ref().and_then(|drag| drag.follower());
@@ -278,12 +291,6 @@ impl App {
             if btn_state == ButtonState::Released && s.pointer.scrollbar_drag.take().is_some() {
                 return;
             }
-            if btn_state == ButtonState::Pressed && !s.history_search.is_open
-                && let Some(pane_id) = scrollbar_at_mouse(s) {
-                    s.pointer.scrollbar_drag = Some(pane_id);
-                    drag_scrollbar(s, pane_id);
-                    return;
-                }
         }
         if let (Some(b), false) = (reported, s.history_search.is_open || s.pointer.selecting) {
             let action = if btn_state == ButtonState::Pressed { mouse::Action::Press } else { mouse::Action::Release };
@@ -362,9 +369,6 @@ impl App {
         }
         match btn_state {
             ButtonState::Pressed => {
-                if begin_edge_resize(s) {
-                    return;
-                }
                 #[cfg(target_os = "macos")]
                 let cmd_pressed = s.mods.sup;
                 #[cfg(not(target_os = "macos"))]

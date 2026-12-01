@@ -240,12 +240,26 @@ impl Surface {
         self.premultiplied
     }
 
+    /// The current swapchain handle, so tests can tell whether it was rebuilt.
+    #[cfg(test)]
+    pub(crate) fn swapchain_for_test(&self) -> u64 {
+        self.swapchain
+    }
+
     #[inline]
     pub fn default_format(&self) -> TextureFormat {
         TextureFormat::Bgra8Unorm
     }
 
-    pub fn configure(&mut self, device: &Device, config: &SurfaceConfig) {
+    /// Configure for `config` and return the size the drawables really have:
+    /// an X11 surface dictates its own (the window's current size), which a
+    /// drag resize may already have moved past `config`'s.
+    pub fn configure(&mut self, device: &Device, config: &SurfaceConfig) -> (u32, u32) {
+        self.configure_swapchain(device, config);
+        (self.width, self.height)
+    }
+
+    fn configure_swapchain(&mut self, device: &Device, config: &SurfaceConfig) {
         self.width = config.width.max(1);
         self.height = config.height.max(1);
         let Some(vk) = &self.vk else { return };

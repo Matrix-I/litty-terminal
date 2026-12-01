@@ -244,13 +244,13 @@ impl Renderer {
         let transparent = bg_opacity < 1.0;
         let extent = extent::Extent::new(window_width, window_height);
         let (width, height) = extent.drawable_size();
-        let config = SurfaceConfig {
+        let mut config = SurfaceConfig {
             width,
             height,
             format,
             transparent,
         };
-        surface.configure(&device, &config);
+        (config.width, config.height) = surface.configure(&device, &config);
 
         let atlas = Atlas::new(&device, &queue, font, font_px);
         let pipelines = gpu::shared_pipeline(&device, format);
@@ -420,7 +420,7 @@ impl Renderer {
         self.transparent_surface = transparent;
         if self.config.transparent != transparent {
             self.config.transparent = transparent;
-            self.surface.configure(&self.device, &self.config);
+            self.configure_surface();
         }
     }
 
@@ -529,9 +529,20 @@ impl Renderer {
         if !self.extent.resize(width, height) {
             return;
         }
-        (self.config.width, self.config.height) = self.extent.drawable_size();
-        self.surface.configure(&self.device, &self.config);
         self.force_full = true;
+        let wanted = self.extent.drawable_size();
+        if swapchain_outdated((self.config.width, self.config.height), wanted) {
+            (self.config.width, self.config.height) = wanted;
+            self.configure_surface();
+        }
+    }
+
+    /// Configure the surface and lay frames out for the size its drawables
+    /// really got: on X11 that is the window's current size, which a drag
+    /// resize may have moved past the last `Resized` size, and a frame laid
+    /// out for another size is stretched over the viewport.
+    fn configure_surface(&mut self) {
+        (self.config.width, self.config.height) = self.surface.configure(&self.device, &self.config);
     }
 
     /// Prune unplaced GPU image textures that have been idle past KEEP_DURATION.
@@ -659,6 +670,16 @@ impl Renderer {
 
 }
 
+
+/// Whether drawables configured at `configured` must be rebuilt for
+/// `wanted`. The same size again (a window manager ending a drag, a focus
+/// change) keeps them: rebuilding waits for the GPU to go idle, a visible
+/// stall. Compared with what is configured, not with the last requested
+/// size: an X11 surface may have been configured at the size a drag passed
+/// through, and a shrunk window has 1x1 drawables.
+fn swapchain_outdated(configured: (u32, u32), wanted: (u32, u32)) -> bool {
+    configured != wanted
+}
 
 #[cfg(test)]
 mod tests;

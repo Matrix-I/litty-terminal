@@ -76,7 +76,10 @@ impl Surface {
         TextureFormat::Bgra8Unorm
     }
 
-    pub fn configure(&mut self, _device: &Device, config: &SurfaceConfig) {
+    /// Configure for `config` and return the size the drawables really have
+    /// (the layer takes the requested size).
+    pub fn configure(&mut self, _device: &Device, config: &SurfaceConfig) -> (u32, u32) {
+        let (width, height) = (config.width.max(1), config.height.max(1));
         unsafe {
             let layer = self.layer.as_ptr();
             let current_layer = msg_send!(self.ns_view, c"layer"; -> Id);
@@ -90,11 +93,12 @@ impl Surface {
             msg_send!(layer, c"setOpaque:", !config.transparent => bool);
             self.premultiplied = config.transparent;
             let size = CGSize {
-                width: config.width.max(1) as f64,
-                height: config.height.max(1) as f64,
+                width: width as f64,
+                height: height as f64,
             };
             msg_send!(layer, c"setDrawableSize:", size => CGSize);
         }
+        (width, height)
     }
 
     pub fn acquire_frame(&mut self) -> Option<SurfaceFrame> {

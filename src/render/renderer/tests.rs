@@ -1,4 +1,5 @@
 use super::ui::scrollbar::SCROLLBAR_OVERLAY;
+use super::swapchain_outdated;
 use crate::render::backend::{self, CommandEncoder, Texture, TextureFormat};
 
 #[test]
@@ -251,4 +252,103 @@ fn the_title_bar_band_stays_clickable_with_a_lone_tab() {
     assert_eq!(hit.action(30, 10.0), Some(super::TabBarAction::TitleBar));
     assert_eq!(hit.action(79, 10.0), Some(super::TabBarAction::Control(super::WindowControl::Close)));
     assert_eq!(hit.action(30, 50.0), None, "no strip under the title bar with one tab");
+}
+
+/// Skip a test that needs an X11 window and a presentable swapchain. CI
+/// provides both (Xvfb, lavapipe) and sets `LITTY_REQUIRE_X11`, so there a
+/// missing one fails instead of passing unnoticed.
+#[cfg(target_os = "linux")]
+fn skip_x11_test(reason: &str) {
+    assert!(std::env::var_os("LITTY_REQUIRE_X11").is_none(), "LITTY_REQUIRE_X11 is set, but {reason}");
+    eprintln!("{reason}; skipping");
+}
+
+/// On X11 the surface dictates the swapchain size, which can differ from the
+/// size the last `Resized` event reported (the window moves on during a drag
+/// resize). The frame must be laid out for the swapchain it is drawn into, or
+/// its pixels are stretched over the viewport.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size() {
+    use std::sync::Arc;
+    use crate::render::window::RenderWindow;
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    if std::env::var_os("DISPLAY").is_none() || std::env::var("LITTY_BACKEND").is_ok_and(|b| b == "wayland") {
+        skip_x11_test("no X11 surface");
+        return;
+    }
+    let Some(window) = crate::test_window::native_window("litty-extent-test", 200.0, 100.0) else {
+        skip_x11_test("no X11 window");
+        return;
+    };
+    let window: Arc<dyn RenderWindow> = Arc::from(window);
+    let real = window.inner_size();
+    let font = crate::render::atlas::load_font(&[]);
+    let mut renderer = super::Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
+    if (renderer.config.width, renderer.config.height) != real {
+        skip_x11_test("no presentable swapchain here");
+        return;
+    }
+    renderer.resize(real.0 + 120, real.1 + 40);
+    assert_eq!((renderer.config.width, renderer.config.height), real,
+        "the frame must use the swapchain's extent, which X11 keeps at the window's real size");
+}
+
+/// A window manager ends a drag resize with a ConfigureNotify of the size
+/// already reported, and focus changes resize to the current size too.
+/// Rebuilding the swapchain then waits for the GPU to go idle for nothing,
+/// a visible stall right as the mouse is released.
+#[cfg(target_os = "linux")]
+#[test]
+fn resizing_to_the_same_size_keeps_the_swapchain() {
+    use std::sync::Arc;
+    use crate::render::window::RenderWindow;
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    if std::env::var_os("DISPLAY").is_none() || std::env::var("LITTY_BACKEND").is_ok_and(|b| b == "wayland") {
+        skip_x11_test("no X11 surface");
+        return;
+    }
+    let Some(window) = crate::test_window::native_window("litty-same-size-test", 200.0, 100.0) else {
+        skip_x11_test("no X11 window");
+        return;
+    };
+    let window: Arc<dyn RenderWindow> = Arc::from(window);
+    let real = window.inner_size();
+    let font = crate::render::atlas::load_font(&[]);
+    let mut renderer = super::Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
+    let swapchain = renderer.surface.swapchain_for_test();
+    if swapchain == 0 {
+        skip_x11_test("no presentable swapchain here");
+        return;
+    }
+    renderer.resize(real.0, real.1);
+    assert_eq!(renderer.surface.swapchain_for_test(), swapchain, "the same size rebuilt the swapchain");
+    // A size the window never reached: X11 keeps the swapchain at the real
+    // size. Back at that size, the swapchain already fits: no rebuild, even
+    // though the last requested size differs.
+    renderer.resize(real.0 + 120, real.1 + 40);
+    let fitted = renderer.surface.swapchain_for_test();
+    renderer.resize(real.0, real.1);
+    assert_eq!(renderer.surface.swapchain_for_test(), fitted, "a swapchain already at the size was rebuilt");
+    renderer.shrink_drawables();
+    assert_eq!(renderer.surface.swapchain_for_test(), 0, "shrinking releases the swapchain");
+    renderer.resize(real.0, real.1);
+    assert_ne!(renderer.surface.swapchain_for_test(), 0, "a shrunk window gets its drawables back at the same size");
+}
+
+#[test]
+fn the_same_size_again_keeps_the_swapchain() {
+    assert!(!swapchain_outdated((1600, 1000), (1600, 1000)));
+}
+
+#[test]
+fn a_shrunk_window_gets_its_drawables_back() {
+    assert!(swapchain_outdated((1, 1), (1600, 1000)));
+}
+
+#[test]
+fn a_surface_left_at_a_size_the_drag_passed_through_is_rebuilt() {
+    // X11 configured the drawables at the window's size mid-drag (1720x1040);
+    // the drag ends back at the size last requested.
+    assert!(swapchain_outdated((1720, 1040), (1600, 1000)));
 }
