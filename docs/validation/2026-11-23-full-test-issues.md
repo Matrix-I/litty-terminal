@@ -503,6 +503,13 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: `docs/development/performance.md` has no Linux numbers for these
   benches. Related to ISSUE-001 (macOS stall). Not checked: the
   `performance` governor.
+- Status: fixed on perf/linux-bench-limits, decision D8: the misses follow
+  the power profile (power-saver fails every CPU-bound limit 2–5x, balanced
+  misses throughput and single-shot benches, performance passes all but
+  throughput at 322k–351k); Linux floor 280,000 lines/s, benches print the
+  CPU power setting. Measured 2026-12-01 on the i5-8365U, see
+  docs/development/performance.md. Not verified: the macOS build of the
+  change (no Mac; the host cannot cross-compile)
 
 ### ISSUE-016 — native Wayland scroll misses every fifth frame on a 60 Hz panel
 

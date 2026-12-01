@@ -201,6 +201,8 @@ echo "  3. Critical Features (FZF, Regex, Splits, Sec): $FEAT_ICON"
 echo ""
 
 # Write Markdown report
+# Mirrors STRESS_MIN_LINES_PER_SEC in src/bench.rs (decision D8).
+if [[ "$(uname -s)" == "Linux" ]]; then STRESS_FLOOR="280,000"; else STRESS_FLOOR="350,000"; fi
 cat <<EOF > "$REPORT_FILE"
 # Litty Terminal — Pre-Release Performance & Stability Verification Report
 
@@ -242,7 +244,7 @@ CPU usage, or replace the outstanding Linux manual checks in ROADMAP.md.
 
 ## 3. Large Log Stress Test & Frame Stalls
 - **Test Workload**: 20,000 lines of standard ANSI server logs (ISO timestamps, colors, log levels, JSON payloads).
-- **Throughput**: $\ge$ 350,000 lines/sec.
+- **Throughput**: $\ge$ $STRESS_FLOOR lines/sec.
 - **Frame Stalls (> 16.6 ms)**: Zero severe stalls, Worst stall $\le$ 3 ms.
 - **Post-Stress Responsiveness (Unblock Probe)**: $\le$ 0.05 ms (terminal immediately responsive, no lockups/hangs).
 - **Status**: **$PERF_PASSED**

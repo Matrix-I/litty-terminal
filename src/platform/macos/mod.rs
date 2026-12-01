@@ -18,3 +18,6 @@ pub use self::{activation::*, app::*, dialog::*, input::*, menu::*, native_clipb
 
 mod filesystem;
 pub use filesystem::exchange_directories;
+
+mod power;
+pub use power::cpu_power_setting;
