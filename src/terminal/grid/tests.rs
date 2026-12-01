@@ -2264,36 +2264,42 @@ fn test_saturated_extras_performance_and_reclamation() {
     assert!(link.url.starts_with("https://reclaim.test/"));
 }
 
+/// 128 KB Kitty APC and Sixel DCS strings end at their ST and leave the
+/// parser printing text again. Their speed is checked by `+bench-stress`
+/// (release build, `src/bench.rs`), not here: a wall-clock bound in a
+/// debug test failed under load.
 #[test]
 fn test_kitty_apc_and_sixel_stream_ingestion() {
     let mut g = Grid::new(80, 24);
+    // One parser for every stream, so a string that never ended would
+    // swallow the text after it.
     let mut parser = vte::Parser::new();
+    let mut feed_bytes = |g: &mut Grid, bytes: &[u8]| {
+        for &b in bytes {
+            g.feed_byte(&mut parser, b);
+        }
+    };
 
     // 1. Kitty APC stream: 128KB chunk
     let mut apc_data = Vec::with_capacity(128 * 1024 + 16);
     apc_data.extend_from_slice(b"\x1b_Gf=32,s=100,v=100,m=1;");
     apc_data.resize(128 * 1024, b'A');
     apc_data.extend_from_slice(b"\x1b\\");
-
-    let t0 = std::time::Instant::now();
-    for &b in &apc_data {
-        g.feed_byte(&mut parser, b);
-    }
-    let dur_apc = t0.elapsed();
-    assert!(dur_apc < std::time::Duration::from_millis(100), "128KB Kitty APC took too long: {:?}", dur_apc);
+    feed_bytes(&mut g, &apc_data);
+    feed_bytes(&mut g, b"X");
+    assert_eq!(line(&g, 0), "X", "text after the APC string prints, the payload does not");
 
     // 2. Sixel DCS stream: 128KB chunk
     let mut sixel_data = Vec::with_capacity(128 * 1024 + 16);
     sixel_data.extend_from_slice(b"\x1bPq\"1;1;100;100#0;2;0;0;0");
     sixel_data.resize(128 * 1024, b'~');
     sixel_data.extend_from_slice(b"\x1b\\");
-
-    let t1 = std::time::Instant::now();
-    for &b in &sixel_data {
-        g.feed_byte(&mut parser, b);
-    }
-    let dur_sixel = t1.elapsed();
-    assert!(dur_sixel < std::time::Duration::from_millis(100), "128KB Sixel took too long: {:?}", dur_sixel);
+    feed_bytes(&mut g, &sixel_data);
+    // About 131,000 sixels in one band: wider than `MAX_SIDE`, so refused.
+    assert!(g.graphics.placements.is_empty(), "an image wider than MAX_SIDE is not placed");
+    let (row, col) = (g.cur.row, g.cur.col);
+    feed_bytes(&mut g, b"Y");
+    assert_eq!(g.cell_char(&g.display_row(row)[col]), 'Y', "text after the Sixel string prints at the cursor");
 }
 
 #[test]
