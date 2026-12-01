@@ -526,16 +526,13 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        let before = self.extent;
         if !self.extent.resize(width, height) {
             return;
         }
         self.force_full = true;
-        // The same size again (a window manager ending a drag, a focus
-        // change) keeps the swapchain: rebuilding it waits for the GPU to
-        // go idle, a visible stall. A shrunk window still gets it back.
-        if self.extent != before {
-            (self.config.width, self.config.height) = self.extent.drawable_size();
+        let wanted = self.extent.drawable_size();
+        if swapchain_outdated((self.config.width, self.config.height), wanted) {
+            (self.config.width, self.config.height) = wanted;
             self.configure_surface();
         }
     }
@@ -673,6 +670,16 @@ impl Renderer {
 
 }
 
+
+/// Whether drawables configured at `configured` must be rebuilt for
+/// `wanted`. The same size again (a window manager ending a drag, a focus
+/// change) keeps them: rebuilding waits for the GPU to go idle, a visible
+/// stall. Compared with what is configured, not with the last requested
+/// size: an X11 surface may have been configured at the size a drag passed
+/// through, and a shrunk window has 1x1 drawables.
+fn swapchain_outdated(configured: (u32, u32), wanted: (u32, u32)) -> bool {
+    configured != wanted
+}
 
 #[cfg(test)]
 mod tests;
