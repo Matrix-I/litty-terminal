@@ -31,7 +31,7 @@ Severity S1–S4 as defined in the issue note.
 | 2 | Test tooling | L–M | 8 | 7 (#106; ISSUE-020 closed, not treated as a bug) |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
-| 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
+| 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 not reproduced) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 4 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 closed, not treated as bugs) |
 | 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 #115) |
@@ -266,9 +266,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **ISSUE-032** (S3, M) — `window-width` / `window-height` give 2 rows
   fewer on Linux (`src/app/window.rs:71` sizing vs decorations/padding).
   (#110, 85b612d; branch e8d9dac)
-- [ ] **ISSUE-036** (S4, M) — Unicode-placeholder images show 1 px seams
-  between rows on Wayland (fractional scale). Open, pending a
-  reproduction (it reproduces on the headless GNOME Wayland harness).
+- [x] **ISSUE-036** (S4, M) — Unicode-placeholder images show 1 px seams
+  between rows on Wayland (fractional scale). Closed 2026-12-02 (user
+  decision): not reproduced on headless sway 1.11 at scales 1 to 2, on
+  lavapipe and on the GPU (evidence in the issue note); reopen on a real
+  user report. GNOME Shell, where it was seen, was not retried.
 - [ ] **ISSUE-033** (S4, H) — Devanagari and some combining marks are not
   shaped (complex script shaping). Moved to its own ADR (shaping engine).
 - [ ] **Follow-up** (S4, M) — multi-row hover underline: hover underlines

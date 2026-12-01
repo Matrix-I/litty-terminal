@@ -901,7 +901,14 @@ rejected by its plan case on a real machine, then either becomes an
   it seamless.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: open: needs a reproduction on a fractional-scale Wayland session
+- Status: closed 2026-12-02 (user decision): not reproduced, reopen on a
+  real user report. On `3de9a5e` (release) the same placeholder bytes
+  (`manual-test.sh img placeholder`) drew no seam on headless sway 1.11,
+  captured with wlr-screencopy: pixman with lavapipe at scale 1, 1.25,
+  1.5, 1.75 and 2, font sizes 11, 13, 15 and 17 at 1.25 and 1.5; gles2
+  on the GPU (dmabuf) at 1, 1.25 and 1.5. The fractional scale reached
+  the client (`preferred_scale(180)`). Not tried: GNOME Shell (Mutter),
+  the original environment, whose scale the report does not record
 
 ### ISSUE-037 — bash title shows only the cwd, not the running command
 
