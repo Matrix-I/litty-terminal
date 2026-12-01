@@ -27,7 +27,7 @@ Severity S1–S4 as defined in the issue note.
 
 | # | Group | Effort | Items | Done |
 | --- | --- | --- | --- | --- |
-| 1 | Docs | L | 7 (+3 after decisions) | 6 (#105) |
+| 1 | Docs | L | 7 (+3 after decisions) | 7 (#105; ISSUE-026 on main) |
 | 2 | Test tooling | L–M | 8 | 6 (#106) |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
@@ -49,8 +49,8 @@ Answer these before the items that depend on them.
 - [x] **D3** — ISSUE-022: is the default background `#000000` (fix docs)
   or `#121316` (fix code)?
   Answer: `#000000`, docs fixed.
-- [ ] **D4** — ISSUE-026: change the Linux pane shortcuts that clash with
-  GNOME, or only document the clash?
+- [x] **D4** — ISSUE-026: change the Linux pane shortcuts that clash with
+  GNOME, or only document the clash? Answer (2026-12-01): document only.
 - [x] **D5** — ISSUE-029: modified F1 as xterm `CSI 1;nP` or keep rxvt
   `CSI 11;n~`?
   Answer: xterm `CSI 1;nP` (2026-12-01).
@@ -83,8 +83,8 @@ Answer these before the items that depend on them.
   decision D3.
 - [x] **ISSUE-006 + ISSUE-051** (S4, L if docs only, M if code) —
   `open_config` and `$EDITOR`. Needs decision D2.
-- [ ] **ISSUE-026** (S3, L if docs only) — GNOME shortcut clash. Needs
-  decision D4.
+- [x] **ISSUE-026** (S3, L if docs only) — GNOME shortcut clash. Needs
+  decision D4. (docs only, on main)
 - [ ] **Follow-up** (S4, L) — the install commands' globs
   (`./litty_*_amd64.deb`, `./litty-*.x86_64.rpm` in `README.md:42`,
   `docs/guide/installation.md`) match several files when older downloads

@@ -44,6 +44,40 @@ Litty provides complete shortcut parity across macOS and Linux, adhering strictl
 | **Find in Terminal** | <kbd>Cmd</kbd> + <kbd>F</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> *(or <kbd>Super</kbd> + <kbd>F</kbd>)* | Regex search box (top-right); `Enter`/`↑`: older match, `Shift+Enter`/`↓`: newer, `Ctrl+R`: toggle regex/literal, `Esc`: close |
 | **Scroll history locally** | <kbd>Shift</kbd> + <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | <kbd>Shift</kbd> + <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | Scrolls active tab's scrollback buffer |
 
+## Linux desktop clashes (GNOME, Ubuntu)
+
+The desktop handles some shortcuts before Litty sees them. On Ubuntu 26.04
+(GNOME 50, default settings) these Linux defaults never reach Litty:
+
+| Litty action | Taken shortcut | What the desktop does instead |
+|---|---|---|
+| Navigate splits / tabs | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + Arrows | Switches workspace |
+| Navigate splits / tabs | <kbd>Super</kbd> + Arrows | Tiles or maximizes the window (Ubuntu's Tiling Assistant; plain GNOME leaves these free) |
+| Navigate splits / tabs | <kbd>Super</kbd> + <kbd>Alt</kbd> + Arrows | Switches workspace (←/→) or the overview (↑/↓) |
+| Resize active split | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + Arrows | Moves the window to another workspace |
+
+Alternatives that the desktop leaves alone:
+
+- Navigate splits / tabs: <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Super</kbd> + Arrows
+  (Litty accepts Super held with the <kbd>Ctrl</kbd> + <kbd>Alt</kbd> shortcut).
+- Cycle splits: <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>[</kbd> / <kbd>]</kbd>.
+- Cycle tabs: <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>[</kbd> / <kbd>]</kbd> or <kbd>Ctrl</kbd> + <kbd>Tab</kbd>.
+- Resize active split: <kbd>Super</kbd> + <kbd>Ctrl</kbd> + Arrows.
+
+To use other keys, bind `goto_split:<direction>` in `~/.litty/config` (see
+[keybinding actions](keybinding-actions.md)); replace the trigger with the
+keys you want:
+
+```
+keybind = ctrl+super+alt+left=goto_split:left
+keybind = ctrl+super+alt+right=goto_split:right
+keybind = ctrl+super+alt+up=goto_split:up
+keybind = ctrl+super+alt+down=goto_split:down
+```
+
+Or free the desktop shortcut in GNOME Settings → Keyboard → View and
+Customize Shortcuts.
+
 ---
 
 Back to the [README](../../README.md).

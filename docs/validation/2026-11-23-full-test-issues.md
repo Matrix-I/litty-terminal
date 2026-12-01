@@ -710,6 +710,14 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Linux defaults clash with the GNOME desktop; the docs could name
   a working alternative.
+- Update (2026-12-01): on a live Ubuntu 26.04.1 session (GNOME 50.1, no
+  dconf overrides) Ubuntu's Tiling Assistant also takes Super+Arrows,
+  and GNOME takes Super+Alt+Arrows, so no documented pane navigation
+  shortcut works there; Ctrl+Alt+Super+Arrows (already accepted by
+  `src/keymap.rs`) is bound by neither.
+- Status: documented on main, decision D4 (docs
+  only, keymap unchanged): `docs/guide/shortcuts.md` lists the clashes,
+  the free alternatives and a `keybind` example.
 
 ### ISSUE-027 — `keybind = ctrl++=…` parses but never matches
 
