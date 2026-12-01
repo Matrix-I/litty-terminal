@@ -220,8 +220,13 @@ impl Keymap {
         } else {
             // Dead keys and `NoSymbol`: the evdev table's US character is
             // not what this layout puts there, so the key types nothing.
+            // Nor is it the F-key or modifier the table may name it.
             key.logical = Key::Unidentified;
             key.text = None;
+            if key.location != KeyLocation::Numpad {
+                key.unshifted = Key::Unidentified;
+                key.location = KeyLocation::Standard;
+            }
         }
         // A keypad key's base key is its Num Lock one (`KP_7`, not
         // `KP_Home`), as on X11; any other key's is its first level.
@@ -317,6 +322,7 @@ pub(super) fn named_key(sym: xkb_keysym_t) -> Option<(NamedKey, Option<KeyLocati
         k::Super_R => Some((NamedKey::Super, right)),
         k::Meta_L => Some((NamedKey::Meta, left)),
         k::Meta_R => Some((NamedKey::Meta, right)),
+        k::ISO_Level3_Shift => named(NamedKey::AltGraph),
         k::Hyper_L => Some((NamedKey::Hyper, left)),
         k::Hyper_R => Some((NamedKey::Hyper, right)),
         k::Caps_Lock => named(NamedKey::CapsLock),
@@ -359,6 +365,14 @@ pub fn fallback_mods(depressed: u32, latched: u32, locked: u32) -> Mods {
 mod tests {
     use super::*;
     use crate::platform::input::{KeyCode, NamedKey, PhysicalKey};
+
+    /// AltGr is a modifier (ISSUE-054): pressed alone it must not reset the
+    /// view like a typed key.
+    #[test]
+    fn altgr_keysym_is_a_named_modifier() {
+        use xkbcommon_dl::keysyms as k;
+        assert_eq!(named_key(k::ISO_Level3_Shift), Some((NamedKey::AltGraph, None)));
+    }
 
     #[test]
     fn dead_key_survives_keymap_swap() {
@@ -540,6 +554,15 @@ mod tests {
         let key = k.key(KEY_GRAVE, true, false);
         assert_eq!(key.text, None);
         assert_eq!(key.logical, Key::Unidentified);
+    }
+
+    /// Right Alt as Compose (`compose:ralt`) is `Multi_key`, not Alt: the
+    /// evdev table's name for the key must not survive in any field.
+    #[test]
+    fn a_remapped_modifier_drops_the_evdev_name() {
+        let Some(k) = keymap_with(c"us", c"compose:ralt") else { return };
+        let key = k.key(100, true, false);
+        assert_eq!((key.logical, key.unshifted, key.location), (Key::Unidentified, Key::Unidentified, KeyLocation::Standard));
     }
 
     #[test]

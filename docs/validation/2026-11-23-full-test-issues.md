@@ -705,6 +705,7 @@ rejected by its plan case on a real machine, then either becomes an
   105) and nothing is sent.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: fixed on fix/linux-input (`ff709c9`): a character trigger without `shift` also matches the key that types it with Shift, so `ctrl++` matches Ctrl+Shift+= (unit test `a_shifted_character_trigger_matches_the_key_that_types_it`). E2e 2026-12-01 with `keybind = ctrl++=text:S2`, Ctrl+Shift+=: main sends nothing, the branch sends `S2` (Wayland and X11)
 
 ### ISSUE-028 — F1–F12 send no bytes on X11
 
@@ -737,6 +738,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: A `src/keymap.rs` test expects `\x1b[1;2P` on a different path.
+- Status: fixed on fix/linux-input (`3ba6f68`, D5): modified F1/F2/F4 send xterm `CSI 1;nP`/`Q`/`S`; F3 keeps `CSI 13;n~` (`CSI 1;nR` reads as a cursor position report), as in the Kitty encoding (unit test `modified_f1_to_f4_use_xterm_letters`). E2e 2026-12-01, Shift/Alt/Ctrl+F1 and Ctrl+F2–F4: main sends `CSI 11;2~`, `CSI 11;3~`, `CSI 11;5~`…`CSI 14;5~`; the branch sends `CSI 1;2P`, `CSI 1;3P`, `CSI 1;5P`, `CSI 1;5Q`, `CSI 13;5~`, `CSI 1;5S` (Wayland and X11)
 
 ### ISSUE-030 — Copy leaves CLIPBOARD unchanged on X11
 
@@ -772,7 +774,7 @@ rejected by its plan case on a real machine, then either becomes an
   Ctrl+Shift+Up never gets past the last prompt. Wayland is correct.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: partly fixed on main in #103 (`d3d9a2f`; branch commit `7983d3e`), e2e re-run 2026-11-25: X11, after scrolling back to lines 195–226, Shift alone left the view unchanged (screenshots identical in the terminal area). Shift+Click extending a selection and Ctrl+Shift+Up were not re-tested and remain open
+- Status: partly fixed on main in #103 (`d3d9a2f`; branch commit `7983d3e`), e2e re-run 2026-11-25: X11, after scrolling back to lines 195–226, Shift alone left the view unchanged (screenshots identical in the terminal area). Shift+Click extending a selection and Ctrl+Shift+Up were not re-tested and remain open. Not reproduced 2026-12-01 on main and fix/linux-input, X11 (rootful Xwayland, no window manager): double-click on `alpha` then Shift+Click on `delta` extends the highlight (164–196 px to 164–316 px); Ctrl+Shift+Up stops at the `MARK3` prompt, the `MARK2` prompt, then the top of the scrollback (branch; main checked for the first step only). Not verified: under a window manager, as in the original run
 
 ### ISSUE-032 — `window-width` / `window-height` give 2 rows fewer on Linux
 
@@ -789,7 +791,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: `src/app/window.rs:71` sizes the window as rows × cell + padding,
   but Linux draws its own title bar inside that area.
-- Status: fixed on fix/search-links-render (`e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Frames drawn by the compositor (KDE, sway tiled) still add 2 rows: backlog follow-up (decided 2026-11-30)
+- Status: fixed on main in #110 (`85b612d`; branch commit `e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Frames drawn by the compositor (KDE, sway tiled) still add 2 rows: backlog follow-up (decided 2026-11-30)
 
 ### ISSUE-033 — Devanagari and some combining marks are not shaped
 
@@ -870,7 +872,7 @@ rejected by its plan case on a real machine, then either becomes an
   reports the cwd.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`ca113f9`, `9d558ad`): `sleep 5` titles `sleep 5`, then `~`, on X11 and Wayland; `$?` is kept. Not verified: bash 3.2 (no Mac)
+- Status: fixed on main in #110 (`85b612d`; branch commits `ca113f9`, `9d558ad`): `sleep 5` titles `sleep 5`, then `~`, on X11 and Wayland; `$?` is kept. Not verified: bash 3.2 (no Mac)
 
 ### ISSUE-038 — the history popup drops Space
 
@@ -888,7 +890,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: `handle_history_search_key` (`src/app/search_ui.rs:14`) has no
   `NamedKey::Space` arm; the find box has one.
-- Status: fixed on fix/search-links-render (`77a5d64`): Ctrl+R, `zeta word` gives query `zeta word`, 2 hits (X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `77a5d64`): Ctrl+R, `zeta word` gives query `zeta word`, 2 hits (X11)
 
 ### ISSUE-039 — the find box does not refresh while output streams
 
@@ -905,7 +907,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
 - Notes: `refresh_search` runs only on key input (`src/app/search_ui.rs`).
-- Status: fixed on fix/search-links-render (`19fb3ab`, `1a89ef0`): the count updates within about 1 s and keeps rising while output streams; Wayland typing stays responsive under `yes`, idle CPU returns to ~0.1%
+- Status: fixed on main in #110 (`85b612d`; branch commits `19fb3ab`, `1a89ef0`): the count updates within about 1 s and keeps rising while output streams; Wayland typing stays responsive under `yes`, idle CPU returns to ~0.1%
 
 ### ISSUE-040 — Ctrl+Click on a soft-wrapped path opens a prefix
 
@@ -920,7 +922,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Actual: Its parent prefix (`…/homes`) opens, cut at the wrap.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`110791e`): Ctrl+Click on row 2 of a wrapped 211-character path opens the whole path (X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `110791e`): Ctrl+Click on row 2 of a wrapped 211-character path opens the whole path (X11)
 
 ### ISSUE-041 — plain-text links recognise only http(s)
 
@@ -937,7 +939,7 @@ rejected by its plan case on a real machine, then either becomes an
   knows only http(s).
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
-- Status: fixed on fix/search-links-render (`6df7e4c`): Ctrl+Click calls `xdg-open` with both links (strace, X11)
+- Status: fixed on main in #110 (`85b612d`; branch commit `6df7e4c`): Ctrl+Click calls `xdg-open` with both links (strace, X11)
 
 ### ISSUE-042 — the scanlines example shader makes the window translucent
 
@@ -954,7 +956,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Either the example should keep alpha, or the post-process pass
   should force opaque output for an opaque window.
-- Status: fixed on fix/search-links-render (`24ef0ec`, D7): the example keeps the texture's alpha; window opaque on X11 and Wayland, scanlines still visible
+- Status: fixed on main in #110 (`85b612d`; branch commit `24ef0ec`, D7): the example keeps the texture's alpha; window opaque on X11 and Wayland, scanlines still visible
 
 ### ISSUE-043 — X11 input starves while a pane floods output
 
@@ -1078,6 +1080,7 @@ rejected by its plan case on a real machine, then either becomes an
   commits, so the boxes cannot be typed into.
 - Evidence: headless harness run (input via Mutter RemoteDesktop); logs
   and screenshots kept outside the repo
+- Status: not reproduced 2026-12-01 on main (`18a9750`) or fix/linux-input, Unikey Telex, typing `vieejt `: Wayland (gnome-shell IBus, text-input-v3), the shell receives `việt`, and with the find box (Ctrl+Shift+F) or history popup (Ctrl+Shift+R) open no byte reaches the PTY; X11 (IBus XIM, XMODIFIERS=@im=ibus), screenshots show `việt` in the find query and the history query. Likely fixed by an earlier merge (not bisected). Not verified: the query text on Wayland (screenshots are refused there; only the absence of PTY input was checked)
 
 ### ISSUE-050 — keys stop reaching Litty after the XIM server is killed (unconfirmed)
 
@@ -1095,6 +1098,12 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: Not re-run: killing ibus made the headless GNOME Shell rewrite
   the input-source order in the shared user dconf.
+- Status: not reproduced 2026-12-01 on fix/linux-input, closed: X11 on a
+  rootful Xwayland with its own D-Bus and IBus (`ibus-daemon --xim`,
+  XMODIFIERS=@im=ibus, no GNOME Shell input sources, so no dconf write);
+  `echo before` typed, then `ibus-x11` and `ibus-daemon` killed, then
+  `echo after` typed and ran (screenshot). Not verified: killing the XIM
+  server of a full GNOME X11 session
 
 ### ISSUE-051 — Ctrl+, opens the config with xdg-open, not `$EDITOR`
 
@@ -1149,6 +1158,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Notes: X11 was fixed by naming keys from their keysym (ISSUE-028/030).
   Adding F1–F12 (evdev 59–68, 87, 88) and the modifiers (29, 42, 54, 56,
   97, 100, 125, 126) to the evdev table would cover both backends.
+- Status: confirmed by a unit test of the evdev table (F1 was `Unidentified`), fixed on fix/linux-input (`e4be7d2`): F1–F12 and Ctrl/Shift/Alt/Super with left/right are named. Not verified: a compositor that sends no keymap (none available)
 
 ### ISSUE-054 — an AltGr press clears the selection and scrolls to the bottom (unconfirmed)
 
@@ -1170,6 +1180,7 @@ rejected by its plan case on a real machine, then either becomes an
 - Evidence: source reading at `da6a81a`
 - Notes: Same mechanism as ISSUE-030; Caps Lock and Hyper may be affected
   the same way.
+- Status: confirmed by unit tests (`named_key(ISO_Level3_Shift)` was `None`; Hyper was not a modifier), fixed on fix/linux-input (`cf1ac04`): AltGr is `NamedKey::AltGraph` and AltGr, Hyper and Caps Lock alone are modifier presses (Caps Lock: user decision 2026-12-01); X11 and xkb follow the keysym when a key is remapped (`4275c91`, `df92053`). E2e 2026-12-01, Wayland, select all then press the lone key: main clears the selection for AltGr and Caps Lock, the branch keeps it; X11: AltGr and Caps Lock keep it, AltGr+q (altgr-intl) types `ä`
 
 ### ISSUE-055 — OSC 0/2 titles are not bounded in grid memory (unconfirmed)
 

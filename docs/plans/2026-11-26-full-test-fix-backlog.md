@@ -31,7 +31,7 @@ Severity S1–S4 as defined in the issue note.
 | 2 | Test tooling | L–M | 8 | 6 |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
-| 5 | Search, links, text, render | L–H | 10 | 8 (fix/search-links-render; ISSUE-033 to an ADR, ISSUE-036 open) |
+| 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 0 |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 0 |
 | 8 | Performance | M–H | 5 | 0 |
@@ -51,8 +51,9 @@ Answer these before the items that depend on them.
   Answer: `#000000`, docs fixed.
 - [ ] **D4** — ISSUE-026: change the Linux pane shortcuts that clash with
   GNOME, or only document the clash?
-- [ ] **D5** — ISSUE-029: modified F1 as xterm `CSI 1;nP` or keep rxvt
+- [x] **D5** — ISSUE-029: modified F1 as xterm `CSI 1;nP` or keep rxvt
   `CSI 11;n~`?
+  Answer: xterm `CSI 1;nP` (2026-12-01).
 - [x] **D6** — ISSUE-034: reply `EINVAL` to an unknown kitty delete
   selector, like kitty?
   Answer: no change; Litty already replies `EINVAL` when the command has
@@ -138,6 +139,14 @@ the verification of every later group.
 - [ ] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
+- [ ] **Follow-up** (S4, L) — grid test
+  `test_kitty_apc_and_sixel_stream_ingestion` asserts a 100 ms wall-clock
+  bound and fails about 1 run in 8 on main ("128KB Sixel took too long:
+  104 ms"). Found in the `fix/linux-input` verification.
+- [ ] **Follow-up** (S4, M) — `tests/yo_shells.rs` fails 9 of 17 when run
+  from the main checkout ("timeout waiting for integration startup and
+  prompt", host prompt shown) but passes from a `/tmp` worktree, on main
+  too; cause not investigated. Found in the `fix/linux-input` verification.
 
 Deferred (not in this backlog until a real user report):
 ISSUE-014, host heap corruption in `cargo test`.
@@ -220,25 +229,25 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 - [x] **ISSUE-038** (S3, L) — history popup drops Space
   (`handle_history_search_key`, `src/app/search_ui.rs:14`).
-  (fix/search-links-render, 77a5d64)
+  (#110, 85b612d; branch 77a5d64)
 - [x] **ISSUE-034** (S4, L) — kitty delete with an unknown selector.
   Needs decision D6. Closed, not a bug: matches the kitty spec (D6).
 - [x] **ISSUE-042** (S4, L) — scanlines example shader makes the window
-  translucent. Needs decision D7. (fix/search-links-render, 24ef0ec)
+  translucent. Needs decision D7. (#110, 85b612d; branch 24ef0ec)
 - [x] **ISSUE-041** (S4, L–M) — plain-text links recognise only http(s);
-  match the schemes OSC 8 accepts. (fix/search-links-render, 6df7e4c)
+  match the schemes OSC 8 accepts. (#110, 85b612d; branch 6df7e4c)
 - [x] **ISSUE-037** (S4, L–M) — bash title shows only the cwd
   (`src/shell/litty.bash`); add the running command like zsh.
-  (fix/search-links-render, ca113f9, 9d558ad)
+  (#110, 85b612d; branch ca113f9, 9d558ad)
 - [x] **ISSUE-039** (S3, M) — find box does not refresh while output
   streams; refresh on grid change, not only on keys.
-  (fix/search-links-render, 19fb3ab, 1a89ef0)
+  (#110, 85b612d; branch 19fb3ab, 1a89ef0)
 - [x] **ISSUE-040** (S4, M) — Ctrl+Click on a soft-wrapped path opens a
   prefix; join wrapped rows when extracting the path.
-  (fix/search-links-render, 110791e)
+  (#110, 85b612d; branch 110791e)
 - [x] **ISSUE-032** (S3, M) — `window-width` / `window-height` give 2 rows
   fewer on Linux (`src/app/window.rs:71` sizing vs decorations/padding).
-  (fix/search-links-render, e8d9dac)
+  (#110, 85b612d; branch e8d9dac)
 - [ ] **ISSUE-036** (S4, M) — Unicode-placeholder images show 1 px seams
   between rows on Wayland (fractional scale). Open, pending a
   reproduction (it reproduces on the headless GNOME Wayland harness).
@@ -280,7 +289,7 @@ ISSUE-014, host heap corruption in `cargo test`.
 
 ## 6. Linux input and IME — `fix/linux-input`
 
-- [ ] **ISSUE-029** (S4, L) — modified F1 encoding. Needs decision D5.
+- [ ] **ISSUE-029** (S4, L) — modified F1 encoding. Decided D5: xterm `CSI 1;nP`.
 - [ ] **ISSUE-027** (S4, L–M) — `keybind = ctrl++=…` parses but never
   matches; match it or report a config error.
 - [ ] **ISSUE-031** (S3, M, rest) — X11 Shift+Click does not extend a
@@ -294,6 +303,15 @@ ISSUE-014, host heap corruption in `cargo test`.
 - [ ] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
   is killed; reproduce needs a user decision (it rewrites dconf input
   sources).
+- [ ] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
+  work for now): `cargo check --target aarch64-apple-darwin` with the new
+  `NamedKey::AltGraph`; the shared `encode` change sends modified F1/F2/F4
+  as `CSI 1;nP/Q/S` on macOS too; `cmd++` matching on Cmd+Shift+= is
+  untested there.
+- [ ] **Follow-up** (S4, L) — Kitty keyboard protocol: AltGr (`AltGraph`)
+  has no functional code yet (Kitty uses 57453 for ISO_Level3_Shift).
+- [ ] **Follow-up** (S4, L) — `Mode_switch` and `ISO_Level5_Shift` are still
+  unnamed keysyms, so pressed alone they are not modifier presses.
 
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 

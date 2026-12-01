@@ -298,7 +298,29 @@ pub fn convert_linux_key(keycode: u32, state: u32, pressed: bool, repeat: bool) 
         109 => Some(NamedKey::PageDown),
         110 => Some(NamedKey::Insert),
         111 => Some(NamedKey::Delete),
+        59 => Some(NamedKey::F1),
+        60 => Some(NamedKey::F2),
+        61 => Some(NamedKey::F3),
+        62 => Some(NamedKey::F4),
+        63 => Some(NamedKey::F5),
+        64 => Some(NamedKey::F6),
+        65 => Some(NamedKey::F7),
+        66 => Some(NamedKey::F8),
+        67 => Some(NamedKey::F9),
+        68 => Some(NamedKey::F10),
+        87 => Some(NamedKey::F11),
+        88 => Some(NamedKey::F12),
+        29 | 97 => Some(NamedKey::Control),
+        42 | 54 => Some(NamedKey::Shift),
+        56 | 100 => Some(NamedKey::Alt),
+        125 | 126 => Some(NamedKey::Super),
         _ => None,
+    };
+    // Left and right modifiers: KEY_LEFTCTRL/SHIFT/ALT/META and their right twins.
+    let location = match evdev {
+        29 | 42 | 56 | 125 => KeyLocation::Left,
+        97 | 54 | 100 | 126 => KeyLocation::Right,
+        _ => KeyLocation::Standard,
     };
 
     let logical = if let Some(n) = named {
@@ -365,7 +387,7 @@ pub fn convert_linux_key(keycode: u32, state: u32, pressed: bool, repeat: bool) 
         logical: logical.clone(),
         unshifted: logical,
         physical: PhysicalKey::Code(code),
-        location: KeyLocation::Standard,
+        location,
         text,
         pressed,
         repeat,
@@ -565,6 +587,31 @@ mod tests {
         assert_eq!(keysym_char(0x0100_0111), Some('đ'));
         assert_eq!(keysym_char(0xff0d), None); // Return
         assert_eq!(keysym_char(0x0100_d800), None); // surrogate
+    }
+
+    /// Without a keymap (Wayland, ISSUE-053) the evdev table alone names
+    /// F-keys and modifiers, so F1 still sends `ESC O P` and Ctrl+Shift+C
+    /// is still Copy.
+    #[test]
+    fn evdev_table_names_function_and_modifier_keys() {
+        let named = |evdev| {
+            let k = convert_linux_key(evdev, 0, true, false);
+            (k.logical, k.unshifted, k.text, k.location)
+        };
+        let n = |name, loc| (Key::Named(name), Key::Named(name), None, loc);
+        let std = KeyLocation::Standard;
+        assert_eq!(named(59), n(NamedKey::F1, std));
+        assert_eq!(named(68), n(NamedKey::F10, std));
+        assert_eq!(named(87), n(NamedKey::F11, std));
+        assert_eq!(named(88), n(NamedKey::F12, std));
+        assert_eq!(named(29), n(NamedKey::Control, KeyLocation::Left));
+        assert_eq!(named(97), n(NamedKey::Control, KeyLocation::Right));
+        assert_eq!(named(42), n(NamedKey::Shift, KeyLocation::Left));
+        assert_eq!(named(54), n(NamedKey::Shift, KeyLocation::Right));
+        assert_eq!(named(56), n(NamedKey::Alt, KeyLocation::Left));
+        assert_eq!(named(100), n(NamedKey::Alt, KeyLocation::Right));
+        assert_eq!(named(125), n(NamedKey::Super, KeyLocation::Left));
+        assert_eq!(named(126), n(NamedKey::Super, KeyLocation::Right));
     }
 
     /// Num Lock picks digits or navigation keys, Shift inverts it (as X

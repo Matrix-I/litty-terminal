@@ -60,7 +60,7 @@ pub(super) fn handle_key(
         .keybinds
         .iter()
         .rev()
-        .find(|(t, _)| keymap::trigger_matches(t, unshifted_key, m))
+        .find(|(t, _)| keymap::trigger_matches(t, unshifted_key, &ev.logical, m))
         .map(|(_, b)| b.clone());
     let builtin = match user_binding {
         Some(keymap::Binding::Action(action)) => {

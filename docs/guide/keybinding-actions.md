@@ -10,6 +10,10 @@ keybind = ctrl+shift+h=text:hello\n
 keybind = cmd+d=unbind
 ```
 
+A character key matches the key you press without Shift (`ctrl+shift+equal`).
+A character that needs Shift to type, such as `+` in `ctrl++`, also matches
+when Shift is held for it (Ctrl+Shift+`=` on a US layout).
+
 | Action Name | Description |
 | :--- | :--- |
 | `new_tab` | Create a new tab in current working directory |

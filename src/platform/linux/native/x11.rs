@@ -7,7 +7,7 @@ use crate::platform::gui::{CursorIcon, Ime, LogicalSize, PhysicalPosition, Physi
 use super::sym;
 use super::xim::{with_xlib_locale, XimContext};
 use super::events::{wm_state_event, wm_state_hidden, OcclusionTracker, WmStateAtoms, convert_linux_key, keysym_char, mods_after_key, mods_from_state, x11_button_event, HeldKeys};
-use crate::platform::input::{Key, KeyInput, KeyLocation, Mods};
+use crate::platform::input::{Key, KeyInput, KeyLocation, Mods, NamedKey};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Once, OnceLock};
 
@@ -360,9 +360,8 @@ fn x11_key_input(evdev: u32, state: u32, pressed: bool, repeat: bool, lookup: im
     let mut key_input = convert_linux_key(evdev, state, pressed, repeat);
     let (sym, text) = lookup(state & !CTRL_ALT_SUPER);
     // The keysym decides the logical key of a named key, as on Wayland
-    // (`Keymap::key`): F-keys and modifiers are not in the evdev table, and a
-    // remapped key (Caps Lock as Escape) means what it produces. Keypad keys
-    // keep `keypad_key`'s Num Lock rules.
+    // (`Keymap::key`): a remapped key (Caps Lock as Escape) means what it
+    // produces. Keypad keys keep `keypad_key`'s Num Lock rules.
     if key_input.location != KeyLocation::Numpad
         && let Some((name, location)) = super::xkb::named_key(sym)
     {
@@ -371,6 +370,21 @@ fn x11_key_input(evdev: u32, state: u32, pressed: bool, repeat: bool, lookup: im
         key_input.text = None;
         key_input.location = location.unwrap_or(key_input.location);
         return key_input;
+    }
+    // The evdev table names F-keys and modifiers only for Wayland without a
+    // keymap; here an unnamed keysym (Right Alt as Compose, an F-key remapped
+    // to text) means the key is not one.
+    if matches!(
+        key_input.logical,
+        Key::Named(
+            NamedKey::F1 | NamedKey::F2 | NamedKey::F3 | NamedKey::F4 | NamedKey::F5 | NamedKey::F6 | NamedKey::F7
+                | NamedKey::F8 | NamedKey::F9 | NamedKey::F10 | NamedKey::F11 | NamedKey::F12
+                | NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super
+        )
+    ) {
+        key_input.logical = Key::Unidentified;
+        key_input.unshifted = Key::Unidentified;
+        key_input.location = KeyLocation::Standard;
     }
     // Keys outside the evdev table (other layouts' extra keys, remapped
     // keycodes) still produce layout text, Shift and AltGr applied. This keeps
@@ -1400,9 +1414,21 @@ mod tests {
         assert_eq!(home.logical, Key::Named(NamedKey::Home));
     }
 
-    /// F-keys and modifiers are not in the evdev table; on X11 they were
-    /// `Unidentified`, so F1–F12 sent nothing (ISSUE-028) and a Shift or Ctrl
-    /// press cleared the selection before Copy (ISSUE-030).
+    /// The evdev table's F-key and modifier names are only a fallback for
+    /// Wayland without a keymap: on X11 the keysym decides, so Right Alt as
+    /// Compose (`compose:ralt`) is not Alt, and an F-key remapped to text types it.
+    #[test]
+    fn x11_remapped_function_and_modifier_keys_follow_the_keysym() {
+        use xkbcommon_dl::keysyms as k;
+        let compose = x11_key_input(100, 0, true, false, |_| (k::Multi_key, None));
+        assert_eq!((compose.logical, compose.unshifted), (Key::Unidentified, Key::Unidentified));
+        let f1 = x11_key_input(59, 0, true, false, |_| (0x61, Some("a".to_string())));
+        assert_eq!((f1.logical, f1.text.as_deref(), f1.unshifted), (Key::Character("a".into()), Some("a"), Key::Character("a".into())));
+    }
+
+    /// F-keys and modifiers take their name from the keysym; before, on X11
+    /// they were `Unidentified`, so F1–F12 sent nothing (ISSUE-028) and a Shift
+    /// or Ctrl press cleared the selection before Copy (ISSUE-030).
     #[test]
     fn x11_function_and_modifier_keys_take_their_name_from_the_keysym() {
         use crate::platform::input::NamedKey;

@@ -430,21 +430,49 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 
 /// Whether a key event matches a trigger. Character keys compare the
 /// unshifted key, so `cmd+shift+[` matches whatever `[` produces with Shift.
-pub fn trigger_matches(t: &Trigger, unshifted: &Key, m: Mods) -> bool {
+/// A character trigger without `shift` also matches the key that types that
+/// character with Shift, so `ctrl++` matches Ctrl+Shift+`=` on a US layout.
+/// Only when Shift is what types it: with Caps Lock on, Alt+Shift+X types
+/// `x` but is not `alt+x`.
+pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> bool {
+    let same_char = |s: &str, c: char| single_char(s).is_some_and(|k| k.to_lowercase().eq(c.to_lowercase()));
+    if let TriggerKey::Char(c) = t.key
+        && m.shift
+        && !t.mods.shift
+        && t.mods == (Mods { shift: false, ..m })
+        && let Key::Character(s) = logical
+        && single_char(s) == Some(c)
+        && !matches!(unshifted, Key::Character(u) if same_char(u, c))
+    {
+        return true;
+    }
     if t.mods != m {
         return false;
     }
     match (&t.key, unshifted) {
         (TriggerKey::Named(n), Key::Named(k)) => n == k,
-        (TriggerKey::Char(c), Key::Character(s)) => single_char(s).is_some_and(|k| k.to_lowercase().eq(c.to_lowercase())),
+        (TriggerKey::Char(c), Key::Character(s)) => same_char(s, *c),
         (TriggerKey::Char(' '), Key::Named(NamedKey::Space)) => true,
         _ => false,
     }
 }
 
-/// Shift, Ctrl, Alt/Option or Cmd/Super pressed on its own.
+/// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
+/// its own: none of them types anything, so none resets the view.
 pub fn is_modifier_key(key: &Key) -> bool {
-    matches!(key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta))
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::Hyper
+                | NamedKey::CapsLock
+        )
+    )
 }
 
 /// Bytes the shell expects for a key press that is not a shortcut. `text` is the
@@ -500,16 +528,23 @@ pub fn encode(platform: Platform, key: &Key, text: Option<&str>, m: Mods, app_cu
             };
             format!("\x1bO{code}").into_bytes()
         }
+        // Modified F1, F2 and F4 as xterm sends them. F3 keeps `CSI 13;n~`:
+        // `CSI 1;nR` would read as a cursor position report.
+        Key::Named(k @ (NamedKey::F1 | NamedKey::F2 | NamedKey::F4)) => {
+            let code = match k {
+                NamedKey::F1 => 'P',
+                NamedKey::F2 => 'Q',
+                _ => 'S',
+            };
+            format!("\x1b[1;{modifier_param}{code}").into_bytes()
+        }
         Key::Named(k) => {
             let num = match k {
                 NamedKey::Insert => 2,
                 NamedKey::Delete => 3,
                 NamedKey::PageUp => 5,
                 NamedKey::PageDown => 6,
-                NamedKey::F1 => 11,
-                NamedKey::F2 => 12,
                 NamedKey::F3 => 13,
-                NamedKey::F4 => 14,
                 NamedKey::F5 => 15,
                 NamedKey::F6 => 17,
                 NamedKey::F7 => 18,
@@ -1156,17 +1191,35 @@ mod tests {
     #[test]
     fn triggers_match_unshifted_keys_with_exact_modifiers() {
         let t = parse_trigger("cmd+shift+bracket_left").unwrap();
-        assert!(trigger_matches(&t, &ch("["), CMD_SHIFT));
-        assert!(!trigger_matches(&t, &ch("["), CMD));
+        assert!(trigger_matches(&t, &ch("["), &ch("{"), CMD_SHIFT));
+        assert!(!trigger_matches(&t, &ch("["), &ch("["), CMD));
         let t = parse_trigger("ctrl+K").unwrap();
-        assert!(trigger_matches(&t, &ch("k"), CTRL));
-        assert!(trigger_matches(&parse_trigger("ctrl+space").unwrap(), &Key::Named(NamedKey::Space), CTRL));
-        assert!(trigger_matches(&parse_trigger("alt+enter").unwrap(), &Key::Named(NamedKey::Enter), ALT));
+        assert!(trigger_matches(&t, &ch("k"), &ch("k"), CTRL));
+        assert!(trigger_matches(&parse_trigger("ctrl+space").unwrap(), &Key::Named(NamedKey::Space), &Key::Named(NamedKey::Space), CTRL));
+        assert!(trigger_matches(&parse_trigger("alt+enter").unwrap(), &Key::Named(NamedKey::Enter), &Key::Named(NamedKey::Enter), ALT));
+    }
+
+    #[test]
+    fn a_shifted_character_trigger_matches_the_key_that_types_it() {
+        let ctrl_shift = Mods { shift: true, ..CTRL };
+        let plus = parse_trigger("ctrl++").unwrap();
+        // US layout: `+` is Shift+`=`.
+        assert!(trigger_matches(&plus, &ch("="), &ch("+"), ctrl_shift));
+        // A layout with an unshifted `+` key.
+        assert!(trigger_matches(&plus, &ch("+"), &ch("+"), CTRL));
+        assert!(!trigger_matches(&plus, &ch("="), &ch("="), CTRL));
+        assert!(!trigger_matches(&plus, &ch("="), &ch("+"), Mods { shift: true, ..CTRL_ALT }));
+        // An explicit `shift` still names the unshifted key.
+        let t = parse_trigger("ctrl+shift+equal").unwrap();
+        assert!(trigger_matches(&t, &ch("="), &ch("+"), ctrl_shift));
+        assert!(!trigger_matches(&parse_trigger("ctrl+equal").unwrap(), &ch("="), &ch("+"), ctrl_shift));
+        // Caps Lock on: Shift gives back lowercase, so Alt+Shift+X is still not `alt+x`.
+        assert!(!trigger_matches(&parse_trigger("alt+x").unwrap(), &ch("x"), &ch("x"), Mods { shift: true, ..ALT }));
     }
 
     #[test]
     fn modifier_keys_alone() {
-        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::Super, NamedKey::Meta] {
+        for k in [NamedKey::Shift, NamedKey::Control, NamedKey::Alt, NamedKey::AltGraph, NamedKey::Super, NamedKey::Meta, NamedKey::Hyper, NamedKey::CapsLock] {
             assert!(is_modifier_key(&Key::Named(k)), "{k:?}");
         }
         assert!(!is_modifier_key(&Key::Named(NamedKey::Enter)));
@@ -1193,6 +1246,18 @@ mod tests {
         assert_eq!(enc(mac, &ch("ệ"), Some("ệ"), NONE, false), "ệ".as_bytes());
         assert_eq!(enc(mac, &Key::Named(NamedKey::Tab), None, Mods { shift: true, ..NONE }, false), b"\x1b[Z");
         assert!(encode(mac, &Key::Named(NamedKey::Shift), None, NONE, false).is_none());
+    }
+
+    #[test]
+    fn modified_f1_to_f4_use_xterm_letters() {
+        let enc = |k, m| encode(Platform::Linux, &Key::Named(k), None, m, false).unwrap();
+        assert_eq!(enc(NamedKey::F1, Mods { shift: true, ..NONE }), b"\x1b[1;2P");
+        assert_eq!(enc(NamedKey::F1, ALT), b"\x1b[1;3P");
+        assert_eq!(enc(NamedKey::F1, CTRL), b"\x1b[1;5P");
+        assert_eq!(enc(NamedKey::F2, CTRL), b"\x1b[1;5Q");
+        assert_eq!(enc(NamedKey::F4, CTRL_ALT), b"\x1b[1;7S");
+        // `CSI 1;nR` would read as a cursor position report, as in the Kitty encoding.
+        assert_eq!(enc(NamedKey::F3, CTRL), b"\x1b[13;5~");
     }
 
     struct K {

@@ -64,6 +64,8 @@ pub enum NamedKey {
     Shift,
     Control,
     Alt,
+    /// AltGr (`ISO_Level3_Shift`): picks a layout's third level.
+    AltGraph,
     Super,
     Meta,
     Hyper,
