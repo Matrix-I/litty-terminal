@@ -500,16 +500,23 @@ pub fn encode(platform: Platform, key: &Key, text: Option<&str>, m: Mods, app_cu
             };
             format!("\x1bO{code}").into_bytes()
         }
+        // Modified F1, F2 and F4 as xterm sends them. F3 keeps `CSI 13;n~`:
+        // `CSI 1;nR` would read as a cursor position report.
+        Key::Named(k @ (NamedKey::F1 | NamedKey::F2 | NamedKey::F4)) => {
+            let code = match k {
+                NamedKey::F1 => 'P',
+                NamedKey::F2 => 'Q',
+                _ => 'S',
+            };
+            format!("\x1b[1;{modifier_param}{code}").into_bytes()
+        }
         Key::Named(k) => {
             let num = match k {
                 NamedKey::Insert => 2,
                 NamedKey::Delete => 3,
                 NamedKey::PageUp => 5,
                 NamedKey::PageDown => 6,
-                NamedKey::F1 => 11,
-                NamedKey::F2 => 12,
                 NamedKey::F3 => 13,
-                NamedKey::F4 => 14,
                 NamedKey::F5 => 15,
                 NamedKey::F6 => 17,
                 NamedKey::F7 => 18,
@@ -1193,6 +1200,18 @@ mod tests {
         assert_eq!(enc(mac, &ch("ệ"), Some("ệ"), NONE, false), "ệ".as_bytes());
         assert_eq!(enc(mac, &Key::Named(NamedKey::Tab), None, Mods { shift: true, ..NONE }, false), b"\x1b[Z");
         assert!(encode(mac, &Key::Named(NamedKey::Shift), None, NONE, false).is_none());
+    }
+
+    #[test]
+    fn modified_f1_to_f4_use_xterm_letters() {
+        let enc = |k, m| encode(Platform::Linux, &Key::Named(k), None, m, false).unwrap();
+        assert_eq!(enc(NamedKey::F1, Mods { shift: true, ..NONE }), b"\x1b[1;2P");
+        assert_eq!(enc(NamedKey::F1, ALT), b"\x1b[1;3P");
+        assert_eq!(enc(NamedKey::F1, CTRL), b"\x1b[1;5P");
+        assert_eq!(enc(NamedKey::F2, CTRL), b"\x1b[1;5Q");
+        assert_eq!(enc(NamedKey::F4, CTRL_ALT), b"\x1b[1;7S");
+        // `CSI 1;nR` would read as a cursor position report, as in the Kitty encoding.
+        assert_eq!(enc(NamedKey::F3, CTRL), b"\x1b[13;5~");
     }
 
     struct K {
