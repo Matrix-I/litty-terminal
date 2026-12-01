@@ -34,7 +34,7 @@ Severity S1–S4 as defined in the issue note.
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 open) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 2 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 deferred) |
-| 8 | Performance | M–H | 5 | 0 |
+| 8 | Performance | M–H | 5 | 1 (ISSUE-016 not reproduced) |
 
 ## Decisions
 
@@ -65,6 +65,8 @@ Answer these before the items that depend on them.
   (2026-11-30).
 - [ ] **D8** — ISSUE-003 / ISSUE-015: should macOS drive ProMotion at
   120 Hz, and which `+bench-perf` / `+bench-stress` limits apply to Linux?
+  Linux limits: measure first (`powersave` and `performance` governors),
+  then decide (2026-12-01). macOS part deferred with the macOS items.
 
 ## 1. Docs — `docs/<topic>`
 
@@ -364,8 +366,9 @@ ISSUE-014, host heap corruption in `cargo test`.
   (re-run on an idle machine before treating as a bug).
 - [ ] **ISSUE-003** (S3, M–H) — macOS reports no refresh rate, scroll at
   60 fps. Needs decision D8.
-- [ ] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
-  frame on 60 Hz (frame pacing).
+- [x] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
+  frame on 60 Hz (frame pacing). Not reproduced 2026-12-01 on eDP or HDMI,
+  scale 1.0 and 1.25, old and new builds; closed (see issue note).
 - [ ] **ISSUE-015** (S3, H) — Linux misses several `+bench-perf` /
   `+bench-stress` limits. Needs decision D8 for the limits.
 
