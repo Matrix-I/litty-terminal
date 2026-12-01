@@ -261,11 +261,33 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   shaped (complex script shaping). Moved to its own ADR (shaping engine).
 - [ ] **Follow-up** (S4, M) — multi-row hover underline: hover underlines
   only the hovered row of a wrapped link.
-- [ ] **Follow-up** (S3, M) — SSD window size (ISSUE-032): on compositors
-  that draw the frame themselves (KDE, sway tiled) a new window opens 2
-  rows taller than configured, because the platform layer has no resize
-  call. Needs a platform `request_inner_size` (X11 + Wayland, macOS
-  no-op). User decision 2026-11-30.
+- [x] **Follow-up** (S3, M) — SSD window size (ISSUE-032): on compositors
+  that force a frame on a client-sized window (sway floating with
+  `border normal`) a new window opened 2 rows taller than configured,
+  because the platform layer had no resize call. Fixed with a platform
+  `request_inner_size` (Wayland; X11 and macOS explicit no-ops) and a
+  correction when the compositor frames the window (branch
+  fix/ssd-window-size, 862c614). e2e on sway 1.11 headless, floating,
+  `border normal`, `stty size`: 7164c89 `32 100`, 862c614 exactly one
+  line `30 100`. A KDE virtual KWin session does not reproduce the bug
+  (`30 100` before the fix; likely because KWin keeps the client-side
+  frame Litty asks for, not verified). X11 on the dev host (Xwayland)
+  shows `30 94` both before and after the fix: unrelated, not
+  investigated. Not covered: GNOME Wayland (CSD, unchanged by
+  construction), macOS compile, `wayland_smoke.py` (weston) and
+  `wayland_sway_smoke.py` (wtype/wlrctl missing), not run. User
+  decisions 2026-11-30 and 2026-12-01 (Wayland only; once at creation):
+  plan docs/plans/2026-12-01-ssd-window-size.md.
+- [ ] **Follow-up** (S4, M) — SSD frame hand-back: a window corrected at
+  creation is not resized when the compositor later hands the frame back
+  (`ServerDecorations(false)`, `src/app/csd.rs` `set_server_decorations`):
+  Litty's title band then costs 2 rows. Excluded by the 2026-12-01
+  decision; reopen on a user report.
+- [ ] **Follow-up** (S3, M) — X11 column shortfall: on the dev host's X11
+  (Xwayland, GNOME session) `window-width = 100`, `window-height = 30`
+  gives `stty size` `30 94`, before and after fix/ssd-window-size; cause
+  unknown, not investigated. ISSUE-032 measured `30 100` on headless
+  GNOME X11.
 - [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
   bash-preexec users.
 - [ ] **Follow-up** (S4, L) — nushell title check (`src/shell/litty.nu`).

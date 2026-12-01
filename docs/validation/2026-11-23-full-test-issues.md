@@ -836,7 +836,7 @@ rejected by its plan case on a real machine, then either becomes an
   and screenshots kept outside the repo
 - Notes: `src/app/window.rs:71` sizes the window as rows × cell + padding,
   but Linux draws its own title bar inside that area.
-- Status: fixed on main in #110 (`85b612d`; branch commit `e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Frames drawn by the compositor (KDE, sway tiled) still add 2 rows: backlog follow-up (decided 2026-11-30)
+- Status: fixed on main in #110 (`85b612d`; branch commit `e8d9dac`): `stty size` is `30 100` on X11 and Wayland (GNOME). Windows framed by the compositor (sway floating with `border normal`) added 2 rows until `862c614` (branch fix/ssd-window-size): sway 1.11 headless `stty size` was `32 100` before and is `30 100` after; compositor-framed Wayland windows are now exact. KDE virtual KWin did not reproduce it (`30 100` before). GNOME Wayland (CSD) unchanged by construction; macOS not compiled; the dev host's X11 (Xwayland) shows `30 94` before and after 862c614: separate backlog follow-up
 
 ### ISSUE-033 — Devanagari and some combining marks are not shaped
 
