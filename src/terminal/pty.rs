@@ -1603,7 +1603,10 @@ mod tests {
     impl ShellScript {
         fn new(name: &str, body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
-            let path = std::path::PathBuf::from(format!("/tmp/litty-shell-{name}-{}", std::process::id()));
+            // Next to the test binary: the kernel already executes from there,
+            // so a `noexec` `/tmp` cannot fail the exec-fallback preconditions.
+            let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+            let path = dir.join(format!("litty-shell-{name}-{}", std::process::id()));
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             Self(path)
@@ -1614,6 +1617,14 @@ mod tests {
         fn drop(&mut self) {
             if let Err(error) = std::fs::remove_file(&self.0) { eprintln!("shell script fixture cleanup failed: {}", error.kind()); }
         }
+    }
+
+    #[test]
+    fn shell_script_fixture_lives_next_to_the_test_binary() {
+        let script = ShellScript::new("location", "#!/bin/sh\nexit 0\n");
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(script.0.parent(), Some(exe_dir.as_path()), "a noexec /tmp must not matter: {}", script.path());
+        assert!(is_executable_file(script.path()));
     }
 
     /// Spawns `script` as `$SHELL` with `/bin/sh` as the login shell and
@@ -1681,11 +1692,39 @@ mod tests {
         assert!(warning.contains(&io::Error::from_raw_os_error(libc::ENOENT).to_string()), "{warning}");
     }
 
-    /// Spawns a non-login POSIX `/bin/sh`, which reads only `$ENV` (unset in the
-    /// test environment), so tests that type into it do not depend on `$SHELL`
-    /// or `HOME` (ISSUE-012).
+    /// Spawns a non-login POSIX `/bin/sh`, which reads only `$ENV`; `ENV` is
+    /// passed empty, so a host `ENV` never runs a startup file, and tests that
+    /// type into it do not depend on `$SHELL`, `HOME` or `ENV` (ISSUE-012).
     fn spawn_test_shell() -> Pty {
-        Pty::spawn_program("/bin/sh", &["sh"], &[], (80, 24), (8, 16)).expect("spawn /bin/sh")
+        Pty::spawn_program("/bin/sh", &["sh"], &[("ENV", "")], (80, 24), (8, 16)).expect("spawn /bin/sh")
+    }
+
+    #[test]
+    fn test_shell_gets_an_empty_env_so_no_startup_file_runs() {
+        let pty = spawn_test_shell();
+        let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
+        let screen = |g: &Grid| -> String {
+            let row = |r: usize| -> String { g.display_row(r).iter().map(|c| char::from_u32(c.codepoint).filter(|&c| c != '\0').unwrap_or(' ')).collect() };
+            (0..24).map(|r| row(r).trim_end().to_string()).collect::<Vec<_>>().join("\n")
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify_grid = grid.clone();
+        pty.spawn_reader(grid, move || {
+            let _ = tx.send(screen(&notify_grid.lock()));
+        }, || {})
+        .expect("spawn reader");
+        // `%s` keeps the marker out of the echoed command line.
+        pty.write(b"printf 'env%s=[%s]\\n' '' \"${ENV-unset}\"\r").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut last = String::new();
+        while let Ok(text) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            let done = text.contains("env=[");
+            last = text;
+            if done {
+                break;
+            }
+        }
+        assert!(last.contains("env=[]"), "the test shell must get ENV set and empty:\n{last}");
     }
 
     #[test]

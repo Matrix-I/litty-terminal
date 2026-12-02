@@ -124,9 +124,10 @@ the verification of every later group.
   host (lavapipe, full suite). Closed 2026-12-01 (user decision): not
   treated as a bug, won't fix.
 
-- [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` reports ok
+- [x] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` reports ok
   when skipped, and its skip text says "unset" for any value other than 1
   (`src/platform/process.rs`). Found in the `fix/test-tooling` review.
+  Done on fix/test-tooling-followups.
 - [ ] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
   struct literal (`src/platform/linux/native/xim.rs`); share a private
   constructor. Found in the `fix/test-tooling` review.
@@ -140,12 +141,16 @@ the verification of every later group.
 - [x] **Follow-up** (S4, L) — `docs/guide/configuration.md:109` bell-audio
   example gives only the macOS sound path. Found in the `fix/test-tooling`
   review. Done 2026-12-02 (docs, on main).
-- [ ] **Follow-up** (S4, L) — the Task 3 PTY helper inherits `$ENV`; an
+- [x] **Follow-up** (S4, L) — the Task 3 PTY helper inherits `$ENV`; an
   interactive `sh` would source it (`src/terminal/pty.rs`
   `spawn_test_shell`). Found in the `fix/test-tooling` review.
-- [ ] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
+  Done on fix/test-tooling-followups.
+- [x] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
+  Done on fix/test-tooling-followups (xdg-open smoke only; the Python
+  smokes, the other X11 tests and a full Xvfb run stay out; pending the
+  PR CI run).
 - [x] **Follow-up** (S4, L) — grid test
   `test_kitty_apc_and_sixel_stream_ingestion` asserts a 100 ms wall-clock
   bound and fails about 1 run in 8 on main ("128KB Sixel took too long:
@@ -206,10 +211,23 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   On macOS `pipe()` is not atomically close-on-exec, so a concurrent
   helper fork can hold the write end and cause that delay. Found in the
   `fix/lifecycle-config` review.
-- [ ] **Follow-up** (S4, L) — the `ShellScript` test fixture in
+- [x] **Follow-up** (S4, L) — the `ShellScript` test fixture in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
   `CARGO_TARGET_TMPDIR`. Found in the `fix/lifecycle-config` review.
+  Done on fix/test-tooling-followups.
+- [ ] **Follow-up** (S4, L) — `hung_helper.sh` in `src/security_poc.rs`
+  (`poc_cwe400_hung_paste_helpers_are_killed_and_bounded`) execs from the
+  temp dir, so it fails on a `noexec` `/tmp`. Found in the
+  `fix/test-tooling-followups` review.
+- [ ] **Follow-up** (S4, L) — the login-shell tests in
+  `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
+  still read a host `$ENV`. Found in the `fix/test-tooling-followups`
+  review.
+- [ ] **Follow-up** (S4, L) — three other hidden-window helpers and the
+  RandR skip in the `src/platform/linux/native/x11.rs` tests still skip
+  silently under `LITTY_REQUIRE_X11`; none is in the CI Xvfb step today.
+  Found in the `fix/test-tooling-followups` review.
 - [ ] **Follow-up** (S4, L) — polish from the `fix/lifecycle-config`
   review: `wait_for_replies` busy-spins for < 1 ms (`as_millis`
   truncation, `notify_bus.rs`); stale doc comment on
@@ -404,10 +422,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **REV-01** (S3, H) — file drag-and-drop only on Wayland; X11 needs
   XDND. Closed 2026-12-01 (user decision): not treated as a bug, won't
   fix.
-- [ ] **Follow-up** (S4, L) — CI runs `cargo test` without `DISPLAY`, so
+- [x] **Follow-up** (S4, L) — CI runs `cargo test` without `DISPLAY`, so
   the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
   skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the
   `fix/linux-windows-dialogs` review.
+  Done on fix/test-tooling-followups.
 - [ ] **Follow-up** (S4, L, unconfirmed) — under a reparenting window
   manager with server decorations, X11 `outer_position` is the client
   corner while `set_outer_position` places the frame, so cascaded new

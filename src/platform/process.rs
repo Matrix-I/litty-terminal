@@ -236,18 +236,46 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn xdg_open_smoke_runs_only_on_1_and_rejects_other_values() {
+        use std::ffi::OsStr;
+        assert_eq!(xdg_open_smoke_enabled(None), Ok(false));
+        assert_eq!(xdg_open_smoke_enabled(Some(OsStr::new("1"))), Ok(true));
+        let err = xdg_open_smoke_enabled(Some(OsStr::new("true"))).unwrap_err();
+        assert!(err.contains("LITTY_XDG_OPEN_SMOKE=\"true\"") && err.contains("must be 1"), "{err}");
+        assert!(xdg_open_smoke_enabled(Some(OsStr::new(""))).is_err());
+    }
+
+    /// Whether the xdg-open smoke runs: `None` (unset) skips, `1` runs, and
+    /// any other value is a misconfiguration the run must not pass over.
+    #[cfg(target_os = "linux")]
+    fn xdg_open_smoke_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+        match value {
+            None => Ok(false),
+            Some(v) if v == "1" => Ok(true),
+            Some(v) => Err(format!("LITTY_XDG_OPEN_SMOKE={:?} must be 1 (or unset to skip)", v.to_string_lossy())),
+        }
+    }
+
     /// Drives the production `open_target` through the real `xdg-open`; a stub
     /// `$BROWSER` records what the utility dispatches. Runs only when
     /// `LITTY_XDG_OPEN_SMOKE=1` (set by `scripts/linux/run.sh`): on a desktop
     /// session `xdg-open` can reach real apps through the shared `HOME`.
+    /// A skip still reports `ok` (libtest has no skipped state); look for the
+    /// skip line with `--nocapture`.
     #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "needs xdg-utils; set LITTY_XDG_OPEN_SMOKE=1 (done by scripts/linux/run.sh)"]
     fn linux_xdg_open_dispatch_smoke() {
         use std::os::unix::fs::PermissionsExt;
-        if std::env::var_os("LITTY_XDG_OPEN_SMOKE").as_deref() != Some("1".as_ref()) {
-            eprintln!("LITTY_XDG_OPEN_SMOKE unset; skipping (it opens real apps on a desktop session)");
-            return;
+        match xdg_open_smoke_enabled(std::env::var_os("LITTY_XDG_OPEN_SMOKE").as_deref()) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("LITTY_XDG_OPEN_SMOKE not set; skipping (it opens real apps on a desktop session)");
+                return;
+            }
+            Err(e) => panic!("{e}"),
         }
         let dir = std::env::temp_dir().join(format!("litty-xdg-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -264,6 +292,9 @@ mod tests {
         // SAFETY: ignored test, run alone, before any other thread reads the environment.
         unsafe {
             std::env::set_var("BROWSER", &stub);
+            // xdg-open tries `run-mailcap` before `$BROWSER` (generic mode); an empty
+            // mailcap list makes it fall through, where mailcap is installed.
+            std::env::set_var("MAILCAPS", "/dev/null");
             std::env::remove_var("DISPLAY");
             std::env::remove_var("WAYLAND_DISPLAY");
         }
