@@ -362,8 +362,8 @@ impl EventHandler<AppEvent> for App {
             drop(g);
             let size = s.window.inner_size();
             let refresh = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz);
-            println!("{{\"benchmark\":\"scroll_swapchain\",\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},\"custom_shaders\":{},\"warmup_ms\":1000,\"scenario_ms\":5000}}",
-                size.width, size.height, s.window.scale_factor(), refresh.unwrap_or(0), s.config.custom_shaders.len());
+            println!("{{\"benchmark\":\"scroll_swapchain\",\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},\"custom_shaders\":{},\"warmup_ms\":1000,\"scenario_ms\":5000}}",
+                size.width, size.height, s.window.scale_factor(), refresh.unwrap_or(0), crate::bench::cpu_power_json(), s.config.custom_shaders.len());
             s.renderer.start_frame_capture(s.occluded);
             self.scroll_fps_run = Some(frame_metrics::ScrollRun::new());
             s.window.request_redraw();

@@ -51,6 +51,18 @@ pub fn print_cpu_power_note() {
     }
 }
 
+/// `"cpu_power":<setting>` for the benchmarks that print one JSON line and
+/// whose results move with the CPU power setting (backlog item 434); `null`
+/// when the setting cannot be read.
+pub fn cpu_power_field(setting: Option<&str>) -> String {
+    let value = setting.map_or(crate::json::Json::Null, |s| crate::json::Json::Str(s.to_owned()));
+    format!("\"cpu_power\":{}", value.encode())
+}
+
+pub fn cpu_power_json() -> String {
+    cpu_power_field(crate::platform::cpu_power_setting().as_deref())
+}
+
 #[derive(Debug, Clone)]
 pub enum BenchCommand {
     OpenTabInLastWindow,
@@ -836,6 +848,13 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_power_field_names_the_setting_or_null() {
+        assert_eq!(cpu_power_field(Some("balanced")), "\"cpu_power\":\"balanced\"");
+        assert_eq!(cpu_power_field(None), "\"cpu_power\":null");
+        assert_eq!(cpu_power_field(Some("a\"b")), "\"cpu_power\":\"a\\\"b\"");
+    }
 
     /// D8: the slowest `performance`-profile run of c3c5860 on the
     /// reference i5-8365U (297,153 lines/s) passes; the floor itself passes.

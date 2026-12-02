@@ -188,6 +188,12 @@ indicative, not a benchmark.
 
 Run them on a release build (`cargo build --release`). Each in-app benchmark
 opens a real window and prints one JSON line.
+`+bench-input-latency`, `+bench-first-frame` and `+bench-scroll-fps` include
+`cpu_power`, the CPU power setting of the run as the OS reports it (on Linux
+the `energy_performance_preference` or governor string, e.g.
+`balance_performance`, `performance`; `null` when unreadable). Their CPU-side
+stages are up to 2–4x slower under a balanced power profile than under
+`performance`.
 
 | Command | Measures | Notes |
 | :--- | :--- | :--- |

@@ -454,10 +454,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
   `macos_stress_floor_stays_350k` were never compiled; this Linux host
   cannot cross-compile, `build.rs` panics).
-- [ ] **Follow-up** (S4, L) — print the CPU power setting in the other
+- [x] **Follow-up** (S4, L) — print the CPU power setting in the other
   benches (`+bench-dsr`, `+bench-input-latency`, `+bench-first-frame`,
   `+bench-pty-throughput`, `+bench-scroll-fps`, `+bench-ram`) if their
   results prove profile-sensitive.
+  Done for the three sensitive benches; dsr, pty-throughput and ram measured
+  insensitive (2026-12-02).
 - [x] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
   read, APC, Sixel, stress stall); they jump 3–5x under `balanced`,
   consistent with CPU frequency ramp-up.

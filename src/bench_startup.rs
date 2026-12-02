@@ -123,7 +123,7 @@ fn stats_json(name: &str, values: &[f64]) -> String {
 }
 
 /// Summary line: run 1 as `first_run`, the others summarized per stage.
-pub fn summary(runs: &[Stages]) -> String {
+pub fn summary(runs: &[Stages], cpu_power: Option<&str>) -> String {
     let first = runs.first().map_or_else(|| "null".to_string(), Stages::report_line);
     let rest = runs.get(1..).unwrap_or_default();
     let stage = |f: fn(&Stages) -> f64| rest.iter().map(f).collect::<Vec<_>>();
@@ -141,7 +141,8 @@ pub fn summary(runs: &[Stages]) -> String {
         )
     };
     format!(
-        "{{\"benchmark\":\"first_frame\",\"endpoint\":\"gpu_complete\",\"runs\":{},\"first_run\":{first},\"later_runs\":{later}}}",
+        "{{\"benchmark\":\"first_frame\",\"endpoint\":\"gpu_complete\",{},\"runs\":{},\"first_run\":{first},\"later_runs\":{later}}}",
+        crate::bench::cpu_power_field(cpu_power),
         runs.len(),
     )
 }
@@ -203,7 +204,7 @@ pub fn run(runs: usize) -> Result<(), String> {
         println!("{{\"run\":{},\"stages\":{}}}", i + 1, stages.report_line());
         results.push(stages);
     }
-    println!("{}", summary(&results));
+    println!("{}", summary(&results, crate::platform::cpu_power_setting().as_deref()));
     Ok(())
 }
 
@@ -242,7 +243,8 @@ mod tests {
     #[test]
     fn summary_reports_run_one_apart_from_the_rest() {
         let run = |t: f64| Stages { exec_ms: 0.0, init_ms: t, first_submit_ms: 0.0, gpu_ms: 0.0 };
-        let json = summary(&[run(500.0), run(10.0), run(30.0)]);
+        let json = summary(&[run(500.0), run(10.0), run(30.0)], Some("performance"));
+        assert!(json.contains("\"endpoint\":\"gpu_complete\",\"cpu_power\":\"performance\","));
         assert!(json.contains("\"runs\":3"));
         assert!(json.contains("\"first_run\":{\"exec_ms\":0.000,\"init_ms\":500.000"));
         assert!(json.contains("\"init_ms\":{\"min\":10.000,\"mean\":20.000,\"p50\":10.000,\"max\":30.000}"));
@@ -251,7 +253,8 @@ mod tests {
 
     #[test]
     fn a_single_run_has_no_later_runs_summary() {
-        let json = summary(&[Stages { exec_ms: 1.0, init_ms: 2.0, first_submit_ms: 3.0, gpu_ms: 4.0 }]);
+        let json = summary(&[Stages { exec_ms: 1.0, init_ms: 2.0, first_submit_ms: 3.0, gpu_ms: 4.0 }], None);
+        assert!(json.contains("\"cpu_power\":null,"), "{json}");
         assert!(json.ends_with("\"later_runs\":null}"), "{json}");
         assert!(Json::parse(&json).is_ok(), "summary must be valid JSON: {json}");
     }

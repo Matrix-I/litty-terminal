@@ -214,6 +214,7 @@ impl InputLatencyRun {
             height_px: size.height,
             scale_factor: s.window.scale_factor(),
             monitor_millihz: s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz).unwrap_or(0),
+            cpu_power: crate::platform::cpu_power_setting(),
         };
         Some(Ok(bench_input::report(&self.samples, &info)))
     }
