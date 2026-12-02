@@ -1670,6 +1670,26 @@ mod tests {
         (warning, found)
     }
 
+    /// The passwd lookup (NSS, maybe LDAP) runs only when the first choice
+    /// cannot run: `$SHELL` when set, else the default shell.
+    #[test]
+    fn the_passwd_shell_is_looked_up_only_when_the_first_choice_cannot_run() {
+        let lookups = std::cell::Cell::new(0);
+        let start = |env_shell: Option<&str>| {
+            lookups.set(0);
+            let (pty, shell) = Pty::spawn_first_shell(env_shell, || { lookups.set(lookups.get() + 1); Some("/bin/sh".into()) },
+                &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, |_| {}).expect("spawn a shell");
+            pty.write(b"exit\r").ok();
+            (shell, lookups.get())
+        };
+        assert_eq!(start(Some("/bin/sh")), ("/bin/sh".to_string(), 0), "a runnable $SHELL needs no lookup");
+        assert_eq!(start(Some("/nonexistent/shell")), ("/bin/sh".to_string(), 1), "an unusable $SHELL falls back to passwd");
+        let default_runs = is_executable_file(DEFAULT_SHELL);
+        let (shell, unset_lookups) = start(None);
+        assert_eq!(unset_lookups, usize::from(!default_runs), "an unset $SHELL looks up passwd only without {DEFAULT_SHELL}");
+        assert_eq!(shell, if default_runs { DEFAULT_SHELL } else { "/bin/sh" });
+    }
+
     /// Reads the pane (without a reader thread) until `wanted` shows up, for up to 10 s.
     fn pty_output_contains(pty: &Pty, wanted: &[u8]) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
