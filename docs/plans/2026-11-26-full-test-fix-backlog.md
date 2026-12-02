@@ -378,6 +378,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the packages (#113, ff353c3; branch e7803d8); without it the paste is
   still cancelled (e2e 2026-12-02, see the issue note).
   `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
+- [ ] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
+  Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
+  the `wl-paste` fallback ran past the 450 ms paste deadline
+  (`src/platform/clipboard.rs` `read_clipboard_with`), so `xclip` was never
+  tried and the paste did nothing. Seen only in the `fix/paste-dialog-text`
+  X11 test setup (Xvfb plus the host's GNOME session socket); check a real
+  desktop session first.
 - [x] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
   makes a new window instead of moving it there. X11 window position was
   cached at creation. (#113, ff353c3; branch bd21a1f)
