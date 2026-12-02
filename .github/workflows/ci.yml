@@ -121,6 +121,13 @@ jobs:
           platform::linux::native::x11::tests::a_mapped_window_keeps_its_origin_when_resized
           platform::linux::native::window::tests::an_x11_size_request_updates_the_cached_inner_size
           --exact
+      - name: Stdout error test (Xvfb, lavapipe)
+        if: runner.os == 'Linux'
+        # +bench-pty-throughput opens a window, so the test is ignored in
+        # the headless run above.
+        run: >-
+          xvfb-run -a -s "-screen 0 1280x800x24"
+          cargo test --test stdout_errors -- --include-ignored
       - name: xdg-open dispatch smoke
         if: runner.os == 'Linux'
         # Drives open_target through the real xdg-open with a stub $BROWSER

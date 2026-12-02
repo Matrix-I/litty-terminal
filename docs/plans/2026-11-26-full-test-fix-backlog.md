@@ -127,7 +127,7 @@ the verification of every later group.
 - [x] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` reports ok
   when skipped, and its skip text says "unset" for any value other than 1
   (`src/platform/process.rs`). Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
   struct literal (`src/platform/linux/native/xim.rs`); share a private
   constructor. Found in the `fix/test-tooling` review.
@@ -149,11 +149,11 @@ the verification of every later group.
 - [x] **Follow-up** (S4, L) — the Task 3 PTY helper inherits `$ENV`; an
   interactive `sh` would source it (`src/terminal/pty.rs`
   `spawn_test_shell`). Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [x] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups (xdg-open smoke only; the Python
+  Done in #120 (0c1fd93) (xdg-open smoke only; the Python
   smokes, the other X11 tests and a full Xvfb run stay out; pending the
   PR CI run).
 - [x] **Follow-up** (S4, L) — grid test
@@ -200,10 +200,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the shell that runs; with an unusable `$SHELL` history import picks no
   shell file and the AI context names the bad path. Found in the
   `fix/lifecycle-config` plan.
-- [ ] **Follow-up** (S4, L) — unknown CLI options still start the terminal
+- [x] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
-  Fixed on fix/cli-followups, tick after merge: `litty: unknown option '<arg>'` (control
+  Fixed in #125 (438b82e): `litty: unknown option '<arg>'` (control
   characters escaped) and exit 2, no window; an empty argument counts as
   unknown; macOS ignores `-psn_*` (user decision 2026-12-02).
 - [ ] **Follow-up** (S4, M) — `litty -e <cmd>` (used by xdg-terminal-exec,
@@ -211,18 +211,19 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   opening a shell that ignored the command. Add `-e` as a feature: run the
   command in the first pane (user decision 2026-12-02: keep exit 2 until
   then; mention it in the release notes).
-- [ ] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
+- [x] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
   and the benchmark reports still print with `println!`/`print!` and panic
   on a closed pipe, like `+list-themes` did. Found in the
   `fix/cli-followups` sweep.
+  Fixed in #126 (314e12a).
 - [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
-- [ ] **Follow-up** (S4, L) — `+list-themes` prints with `println!`
+- [x] **Follow-up** (S4, L) — `+list-themes` prints with `println!`
   (`src/main.rs`) and panics on a closed pipe
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
   found in the `fix/lifecycle-config` review.
-  Fixed on fix/cli-followups, tick after merge.
+  Fixed in #125 (438b82e).
 - [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
   on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
   `wait_exec`); a shell on a hung filesystem delays a new window or tab.
@@ -233,7 +234,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
   `CARGO_TARGET_TMPDIR`. Found in the `fix/lifecycle-config` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L) — `hung_helper.sh` in `src/security_poc.rs`
   (`poc_cwe400_hung_paste_helpers_are_killed_and_bounded`) execs from the
   temp dir, so it fails on a `noexec` `/tmp`. Found in the
@@ -275,10 +276,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — the macOS Check for Updates dialog does not
   warn before offering Update Now when the install folder is not
   writable (the install itself now refuses before downloading).
-- [ ] **Follow-up** (S4, M) — a root-run `litty +update` on a package
+- [x] **Follow-up** (S4, M) — a root-run `litty +update` on a package
   install is not detected as package-managed (root can write `/usr/bin`)
   and would overwrite the package's file.
-  Fixed on fix/update-root-package, tick after merge: a binary under `/usr`
+  Fixed in #124 (e0474f2): a binary under `/usr`
   outside `/usr/local` is refused even when writable (user decision
   2026-12-02: by path, no dpkg/rpm query).
 - [ ] **Follow-up** (S4, M) — user-writable package installs (for example
@@ -346,7 +347,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Root cause: the window size was computed from the cell measured at
   the point size, while the renderer measures at round(pt × scale) px;
   at scale 2 the cell is 17 px, not 16, so 1600 / 17 = 94 columns.
-  Fixed on fix/x11-hidpi-columns (PR pending, plan
+  Fixed in #121 (38c0910) (plan
   `docs/plans/2026-12-02-x11-hidpi-columns.md`): the size is recomputed
   from the renderer's grid after creation (logical size rounded up);
   X11 `request_inner_size` resizes the still-unmapped window and
@@ -391,18 +392,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   padding split a path across rows.
 - [x] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
   box, so live-find cost is measured manually only. Done: `--find QUERY`.
-- [ ] **Follow-up** (S4, L) — `--find` reports the raw query while the find
+- [x] **Follow-up** (S4, L) — `--find` reports the raw query while the find
   box keeps only its first line without control characters
   (`SearchBar::append_str`), so a multi-line query is mislabeled.
-  Fixed on fix/cli-followups, tick after merge: the bench uses and reports the query the
+  Fixed in #125 (438b82e): the bench uses and reports the query the
   box keeps.
-- [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
+- [x] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
   with no live find but still names the query in the report.
-  Fixed on fix/cli-followups, tick after merge: refused before anything runs.
-- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
+  Fixed in #125 (438b82e): refused before anything runs.
+- [x] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
   `8` (the size is read only right after the command) and `--find --find`
   takes `--find` as the query.
-  Fixed on fix/cli-followups, tick after merge: size and `--find QUERY` in any order; a
+  Fixed in #125 (438b82e): size and `--find QUERY` in any order; a
   `--find` followed by `--find` sets no query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
@@ -460,8 +461,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   2d8e715); e2e 2026-12-02 on headless sway (see the issue note).
 - [x] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
   cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
-  the packages (#113, ff353c3; branch e7803d8). Fixed on
-  `fix/paste-confirm-fallback` (PR pending): the cancel now shows a one-time
+  the packages (#113, ff353c3; branch e7803d8). Fixed in
+  #122 (f800a72): the cancel now shows a one-time
   notice, and `paste-confirm = false` pastes without asking; e2e 2026-12-02
   on X11/Xvfb (see the issue note).
 - [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
@@ -513,7 +514,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
   skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the
   `fix/linux-windows-dialogs` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L, unconfirmed) — under a reparenting window
   manager with server decorations, X11 `outer_position` is the client
   corner while `set_outer_position` places the frame, so cascaded new
@@ -523,7 +524,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `XTranslateCoordinates` (use override-redirect or poll). Confirmed
   2026-12-01 under GNOME Xwayland (fails 3 of 3; Mutter applies the move
   about 0.1 ms after the query); the test window is now override-redirect
-  (fix/x11-position-test-wm).
+  (#114, f0c3925).
 - [x] **Follow-up** (S4, L) — `docs/development/building.md` does not name
   zenity as a runtime need of source builds. Done 2026-12-02 (docs, on
   main).
@@ -531,11 +532,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
   garbled or empty; pass `--no-markup` or escape it (pre-existing).
   Confirmed 2026-12-02 on sway (zenity 4.2.1 showed its default text);
-  question and info dialogs pass `--no-markup` (fix/paste-dialog-text,
-  0b105ba).
+  question and info dialogs pass `--no-markup` (#118,
+  9a5c608).
 - [x] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
-  lone-CR paste previews as one line (pre-existing). Fixed on
-  fix/paste-dialog-text (ee1bc65); reachable only through the xclip/xsel
+  lone-CR paste previews as one line (pre-existing). Fixed in
+  #118 (9a5c608); reachable only through the xclip/xsel
   fallback, since the Wayland clipboard turns CR into LF.
 - [ ] **Follow-up** (S4, L, unconfirmed) — `notify-send` bodies come from
   terminal text (`src/platform/process.rs` `show_notification`); many
@@ -584,8 +585,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   not help. An in-process warm-up was not tried.
 - [x] **Follow-up** (S4, L) — the `// SLAs:` comment in
   `run_render_stress_benchmark` (`src/bench.rs`) lists limits that no longer
-  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed on
-  feat/bench-power-and-find.
+  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed in
+  #119 (54d31d7).
 
 ## Already fixed
 
