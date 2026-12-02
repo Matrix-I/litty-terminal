@@ -72,6 +72,10 @@ fn main() {
             let text = cli::themes_text(config::bundled_theme_names());
             std::process::exit(cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), &text));
         }
+        cli::Command::Unknown(arg) => {
+            eprint!("{}", cli::unknown_message(&arg));
+            std::process::exit(2);
+        }
         cli::Command::QuickTerminalRemoved => {
             eprintln!("litty: the Quick Terminal was removed in 0.10.0");
             std::process::exit(1);
