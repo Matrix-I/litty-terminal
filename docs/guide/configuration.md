@@ -45,7 +45,7 @@ Litty reads its configuration from:
 | | `mouse-scroll-multiplier` | Float or `precision:P,discrete:D` | `precision:1,discrete:3` | Scroll speed factor for trackpads (precision) and wheels (discrete) |
 | | `copy-on-select` | `true`, `false`, `clipboard` | `true` | Automatically copy text selection to system clipboard on mouse release |
 | | `clipboard-write` | `true`, `allow`, `false`, `deny` | `true` | Allow programs to write to system clipboard via OSC 52 |
-| | `paste-confirm` | `true`, `false` | `true` | Ask before a multi-line paste into a program without bracketed paste; `false` pastes without asking (it can run commands) |
+| | `paste-confirm` | `true`, `false` | `true` | Ask before a multi-line paste (including input-method text with a line break) into a program without bracketed paste; `false` pastes without asking (it can run commands) |
 | **Shell Integration** | `shell-integration` | `detect`, `zsh`, `bash`, `fish`, `nushell`, `elvish`, `none` | `detect` | Automatic shell prompt mark and CWD reporting injection |
 | | `shell-integration-features` | Comma-separated: `cursor`, `sudo`, `title` (or `no-*`) | `cursor,title` | Injected shell features (`cursor` sets bar prompt cursor; `title` reports the directory at the prompt and the running command: zsh, bash, elvish) |
 | **Splits & Scrollback** | `scrollback-limit` | Integer (bytes) | `10000000` | Scrollback memory per terminal in bytes, as in Ghostty (about 10,400 lines at 80 columns) |

@@ -450,6 +450,21 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`src/app/ime.rs:33`): no multi-line paste confirmation and no ESC
   stripping, so an IME clipboard addon (e.g. Fcitx5) bypasses both. Found in
   the `fix/paste-confirm-fallback` review; pre-existing.
+  Fixed on fix/ime-commit-paste (#123, 2947c90), tick after merge: a
+  commit with LF, CR, ESC or a C1 control takes the paste path (user
+  decision 2026-12-02). Confirmed and verified with the Fcitx5 5.1.19
+  clipboard addon over XIM on Xvfb; Wayland text-input-v3 unit-tested only.
+- [ ] **Follow-up** (S4, L) — `paste_payload` (`src/paste.rs`) strips only
+  ESC and U+009B; other C1 controls (U+009D OSC, U+0090 DCS) still reach
+  the PTY on every paste path (pre-existing). Found in the
+  `fix/ime-commit-paste` review.
+- [ ] **Follow-up** (S4, L) — a multi-line IME commit into the history
+  bar keeps `\n` (`append_char` does not filter controls), and the search
+  bar joins its lines while a clipboard paste keeps only the first line.
+  Found in the `fix/ime-commit-paste` review; pre-existing.
+- [ ] **Follow-up** (S4, L) — `A::Paste` (`src/app/actions.rs:171`)
+  duplicates `paste_text`; a change to one can miss the other. Found in
+  the `fix/ime-commit-paste` review.
 - [ ] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
   the `wl-paste` fallback ran past the 450 ms paste deadline

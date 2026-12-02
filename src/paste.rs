@@ -47,6 +47,17 @@ pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     payload
 }
 
+/// Whether an input-method commit must take the paste path (bracketed
+/// wrap, ESC stripping, multi-line confirmation) instead of being typed.
+///
+/// A composed word never holds a line break or an escape, but an IME
+/// clipboard addon (e.g. Fcitx5) commits clipboard content, which can.
+/// Line breaks, ESC and every C1 control (U+0080..=U+009F, the 8-bit forms
+/// of escape sequences) mark such content.
+pub(crate) fn ime_commit_is_paste(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\n' | '\r' | '\x1b' | '\u{80}'..='\u{9f}'))
+}
+
 /// Most characters kept per preview line in the multi-line paste confirmation.
 const PREVIEW_LINE_CHARS: usize = 60;
 /// Most lines shown in the multi-line paste confirmation.
@@ -167,8 +178,22 @@ pub(crate) fn history_insert_payload(cmd: &str, run: bool, bracketed: bool) -> V
 mod tests {
     use super::{
         PREVIEW_LINES, PasteDecision, paste_confirm_message, paste_decision, paste_line_count, paste_payload, paste_preview,
-        shell_quote, take_once,
+        ime_commit_is_paste, shell_quote, take_once,
     };
+
+    #[test]
+    fn ime_commits_with_line_breaks_or_escapes_are_pastes() {
+        for text in ["a\nb", "a\rb", "a\r\nb", "ls\n", "\x1b[201~rm", "a\u{9b}201~", "\u{9d}0;t\u{9c}", "\u{80}", "\u{9f}"] {
+            assert!(ime_commit_is_paste(text), "{text:?} must go through the paste path");
+        }
+    }
+
+    #[test]
+    fn ordinary_ime_commits_stay_typed_input() {
+        for text in ["tiếng Việt", "日本語", "ê", "a\tb", "😀", "\u{a0}"] {
+            assert!(!ime_commit_is_paste(text), "{text:?} must stay typed input");
+        }
+    }
 
     #[test]
     fn multi_line_paste_without_bracketing_asks_and_follows_the_answer() {
