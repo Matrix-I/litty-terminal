@@ -131,7 +131,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 ai.prompt_epoch = epoch;
                 let session = ai.session.take().unwrap_or_default();
                 let cwd = pane.cwd().unwrap_or_default();
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "unknown".into());
+                let shell = crate::terminal::pty::running_shell().unwrap_or_else(|| "unknown".into());
                 ai::spawn(ai::Task {
                     pane_id: pane.id,
                     generation: ai.generation,
