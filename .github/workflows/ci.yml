@@ -119,6 +119,11 @@ jobs:
           platform::linux::native::x11::tests::an_unmapped_window_without_a_position_is_recentred_for_the_requested_size
           platform::linux::native::x11::tests::a_window_with_an_explicit_position_keeps_it_when_resized
           platform::linux::native::x11::tests::a_mapped_window_keeps_its_origin_when_resized
+          platform::linux::native::x11::tests::set_cursor_defines_the_window_cursor
+          platform::linux::native::x11::tests::new_window_has_the_desktop_entry_wm_class
+          platform::linux::native::x11::tests::titles_are_published_as_utf8_net_wm_name
+          platform::linux::native::x11::tests::current_monitor_holds_the_window
+          platform::linux::native::x11::tests::loads_all_symbols_when_libx11_is_installed
           platform::linux::native::window::tests::an_x11_size_request_updates_the_cached_inner_size
           --exact
       - name: Stdout error test (Xvfb, lavapipe)

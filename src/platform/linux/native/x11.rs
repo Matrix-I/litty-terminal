@@ -1793,22 +1793,7 @@ pub(super) mod tests {
     #[test]
     fn set_cursor_defines_the_window_cursor() {
         use crate::platform::gui::CursorIcon;
-        if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("no X display; skipping");
-            return;
-        }
-        let spec = WindowSpec {
-            title: "litty-cursor-test",
-            decorations: true,
-            visible: false,
-            transparent: false,
-            inner_size: crate::platform::gui::LogicalSize::new(200.0, 100.0),
-            position: None,
-        };
-        let Some(win) = X11Window::create(&spec) else {
-            eprintln!("X display unavailable; skipping");
-            return;
-        };
+        let Some(win) = hidden_test_window("litty-cursor-test") else { return };
         assert_eq!(win.defined_cursor_shape(), None);
         win.set_cursor(CursorIcon::EResize);
         assert_eq!(win.defined_cursor_shape(), Some(XC_RIGHT_SIDE));
@@ -1839,7 +1824,7 @@ pub(super) mod tests {
             !h.is_null()
         });
         if !present {
-            eprintln!("libX11 not installed; skipping");
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "libX11 not installed");
             return;
         }
         assert!(X11Lib::load().is_some(), "libX11 is installed but a symbol failed to resolve");
@@ -1854,22 +1839,7 @@ pub(super) mod tests {
             res_name: *mut c_char,
             res_class: *mut c_char,
         }
-        if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("no X display; skipping");
-            return;
-        }
-        let spec = WindowSpec {
-            title: "litty-wm-class-test",
-            decorations: true,
-            visible: false,
-            transparent: false,
-            inner_size: crate::platform::gui::LogicalSize::new(200.0, 100.0),
-            position: None,
-        };
-        let Some(win) = X11Window::create(&spec) else {
-            eprintln!("X display unavailable; skipping");
-            return;
-        };
+        let Some(win) = hidden_test_window("litty-wm-class-test") else { return };
         let expected = include_str!("../../../../resources/linux/litty.desktop")
             .lines()
             .find_map(|l| l.strip_prefix("StartupWMClass="))
@@ -1937,22 +1907,7 @@ pub(super) mod tests {
     /// (`UTF8_STRING`); `WM_NAME` alone is Latin-1 and garbles them.
     #[test]
     fn titles_are_published_as_utf8_net_wm_name() {
-        if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("no X display; skipping");
-            return;
-        }
-        let spec = WindowSpec {
-            title: "litty — Tiếng Việt ✓",
-            decorations: true,
-            visible: false,
-            transparent: false,
-            inner_size: crate::platform::gui::LogicalSize::new(200.0, 100.0),
-            position: None,
-        };
-        let Some(win) = X11Window::create(&spec) else {
-            eprintln!("X display unavailable; skipping");
-            return;
-        };
+        let Some(win) = hidden_test_window("litty — Tiếng Việt ✓") else { return };
         assert_eq!(net_wm_name(&win).as_deref(), Some("litty — Tiếng Việt ✓"));
 
         win.set_title("vim ~/日本語.txt");
@@ -2112,7 +2067,7 @@ pub(super) mod tests {
     fn current_monitor_holds_the_window() {
         let Some(win) = hidden_test_window("litty-monitor-test") else { return };
         let Some(monitor) = win.current_monitor(PhysicalSize::new(200, 100)) else {
-            eprintln!("no RandR on this X server; skipping");
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "no RandR on this X server");
             return;
         };
         let origin = win.origin();

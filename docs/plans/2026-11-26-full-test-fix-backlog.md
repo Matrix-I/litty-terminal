@@ -288,6 +288,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   RandR skip in the `src/platform/linux/native/x11.rs` tests still skip
   silently under `LITTY_REQUIRE_X11`; none is in the CI Xvfb step today.
   Found in the `fix/test-tooling-followups` review.
+  Fixed on fix/x11-silent-skips, tick after merge: the three tests open
+  their window through `hidden_test_window`, the RandR skip goes through
+  `x11_skip`, and all four run in the CI Xvfb step. So does
+  `loads_all_symbols_when_libx11_is_installed`, whose "libX11 not
+  installed" skip now goes through `x11_skip` too (found in review).
+  Left as is: the `rig()` skip in `render/backend/linux_gpu/surface.rs`
+  also needs a GPU that presents to Xvfb, and GPU tests still skip in CI
+  by design.
 - [ ] **Follow-up** (S4, L) — polish from the `fix/lifecycle-config`
   review: `wait_for_replies` busy-spins for < 1 ms (`as_millis`
   truncation, `notify_bus.rs`); stale doc comment on
