@@ -15,7 +15,7 @@ use crate::platform;
 use crate::{next_id, AppEvent, Pane, Tab, Waker};
 
 use parking_lot::Mutex;
-use crate::platform::gui::{LogicalSize, LoopCtx, PhysicalPosition, PhysicalSize, Theme, WindowSpec};
+use crate::platform::gui::{LogicalPosition, LogicalSize, LoopCtx, PhysicalPosition, PhysicalSize, Theme, WindowSpec};
 use crate::platform::gui::CursorIcon;
 
 use crate::terminal::grid::Grid;
@@ -79,19 +79,16 @@ fn build_window(
         Some(torn) => (torn.size, torn.position),
         None => (initial_inner_size, None),
     };
-    let spec = WindowSpec {
-        title: "Litty",
-        decorations: !own_frame,
-        visible: true,
-        transparent: cfg.background_opacity < 1.0 || own_frame,
-        inner_size,
-        position,
-    };
+    let spec = window_spec(inner_size, position, own_frame, cfg.background_opacity < 1.0 || own_frame);
     let window = Arc::new(event_loop.create_window(&spec)?);
     // A Wayland compositor may frame the window anyway (sway does for tiled
     // ones); a second title bar inside its frame would only waste a row.
     let csd = own_frame && !window.server_decorations();
-    if let Some(size) = framed_size_correction(&cfg, cell_pt, own_frame, csd, adopt.is_some()) {
+    let scale = window.scale_factor();
+    let font_px = (font_pt * scale as f32).round();
+    // The renderer's cell: the grid is laid out on it, not on `cell_pt`.
+    let cell_px = atlas::Atlas::cell_size_pt(&font, font_px);
+    if let Some(size) = config_size_correction(&cfg, cell_px, scale, own_frame, csd, adopt.is_some(), inner_size) {
         window.request_inner_size(size);
     }
     platform::init_clipboard(&window);
@@ -112,8 +109,6 @@ fn build_window(
     };
 
     platform::apply_window_config(&window, &(&cfg).into());
-
-    let font_px = (font_pt * window.scale_factor() as f32).round();
 
     let mut renderer = Renderer::new(
         window.clone(),
@@ -678,6 +673,13 @@ pub(super) fn apply_system_appearance(s: &mut State) {
 /// `State::bands_for` and `Renderer::tab_strip_top`.
 const BAND_ROWS: f64 = 2.0;
 
+/// A new window's spec. With `own_frame` (Linux) it is undecorated, as
+/// Litty draws its title bar, and created unmapped: `build_window` maps it
+/// after a config-size correction, so the WM never sees the old size.
+fn window_spec(inner_size: LogicalSize<f64>, position: Option<LogicalPosition<f64>>, own_frame: bool, transparent: bool) -> WindowSpec {
+    WindowSpec { title: "Litty", decorations: !own_frame, visible: !own_frame, transparent, inner_size, position }
+}
+
 /// The window's first inner size: `window-width` x `window-height` cells
 /// plus padding, or the default window.
 fn initial_inner_size(cfg: &config::Config, (cw_pt, ch_pt): (f64, f64), own_frame: bool) -> LogicalSize<f64> {
@@ -691,12 +693,31 @@ fn initial_inner_size(cfg: &config::Config, (cw_pt, ch_pt): (f64, f64), own_fram
     }
 }
 
-/// The size a config-sized window needs once the compositor turned out to
-/// draw its frame: `initial_inner_size` counted Litty's title bar, which
-/// is then not drawn. `None` when nothing needs correcting.
-fn framed_size_correction(cfg: &config::Config, cell: (f64, f64), own_frame: bool, csd: bool, adopted: bool) -> Option<LogicalSize<f64>> {
-    let sized = cfg.window_width.is_some() && cfg.window_height.is_some();
-    (sized && own_frame && !csd && !adopted).then(|| initial_inner_size(cfg, cell, false))
+/// The size a config-sized window needs once the window exists and its
+/// scale is known: the grid exactly as the renderer lays it out (cells of
+/// `cell_px` measured at `round(pt × scale)` px, padding `round(pad × scale)`
+/// per side, plus Litty's title band when it draws one), in logical pixels
+/// rounded up so the backend's own rounding never loses a column. `None`
+/// when the initial size already is that size.
+fn config_size_correction(
+    cfg: &config::Config,
+    cell_px: (f64, f64),
+    scale: f64,
+    own_frame: bool,
+    csd: bool,
+    adopted: bool,
+    initial: LogicalSize<f64>,
+) -> Option<LogicalSize<f64>> {
+    let (Some(cols), Some(rows)) = (cfg.window_width, cfg.window_height) else { return None };
+    if adopted {
+        return None;
+    }
+    let pad = |pt: f32| (f64::from(pt) * scale).round().max(0.0);
+    let band = if own_frame && csd { BAND_ROWS } else { 0.0 };
+    let width = f64::from(cols) * cell_px.0 + 2.0 * pad(cfg.window_padding_x);
+    let height = (f64::from(rows) + band) * cell_px.1 + 2.0 * pad(cfg.window_padding_y);
+    let wanted = LogicalSize::new((width / scale).ceil(), (height / scale).ceil());
+    (wanted != initial).then_some(wanted)
 }
 
 /// Whether a frame now would show a pane's screen half updated: during an
@@ -804,8 +825,27 @@ mod resize_tests {
 }
 
 #[cfg(test)]
+mod spec_tests {
+    use super::{window_spec, LogicalSize};
+
+    #[test]
+    fn linux_creates_its_window_undecorated_and_unmapped() {
+        let spec = window_spec(LogicalSize::new(804.0, 518.0), None, true, true);
+        assert!(!spec.visible, "mapped only after a config-size correction");
+        assert!(!spec.decorations, "Litty draws its own title bar");
+    }
+
+    #[test]
+    fn macos_creates_its_window_decorated_and_shown() {
+        let spec = window_spec(LogicalSize::new(804.0, 486.0), None, false, false);
+        assert!(spec.visible);
+        assert!(spec.decorations);
+    }
+}
+
+#[cfg(test)]
 mod size_tests {
-    use super::{framed_size_correction, initial_inner_size};
+    use super::{config_size_correction, initial_inner_size, LogicalSize};
     use crate::config::Config;
 
     fn sized(cols: u32, rows: u32) -> Config {
@@ -830,18 +870,64 @@ mod size_tests {
         assert_eq!((size.width, size.height), (960.0, 600.0));
     }
 
+    fn logical(w: f64, h: f64) -> LogicalSize<f64> {
+        LogicalSize::new(w, h)
+    }
+
+    #[test]
+    fn hidpi_cell_rounding_corrects_the_config_size() {
+        // Scale 2 on the dev host (2026-12-02, `30 94`): the sizing cell at the
+        // point size is 8 px, the renderer's cell at round(2·pt) px is 17 px.
+        let cfg = sized(100, 30);
+        let initial = initial_inner_size(&cfg, (8.0, 16.0), false);
+        // 100·17 + 2·4 = 1708 px wide, 30·32 + 2·6 = 972 px high.
+        assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, false, false, false, initial), Some(logical(854.0, 486.0)));
+    }
+
+    #[test]
+    fn hidpi_title_band_uses_the_renderer_cell() {
+        // Litty draws its title band: BAND_ROWS rows of the renderer's 32 px
+        // cell, so ((30 + 2)·32 + 2·6) / 2 = 518, not (30·32 + 2·16 + 12) / 2 = 502.
+        let cfg = sized(100, 30);
+        let initial = initial_inner_size(&cfg, (8.0, 16.0), true);
+        assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, true, true, false, initial), Some(logical(854.0, 518.0)));
+    }
+
+    #[test]
+    fn fractional_scale_never_leaves_the_grid_a_pixel_short() {
+        // s = 1.5, padding 3 → round(4.5) = 5 px per side: the grid needs
+        // 100·12 + 10 = 1210 × 30·24 + 10 = 730 px. ceil(1210 / 1.5) = 807, which
+        // X11 turns into round(1210.5) = 1211 px, enough for 100 columns.
+        let cfg = Config { window_padding_x: 3.0, window_padding_y: 3.0, ..sized(100, 30) };
+        let size = config_size_correction(&cfg, (12.0, 24.0), 1.5, false, false, false, logical(804.0, 486.0)).expect("a correction");
+        assert_eq!(size, logical(807.0, 487.0));
+        assert!((size.width * 1.5).round() >= 1210.0 && (size.height * 1.5).round() >= 730.0);
+    }
+
+    #[test]
+    fn fractional_font_size_at_scale_1_is_corrected() {
+        // Illustrative cells: e.g. 13.5 pt measures 8 × 16, the renderer draws at round(13.5) = 14 px → 9 × 17.
+        let cfg = sized(100, 30);
+        let initial = initial_inner_size(&cfg, (8.0, 16.0), false);
+        assert_eq!(config_size_correction(&cfg, (9.0, 17.0), 1.0, false, false, false, initial), Some(logical(904.0, 516.0)));
+    }
+
     #[test]
     fn a_config_sized_window_the_compositor_frames_drops_the_title_rows() {
-        let size = framed_size_correction(&sized(100, 30), (8.0, 16.0), true, false, false).expect("a correction");
-        assert_eq!((size.width, size.height), (100.0 * 8.0 + 4.0, 30.0 * 16.0 + 6.0));
+        let cfg = sized(100, 30);
+        let initial = initial_inner_size(&cfg, (8.0, 16.0), true);
+        assert_eq!(config_size_correction(&cfg, (8.0, 16.0), 1.0, true, false, false, initial), Some(logical(804.0, 486.0)));
     }
 
     #[test]
     fn no_correction_when_litty_draws_the_frame_or_the_size_is_not_from_config() {
+        let cfg = sized(100, 30);
         let cell = (8.0, 16.0);
-        assert_eq!(framed_size_correction(&sized(100, 30), cell, true, true, false), None, "Litty's own title bar");
-        assert_eq!(framed_size_correction(&sized(100, 30), cell, false, false, false), None, "no own frame (macOS)");
-        assert_eq!(framed_size_correction(&sized(100, 30), cell, true, false, true), None, "torn-off tab keeps its size");
-        assert_eq!(framed_size_correction(&Config::default(), cell, true, false, false), None, "default size");
+        let own = initial_inner_size(&cfg, cell, true);
+        assert_eq!(config_size_correction(&cfg, cell, 1.0, true, true, false, own), None, "Litty's own title bar, scale 1");
+        let native = initial_inner_size(&cfg, cell, false);
+        assert_eq!(config_size_correction(&cfg, cell, 1.0, false, false, false, native), None, "no own frame (macOS), scale 1");
+        assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, true, true, true, own), None, "torn-off tab keeps its size");
+        assert_eq!(config_size_correction(&Config::default(), (17.0, 32.0), 2.0, true, true, false, logical(960.0, 600.0)), None, "default size");
     }
 }

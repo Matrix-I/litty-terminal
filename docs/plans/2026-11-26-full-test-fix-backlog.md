@@ -317,11 +317,44 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`ServerDecorations(false)`, `src/app/csd.rs` `set_server_decorations`):
   Litty's title band then costs 2 rows. Excluded by the 2026-12-01
   decision; reopen on a user report.
-- [ ] **Follow-up** (S3, M) — X11 column shortfall: on the dev host's X11
+- [x] **Follow-up** (S3, M) — X11 column shortfall: on the dev host's X11
   (Xwayland, GNOME session) `window-width = 100`, `window-height = 30`
   gives `stty size` `30 94`, before and after fix/ssd-window-size; cause
   unknown, not investigated. ISSUE-032 measured `30 100` on headless
   GNOME X11.
+  Root cause: the window size was computed from the cell measured at
+  the point size, while the renderer measures at round(pt × scale) px;
+  at scale 2 the cell is 17 px, not 16, so 1600 / 17 = 94 columns.
+  Fixed on fix/x11-hidpi-columns (PR pending, plan
+  `docs/plans/2026-12-02-x11-hidpi-columns.md`): the size is recomputed
+  from the renderer's grid after creation (logical size rounded up);
+  X11 `request_inner_size` resizes the still-unmapped window and
+  re-centres it. E2E 2026-12-02 on the dev host: X11 :0 (GNOME
+  Xwayland, scale 2) `30 94` → `30 100`, window 1716x1072 centred at
+  (678, 328) on 3072x1728; X11 :9 (scale 1) `30 100` unchanged; Wayland
+  GNOME scale 2 `30 90` → `30 100`.
+- [ ] **Follow-up** (S4, M) — Wayland when the fractional scale arrives
+  only after creation (`scale_factor()` 1.0 at creation): re-apply the
+  config size on the first scale change; not reproduced on GNOME (scale
+  known at creation there).
+- [ ] **Follow-up** (S4, L) — Wayland startup sends a SIGWINCH with an
+  unchanged size (`stty size` printed twice, `30 100`, on GNOME Wayland
+  scale 2; also on main `30 90` twice); harmless, found during the e2e
+  of fix/x11-hidpi-columns.
+- [ ] **Follow-up** (S4, M) — X11 after a runtime DPI change
+  (`Xft.dpi`): `update_scale` keeps the logical size, so the column
+  count may drift from the renderer's cell; not checked.
+- [ ] **Follow-up** (S4, L) — macOS pass for fix/x11-hidpi-columns:
+  compile and clippy on a Mac; Retina has the same rounding,
+  `request_inner_size` is a no-op there, so config-sized windows may
+  still be short of columns.
+- [ ] **Follow-up** (S4, L) — X11 pre-map resize and re-centre checked
+  only under GNOME Xwayland and Xvfb; reparenting/tiling WMs (xfwm,
+  KWin X11, i3) not checked.
+- [ ] **Follow-up** (S4, L) — the test
+  `an_unmapped_window_without_a_position_is_recentred_for_the_requested_size`
+  queries the pointer twice; on a multi-monitor desktop DISPLAY a
+  pointer move between the queries could fail it (CI Xvfb unaffected).
 - [ ] **Follow-up** (S4, S) — Wayland logical size rounding: the
   `LogicalSize` → `(u32, u32)` conversion (`.max(100.0).round()`) is
   copied in `WaylandWindow::create` and `request_inner_size`

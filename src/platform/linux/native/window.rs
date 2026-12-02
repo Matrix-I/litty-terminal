@@ -315,20 +315,21 @@ impl NativeWindow {
         }
     }
 
-    /// Wayland only: X11 never reports a compositor-drawn frame, so there is
-    /// nothing to correct there (explicit no-op). The cached size follows
-    /// at once, so the caller's next `inner_size` (the first layout and
-    /// the shell's first size) already has it; the queued `Resized` then
-    /// changes nothing. Lock order as in `observe`: this window, then the
-    /// Wayland state.
+    /// X11 and Wayland apply the size; the cached size follows at once,
+    /// so the caller's next `inner_size` (the first layout and the shell's
+    /// first size) already has it; the queued `Resized` then changes
+    /// nothing. The backend is called without this window's lock: an X11
+    /// re-centre makes server round trips (as `current_monitor`).
     pub fn request_inner_size(&self, size: LogicalSize<f64>) {
-        let mut guard = self.inner.lock();
-        let wl = match &guard.backend {
-            Some(Backend::Wayland(wl)) => wl.clone(),
-            _ => return,
+        let Some(backend) = self.backend() else { return };
+        let granted = match backend {
+            Backend::Wayland(wl) => {
+                wl.request_inner_size(size);
+                wl.inner_size()
+            }
+            Backend::X11(x11) => x11.request_inner_size(size),
         };
-        wl.request_inner_size(size);
-        guard.inner_size = wl.inner_size();
+        self.inner.lock().inner_size = granted;
     }
 
     /// Ask the window manager for fullscreen. No app action calls this
@@ -505,11 +506,24 @@ fn moveresize_direction(direction: ResizeDirection) -> std::ffi::c_long {
 /// A window with no window system connection, for tests of the loop's bookkeeping.
 #[cfg(test)]
 pub(crate) fn detached(width: u32, height: u32) -> NativeWindow {
+    test_window(PhysicalSize::new(width, height), None)
+}
+
+/// A window around an X11 window a test created, left out of the app's
+/// window and display registries.
+#[cfg(test)]
+fn with_x11_backend(x11: X11Window) -> NativeWindow {
+    let (size, _) = x11.geometry();
+    test_window(size, Some(Backend::X11(x11)))
+}
+
+#[cfg(test)]
+fn test_window(inner_size: PhysicalSize<u32>, backend: Option<Backend>) -> NativeWindow {
     NativeWindow {
         id: allocate_window_id(),
         inner: Arc::new(Mutex::new(NativeWindowInner {
             title: String::new(),
-            inner_size: PhysicalSize::new(width, height),
+            inner_size,
             position: PhysicalPosition::new(0, 0),
             scale_factor: 1.0,
             visible: true,
@@ -520,7 +534,7 @@ pub(crate) fn detached(width: u32, height: u32) -> NativeWindow {
             cursor_visible: true,
             cursor_icon: CursorIcon::Default,
             raw_handle: None,
-            backend: None,
+            backend,
         })),
     }
 }
@@ -531,10 +545,33 @@ mod tests {
     use crate::platform::gui::WindowEvent;
 
     #[test]
-    fn a_size_request_without_a_wayland_backend_changes_nothing() {
+    fn a_size_request_without_a_backend_changes_nothing() {
         let win = detached(800, 600);
         win.request_inner_size(LogicalSize::new(640.0, 480.0));
         assert_eq!(win.inner_size(), PhysicalSize::new(800, 600));
+    }
+
+    /// The first layout and the shell's first size read `inner_size` right
+    /// after the request: it must already be the size X11 granted.
+    #[test]
+    fn an_x11_size_request_updates_the_cached_inner_size() {
+        use super::super::x11::tests::{apply_configures_at_once, server_size, test_window_from};
+        let spec = WindowSpec {
+            title: "litty-native-size-request-test",
+            decorations: true,
+            visible: false,
+            transparent: false,
+            inner_size: LogicalSize::new(200.0, 100.0),
+            position: None,
+        };
+        let Some(x11) = test_window_from(&spec) else { return };
+        apply_configures_at_once(&x11);
+        let win = with_x11_backend(x11.clone());
+        let created = win.inner_size();
+        win.request_inner_size(LogicalSize::new(300.0, 150.0));
+        let served = server_size(&x11);
+        assert_ne!(served, created, "the server window was resized");
+        assert_eq!(win.inner_size(), served);
     }
 
     /// The app re-reads `inner_size()` on focus changes; a stale size makes

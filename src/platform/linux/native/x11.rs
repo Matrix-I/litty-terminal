@@ -436,6 +436,7 @@ pub struct X11Lib {
     pub XMapRaised: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     pub XWithdrawWindow: unsafe extern "C" fn(*mut c_void, c_ulong, c_int) -> c_int,
     pub XMoveWindow: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int) -> c_int,
+    pub XMoveResizeWindow: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, u32, u32) -> c_int,
     pub XRaiseWindow: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     pub XSetErrorHandler: unsafe extern "C" fn(Option<XErrorHandler>) -> Option<XErrorHandler>,
     pub XSetIOErrorHandler: unsafe extern "C" fn(Option<XIOErrorHandler>) -> Option<XIOErrorHandler>,
@@ -521,6 +522,7 @@ impl X11Lib {
                 XMapRaised: sym(handle, c"XMapRaised")?,
                 XWithdrawWindow: sym(handle, c"XWithdrawWindow")?,
                 XMoveWindow: sym(handle, c"XMoveWindow")?,
+                XMoveResizeWindow: sym(handle, c"XMoveResizeWindow")?,
                 XRaiseWindow: sym(handle, c"XRaiseWindow")?,
                 XSetErrorHandler: sym(handle, c"XSetErrorHandler")?,
                 XSetIOErrorHandler: sym(handle, c"XSetIOErrorHandler")?,
@@ -583,8 +585,14 @@ pub struct X11WindowInner {
     pub colormap: c_ulong,
     resources_root: c_ulong,
     geometry: parking_lot::Mutex<WindowGeometry>,
-    /// Where the window was created, in root coordinates.
+    /// Where the window was created, in root coordinates: the creation
+    /// origin, before any pre-map re-centre by `request_inner_size`.
+    /// `NativeWindow::outer_position` asks the server first and falls
+    /// back to it only when that query fails.
     pub origin: PhysicalPosition<i32>,
+    /// Created hidden and centred by `create` (no position in the spec):
+    /// a size request re-centres it until it is first shown.
+    recentre_on_resize: AtomicBool,
     /// Last modifiers reported to the app, packed by `pack_mods`.
     pub mods: AtomicU8,
     /// Keys held down, to flag auto-repeat presses.
@@ -772,6 +780,19 @@ impl WindowGeometry {
             self.logical = size.to_logical(self.scale);
         }
     }
+
+    /// Records a size the app asks for, at least 100 logical px per axis
+    /// as `create` and Wayland's request floor it; the physical size to
+    /// request from the X server, or `None` when it would not change.
+    fn request(&mut self, logical: LogicalSize<f64>) -> Option<PhysicalSize<u32>> {
+        let logical = LogicalSize::new(logical.width.max(100.0), logical.height.max(100.0));
+        self.logical = logical;
+        let size = Self::pixels(logical, self.scale);
+        (size != self.size).then(|| {
+            self.size = size;
+            size
+        })
+    }
 }
 
 /// The screen's 32-bit TrueColor visual, if it has one (any compositing
@@ -938,6 +959,7 @@ impl X11Window {
                 resources_root,
                 geometry: parking_lot::Mutex::new(WindowGeometry { logical, size, scale }),
                 origin: PhysicalPosition::new(x, y),
+                recentre_on_resize: AtomicBool::new(spec.position.is_none() && !spec.visible),
                 mods: AtomicU8::new(0),
                 held: HeldKeys::default(),
                 cursors: parking_lot::Mutex::new(CursorCache { font: [0; CURSOR_SLOTS], blank: 0 }),
@@ -1058,10 +1080,38 @@ impl X11Window {
         self.send_wm_message(c"_NET_WM_STATE", [c_long::from(maximized), vert, horz, 1, 0]);
     }
 
+    /// Resize to a logical size at the window's scale. The WM may grant
+    /// another size; its `ConfigureNotify` then updates the geometry.
+    /// Before the first map, a window `create` centred moves with it, so
+    /// it opens centred (and inside the monitor) at the new size.
+    pub fn request_inner_size(&self, size: LogicalSize<f64>) -> PhysicalSize<u32> {
+        let w = &self.0;
+        let mut geometry = w.geometry.lock();
+        let Some(px) = geometry.request(size) else { return geometry.size };
+        if !w.recentre_on_resize.load(Ordering::Relaxed) {
+            unsafe {
+                (w.lib.XResizeWindow)(w.display, w.window, px.width, px.height);
+                (w.lib.XFlush)(w.display);
+            }
+            return px;
+        }
+        // The pointer and RandR queries are server round trips: not under the lock.
+        drop(geometry);
+        unsafe {
+            let origin = centered_on_pointer_monitor(&w.lib, w.display, w.root, px.width, px.height);
+            (w.lib.XMoveResizeWindow)(w.display, w.window, origin.x, origin.y, px.width, px.height);
+            set_position_hint(&w.lib, w.display, w.window, origin.x, origin.y);
+            (w.lib.XFlush)(w.display);
+        }
+        px
+    }
+
     /// Show (mapped and raised) or withdraw the window.
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             if visible {
+                // Shown where it is: from now on only the user or the WM places it.
+                self.0.recentre_on_resize.store(false, Ordering::Relaxed);
                 (self.0.lib.XMapRaised)(self.0.display, self.0.window);
             } else {
                 (self.0.lib.XWithdrawWindow)(self.0.display, self.0.window, self.0.screen);
@@ -1404,7 +1454,7 @@ impl X11Window {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Text keys take the layout's text under Shift (Ctrl/Alt/Super left out)
@@ -1529,10 +1579,6 @@ mod tests {
     }
 
     fn hidden_test_window_with(title: &'static str, transparent: bool) -> Option<X11Window> {
-        if std::env::var_os("DISPLAY").is_none() {
-            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "no X display");
-            return None;
-        }
         let spec = WindowSpec {
             title,
             decorations: true,
@@ -1541,7 +1587,16 @@ mod tests {
             inner_size: crate::platform::gui::LogicalSize::new(200.0, 100.0),
             position: None,
         };
-        let win = X11Window::create(&spec);
+        test_window_from(&spec)
+    }
+
+    /// A window of `spec`, or `None` (a skip) without a usable X display.
+    pub(in crate::platform::linux::native) fn test_window_from(spec: &WindowSpec) -> Option<X11Window> {
+        if std::env::var_os("DISPLAY").is_none() {
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "no X display");
+            return None;
+        }
+        let win = X11Window::create(spec);
         if win.is_none() {
             x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "X display unavailable");
         }
@@ -1598,6 +1653,114 @@ mod tests {
         let Some(win) = hidden_test_window_with("litty-opaque-test", false) else { return };
         // XWayland and Xorg default to a 24-bit TrueColor visual.
         assert_eq!(window_attributes(&win).depth, 24);
+    }
+
+    #[test]
+    fn requested_size_is_kept_in_logical_pixels_at_the_window_scale() {
+        let mut g = WindowGeometry { logical: LogicalSize::new(808.0, 552.0), size: PhysicalSize::new(1616, 1104), scale: 2.0 };
+        assert_eq!(g.request(LogicalSize::new(854.0, 486.0)), Some(PhysicalSize::new(1708, 972)));
+        assert_eq!((g.logical, g.size), (LogicalSize::new(854.0, 486.0), PhysicalSize::new(1708, 972)));
+        assert_eq!(g.request(LogicalSize::new(854.0, 486.0)), None, "same size: no resize");
+        // The same 100-logical-px floor as `create` and Wayland's request.
+        assert_eq!(g.request(LogicalSize::new(50.0, 40.0)), Some(PhysicalSize::new(200, 200)));
+        assert_eq!(g.logical, LogicalSize::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn request_inner_size_resizes_the_server_window() {
+        let Some(win) = hidden_test_window_with("litty size request", false) else { return };
+        apply_configures_at_once(&win);
+        let scale = win.0.geometry.lock().scale;
+        let want = ((300.0 * scale).round() as c_int, (150.0 * scale).round() as c_int);
+        let granted = win.request_inner_size(LogicalSize::new(300.0, 150.0));
+        // XGetWindowAttributes waits for a reply, so the resize was processed.
+        let attrs = window_attributes(&win);
+        assert_eq!((attrs.width, attrs.height), want);
+        assert_eq!((granted.width as c_int, granted.height as c_int), want);
+    }
+
+    /// `CWOverrideRedirect` makes the server apply a move or resize at once:
+    /// under a window manager it would arrive after the test's query.
+    pub(in crate::platform::linux::native) fn apply_configures_at_once(win: &X11Window) {
+        const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
+        let mut attrs = XSetWindowAttributes { override_redirect: 1, ..Default::default() };
+        unsafe { (win.0.lib.XChangeWindowAttributes)(win.0.display, win.0.window, CW_OVERRIDE_REDIRECT, &mut attrs) };
+    }
+
+    /// The window's size as the X server reports it.
+    pub(in crate::platform::linux::native) fn server_size(win: &X11Window) -> PhysicalSize<u32> {
+        let attrs = window_attributes(win);
+        PhysicalSize::new(attrs.width as u32, attrs.height as u32)
+    }
+
+    /// The `(x, y)` of the window's `WM_NORMAL_HINTS`.
+    fn position_hint(win: &X11Window) -> (c_long, c_long) {
+        let inner = &win.0;
+        let (mut actual_type, mut format, mut count, mut after) = (0, 0, 0, 0);
+        let mut data: *mut u8 = std::ptr::null_mut();
+        unsafe {
+            let status = (inner.lib.XGetWindowProperty)(
+                inner.display, inner.window, XA_WM_NORMAL_HINTS, 0, 18, 0, XA_WM_SIZE_HINTS,
+                &mut actual_type, &mut format, &mut count, &mut after, &mut data,
+            );
+            assert_eq!(status, 0);
+            assert!(!data.is_null() && format == 32 && count >= 3, "no WM_NORMAL_HINTS");
+            let longs = std::slice::from_raw_parts(data.cast::<c_long>(), count as usize);
+            let xy = (longs[1], longs[2]);
+            (inner.lib.XFree)(data.cast());
+            xy
+        }
+    }
+
+    /// A config-size correction before the first map keeps the window
+    /// centred where `create` put it, for the new size, hint included.
+    #[test]
+    fn an_unmapped_window_without_a_position_is_recentred_for_the_requested_size() {
+        let Some(win) = hidden_test_window("litty-recentre-test") else { return };
+        apply_configures_at_once(&win);
+        let created = window_attributes(&win);
+        let granted = win.request_inner_size(LogicalSize::new(600.0, 400.0));
+        let attrs = window_attributes(&win);
+        assert_eq!((attrs.width as u32, attrs.height as u32), (granted.width, granted.height));
+        let inner = &win.0;
+        let want = unsafe { centered_on_pointer_monitor(&inner.lib, inner.display, inner.root, granted.width, granted.height) };
+        assert_eq!((attrs.x, attrs.y), (want.x, want.y));
+        assert_eq!(position_hint(&win), (c_long::from(want.x), c_long::from(want.y)));
+        if win.current_monitor(granted).is_some_and(|m| m.size.width >= granted.width && m.size.height >= granted.height) {
+            assert_ne!((attrs.x, attrs.y), (created.x, created.y), "a bigger window moves up and left");
+        }
+    }
+
+    #[test]
+    fn a_window_with_an_explicit_position_keeps_it_when_resized() {
+        let spec = WindowSpec {
+            title: "litty-explicit-position-test",
+            decorations: true,
+            visible: false,
+            transparent: false,
+            inner_size: LogicalSize::new(200.0, 100.0),
+            position: Some(crate::platform::gui::LogicalPosition::new(30.0, 40.0)),
+        };
+        let Some(win) = test_window_from(&spec) else { return };
+        apply_configures_at_once(&win);
+        let created = window_attributes(&win);
+        win.request_inner_size(LogicalSize::new(600.0, 400.0));
+        let attrs = window_attributes(&win);
+        assert_eq!((attrs.x, attrs.y), (created.x, created.y));
+    }
+
+    /// Shows a window for a moment, so it only runs on request:
+    /// `cargo test a_mapped_window -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_mapped_window_keeps_its_origin_when_resized() {
+        let Some(win) = hidden_test_window("litty-mapped-resize-test") else { return };
+        apply_configures_at_once(&win);
+        win.set_visible(true);
+        let created = window_attributes(&win);
+        win.request_inner_size(LogicalSize::new(600.0, 400.0));
+        let attrs = window_attributes(&win);
+        assert_eq!((attrs.x, attrs.y), (created.x, created.y));
     }
 
     #[repr(C)]
