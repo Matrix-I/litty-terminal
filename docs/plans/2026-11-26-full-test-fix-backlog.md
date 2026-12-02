@@ -131,10 +131,15 @@ the verification of every later group.
 - [ ] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
   struct literal (`src/platform/linux/native/xim.rs`); share a private
   constructor. Found in the `fix/test-tooling` review.
+  Fixed on chore/test-tooling-review-polish, tick after merge: private
+  `XimContext::unopened`.
 - [ ] **Follow-up** (S4, L) — `scripts/manual-test.sh`: the Linux key note
   prints before argument handling (also for `-l`), does not name split down
   (Ctrl+Shift+E), and `clip()` gives no install hint when `wl-paste` or
   `xclip` is missing. Found in the `fix/test-tooling` review.
+  Fixed on chore/test-tooling-review-polish, tick after merge: the note
+  prints just before the groups run; a missing tool is the `clip` output
+  (and so the logged `got` value) and `clip` fails.
 - [x] **Follow-up** (S4, L) — full test plan R-02 does not say to `cd
   ../litty-0.14.0` before building. Found in the `fix/test-tooling`
   review. Done 2026-12-02 (docs, on main).

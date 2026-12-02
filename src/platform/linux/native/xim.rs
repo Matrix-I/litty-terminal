@@ -433,13 +433,9 @@ pub struct XimContext {
 }
 
 impl XimContext {
-    /// Connect `window` to the input method named by `XMODIFIERS`, or to
-    /// Xlib's built-in one (dead keys, Compose) when that is not running.
-    ///
-    /// # Safety
-    /// `display` and `window` must stay live until the context is dropped.
-    pub unsafe fn new(display: *mut Display, window: c_ulong) -> Self {
-        let mut ctx = Self {
+    /// A context for `window` with no input method open yet.
+    fn unopened(display: *mut Display, window: c_ulong) -> Self {
+        Self {
             id: NEXT_CONTEXT_ID.fetch_add(1, Relaxed),
             display,
             window,
@@ -454,7 +450,16 @@ impl XimContext {
             spot: None,
             sent_spot: None,
             rearms: 0,
-        };
+        }
+    }
+
+    /// Connect `window` to the input method named by `XMODIFIERS`, or to
+    /// Xlib's built-in one (dead keys, Compose) when that is not running.
+    ///
+    /// # Safety
+    /// `display` and `window` must stay live until the context is dropped.
+    pub unsafe fn new(display: *mut Display, window: c_ulong) -> Self {
+        let mut ctx = Self::unopened(display, window);
         let Some(lib) = xim_lib() else { return ctx };
         let mut watch = XLIB_IM.lock();
         init_locale(lib);
@@ -479,22 +484,7 @@ impl XimContext {
     /// `display` and `window` must stay live until the context is dropped.
     #[cfg(test)]
     pub unsafe fn builtin_only(display: *mut Display, window: c_ulong) -> Self {
-        let mut ctx = Self {
-            id: NEXT_CONTEXT_ID.fetch_add(1, Relaxed),
-            display,
-            window,
-            im: std::ptr::null_mut(),
-            ic: std::ptr::null_mut(),
-            style: 0,
-            shared: Box::default(),
-            waiting: None,
-            reopened: false,
-            allowed: true,
-            focused: false,
-            spot: None,
-            sent_spot: None,
-            rearms: 0,
-        };
+        let mut ctx = Self::unopened(display, window);
         let Some(lib) = xim_lib() else { return ctx };
         let watch = XLIB_IM.lock();
         init_locale(lib);
