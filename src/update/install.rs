@@ -252,19 +252,26 @@ pub(super) enum SelfUpdateBlocker {
     DevBuild(PathBuf),
     /// `dir` (where `target` is replaced) is not writable by this user.
     NotWritable { target: PathBuf, dir: PathBuf },
+    /// `dir` is writable (root) but belongs to the system package manager:
+    /// replacing `target` would overwrite a file dpkg/rpm owns.
+    PackageManaged { target: PathBuf, dir: PathBuf },
 }
 
 impl SelfUpdateBlocker {
-    /// `/usr` outside `/usr/local` belongs to the system package manager.
     fn package_managed(&self) -> bool {
-        matches!(self, Self::NotWritable { dir, .. } if dir.starts_with("/usr") && !dir.starts_with("/usr/local"))
+        match self {
+            Self::NotWritable { dir, .. } => system_package_dir(dir),
+            Self::PackageManaged { .. } => true,
+            Self::DevBuild(_) => false,
+        }
     }
 
     /// Short advice for a notification.
     pub(super) fn hint(&self) -> &'static str {
         match self {
             Self::DevBuild(_) => "Rebuild it from source.",
-            Self::NotWritable { .. } if self.package_managed() => "Update it with your package manager.",
+            Self::PackageManaged { .. } => PACKAGE_MANAGER_HINT,
+            Self::NotWritable { dir, .. } if system_package_dir(dir) => PACKAGE_MANAGER_HINT,
             Self::NotWritable { .. } => "Its install folder is not writable; update it manually.",
         }
     }
@@ -281,12 +288,24 @@ impl std::fmt::Display for SelfUpdateBlocker {
             Self::NotWritable { target, dir } => {
                 write!(f, "Litty at {} cannot update itself: {} is not writable by this user.", target.display(), dir.display())?;
                 if self.package_managed() {
-                    write!(f, "\nIt looks installed by a package manager; update it with that instead (for example `sudo apt upgrade litty` or `sudo dnf upgrade litty`).")?;
+                    write!(f, "\n{PACKAGE_MANAGER_ADVICE}")?;
                 }
                 Ok(())
             }
+            Self::PackageManaged { target, dir } => {
+                write!(f, "Litty at {} will not update itself: {} belongs to the system package manager.\n{PACKAGE_MANAGER_ADVICE}", target.display(), dir.display())
+            }
         }
     }
+}
+
+const PACKAGE_MANAGER_HINT: &str = "Update it with your package manager.";
+const PACKAGE_MANAGER_ADVICE: &str =
+    "It looks installed by a package manager; update it with that instead (for example `sudo apt upgrade litty` or `sudo dnf upgrade litty`).";
+
+/// `/usr` outside `/usr/local` belongs to the system package manager.
+fn system_package_dir(dir: &Path) -> bool {
+    dir.starts_with("/usr") && !dir.starts_with("/usr/local")
 }
 
 /// The blocker for the running executable, if any.
@@ -308,7 +327,14 @@ fn self_update_blocker_for(exe: &Path, bundle: Option<&Path>, writable: impl Fn(
     }
     let target = bundle.unwrap_or(exe);
     let dir = target.parent()?;
-    (!writable(dir)).then(|| SelfUpdateBlocker::NotWritable { target: target.to_path_buf(), dir: dir.to_path_buf() })
+    if !writable(dir) {
+        Some(SelfUpdateBlocker::NotWritable { target: target.into(), dir: dir.into() })
+    } else if system_package_dir(dir) {
+        // Root can write here, but the file belongs to dpkg/rpm.
+        Some(SelfUpdateBlocker::PackageManaged { target: target.into(), dir: dir.into() })
+    } else {
+        None
+    }
 }
 
 /// Whether this user may create and rename entries in `dir`, checked with the
@@ -531,6 +557,20 @@ mod tests {
         let bundle = Path::new("/Applications/Litty.app");
         let blocked = self_update_blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |d| d != Path::new("/Applications"));
         assert_eq!(blocked, Some(SelfUpdateBlocker::NotWritable { target: bundle.into(), dir: "/Applications".into() }));
+    }
+
+    #[test]
+    fn a_writable_system_package_install_is_still_refused() {
+        // Root can write /usr/bin, yet the file belongs to dpkg/rpm.
+        let root = self_update_blocker_for(Path::new("/usr/bin/litty"), None, |_| true).unwrap();
+        assert_eq!(root, SelfUpdateBlocker::PackageManaged { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() });
+        let text = root.to_string();
+        assert!(!text.contains("not writable"), "{text}");
+        assert!(text.contains("/usr/bin") && text.contains("package manager") && text.contains("apt"), "{text}");
+        assert_eq!(root.hint(), "Update it with your package manager.");
+
+        assert_eq!(self_update_blocker_for(Path::new("/usr/local/bin/litty"), None, |_| true), None);
+        assert_eq!(self_update_blocker_for(Path::new("/usr2/bin/litty"), None, |_| true), None);
     }
 
     #[test]
