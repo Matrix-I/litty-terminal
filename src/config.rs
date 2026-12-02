@@ -128,6 +128,8 @@ pub struct Config {
     pub copy_on_select: bool,
     /// Allow programs to write to the system clipboard via OSC 52 (default true).
     pub clipboard_write: bool,
+    /// Ask before a multi-line paste into a program without bracketed paste (default true).
+    pub paste_confirm: bool,
     /// Fixed window title instead of the running program's.
     pub title: Option<String>,
     pub bell_features: BellFeatures,
@@ -206,6 +208,7 @@ impl Default for Config {
             selection_foreground: None,
             copy_on_select: true,
             clipboard_write: true,
+            paste_confirm: true,
             title: None,
             bell_features: BellFeatures { system: false, attention: true, title: true, audio: false, border: false },
             bell_audio_path: None,
@@ -510,6 +513,7 @@ impl Config {
                 }
             }
             "font-thicken" => self.font_thicken = if empty { d.font_thicken } else { parse_bool(value)? },
+            "paste-confirm" => self.paste_confirm = if empty { d.paste_confirm } else { parse_bool(value)? },
             "quick-terminal-autohide" => return Err(crate::keymap::QUICK_TERMINAL_REMOVED.into()),
             "custom-shader" => {
                 if empty {
@@ -1155,6 +1159,14 @@ mod tests {
         assert!(!cfg.copy_on_select);
         assert_eq!(cfg.title.as_deref(), Some("Work"));
         assert!(Config::default().copy_on_select);
+    }
+
+    #[test]
+    fn paste_confirm_defaults_on_and_parses_booleans() {
+        assert!(Config::default().paste_confirm);
+        assert!(!Config::parse("paste-confirm = false\n").0.paste_confirm);
+        assert!(Config::parse("paste-confirm = false\npaste-confirm =\n").0.paste_confirm, "empty resets to the default");
+        assert!(!Config::parse("paste-confirm = maybe\n").1.is_empty(), "invalid value is reported");
     }
 
     #[test]

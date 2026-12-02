@@ -32,6 +32,11 @@ pub fn confirm(title: &str, text: &str, button: &str) -> bool {
     }
 }
 
+/// NSAlert is always available.
+pub fn confirm_if_available(title: &str, text: &str, button: &str) -> Option<bool> {
+    Some(confirm(title, text, button))
+}
+
 /// Present a modal alert with arbitrary button labels. Returns the index of
 /// the selected button (0 = first button, 1 = second, ...).
 pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
