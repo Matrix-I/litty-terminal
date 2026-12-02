@@ -346,7 +346,7 @@ fn exec_wait_fails_spawn(error: &io::Error, strict: bool) -> bool {
     strict || is_exec_failure(error) || error.kind() != io::ErrorKind::TimedOut
 }
 
-const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+pub(super) const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
 
 struct ShellChoice { path: String, rejected: Option<String> }
 
@@ -367,14 +367,25 @@ fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable
 }
 
 /// `execve` does not search `PATH`, so only an absolute runnable file works.
-fn is_executable_file(path: &str) -> bool {
+pub(super) fn is_executable_file(path: &str) -> bool {
     let Ok(c) = CString::new(path) else { return false };
     path.starts_with('/') && std::fs::metadata(path).is_ok_and(|m| m.is_file())
         && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
 }
 
+/// The shell the last pane started (ISSUE-017 follow-up). Litty's own
+/// `$SHELL` is never corrected (setting the environment of a running,
+/// threaded process is unsound), so readers ask here.
+static RUNNING_SHELL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The shell panes run: the one the last spawn started, else a non-empty
+/// `$SHELL` (no pane yet).
+pub fn running_shell() -> Option<String> {
+    RUNNING_SHELL.lock().clone().or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+}
+
 /// The user's login shell from the passwd database.
-fn passwd_shell() -> Option<String> {
+pub(super) fn passwd_shell() -> Option<String> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = [0 as libc::c_char; 4096];
     let mut out = std::ptr::null_mut();
@@ -408,20 +419,23 @@ impl Pty {
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
     ) -> io::Result<Pty> {
         let env_shell = std::env::var("SHELL").ok();
-        Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
+        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("{warning}"));
-        })
+        })?;
+        *RUNNING_SHELL.lock() = Some(shell);
+        Ok(pty)
     }
 
-    /// `spawn_shell` with `$SHELL`, the passwd lookup and the warning sink passed in.
+    /// `spawn_shell` with `$SHELL`, the passwd lookup and the warning sink passed in;
+    /// also returns the shell that was started.
     #[allow(clippy::too_many_arguments)]
     fn spawn_first_shell(
         env_shell: Option<&str>, passwd: impl Fn() -> Option<String>,
         (cols, rows): (u16, u16), (cell_w, cell_h): (u32, u32), cwd: Option<&str>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
         warn: impl FnOnce(String),
-    ) -> io::Result<Pty> {
+    ) -> io::Result<(Pty, String)> {
         let env_shell = env_shell.filter(|s| !s.is_empty());
         // The passwd lookup (NSS, maybe LDAP) only runs when it can matter.
         let needs_passwd = match env_shell {
@@ -457,7 +471,7 @@ impl Pty {
                             None => format!("litty: SHELL={bad} cannot be executed; starting {shell}"),
                         });
                     }
-                    return Ok(pty);
+                    return Ok((pty, choice.path));
                 }
                 Err(error) if is_exec_failure(&error) => {
                     if env_shell == Some(shell) { env_exec_error = Some(error.to_string()); }
@@ -1632,7 +1646,7 @@ mod tests {
     fn shell_exec_fallback(script: &ShellScript) -> (Option<String>, bool) {
         assert!(is_executable_file(script.path()), "the pre-check must pass so only exec fails");
         let mut warning = None;
-        let pty = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), (80, 24), (8, 16),
+        let (pty, _) = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), (80, 24), (8, 16),
             None, None, false, |w| warning = Some(w)).expect("spawn a shell");
         // `%s` keeps the marker out of the echoed command line.
         pty.write(b"printf 'ran%s:%s\\n' '' \"$SHELL\"\r").ok();

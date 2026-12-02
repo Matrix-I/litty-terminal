@@ -341,7 +341,7 @@ fn candidate_history_files() -> Vec<PathBuf> {
         }
 
     let home = std::env::var("HOME").ok().map(PathBuf::from);
-    let shell = std::env::var("SHELL").unwrap_or_default();
+    let shell = crate::terminal::pty::running_shell().unwrap_or_default();
 
     if let Some(ref h) = home {
         // 2. Shell-specific primary history file
@@ -397,7 +397,7 @@ fn is_zsh_history(path: &Path) -> bool {
     if name.contains("zsh") || name.contains("zhistory") {
         return true;
     }
-    let shell_is_zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("zsh"));
+    let shell_is_zsh = crate::terminal::pty::running_shell().is_some_and(|s| s.ends_with("zsh"));
     shell_is_zsh && std::env::var_os("HISTFILE").is_some_and(|h| Path::new(&h) == path)
 }
 
@@ -720,7 +720,7 @@ fn active_shell_history_files() -> Vec<PathBuf> {
         }
     }
     let Some(h) = std::env::var("HOME").ok().map(PathBuf::from) else { return candidate_history_files(); };
-    let shell = std::env::var("SHELL").unwrap_or_default();
+    let shell = crate::terminal::pty::running_shell().unwrap_or_default();
     let mut files = Vec::new();
     if shell.ends_with("zsh") {
         let p = h.join(".zsh_history");
@@ -1530,5 +1530,69 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"echo first\necho middle\n");
         assert!(!remove_command_from_file(&path, "echo repeated").expect("no-op"), "nothing left to remove");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The history file the shell at `path` writes, by the shell's name.
+    fn history_file_of(home: &Path, shell: &str) -> PathBuf {
+        match Path::new(shell).file_name().and_then(|n| n.to_str()) {
+            Some("zsh") => home.join(".zsh_history"),
+            Some("fish") => home.join(".local/share/fish/fish_history"),
+            // bash, and any other shell, fall back to the bash file first.
+            _ => home.join(".bash_history"),
+        }
+    }
+
+    /// The shell a pane runs for an unusable `$SHELL`, as
+    /// docs/guide/updates-and-cli.md (Shell) defines it.
+    fn documented_fallback_shell() -> String {
+        use crate::terminal::pty::{is_executable_file, passwd_shell, DEFAULT_SHELL};
+        passwd_shell().filter(|p| is_executable_file(p))
+            .or_else(|| is_executable_file(DEFAULT_SHELL).then(|| DEFAULT_SHELL.to_string()))
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+
+    /// Child of `unusable_shell_env_reads_the_running_shells_history`:
+    /// runs with an unusable `SHELL` and a temp `HOME`.
+    #[test]
+    #[ignore = "run in a child process by unusable_shell_env_reads_the_running_shells_history"]
+    fn unusable_shell_env_child() {
+        let Some(home) = std::env::var_os("LITTY_SHELL_READERS_HOME").map(PathBuf::from) else { return };
+        let _pty = crate::terminal::pty::Pty::spawn_in(80, 24, 8, 16, None, None).expect("spawn the fallback shell");
+        let running = documented_fallback_shell();
+        // The AI context names this shell too (`app::ai_bridge`).
+        assert_eq!(crate::terminal::pty::running_shell().as_deref(), Some(running.as_str()));
+        assert_eq!(active_shell_history_files(), [history_file_of(&home, &running)], "running shell {running}");
+        let histfile = home.join("custom_history");
+        assert_eq!(is_zsh_history(&histfile), running.ends_with("zsh"), "HISTFILE format for running shell {running}");
+        std::fs::write(home.with_extension("ran"), b"").unwrap();
+    }
+
+    #[test]
+    fn unusable_shell_env_reads_the_running_shells_history() {
+        let home = std::env::temp_dir().join(format!("litty_shell_readers_{}", std::process::id()));
+        let fish = home.join(".local/share/fish/fish_history");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        for file in [home.join(".zsh_history"), home.join(".bash_history"), fish] {
+            std::fs::write(file, b"echo hi\n").unwrap();
+        }
+        // The bad SHELL must name another shell than the one that runs, or the
+        // raw value would pick the right file too.
+        let bad_shell = if documented_fallback_shell().ends_with("fish") { "/nonexistent/zsh" } else { "/nonexistent/fish" };
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::history::tests::unusable_shell_env_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("LITTY_SHELL_READERS_HOME", &home)
+            .env("SHELL", bad_shell)
+            .env("HOME", &home)
+            // Does not exist, so history import skips it; only its format is checked.
+            .env("HISTFILE", home.join("custom_history"))
+            .env_remove("XDG_DATA_HOME")
+            .stdout(std::process::Stdio::null())
+            .status().unwrap();
+        let marker = home.with_extension("ran");
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(status.success(), "child failed: {status}");
+        assert!(ran, "child test did not run (wrong --exact path?)");
     }
 }
