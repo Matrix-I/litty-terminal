@@ -227,12 +227,20 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
   found in the `fix/lifecycle-config` review.
   Fixed in #125 (438b82e).
-- [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
+- [x] **Follow-up** (S4, M) — shell spawns now wait for the exec status
   on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
   `wait_exec`); a shell on a hung filesystem delays a new window or tab.
   On macOS `pipe()` is not atomically close-on-exec, so a concurrent
   helper fork can hold the write end and cause that delay. Found in the
   `fix/lifecycle-config` review.
+  Closed 2026-12-02 (user decision): accepted trade-off, won't fix. The
+  wait only delays a shell whose `execve` blocks (hung NFS/FUSE mount),
+  keeps that shell on timeout, and is what lets an unusable `$SHELL` fall
+  back (ISSUE-017). The macOS part moves to its own item below.
+- [ ] **Follow-up** (S4, L, macOS) — the exec-status `pipe()` in
+  `src/terminal/pty.rs` is not atomically close-on-exec on macOS, so a
+  concurrent helper fork can hold its write end and make a spawn wait
+  the full 2 s. Split from the `wait_exec` item above.
 - [x] **Follow-up** (S4, L) — the `ShellScript` test fixture in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
