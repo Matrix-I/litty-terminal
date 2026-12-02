@@ -202,6 +202,20 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `fix/lifecycle-config` plan.
   Fixed on fix/shell-readers, tick after merge: both read the shell the
   last pane started (`pty::running_shell`).
+- [ ] **Follow-up** (S4, L) — `pty::running_shell` is process-wide and
+  holds the last spawn's shell, not each pane's; a transient exec failure
+  in one pane (e.g. `ETXTBSY` during an upgrade) makes the `yo` context of
+  every pane name that pane's fallback. Store the shell per pane. Found in
+  the `fix/shell-readers` review.
+- [ ] **Follow-up** (S4, L) — the `fix/shell-readers` regression test maps
+  a shell to its history file by exact name, history import by
+  `ends_with` (`src/terminal/history.rs`); a passwd shell such as
+  `/bin/rzsh` fails the test on correct code. Found in the
+  `fix/shell-readers` review.
+- [ ] **Follow-up** (S4, L) — `resolve_shell` (`src/terminal/pty.rs`)
+  takes any executable passwd shell, including `/usr/sbin/nologin`, before
+  `/bin/bash`; with an unusable `$SHELL` the pane then exits at once.
+  Pre-existing, found in the `fix/shell-readers` review.
 - [ ] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
