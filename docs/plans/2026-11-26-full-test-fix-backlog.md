@@ -262,11 +262,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   exec-fallback tests fail on their precondition. Use
   `CARGO_TARGET_TMPDIR`. Found in the `fix/lifecycle-config` review.
   Done in #120 (0c1fd93).
-- [ ] **Follow-up** (S4, L) — `hung_helper.sh` in `src/security_poc.rs`
+- [x] **Follow-up** (S4, L) — `hung_helper.sh` in `src/security_poc.rs`
   (`poc_cwe400_hung_paste_helpers_are_killed_and_bounded`) execs from the
   temp dir, so it fails on a `noexec` `/tmp`. Found in the
   `fix/test-tooling-followups` review.
-  Fixed on fix/hung-helper-noexec, tick after merge: the script lives
+  Fixed in #131 (356742c): the script lives
   next to the test binary (`exec_fixture_path`).
 - [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke`
   (`src/platform/process.rs`) writes its `$BROWSER` stub into the temp dir,
