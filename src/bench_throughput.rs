@@ -205,8 +205,22 @@ fn report_line(kind: &str, bytes: u64, ns: u64, grid_only: f64, find: Option<&st
     )
 }
 
+/// The query the find box ends up with for `--find`: its first line without
+/// control characters, as typed into the box. `None` when that is empty.
+fn effective_find(find: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = find else { return Ok(None) };
+    let mut bar = crate::terminal::search::SearchBar::new();
+    bar.append_str(raw);
+    if bar.query.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(bar.query))
+}
+
 /// Parent side: one JSON line per stream kind; `Err` on the first failure.
 pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
+    let find = effective_find(find)?;
+    let find = find.as_deref();
     let exe = crate::bench_input::current_exe()?;
     for kind in KINDS {
         let (bytes, ns) = run_kind(&exe, kind, mib, find).map_err(|e| format!("{kind}: {e}"))?;
@@ -219,6 +233,15 @@ pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_query_is_what_the_find_box_keeps() {
+        assert_eq!(effective_find(None), Ok(None));
+        assert_eq!(effective_find(Some("err")), Ok(Some("err".into())));
+        assert_eq!(effective_find(Some("a\nb")), Ok(Some("a".into())));
+        assert_eq!(effective_find(Some("e\x07rr")), Ok(Some("err".into())));
+        assert_eq!(effective_find(Some("\nx")), Ok(None));
+    }
 
     #[test]
     fn report_line_names_the_find_query_or_null() {

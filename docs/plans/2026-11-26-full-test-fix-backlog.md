@@ -389,6 +389,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `--find` reports the raw query while the find
   box keeps only its first line without control characters
   (`SearchBar::append_str`), so a multi-line query is mislabeled.
+  Fixed on fix/cli-followups, tick after merge: the bench uses and reports the query the
+  box keeps.
 - [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
   with no live find but still names the query in the report.
 - [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
