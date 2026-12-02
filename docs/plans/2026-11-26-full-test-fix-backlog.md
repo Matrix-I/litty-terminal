@@ -397,6 +397,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
   `8` (the size is read only right after the command) and `--find --find`
   takes `--find` as the query.
+  Fixed on fix/cli-followups, tick after merge: size and `--find QUERY` in any order; a
+  `--find` followed by `--find` sets no query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid

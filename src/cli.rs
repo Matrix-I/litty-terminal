@@ -55,11 +55,29 @@ fn count_arg(args: &[String], i: usize, max: usize) -> Option<usize> {
     args.get(i)?.parse().ok().filter(|n| (1..=max).contains(n))
 }
 
-/// The value after `--find` among `args[from..]`: the query the throughput
-/// benchmark keeps in the find box. `None` when absent or empty.
-fn find_arg(args: &[String], from: usize) -> Option<String> {
-    let i = args.iter().skip(from).position(|a| a == "--find")? + from;
-    args.get(i + 1).filter(|q| !q.is_empty()).cloned()
+/// `+bench-pty-throughput` arguments in any order: the first valid size
+/// (MiB) and the query after `--find` (kept in the find box). A `--find`
+/// followed by nothing, by `--find` or by an empty string sets no query.
+fn throughput_args(args: &[String], from: usize) -> (Option<usize>, Option<String>) {
+    let (mut mib, mut find) = (None, None);
+    let mut i = from;
+    while i < args.len() {
+        if args[i] == "--find" {
+            match args.get(i + 1) {
+                Some(q) if q != "--find" => {
+                    if !q.is_empty() {
+                        find = Some(q.clone());
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        } else {
+            mib = mib.or_else(|| count_arg(args, i, crate::bench_throughput::MAX_MIB));
+            i += 1;
+        }
+    }
+    (mib, find)
 }
 
 pub(crate) const VERSION_LINE: &str = concat!("litty ", env!("CARGO_PKG_VERSION"));
@@ -168,10 +186,8 @@ pub(crate) fn parse(args: &[String]) -> Command {
             runs: count_arg(args, 2, crate::bench_startup::MAX_RUNS).unwrap_or(crate::bench_startup::DEFAULT_RUNS),
         }
     } else if is(&["+bench-pty-throughput", "--bench-pty-throughput"]) {
-        Command::BenchPtyThroughput {
-            mib: count_arg(args, 2, crate::bench_throughput::MAX_MIB).unwrap_or(crate::bench_throughput::DEFAULT_MIB),
-            find: find_arg(args, 2),
-        }
+        let (mib, find) = throughput_args(args, 2);
+        Command::BenchPtyThroughput { mib: mib.unwrap_or(crate::bench_throughput::DEFAULT_MIB), find }
     } else if is(&[crate::bench_throughput::GUI_FLAG, crate::bench_throughput::CAT_CHILD_FLAG]) {
         let kind = args.get(2).cloned().unwrap_or_default();
         let mib = count_arg(args, 3, crate::bench_throughput::MAX_MIB).unwrap_or(crate::bench_throughput::DEFAULT_MIB);
@@ -276,6 +292,14 @@ mod tests {
     fn theme_list_is_one_name_per_line() {
         assert_eq!(themes_text(["a", "b c"].into_iter()), "a\nb c\n");
         assert_eq!(themes_text(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn bench_pty_throughput_reads_size_and_find_in_any_order() {
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "--find", "err", "8"])), Command::BenchPtyThroughput { mib: 8, find: Some("err".into()) });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "--find", "--find", "err"])), Command::BenchPtyThroughput { mib: 64, find: Some("err".into()) });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "--find", "--find"])), Command::BenchPtyThroughput { mib: 64, find: None });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "--find", "8", "16"])), Command::BenchPtyThroughput { mib: 16, find: Some("8".into()) });
     }
 
     #[test]
