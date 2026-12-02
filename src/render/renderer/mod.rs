@@ -205,10 +205,9 @@ impl Renderer {
         if let Some(capture) = &mut self.frame_capture { capture.occluded(occluded); }
     }
 
-    pub fn finish_frame_capture(&mut self, label: &str, input_hz: u32) {
-        if let Some(capture) = self.frame_capture.take() {
-            println!("{}", capture.report(label, input_hz));
-        }
+    /// Ends the frame capture and returns its report line, if one ran.
+    pub fn finish_frame_capture(&mut self, label: &str, input_hz: u32) -> Option<String> {
+        self.frame_capture.take().map(|capture| capture.report(label, input_hz))
     }
 
     /// Number of frames submitted to the GPU since the renderer was created.

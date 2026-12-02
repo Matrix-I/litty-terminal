@@ -493,7 +493,9 @@ impl EventHandler<AppEvent> for App {
             let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
             if now.duration_since(run.start) >= std::time::Duration::from_secs(5) {
                 let (label, hz, _) = frame_metrics::ScrollRun::SCENARIOS[run.scenario];
-                s.renderer.finish_frame_capture(label, hz);
+                if let Some(report) = s.renderer.finish_frame_capture(label, hz) {
+                    println!("{report}");
+                }
                 run.scenario += 1;
                 if run.scenario == frame_metrics::ScrollRun::SCENARIOS.len() {
                     event_loop.exit();
