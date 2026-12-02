@@ -279,6 +279,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
   still read a host `$ENV`. Found in the `fix/test-tooling-followups`
   review.
+  Fixed on fix/login-shell-tests-env, tick after merge: these tests start
+  a login `/bin/sh` with `ENV=""` and `HOME` set to a path that does not
+  exist (a login `/bin/sh` also runs `$HOME/.profile`), instead of the
+  host's `$SHELL`; `shell_spawn_closes_inherited_fds` now also checks the
+  shell is still running.
 - [ ] **Follow-up** (S4, L) — three other hidden-window helpers and the
   RandR skip in the `src/platform/linux/native/x11.rs` tests still skip
   silently under `LITTY_REQUIRE_X11`; none is in the CI Xvfb step today.

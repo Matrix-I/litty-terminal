@@ -419,7 +419,7 @@ impl Pty {
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
     ) -> io::Result<Pty> {
         let env_shell = std::env::var("SHELL").ok();
-        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
+        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, &[], (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("{warning}"));
         })?;
@@ -427,11 +427,12 @@ impl Pty {
         Ok(pty)
     }
 
-    /// `spawn_shell` with `$SHELL`, the passwd lookup and the warning sink passed in;
-    /// also returns the shell that was started.
+    /// `spawn_shell` with `$SHELL`, the passwd lookup, extra environment for
+    /// the shell (tests) and the warning sink passed in; also returns the shell
+    /// that was started.
     #[allow(clippy::too_many_arguments)]
     fn spawn_first_shell(
-        env_shell: Option<&str>, passwd: impl Fn() -> Option<String>,
+        env_shell: Option<&str>, passwd: impl Fn() -> Option<String>, env: &[(&str, &str)],
         (cols, rows): (u16, u16), (cell_w, cell_h): (u32, u32), cwd: Option<&str>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
         warn: impl FnOnce(String),
@@ -456,14 +457,17 @@ impl Pty {
             }
             let shell = choice.path.as_str();
             // Children must see the shell that actually runs, not the unusable one.
-            let shell_env = [("SHELL", shell)];
-            let extra_env: &[(&str, &str)] = if choice.rejected.is_some() { &shell_env } else { &[] };
+            let mut extra_env = env.to_vec();
+            if choice.rejected.is_some() {
+                extra_env.retain(|(key, _)| *key != "SHELL");
+                extra_env.push(("SHELL", shell));
+            }
             let setup = match cwd.filter(|_| strict) {
                 Some(dir) => StrictSetup::open(dir)?,
                 None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
                 None => StrictSetup::exec_status()?,
             };
-            match Self::spawn_prepared_command(shell, None, extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
+            match Self::spawn_prepared_command(shell, None, &extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
                         warn(match &env_exec_error {
@@ -1461,7 +1465,7 @@ mod tests {
 
     #[test]
     fn dropping_pty_before_spawn_reader_reaps_the_shell() {
-        let pty = Pty::spawn_in(80, 24, 8, 16, None, None).expect("spawn pty");
+        let pty = spawn_hermetic_login_shell();
         let pid = pty.pid;
         drop(pty);
         let mut status = 0;
@@ -1472,7 +1476,7 @@ mod tests {
 
     #[test]
     fn dropping_pty_never_blocks_and_reaps_the_shell() {
-        let pty = Pty::spawn_in(80, 24, 8, 16, None, None).expect("spawn pty");
+        let pty = spawn_hermetic_login_shell();
         let pid = pty.pid;
         let (tx, rx) = std::sync::mpsc::channel();
         pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move || {
@@ -1641,19 +1645,35 @@ mod tests {
         assert!(is_executable_file(script.path()));
     }
 
+    /// A login `/bin/sh` runs `$ENV` and `$HOME/.profile`: tests keep the host's
+    /// out with an empty `ENV` and a `HOME` that does not exist.
+    const HERMETIC_LOGIN_ENV: [(&str, &str); 2] = [("ENV", ""), ("HOME", "/nonexistent/litty-test-home")];
+
+    /// A pane running a login `/bin/sh` through the production spawn path,
+    /// without the host's `$SHELL` or startup files.
+    fn spawn_hermetic_login_shell() -> Pty {
+        Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, |_| {})
+            .expect("spawn /bin/sh").0
+    }
+
     /// Spawns `script` as `$SHELL` with `/bin/sh` as the login shell and
     /// returns the warning and whether the pane printed the `SHELL` it got.
     fn shell_exec_fallback(script: &ShellScript) -> (Option<String>, bool) {
         assert!(is_executable_file(script.path()), "the pre-check must pass so only exec fails");
         let mut warning = None;
-        let (pty, _) = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), (80, 24), (8, 16),
+        let (pty, _) = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
             None, None, false, |w| warning = Some(w)).expect("spawn a shell");
         // `%s` keeps the marker out of the echoed command line.
         pty.write(b"printf 'ran%s:%s\\n' '' \"$SHELL\"\r").ok();
-        let wanted = b"ran:/bin/sh";
+        let found = pty_output_contains(&pty, b"ran:/bin/sh");
+        pty.write(b"exit\r").ok();
+        (warning, found)
+    }
+
+    /// Reads the pane (without a reader thread) until `wanted` shows up, for up to 10 s.
+    fn pty_output_contains(pty: &Pty, wanted: &[u8]) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut captured = Vec::new();
-        let mut found = false;
         while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
             let mut poll = libc::pollfd { fd: pty.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut poll, 1, left.as_millis().max(1) as i32) } <= 0 { break; }
@@ -1662,10 +1682,9 @@ mod tests {
             if read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock { continue; }
             if read <= 0 { break; }
             captured.extend_from_slice(&bytes[..read as usize]);
-            if captured.windows(wanted.len()).any(|text| text == wanted) { found = true; break; }
+            if captured.windows(wanted.len()).any(|text| text == wanted) { return true; }
         }
-        pty.write(b"exit\r").ok();
-        (warning, found)
+        false
     }
 
     #[test]
@@ -1704,6 +1723,32 @@ mod tests {
         assert!(warning.starts_with(&format!("litty: SHELL={} cannot be executed", script.path())), "{warning}");
         assert!(warning.ends_with("; starting /bin/sh"), "{warning}");
         assert!(warning.contains(&io::Error::from_raw_os_error(libc::ENOENT).to_string()), "{warning}");
+    }
+
+    /// The exec-fallback tests start a login `/bin/sh`, which runs `$ENV` and
+    /// `$HOME/.profile`; a host startup file that exits must not fail them.
+    #[test]
+    fn exec_fallback_tests_ignore_the_host_env_and_profile() {
+        let dir = std::env::temp_dir().join(format!("litty-hostile-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_file = dir.join("env.sh");
+        std::fs::write(&env_file, "exit 0\n").unwrap();
+        std::fs::write(dir.join(".profile"), "exit 0\n").unwrap();
+        let mut failed = Vec::new();
+        for test in ["a_shell_without_a_shebang_falls_back_when_exec_fails", "a_shell_with_a_missing_interpreter_falls_back_when_exec_fails",
+            "shell_spawn_closes_inherited_fds"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("terminal::pty::tests::{test}"), "--test-threads=1"])
+                // POSIX `sh` runs `$ENV` as a login shell too.
+                .env("SHELL", "/bin/sh")
+                .env("ENV", &env_file)
+                .env("HOME", &dir)
+                .output().unwrap();
+            let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            if !output.status.success() || !ran { failed.push(test); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "failed with a host ENV and .profile that exit: {failed:?}");
     }
 
     /// Spawns a non-login POSIX `/bin/sh`, which reads only `$ENV`; `ENV` is
@@ -1802,7 +1847,7 @@ mod tests {
             assert_eq!(libc::pipe(pipe_fds.as_mut_ptr()), 0);
         }
 
-        let pty = Pty::spawn_in(80, 24, 8, 16, None, None).expect("spawn pty");
+        let pty = spawn_hermetic_login_shell();
         unsafe {
             // Close the write end in the parent process.
             libc::close(pipe_fds[1]);
@@ -1815,6 +1860,10 @@ mod tests {
             libc::close(pipe_fds[0]);
             assert_eq!(n, 0, "child process must have closed inherited write pipe end");
         }
+        // A shell that already exited has closed every fd, which proves nothing.
+        // `%s` keeps the marker out of the echoed command line.
+        pty.write(b"printf 'ali%s\\n' ve\r").unwrap();
+        assert!(pty_output_contains(&pty, b"alive"), "the shell must still be running");
         pty.write(b"exit\r").unwrap();
     }
 
