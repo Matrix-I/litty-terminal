@@ -21,7 +21,7 @@ pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
 
 fn zenity_args(title: &str, text: &str, buttons: &[&str]) -> Vec<String> {
     let mut args: Vec<String> =
-        ["--question", "--title", title, "--text", text].into_iter().map(String::from).collect();
+        ["--question", "--title", title, "--text", text, "--no-markup"].into_iter().map(String::from).collect();
     if let Some(first) = buttons.first() {
         args.extend(["--ok-label".into(), first.to_string()]);
     }
@@ -56,10 +56,14 @@ pub fn confirm(title: &str, text: &str, button: &str) -> bool {
     alert_choice(title, text, &[button, "Cancel"]) == 0
 }
 
+fn info_args(title: &str, text: &str) -> Vec<String> {
+    ["--info", "--title", title, "--text", text, "--no-markup"].into_iter().map(String::from).collect()
+}
+
 pub fn alert(title: &str, text: &str) {
     let zenity_bin = if std::path::Path::new("/usr/bin/zenity").exists() { "/usr/bin/zenity" } else { "zenity" };
     let _ = std::process::Command::new(zenity_bin)
-        .args(["--info", "--title", title, "--text", text])
+        .args(info_args(title, text))
         .status();
 }
 
@@ -72,11 +76,25 @@ mod tests {
     #[test]
     fn three_buttons_map_to_ok_extra_and_cancel() {
         let args = zenity_args("t", "x", &UPDATE);
-        let tail = &args[5..];
+        let tail = &args[6..];
         assert_eq!(
             tail,
             ["--ok-label", "Update Now", "--cancel-label", "Cancel", "--extra-button", "View Release"]
         );
+    }
+
+    #[test]
+    fn markup_characters_in_text_reach_zenity_verbatim_with_markup_off() {
+        // zenity parses --text as Pango markup; `<` or `&` would make it show its default text.
+        let text = "if a < b && c > d";
+        let args = zenity_args("t", text, &UPDATE);
+        let at = args.iter().position(|a| a == "--text").unwrap();
+        assert_eq!(args[at + 1], text);
+        assert!(args.contains(&"--no-markup".to_string()), "{args:?}");
+        let info = info_args("t", text);
+        let at = info.iter().position(|a| a == "--text").unwrap();
+        assert_eq!(info[at + 1], text);
+        assert!(info.contains(&"--no-markup".to_string()), "{info:?}");
     }
 
     #[test]

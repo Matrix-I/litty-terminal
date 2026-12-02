@@ -53,8 +53,17 @@ const PREVIEW_LINES: usize = 3;
 /// First lines of `text` for the multi-line paste confirmation, each cut to
 /// [`PREVIEW_LINE_CHARS`] characters (never inside a multibyte character).
 pub(crate) fn paste_preview(text: &str) -> String {
-    text.lines()
-        .take(PREVIEW_LINES)
+    let mut lines = Vec::with_capacity(PREVIEW_LINES);
+    let mut rest = text;
+    while lines.len() < PREVIEW_LINES && !rest.is_empty() {
+        // Same breaks as `paste_payload` sends: LF, CRLF or lone CR.
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        lines.push(&rest[..end]);
+        rest = &rest[end..];
+        rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(['\n', '\r'])).unwrap_or(rest);
+    }
+    lines
+        .into_iter()
         .map(|l| match l.char_indices().nth(PREVIEW_LINE_CHARS) {
             Some((cut, _)) => format!("{}…", &l[..cut]),
             None => l.to_string(),
@@ -117,7 +126,7 @@ pub(crate) fn history_insert_payload(cmd: &str, run: bool, bracketed: bool) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::{paste_confirm_message, paste_payload, paste_preview, shell_quote};
+    use super::{PREVIEW_LINES, paste_confirm_message, paste_line_count, paste_payload, paste_preview, shell_quote};
 
     #[test]
     fn confirm_message_counts_the_lines_the_paste_enters() {
@@ -152,6 +161,21 @@ mod tests {
         assert_eq!(paste_preview("a\nb\nc\nd\ne"), "a\nb\nc");
         assert_eq!(paste_preview(&"x".repeat(60)), "x".repeat(60));
         assert_eq!(paste_preview(&"x".repeat(61)), format!("{}…", "x".repeat(60)));
+    }
+
+    #[test]
+    fn preview_splits_on_lone_cr_and_mixed_breaks() {
+        assert_eq!(paste_preview("one\rtwo\rthree\r"), "one\ntwo\nthree");
+        assert_eq!(paste_preview("a\r\nb\rc\nd"), "a\nb\nc");
+        assert_eq!(paste_preview("abc\n"), "abc");
+        assert_eq!(paste_preview("a\n\nb"), "a\n\nb");
+    }
+
+    #[test]
+    fn preview_line_count_matches_paste_line_count() {
+        for text in ["a", "a\n", "a\rb", "a\r\nb\r\n", "a\rb\rc\rd", "a\nb\rc\r\nd\ne\r"] {
+            assert_eq!(paste_preview(text).split('\n').count(), paste_line_count(text).min(PREVIEW_LINES), "{text:?}");
+        }
     }
 
     #[test]
