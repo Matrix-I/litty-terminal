@@ -206,13 +206,17 @@ fn report_line(kind: &str, bytes: u64, ns: u64, grid_only: f64, find: Option<&st
 }
 
 /// The query the find box ends up with for `--find`: its first line without
-/// control characters, as typed into the box. `None` when that is empty.
+/// control characters, as typed into the box. `None` when that is empty; an
+/// invalid regex is refused, since the box would then find nothing.
 fn effective_find(find: Option<&str>) -> Result<Option<String>, String> {
     let Some(raw) = find else { return Ok(None) };
     let mut bar = crate::terminal::search::SearchBar::new();
     bar.append_str(raw);
     if bar.query.is_empty() {
         return Ok(None);
+    }
+    if bar.compile().is_none() {
+        return Err(format!("invalid --find regex: {}", bar.query));
     }
     Ok(Some(bar.query))
 }
@@ -241,6 +245,12 @@ mod tests {
         assert_eq!(effective_find(Some("a\nb")), Ok(Some("a".into())));
         assert_eq!(effective_find(Some("e\x07rr")), Ok(Some("err".into())));
         assert_eq!(effective_find(Some("\nx")), Ok(None));
+    }
+
+    #[test]
+    fn an_invalid_find_regex_is_refused_before_running() {
+        let err = effective_find(Some("(")).unwrap_err();
+        assert!(err.contains("invalid --find regex") && err.contains('('), "{err}");
     }
 
     #[test]

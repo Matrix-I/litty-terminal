@@ -393,6 +393,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   box keeps.
 - [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
   with no live find but still names the query in the report.
+  Fixed on fix/cli-followups, tick after merge: refused before anything runs.
 - [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
   `8` (the size is read only right after the command) and `--find --find`
   takes `--find` as the query.
