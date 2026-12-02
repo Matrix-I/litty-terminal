@@ -2,6 +2,7 @@
 //! Pre-release gatekeeper to verify memory limits, interactive latencies,
 //! large-scale log rendering throughput, and critical features before release.
 
+use crate::cli::outln;
 use std::time::{Duration, Instant};
 
 use crate::platform::gui::EventProxy;
@@ -47,7 +48,7 @@ fn cpu_power_note(setting: Option<&str>) -> Option<String> {
 
 pub fn print_cpu_power_note() {
     if let Some(note) = cpu_power_note(crate::platform::cpu_power_setting().as_deref()) {
-        println!("{note}");
+        outln!("{note}");
     }
 }
 
@@ -204,14 +205,14 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let _yellow = "\x1b[33m";
             let reset = "\x1b[0m";
 
-            println!("\n{bold}{cyan}=================================================================={reset}");
-            println!("{bold}       LITTY PRE-RELEASE RAM PROFILE & SCALING BENCHMARK          {reset}");
-            println!("{bold}{cyan}=================================================================={reset}\n");
+            outln!("\n{bold}{cyan}=================================================================={reset}");
+            outln!("{bold}       LITTY PRE-RELEASE RAM PROFILE & SCALING BENCHMARK          {reset}");
+            outln!("{bold}{cyan}=================================================================={reset}\n");
 
             // Step 1: Baseline 1 Window, 1 Tab (Idle)
             std::thread::sleep(Duration::from_millis(600));
             let (rss_1w_1t, fp_1w_1t) = get_process_memory();
-            println!("  [Step 1/4] 1 Window,  1 Tab  (Idle Baseline) : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_1t, fp_1w_1t);
+            outln!("  [Step 1/4] 1 Window,  1 Tab  (Idle Baseline) : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_1t, fp_1w_1t);
 
             // Step 2: 1 Window, 3 Tabs
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
@@ -219,7 +220,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
             std::thread::sleep(Duration::from_millis(600));
             let (rss_1w_3t, fp_1w_3t) = get_process_memory();
-            println!("  [Step 2/4] 1 Window,  3 Tabs (Single Win)    : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_3t, fp_1w_3t);
+            outln!("  [Step 2/4] 1 Window,  3 Tabs (Single Win)    : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_3t, fp_1w_3t);
 
             // Step 3: 2 Windows, each with 3 Tabs (Total 6 Tabs)
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenWindow));
@@ -229,7 +230,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
             std::thread::sleep(Duration::from_millis(700));
             let (rss_2w_6t, fp_2w_6t) = get_process_memory();
-            println!("  [Step 3/4] 2 Windows, 6 Tabs (3 tabs each)   : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_2w_6t, fp_2w_6t);
+            outln!("  [Step 3/4] 2 Windows, 6 Tabs (3 tabs each)   : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_2w_6t, fp_2w_6t);
 
             // Step 4: Cleanup & GC
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::CloseLastWindow));
@@ -237,7 +238,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             std::thread::sleep(Duration::from_millis(600));
             let (rss_clean, fp_clean) = get_process_memory();
             let leak_delta = (fp_clean - fp_1w_1t).max(0.0);
-            println!("  [Step 4/4] After Closed & Freed              : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset} (leak delta = {:+.2} MB)", rss_clean, fp_clean, fp_clean - fp_1w_1t);
+            outln!("  [Step 4/4] After Closed & Freed              : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset} (leak delta = {:+.2} MB)", rss_clean, fp_clean, fp_clean - fp_1w_1t);
 
             // SLA Check (accounting for macOS Metal IOAccelerator & IOSurface framebuffers)
             // - Idle 1w/1t: footprint <= 85.0 MB (GPU context + Metal pipeline)
@@ -250,13 +251,13 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let pass_leak = leak_delta <= 10.0;
             let passed = pass_1w_1t && pass_1w_3t && pass_2w_6t && pass_leak;
 
-            println!("\n{bold}RAM SLA Evaluation:{reset}");
-            println!("  • 1 Window 1 Tab  <= 85 MB  : {}", if pass_1w_1t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_1t) } else { format!("{red}FAIL ({:.2} MB > 85 MB){reset}", fp_1w_1t) });
-            println!("  • 1 Window 3 Tabs <= 95 MB  : {}", if pass_1w_3t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_3t) } else { format!("{red}FAIL ({:.2} MB > 95 MB){reset}", fp_1w_3t) });
-            println!("  • 2 Win 6 Tabs    <= 145 MB : {}", if pass_2w_6t { format!("{green}PASS ({:.2} MB){reset}", fp_2w_6t) } else { format!("{red}FAIL ({:.2} MB > 145 MB){reset}", fp_2w_6t) });
-            println!("  • Memory Leak     <= 10 MB  : {}", if pass_leak { format!("{green}PASS ({:.2} MB){reset}", leak_delta) } else { format!("{red}FAIL ({:.2} MB > 10 MB){reset}", leak_delta) });
+            outln!("\n{bold}RAM SLA Evaluation:{reset}");
+            outln!("  • 1 Window 1 Tab  <= 85 MB  : {}", if pass_1w_1t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_1t) } else { format!("{red}FAIL ({:.2} MB > 85 MB){reset}", fp_1w_1t) });
+            outln!("  • 1 Window 3 Tabs <= 95 MB  : {}", if pass_1w_3t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_3t) } else { format!("{red}FAIL ({:.2} MB > 95 MB){reset}", fp_1w_3t) });
+            outln!("  • 2 Win 6 Tabs    <= 145 MB : {}", if pass_2w_6t { format!("{green}PASS ({:.2} MB){reset}", fp_2w_6t) } else { format!("{red}FAIL ({:.2} MB > 145 MB){reset}", fp_2w_6t) });
+            outln!("  • Memory Leak     <= 10 MB  : {}", if pass_leak { format!("{green}PASS ({:.2} MB){reset}", leak_delta) } else { format!("{red}FAIL ({:.2} MB > 10 MB){reset}", leak_delta) });
 
-            println!("\n{bold}RAM Verdict:{reset} {}", if passed {
+            outln!("\n{bold}RAM Verdict:{reset} {}", if passed {
                 format!("{green}✔ ALL RAM BUDGET CHECKS PASSED{reset}")
             } else {
                 format!("{red}✘ RAM REGRESSION DETECTED{reset}")
@@ -286,7 +287,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             );
             let _ = write_bench_report(std::path::Path::new("/tmp/litty_ram_bench.json"), &json_str);
 
-            println!("{bold}{cyan}=================================================================={reset}\n");
+            outln!("{bold}{cyan}=================================================================={reset}\n");
 
             // Exit the benchmark
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::Exit));
@@ -319,12 +320,12 @@ pub(crate) fn write_bench_report(path: &std::path::Path, json: &str) -> std::io:
 }
 
 fn print_stats(s: &bd::Stats) {
-    println!("      • Min    : {:>6.3} ms", s.min);
-    println!("      • Mean   : {:>6.3} ms", s.mean);
-    println!("      • Median : {:>6.3} ms", s.median);
-    println!("      • P95    : {:>6.3} ms", s.p95);
-    println!("      • P99    : {:>6.3} ms", s.p99);
-    println!("      • Max    : {:>6.3} ms", s.max);
+    outln!("      • Min    : {:>6.3} ms", s.min);
+    outln!("      • Mean   : {:>6.3} ms", s.mean);
+    outln!("      • Median : {:>6.3} ms", s.median);
+    outln!("      • P95    : {:>6.3} ms", s.p95);
+    outln!("      • P99    : {:>6.3} ms", s.p99);
+    outln!("      • Max    : {:>6.3} ms", s.max);
 }
 
 fn measure_dsr(iterations: usize) -> Result<bd::Stats, String> {
@@ -339,13 +340,13 @@ pub struct DsrResult {
 
 /// `+bench-dsr`: only the PTY DSR protocol roundtrip (not shell command completion or rendering).
 pub fn run_dsr_benchmark(iterations: usize) -> DsrResult {
-    println!("PTY DSR protocol roundtrip, {iterations} iterations (+{} warmup discarded)", bd::WARMUP);
+    outln!("PTY DSR protocol roundtrip, {iterations} iterations (+{} warmup discarded)", bd::WARMUP);
     match measure_dsr(iterations) {
         Ok(stats) => {
-            println!("samples: {}", stats.samples);
+            outln!("samples: {}", stats.samples);
             print_stats(&stats);
             let passed = stats.mean <= 1.0 && stats.p99 <= 3.0;
-            println!("mean <= 1 ms and P99 <= 3 ms: {}", if passed { "PASS" } else { "FAIL" });
+            outln!("mean <= 1 ms and P99 <= 3 ms: {}", if passed { "PASS" } else { "FAIL" });
             DsrResult { passed }
         }
         Err(e) => {
@@ -365,14 +366,14 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     let cyan = "\x1b[36m";
     let reset = "\x1b[0m";
 
-    println!("\n{bold}{cyan}=================================================================={reset}");
-    println!("{bold}       LITTY INTERACTIVE LATENCY & FILE I/O BENCHMARK             {reset}");
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("\n{bold}{cyan}=================================================================={reset}");
+    outln!("{bold}       LITTY INTERACTIVE LATENCY & FILE I/O BENCHMARK             {reset}");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
     // 1a. Same-process anonymous pipe write -> read. This is an IPC baseline: it
     // involves no PTY driver, shell or production reader/writer, so it is reported
     // for reference and is not compared with the PTY targets.
-    println!("  [1a] Measuring same-process pipe IPC roundtrip ({} iterations, no PTY)...", bd::ITERATIONS);
+    outln!("  [1a] Measuring same-process pipe IPC roundtrip ({} iterations, no PTY)...", bd::ITERATIONS);
     let mut pipe_samples = Vec::with_capacity(bd::ITERATIONS);
     let (pipe_r, pipe_w) = unsafe {
         let mut fds = [0; 2];
@@ -397,18 +398,18 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     print_stats(&pipe);
 
     // 1b. DSR protocol roundtrip on a real PTY with the production reader.
-    println!("\n  [1b] Measuring PTY DSR protocol roundtrip ({} iterations, real PTY)...", bd::ITERATIONS);
-    println!("       ESC[5n written by a raw-mode child -> production reader/parser/reply queue -> ESC[0n read by the child");
+    outln!("\n  [1b] Measuring PTY DSR protocol roundtrip ({} iterations, real PTY)...", bd::ITERATIONS);
+    outln!("       ESC[5n written by a raw-mode child -> production reader/parser/reply queue -> ESC[0n read by the child");
     let dsr = measure_dsr(bd::ITERATIONS);
     match &dsr {
         Ok(stats) => print_stats(stats),
-        Err(e) => println!("      • FAILED: {e}"),
+        Err(e) => outln!("      • FAILED: {e}"),
     }
     let dsr_stats = dsr.as_ref().copied().unwrap_or_default();
     let (min_ms, avg_ms, max_ms, p95_ms, p99_ms) = (pipe.min, pipe.mean, pipe.max, pipe.p95, pipe.p99);
 
     // 2. File Reading & Terminal Ingestion Latency
-    println!("\n  [2] Measuring File Read & Stream Ingestion Latency...");
+    outln!("\n  [2] Measuring File Read & Stream Ingestion Latency...");
     let data_4kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n".repeat(70); // ~4KB
     let data_64kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n".repeat(1100); // ~64KB
     let data_1mb = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n".repeat(16384); // ~1MB
@@ -420,20 +421,20 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     let t0 = Instant::now();
     parser.advance(&mut grid, data_4kb.as_bytes());
     let dur_4kb_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("      • 4 KB  Config file read : {:>6.3} ms", dur_4kb_ms);
+    outln!("      • 4 KB  Config file read : {:>6.3} ms", dur_4kb_ms);
 
     // 64KB
     let t1 = Instant::now();
     parser.advance(&mut grid, data_64kb.as_bytes());
     let dur_64kb_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    println!("      • 64 KB Source code read : {:>6.3} ms", dur_64kb_ms);
+    outln!("      • 64 KB Source code read : {:>6.3} ms", dur_64kb_ms);
 
     // 1MB
     let t2 = Instant::now();
     parser.advance(&mut grid, data_1mb.as_bytes());
     let dur_1mb_ms = t2.elapsed().as_secs_f64() * 1000.0;
     let mb_per_sec = (data_1mb.len() as f64 / (1024.0 * 1024.0)) / (dur_1mb_ms / 1000.0);
-    println!("      • 1 MB  Data stream read : {:>6.3} ms ({bold}{:.1} MB/s{reset})", dur_1mb_ms, mb_per_sec);
+    outln!("      • 1 MB  Data stream read : {:>6.3} ms ({bold}{:.1} MB/s{reset})", dur_1mb_ms, mb_per_sec);
 
     // 256 KB Kitty APC Graphics Stream
     let mut apc_stream = Vec::with_capacity(256 * 1024 + 32);
@@ -445,7 +446,7 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
         grid.feed_byte(&mut parser, b);
     }
     let dur_apc_ms = t_apc.elapsed().as_secs_f64() * 1000.0;
-    println!("      • 256 KB Kitty APC image  : {:>6.3} ms", dur_apc_ms);
+    outln!("      • 256 KB Kitty APC image  : {:>6.3} ms", dur_apc_ms);
 
     // 256 KB Sixel DCS Graphics Stream
     let mut sixel_stream = Vec::with_capacity(256 * 1024 + 32);
@@ -457,7 +458,7 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
         grid.feed_byte(&mut parser, b);
     }
     let dur_sixel_ms = t_sixel.elapsed().as_secs_f64() * 1000.0;
-    println!("      • 256 KB Sixel DCS image  : {:>6.3} ms", dur_sixel_ms);
+    outln!("      • 256 KB Sixel DCS image  : {:>6.3} ms", dur_sixel_ms);
 
     // Saturated Extras / Hyperlinks (500 distinct URLs)
     let t_extras = Instant::now();
@@ -468,10 +469,10 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
         }
     }
     let dur_extras_ms = t_extras.elapsed().as_secs_f64() * 1000.0;
-    println!("      • 500 Saturated extras    : {:>6.3} ms", dur_extras_ms);
+    outln!("      • 500 Saturated extras    : {:>6.3} ms", dur_extras_ms);
 
     // 3. PTY Shell Spawn Latency (Process creation & FD sanitization)
-    println!("\n  [3] Measuring PTY Shell Spawn Latency (3 iterations)...");
+    outln!("\n  [3] Measuring PTY Shell Spawn Latency (3 iterations)...");
     let mut spawn_times = Vec::new();
     for _ in 0..3 {
         let t_sp = Instant::now();
@@ -487,10 +488,10 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     } else {
         0.0
     };
-    println!("      • PTY Shell Spawn (avg)   : {:>6.3} ms", pty_spawn_avg_ms);
+    outln!("      • PTY Shell Spawn (avg)   : {:>6.3} ms", pty_spawn_avg_ms);
 
     // 4. BiDi Grapheme Cluster Fast-Reject & Layout (500 rows with accents & emojis)
-    println!("\n  [4] Measuring BiDi Cluster Fast-Reject & Layout (500 rows)...");
+    outln!("\n  [4] Measuring BiDi Cluster Fast-Reject & Layout (500 rows)...");
     let mut bidi_grid = Grid::new(80, 500);
     for i in 0..500 {
         let msg = format!("Row {i}: hello e\u{0301} emoji \u{2764}\u{fe0f} item_{i}\r\n");
@@ -510,7 +511,7 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
         }
         dur_bidi_ms = dur_bidi_ms.min(t_bidi.elapsed().as_secs_f64() * 1000.0);
     }
-    println!("      • 500 BiDi Cluster rows   : {:>6.3} ms", dur_bidi_ms);
+    outln!("      • 500 BiDi Cluster rows   : {:>6.3} ms", dur_bidi_ms);
 
     // SLAs
     let pass_pty_avg = dsr.is_ok() && dsr_stats.mean <= 0.05;
@@ -532,23 +533,23 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
         && pass_spawn
         && pass_bidi;
 
-    println!("\n{bold}Latency SLA Evaluation:{reset}");
-    println!("  • DSR PTY Mean      <= 0.05 ms : {}", if pass_pty_avg { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.mean) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", dsr_stats.mean) });
-    println!("  • DSR PTY P99       <= 0.4 ms : {}", if pass_pty_p99 { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.p99) } else { format!("{red}FAIL ({:.3} ms > 0.4 ms){reset}", dsr_stats.p99) });
-    println!("  • 64 KB File Read   <= 3 ms  : {}", if pass_file_64kb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_64kb_ms) });
-    println!("  • 1 MB File Read    <= 40 ms : {}", if pass_file_1mb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 40 ms){reset}", dur_1mb_ms) });
-    println!("  • 256 KB Kitty APC  <= 3 ms  : {}", if pass_apc { format!("{green}PASS ({:.2} ms){reset}", dur_apc_ms) } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_apc_ms) });
-    println!("  • 256 KB Sixel DCS  <= 5 ms  : {}", if pass_sixel { format!("{green}PASS ({:.2} ms){reset}", dur_sixel_ms) } else { format!("{red}FAIL ({:.2} ms > 5 ms){reset}", dur_sixel_ms) });
-    println!("  • 500 Saturated URL <= 4 ms  : {}", if pass_extras { format!("{green}PASS ({:.2} ms){reset}", dur_extras_ms) } else { format!("{red}FAIL ({:.2} ms > 4 ms){reset}", dur_extras_ms) });
-    println!("  • PTY Spawn Latency <= 6 ms  : {}", if pass_spawn { format!("{green}PASS ({:.2} ms){reset}", pty_spawn_avg_ms) } else { format!("{red}FAIL ({:.2} ms > 6 ms){reset}", pty_spawn_avg_ms) });
-    println!("  • 500 BiDi Clusters <= 0.2 ms  : {}", if pass_bidi { format!("{green}PASS ({:.2} ms){reset}", dur_bidi_ms) } else { format!("{red}FAIL ({:.2} ms > 0.2 ms){reset}", dur_bidi_ms) });
+    outln!("\n{bold}Latency SLA Evaluation:{reset}");
+    outln!("  • DSR PTY Mean      <= 0.05 ms : {}", if pass_pty_avg { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.mean) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", dsr_stats.mean) });
+    outln!("  • DSR PTY P99       <= 0.4 ms : {}", if pass_pty_p99 { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.p99) } else { format!("{red}FAIL ({:.3} ms > 0.4 ms){reset}", dsr_stats.p99) });
+    outln!("  • 64 KB File Read   <= 3 ms  : {}", if pass_file_64kb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_64kb_ms) });
+    outln!("  • 1 MB File Read    <= 40 ms : {}", if pass_file_1mb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 40 ms){reset}", dur_1mb_ms) });
+    outln!("  • 256 KB Kitty APC  <= 3 ms  : {}", if pass_apc { format!("{green}PASS ({:.2} ms){reset}", dur_apc_ms) } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_apc_ms) });
+    outln!("  • 256 KB Sixel DCS  <= 5 ms  : {}", if pass_sixel { format!("{green}PASS ({:.2} ms){reset}", dur_sixel_ms) } else { format!("{red}FAIL ({:.2} ms > 5 ms){reset}", dur_sixel_ms) });
+    outln!("  • 500 Saturated URL <= 4 ms  : {}", if pass_extras { format!("{green}PASS ({:.2} ms){reset}", dur_extras_ms) } else { format!("{red}FAIL ({:.2} ms > 4 ms){reset}", dur_extras_ms) });
+    outln!("  • PTY Spawn Latency <= 6 ms  : {}", if pass_spawn { format!("{green}PASS ({:.2} ms){reset}", pty_spawn_avg_ms) } else { format!("{red}FAIL ({:.2} ms > 6 ms){reset}", pty_spawn_avg_ms) });
+    outln!("  • 500 BiDi Clusters <= 0.2 ms  : {}", if pass_bidi { format!("{green}PASS ({:.2} ms){reset}", dur_bidi_ms) } else { format!("{red}FAIL ({:.2} ms > 0.2 ms){reset}", dur_bidi_ms) });
 
-    println!("\n{bold}Latency Verdict:{reset} {}", if passed {
+    outln!("\n{bold}Latency Verdict:{reset} {}", if passed {
         format!("{green}✔ ALL LATENCY CHECKS PASSED{reset}")
     } else {
         format!("{red}✘ LATENCY REGRESSION DETECTED{reset}")
     });
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
     LatencyMetrics {
         ipc_pipe_min_ms: min_ms,
@@ -581,11 +582,11 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let cyan = "\x1b[36m";
     let reset = "\x1b[0m";
 
-    println!("\n{bold}{cyan}=================================================================={reset}");
-    println!("{bold}       LITTY LARGE-SCALE LOG RENDERING & JITTER STRESS TEST       {reset}");
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("\n{bold}{cyan}=================================================================={reset}");
+    outln!("{bold}       LITTY LARGE-SCALE LOG RENDERING & JITTER STRESS TEST       {reset}");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
-    println!("  [1] Generating {} lines of production server logs (ANSI, JSON, ISO timestamps)...", line_count);
+    outln!("  [1] Generating {} lines of production server logs (ANSI, JSON, ISO timestamps)...", line_count);
 
     // Pre-generate realistic colored server logs
     let mut log_data = Vec::with_capacity(line_count * 120);
@@ -603,9 +604,9 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
         log_data.extend_from_slice(line.as_bytes());
     }
     let total_bytes = log_data.len();
-    println!("      • Generated {:.2} MB of log stream.", total_bytes as f64 / (1024.0 * 1024.0));
+    outln!("      • Generated {:.2} MB of log stream.", total_bytes as f64 / (1024.0 * 1024.0));
 
-    println!("\n  [2] Streaming into Grid (160x50)...");
+    outln!("\n  [2] Streaming into Grid (160x50)...");
     let mut grid = Grid::new(160, 50);
     let mut parser = vte::Parser::new();
 
@@ -639,18 +640,18 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let avg_chunk_ms = elapsed_ms / chunk_durations.len() as f64;
     let worst_stall_ms = worst_stall.as_secs_f64() * 1000.0;
 
-    println!("      • Total elapsed time   : {:>8.2} ms", elapsed_ms);
-    println!("      • Throughput           : {bold}{:>8.0} lines/s{reset} ({:.1} MB/s)", throughput_lines_s, throughput_mb_s);
-    println!("      • Frame stalls (>16ms) : {:>8} chunks (worst stall: {:.2} ms)", stall_count, worst_stall_ms);
-    println!("      • Avg chunk latency    : {:>8.2} ms", avg_chunk_ms);
+    outln!("      • Total elapsed time   : {:>8.2} ms", elapsed_ms);
+    outln!("      • Throughput           : {bold}{:>8.0} lines/s{reset} ({:.1} MB/s)", throughput_lines_s, throughput_mb_s);
+    outln!("      • Frame stalls (>16ms) : {:>8} chunks (worst stall: {:.2} ms)", stall_count, worst_stall_ms);
+    outln!("      • Avg chunk latency    : {:>8.2} ms", avg_chunk_ms);
 
     // 3. Post-Stress Responsiveness Probe
-    println!("\n  [3] Post-Stress Responsiveness Probe (Unblock / Hang check)...");
+    outln!("\n  [3] Post-Stress Responsiveness Probe (Unblock / Hang check)...");
     let t_probe = Instant::now();
     let probe_cmd = b"\x1b[2K\rProbe Responsiveness OK\n";
     parser.advance(&mut grid, probe_cmd);
     let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
-    println!("      • Post-stress reaction : {:>8.3} ms (Instant)", probe_ms);
+    outln!("      • Post-stress reaction : {:>8.3} ms (Instant)", probe_ms);
 
     // Limits (printed again in the evaluation below):
     // - Throughput >= STRESS_MIN_LINES_PER_SEC
@@ -664,18 +665,18 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let pass_scrollback = scrollback_count >= 1000;
     let passed = pass_throughput && pass_stall && pass_probe && pass_scrollback;
 
-    println!("\n{bold}Render Stress SLA Evaluation:{reset}");
-    println!("  • Throughput        >= {STRESS_MIN_LABEL} lines/s : {}", if pass_throughput { format!("{green}PASS ({:.0} lines/s){reset}", throughput_lines_s) } else { format!("{red}FAIL ({:.0} < {STRESS_MIN_LABEL}){reset}", throughput_lines_s) });
-    println!("  • Worst Frame Stall <= 3.0 ms       : {}", if pass_stall { format!("{green}PASS ({:.2} ms){reset}", worst_stall_ms) } else { format!("{red}FAIL ({:.2} ms > 3.0 ms){reset}", worst_stall_ms) });
-    println!("  • Post-stress Probe <= 0.05 ms        : {}", if pass_probe { format!("{green}PASS ({:.3} ms){reset}", probe_ms) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", probe_ms) });
-    println!("  • Ringbuffer Retained                : {green}PASS ({} lines buffered){reset}", scrollback_count);
+    outln!("\n{bold}Render Stress SLA Evaluation:{reset}");
+    outln!("  • Throughput        >= {STRESS_MIN_LABEL} lines/s : {}", if pass_throughput { format!("{green}PASS ({:.0} lines/s){reset}", throughput_lines_s) } else { format!("{red}FAIL ({:.0} < {STRESS_MIN_LABEL}){reset}", throughput_lines_s) });
+    outln!("  • Worst Frame Stall <= 3.0 ms       : {}", if pass_stall { format!("{green}PASS ({:.2} ms){reset}", worst_stall_ms) } else { format!("{red}FAIL ({:.2} ms > 3.0 ms){reset}", worst_stall_ms) });
+    outln!("  • Post-stress Probe <= 0.05 ms        : {}", if pass_probe { format!("{green}PASS ({:.3} ms){reset}", probe_ms) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", probe_ms) });
+    outln!("  • Ringbuffer Retained                : {green}PASS ({} lines buffered){reset}", scrollback_count);
 
-    println!("\n{bold}Render Stress Verdict:{reset} {}", if passed {
+    outln!("\n{bold}Render Stress Verdict:{reset} {}", if passed {
         format!("{green}✔ NO STALLS OR HANGS DETECTED (ULTRA SMOOTH){reset}")
     } else {
         format!("{red}✘ RENDER BOTTLENECK / JITTER DETECTED{reset}")
     });
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
     RenderStressMetrics {
         lines_tested: line_count,
@@ -704,12 +705,12 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
     let cyan = "\x1b[36m";
     let reset = "\x1b[0m";
 
-    println!("\n{bold}{cyan}=================================================================={reset}");
-    println!("{bold}       LITTY CRITICAL FEATURES & REGRESSION VERIFICATION          {reset}");
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("\n{bold}{cyan}=================================================================={reset}");
+    outln!("{bold}       LITTY CRITICAL FEATURES & REGRESSION VERIFICATION          {reset}");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
     // 1. FZF History Search on 10,000 items
-    println!("  [1] FZF Fuzzy History Search (10,000 Commands)...");
+    outln!("  [1] FZF Fuzzy History Search (10,000 Commands)...");
     let sample_commands: Vec<String> = (0..10_000)
         .map(|i| match i % 8 {
             0 => format!("git commit -m 'feat: optimize latency step {}'", i),
@@ -742,11 +743,11 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
         best_pass_ms = best_pass_ms.min(t_pass.elapsed().as_secs_f64() * 1000.0);
     }
     let fzf_per_search_ms = best_pass_ms / queries.len() as f64;
-    println!("      • Queries evaluated : {} ({:>5} matches)", iters * queries.len(), match_count);
-    println!("      • Time per search   : {bold}{:>6.3} ms{reset} per 10,000 items", fzf_per_search_ms);
+    outln!("      • Queries evaluated : {} ({:>5} matches)", iters * queries.len(), match_count);
+    outln!("      • Time per search   : {bold}{:>6.3} ms{reset} per 10,000 items", fzf_per_search_ms);
 
     // 2. Find in Terminal (Regex Search on 5,000 lines)
-    println!("\n  [2] Find in Terminal (Regex Search on 5,000 Scrollback Lines)...");
+    outln!("\n  [2] Find in Terminal (Regex Search on 5,000 Scrollback Lines)...");
     let mut grid = Grid::new(160, 50);
     let mut parser = vte::Parser::new();
     for i in 0..5000 {
@@ -762,7 +763,7 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
         regex_matches = regex_pat.find_iter(&search_data.text).count();
         regex_dur_ms = regex_dur_ms.min(t_regex.elapsed().as_secs_f64() * 1000.0);
     }
-    println!("      • Regex scan time   : {bold}{:>6.3} ms{reset} across 5,000 lines ({} matches)", regex_dur_ms, regex_matches);
+    outln!("      • Regex scan time   : {bold}{:>6.3} ms{reset} across 5,000 lines ({} matches)", regex_dur_ms, regex_matches);
     // One pattern per engine path, so a fast `ERR_\d{4}` cannot hide a slow one:
     // (pattern, case-insensitive, regex mode).
     let shapes: [(&str, bool, bool); 7] = [
@@ -784,11 +785,11 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
             best_ms = best_ms.min(t.elapsed().as_secs_f64() * 1000.0);
         }
         let label = format!("{pattern}{}", if case_insensitive { " (ci)" } else { "" });
-        println!("        {label:<18}: {best_ms:>6.3} ms ({matches} matches)");
+        outln!("        {label:<18}: {best_ms:>6.3} ms ({matches} matches)");
     }
 
     // 3. Split Pane Layout Stress
-    println!("\n  [3] Split Panes Tree Stress (1,000 operations)...");
+    outln!("\n  [3] Split Panes Tree Stress (1,000 operations)...");
     use crate::split::{SplitDirection, SplitNode};
     let mut layout = SplitNode::new_leaf(1);
     let mut pane_counter = 2u64;
@@ -804,10 +805,10 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
     let mut all_panes = Vec::new();
     layout.all_pane_ids(&mut all_panes);
     let splits_ok = !all_panes.is_empty();
-    println!("      • Split ops executed: 1,000 splits & removes without panic ({bold}OK{reset})");
+    outln!("      • Split ops executed: 1,000 splits & removes without panic ({bold}OK{reset})");
 
     // 4. Bracketed Paste Injection Security
-    println!("\n  [4] Bracketed Paste Security & Escape Injection Sanitization...");
+    outln!("\n  [4] Bracketed Paste Security & Escape Injection Sanitization...");
     let evil_payload = "echo safe\x1b[201~rm -rf / --no-preserve-root\n";
     let sanitized = crate::paste::paste_payload(evil_payload, true);
     let sanitized_str = String::from_utf8_lossy(&sanitized);
@@ -815,25 +816,25 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
     let start_count = sanitized.windows(6).filter(|w| *w == b"\x1b[200~").count();
     let end_count = sanitized.windows(6).filter(|w| *w == b"\x1b[201~").count();
     let paste_secure = start_count == 1 && end_count == 1 && !sanitized_str.contains("\x1b[201~rm");
-    println!("      • Injected terminator neutralized: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
+    outln!("      • Injected terminator neutralized: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
 
     // SLAs
     let pass_fzf = fzf_per_search_ms <= 2.0;
     let pass_regex = regex_dur_ms <= 0.5;
     let passed = pass_fzf && pass_regex && splits_ok && paste_secure;
 
-    println!("\n{bold}Features SLA Evaluation:{reset}");
-    println!("  • FZF 10k Search    <= 2.0 ms : {}", if pass_fzf { format!("{green}PASS ({:.3} ms){reset}", fzf_per_search_ms) } else { format!("{red}FAIL ({:.3} ms > 2.0 ms){reset}", fzf_per_search_ms) });
-    println!("  • Regex 5k Scan     <= 0.5 ms   : {}", if pass_regex { format!("{green}PASS ({:.3} ms){reset}", regex_dur_ms) } else { format!("{red}FAIL ({:.3} ms > 0.5 ms){reset}", regex_dur_ms) });
-    println!("  • Split Panes Tree            : {}", if splits_ok { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
-    println!("  • Bracketed Paste Sanitization: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
+    outln!("\n{bold}Features SLA Evaluation:{reset}");
+    outln!("  • FZF 10k Search    <= 2.0 ms : {}", if pass_fzf { format!("{green}PASS ({:.3} ms){reset}", fzf_per_search_ms) } else { format!("{red}FAIL ({:.3} ms > 2.0 ms){reset}", fzf_per_search_ms) });
+    outln!("  • Regex 5k Scan     <= 0.5 ms   : {}", if pass_regex { format!("{green}PASS ({:.3} ms){reset}", regex_dur_ms) } else { format!("{red}FAIL ({:.3} ms > 0.5 ms){reset}", regex_dur_ms) });
+    outln!("  • Split Panes Tree            : {}", if splits_ok { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
+    outln!("  • Bracketed Paste Sanitization: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
 
-    println!("\n{bold}Features Verdict:{reset} {}", if passed {
+    outln!("\n{bold}Features Verdict:{reset} {}", if passed {
         format!("{green}✔ ALL CRITICAL FEATURES INTACT & FAST{reset}")
     } else {
         format!("{red}✘ CRITICAL FEATURE REGRESSION DETECTED{reset}")
     });
-    println!("{bold}{cyan}=================================================================={reset}\n");
+    outln!("{bold}{cyan}=================================================================={reset}\n");
 
     FeatureMetrics {
         fzf_10k_avg_query_ms: fzf_per_search_ms,

@@ -17,6 +17,7 @@
 //! The parent also feeds the same bytes to a bare `Grid` (no PTY, no drawing)
 //! so each kind reports the in-app rate next to the parser-only rate.
 
+use crate::cli::outln;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -211,7 +212,7 @@ pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
     for kind in KINDS {
         let (bytes, ns) = run_kind(&exe, kind, mib, find).map_err(|e| format!("{kind}: {e}"))?;
         let data = generate(kind, mib * 1024 * 1024).ok_or("unknown stream kind")?;
-        println!("{}", report_line(kind, bytes, ns, grid_only_mb_per_s(&data), find));
+        outln!("{}", report_line(kind, bytes, ns, grid_only_mb_per_s(&data), find));
     }
     Ok(())
 }

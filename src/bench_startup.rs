@@ -14,6 +14,7 @@
 //! Run 1 is reported separately because it may pay cold caches (shader
 //! cache, page cache) that later runs do not.
 
+use crate::cli::outln;
 use std::io::Read as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -201,10 +202,10 @@ pub fn run(runs: usize) -> Result<(), String> {
     let mut results = Vec::with_capacity(runs);
     for i in 0..runs {
         let stages = run_once(&exe).map_err(|e| format!("run {}: {e}", i + 1))?;
-        println!("{{\"run\":{},\"stages\":{}}}", i + 1, stages.report_line());
+        outln!("{{\"run\":{},\"stages\":{}}}", i + 1, stages.report_line());
         results.push(stages);
     }
-    println!("{}", summary(&results, crate::platform::cpu_power_setting().as_deref()));
+    outln!("{}", summary(&results, crate::platform::cpu_power_setting().as_deref()));
     Ok(())
 }
 
