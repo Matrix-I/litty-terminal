@@ -1603,7 +1603,10 @@ mod tests {
     impl ShellScript {
         fn new(name: &str, body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
-            let path = std::path::PathBuf::from(format!("/tmp/litty-shell-{name}-{}", std::process::id()));
+            // Next to the test binary: the kernel already executes from there,
+            // so a `noexec` `/tmp` cannot fail the exec-fallback preconditions.
+            let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+            let path = dir.join(format!("litty-shell-{name}-{}", std::process::id()));
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             Self(path)
@@ -1614,6 +1617,14 @@ mod tests {
         fn drop(&mut self) {
             if let Err(error) = std::fs::remove_file(&self.0) { eprintln!("shell script fixture cleanup failed: {}", error.kind()); }
         }
+    }
+
+    #[test]
+    fn shell_script_fixture_lives_next_to_the_test_binary() {
+        let script = ShellScript::new("location", "#!/bin/sh\nexit 0\n");
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(script.0.parent(), Some(exe_dir.as_path()), "a noexec /tmp must not matter: {}", script.path());
+        assert!(is_executable_file(script.path()));
     }
 
     /// Spawns `script` as `$SHELL` with `/bin/sh` as the login shell and
