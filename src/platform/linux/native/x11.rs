@@ -1511,9 +1511,26 @@ mod tests {
         Some(win)
     }
 
+    /// Skip an X11 test, unless CI requires X11 (`LITTY_REQUIRE_X11`, set by
+    /// its Xvfb step), where a skip would pass unnoticed. Mirrors
+    /// `skip_x11_test` in `render/renderer/tests.rs` (layering keeps them apart).
+    fn x11_skip(require: Option<&std::ffi::OsStr>, reason: &str) {
+        assert!(require.is_none(), "LITTY_REQUIRE_X11 is set, but {reason}");
+        eprintln!("{reason}; skipping");
+    }
+
+    #[test]
+    fn x11_skip_fails_when_ci_requires_x11() {
+        x11_skip(None, "no X display");
+        let required = std::panic::catch_unwind(|| x11_skip(Some(std::ffi::OsStr::new("1")), "no X display"));
+        let message = required.expect_err("a required X11 test must not skip");
+        let text = message.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(text.contains("LITTY_REQUIRE_X11 is set, but no X display"), "{text}");
+    }
+
     fn hidden_test_window_with(title: &'static str, transparent: bool) -> Option<X11Window> {
         if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("no X display; skipping");
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "no X display");
             return None;
         }
         let spec = WindowSpec {
@@ -1526,7 +1543,7 @@ mod tests {
         };
         let win = X11Window::create(&spec);
         if win.is_none() {
-            eprintln!("X display unavailable; skipping");
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "X display unavailable");
         }
         win
     }
