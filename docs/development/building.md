@@ -5,6 +5,10 @@
 - [Rust & Cargo](https://rustup.rs/) (edition 2021, Rust 1.80+)
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 - **Linux:** Vulkan drivers, `libxkbcommon`, `fontconfig`
+- **Linux, at runtime:** `zenity` for confirmation dialogs (multi-line paste,
+  closing a running program). Without it a multi-line paste into a program
+  without bracketed paste is dropped. The `.deb` and `.rpm` packages
+  recommend it.
 
 ## Build from Source
 
@@ -101,11 +105,11 @@ On Debian, package an existing Linux x86_64 release executable (requires
 `dpkg-deb` from `dpkg`; tests also use `binutils` and `desktop-file-utils`):
 
 ```bash
-bash scripts/linux/package-deb.sh dist/v0.8.0/litty-linux-x86_64 0.8.0 dist/v0.8.0
-bash scripts/linux/test-package-deb.sh dist/v0.8.0/litty-linux-x86_64
+bash scripts/linux/package-deb.sh dist/v0.14.1/litty-linux-x86_64 0.14.1 dist/v0.14.1
+bash scripts/linux/test-package-deb.sh dist/v0.14.1/litty-linux-x86_64
 ```
 
-The resulting `litty_0.8.0_amd64.deb` includes `/usr/bin/litty`, a desktop launcher,
+The resulting `litty_0.14.1_amd64.deb` includes `/usr/bin/litty`, a desktop launcher,
 and the existing Litty icon. The executable is copied unchanged; build it with
 the release key and glibc 2.34 baseline as described in the [release process](release.md).
 
@@ -116,11 +120,11 @@ executable without recompiling it:
 
 ```bash
 sudo dnf install rpm-build binutils cpio desktop-file-utils
-bash scripts/linux/package-rpm.sh dist/v0.8.0/litty-linux-x86_64 0.8.0 dist/v0.8.0
-bash scripts/linux/test-package-rpm.sh dist/v0.8.0/litty-linux-x86_64
+bash scripts/linux/package-rpm.sh dist/v0.14.1/litty-linux-x86_64 0.14.1 dist/v0.14.1
+bash scripts/linux/test-package-rpm.sh dist/v0.14.1/litty-linux-x86_64
 ```
 
-The output is `litty-0.8.0-1.x86_64.rpm`. The spec preserves executable bytes,
+The output is `litty-0.14.1-1.x86_64.rpm`. The spec preserves executable bytes,
 keeps automatic ELF dependency detection, and declares libraries loaded at runtime.
 It installs the shared Linux desktop entry and icon without custom scriptlets.
 

@@ -39,7 +39,7 @@ on Linux and run stably, as [confirmed by the user on 2026-11-04](docs/validatio
 
 ## 🚀 Quick Start
 
-Download the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then follow the [installation guide](docs/guide/installation.md). On Debian/Ubuntu, install the `.deb` with `sudo apt install ./litty_*_amd64.deb` to add Litty to your applications menu with its icon. Fedora users can install `litty-*.x86_64.rpm` with `sudo dnf install ./litty-*.x86_64.rpm`. To build from source:
+Download the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then follow the [installation guide](docs/guide/installation.md). On Debian/Ubuntu, install the `.deb` by the name of the file you downloaded, such as `sudo apt install ./litty_0.14.1_amd64.deb`, to add Litty to your applications menu with its icon. Fedora users install the `.rpm` the same way, such as `sudo dnf install ./litty-0.14.1-1.x86_64.rpm`. A wildcard such as `./litty_*_amd64.deb` also matches older downloads in the same directory. To build from source:
 
 ```bash
 git clone https://github.com/Matrix-I/litty-terminal.git

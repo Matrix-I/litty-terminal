@@ -106,7 +106,8 @@ window-padding-balance = true
 # copy-on-select = true
 # title = Work
 # bell-features = border,audio,no-attention
-# bell-audio-path = /System/Library/Sounds/Glass.aiff
+# bell-audio-path = /System/Library/Sounds/Glass.aiff   # macOS (afplay)
+# bell-audio-path = /usr/share/sounds/freedesktop/stereo/bell.oga   # Linux (paplay)
 # font-feature = -calt          # ligatures are on with fonts that have them; also ss01, liga=0
 # adjust-cell-height = 10%       # or pixels: 2 / -1; also adjust-cell-width
 # font-thicken = true

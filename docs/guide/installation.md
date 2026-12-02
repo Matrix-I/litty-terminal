@@ -14,11 +14,13 @@ Now you can launch Litty from Spotlight, Launchpad, or the Applications folder!
 
 ## Debian / Ubuntu (.deb, amd64)
 
-Download **`litty_*_amd64.deb`** from the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then install it from the download directory:
+Download **`litty_<version>_amd64.deb`** from the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then install it from the download directory by its file name, for example:
 
 ```bash
-sudo apt install ./litty_*_amd64.deb
+sudo apt install ./litty_0.14.1_amd64.deb
 ```
+
+Use the exact name: a wildcard such as `./litty_*_amd64.deb` also matches older downloads in the same directory.
 
 Open your applications menu and search for **Litty Terminal**. The package installs
 `/usr/bin/litty`, the launcher, and the Litty icon. You can pin it to your dock or
@@ -38,11 +40,13 @@ do not run Litty as root to update. Uninstall with `sudo apt remove litty`.
 
 ## Fedora (.rpm, x86_64)
 
-Download **`litty-*.x86_64.rpm`** from the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then install it from the download directory:
+Download **`litty-<version>-1.x86_64.rpm`** from the [latest release](https://github.com/Matrix-I/litty-terminal/releases/latest), then install it from the download directory by its file name, for example:
 
 ```bash
-sudo dnf install ./litty-*.x86_64.rpm
+sudo dnf install ./litty-0.14.1-1.x86_64.rpm
 ```
+
+Use the exact name: a wildcard such as `./litty-*.x86_64.rpm` also matches older downloads in the same directory.
 
 Open the applications menu and search for **Litty Terminal**. The RPM includes
 `/usr/bin/litty`, the same launcher and icon as the Debian package, and requires

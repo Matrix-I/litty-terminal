@@ -85,17 +85,19 @@ Answer these before the items that depend on them.
   `open_config` and `$EDITOR`. Needs decision D2.
 - [x] **ISSUE-026** (S3, L if docs only) — GNOME shortcut clash. Needs
   decision D4. (docs only, on main)
-- [ ] **Follow-up** (S4, L) — the install commands' globs
+- [x] **Follow-up** (S4, L) — the install commands' globs
   (`./litty_*_amd64.deb`, `./litty-*.x86_64.rpm` in `README.md:42`,
   `docs/guide/installation.md`) match several files when older downloads
   are in the directory; say to use the downloaded file's name. Found in
-  the `fix/docs-guide-sync` review.
-- [ ] **Follow-up** (S4, L) — `docs/development/building.md:104-123`
-  packaging examples still name `0.8.0`. Found with ISSUE-009.
-- [ ] **Follow-up** (S4, L) — `docs/guide/updates-and-cli.md`: a
+  the `fix/docs-guide-sync` review. Done 2026-12-02 (docs, on main).
+- [x] **Follow-up** (S4, L) — `docs/development/building.md:104-123`
+  packaging examples still name `0.8.0`. Found with ISSUE-009. Done
+  2026-12-02 (docs, on main).
+- [x] **Follow-up** (S4, L) — `docs/guide/updates-and-cli.md`: a
   `GITHUB_TOKEN` that is not valid UTF-8 falls through to `GH_TOKEN`
-  (`src/update/client.rs:167`, `env::var` returns `Err`); the docs do
-  not say so. Found in the `fix/docs-guide-sync` review.
+  (`src/update/client.rs:167`, `env::var` returns `Err`); the docs do not
+  say so. Found in the `fix/docs-guide-sync` review. Done 2026-12-02
+  (docs, on main).
 
 ## 2. Test tooling — `fix/test-tooling`
 
@@ -132,12 +134,12 @@ the verification of every later group.
   prints before argument handling (also for `-l`), does not name split down
   (Ctrl+Shift+E), and `clip()` gives no install hint when `wl-paste` or
   `xclip` is missing. Found in the `fix/test-tooling` review.
-- [ ] **Follow-up** (S4, L) — full test plan R-02 does not say to
-  `cd ../litty-0.14.0` before building. Found in the `fix/test-tooling`
-  review.
-- [ ] **Follow-up** (S4, L) — `docs/guide/configuration.md:109` bell-audio
+- [x] **Follow-up** (S4, L) — full test plan R-02 does not say to `cd
+  ../litty-0.14.0` before building. Found in the `fix/test-tooling`
+  review. Done 2026-12-02 (docs, on main).
+- [x] **Follow-up** (S4, L) — `docs/guide/configuration.md:109` bell-audio
   example gives only the macOS sound path. Found in the `fix/test-tooling`
-  review.
+  review. Done 2026-12-02 (docs, on main).
 - [ ] **Follow-up** (S4, L) — the Task 3 PTY helper inherits `$ENV`; an
   interactive `sh` would source it (`src/terminal/pty.rs`
   `spawn_test_shell`). Found in the `fix/test-tooling` review.
@@ -401,8 +403,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   2026-12-01 under GNOME Xwayland (fails 3 of 3; Mutter applies the move
   about 0.1 ms after the query); the test window is now override-redirect
   (fix/x11-position-test-wm).
-- [ ] **Follow-up** (S4, L) — `docs/development/building.md` does not name
-  zenity as a runtime need of source builds.
+- [x] **Follow-up** (S4, L) — `docs/development/building.md` does not name
+  zenity as a runtime need of source builds. Done 2026-12-02 (docs, on
+  main).
 - [ ] **Follow-up** (S4, L) — zenity `--text` is Pango markup
   (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
   garbled or empty; pass `--no-markup` or escape it (pre-existing).
