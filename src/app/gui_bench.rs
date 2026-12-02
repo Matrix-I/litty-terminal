@@ -262,15 +262,16 @@ pub(super) enum GuiBench {
     InputLatency(InputLatencyRun),
     FirstFrame(FirstFrameRun),
     /// `+bench-pty-throughput-gui`: a normal app whose pane runs the stream
-    /// child; the parent process times and closes it.
-    Throughput,
+    /// child; the parent process times and closes it. `find` is kept in the
+    /// find box.
+    Throughput { find: Option<String> },
 }
 
 /// Draw `s`, letting a running benchmark observe the frame. Every draw of a
 /// window goes through here (redraw requests and PTY wake-ups).
 pub(super) fn render_observed(s: &mut State, bench: &mut Option<GuiBench>, result: &mut Option<Result<String, String>>) {
     let done = match bench {
-        None | Some(GuiBench::Throughput) => {
+        None | Some(GuiBench::Throughput { .. }) => {
             render_active(s);
             return;
         }

@@ -337,11 +337,16 @@ impl EventHandler<AppEvent> for App {
             return;
         }
 
-        if matches!(self.gui_bench, Some(gui_bench::GuiBench::InputLatency(_) | gui_bench::GuiBench::Throughput)) {
+        if matches!(self.gui_bench, Some(gui_bench::GuiBench::InputLatency(_) | gui_bench::GuiBench::Throughput { .. })) {
             let s = &mut self.windows[0];
             s.window.set_title("Litty — benchmark");
             s.window.focus_window();
             platform::activate_app();
+            if let Some(gui_bench::GuiBench::Throughput { find: Some(query) }) = &self.gui_bench {
+                s.search.open();
+                s.search.append_str(query);
+                search_ui::refresh_search(s);
+            }
             s.window.request_redraw();
             return;
         }
@@ -598,9 +603,9 @@ pub(crate) fn run_input_latency(samples: usize, echo_child: Vec<String>) {
 
 /// `+bench-pty-throughput-gui`: the first pane runs `stream_child` (argv), which
 /// writes one generated stream as fast as the app takes it.
-pub(crate) fn run_throughput_gui(stream_child: Vec<String>) {
+pub(crate) fn run_throughput_gui(stream_child: Vec<String>, find: Option<String>) {
     gui_bench::set_pane_program(stream_child);
-    run_app(false, None, Some(gui_bench::GuiBench::Throughput), None);
+    run_app(false, None, Some(gui_bench::GuiBench::Throughput { find }), None);
 }
 
 /// `+bench-first-frame-child`: a normal startup (shell included, update check

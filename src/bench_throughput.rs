@@ -11,6 +11,9 @@
 //! the last PTY buffer's worth (a few KB) is parsed and drawn after it: use
 //! streams of many MiB, where that tail is negligible.
 //!
+//! An optional query (`--find`) is passed as the GUI child's 5th argument and
+//! kept in the find box, so the in-app rate includes live find.
+//!
 //! The parent also feeds the same bytes to a bare `Grid` (no PTY, no drawing)
 //! so each kind reports the in-app rate next to the parser-only rate.
 
@@ -149,18 +152,19 @@ fn private_dir(kind: &str) -> Result<PathBuf, String> {
 }
 
 /// Run the app on one stream kind and wait (bounded) for the child's report.
-fn run_kind(exe: &str, kind: &str, mib: usize) -> Result<(u64, u64), String> {
+fn run_kind(exe: &str, kind: &str, mib: usize, find: Option<&str>) -> Result<(u64, u64), String> {
     let dir = private_dir(kind)?;
-    let result = run_kind_in(exe, kind, mib, &dir);
+    let result = run_kind_in(exe, kind, mib, find, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-fn run_kind_in(exe: &str, kind: &str, mib: usize, dir: &Path) -> Result<(u64, u64), String> {
+fn run_kind_in(exe: &str, kind: &str, mib: usize, find: Option<&str>, dir: &Path) -> Result<(u64, u64), String> {
     let out = dir.join("report.txt");
     let out_str = out.to_str().ok_or("report path is not UTF-8")?.to_string();
     let mut app = Command::new(exe)
         .args([GUI_FLAG, kind, &mib.to_string(), &out_str])
+        .args(find)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -189,20 +193,25 @@ fn run_kind_in(exe: &str, kind: &str, mib: usize, dir: &Path) -> Result<(u64, u6
     result
 }
 
+/// One JSON report line for a stream kind.
+fn report_line(kind: &str, bytes: u64, ns: u64, grid_only: f64, find: Option<&str>) -> String {
+    let in_app = mb_per_s(bytes, ns);
+    let find = find.map_or(crate::json::Json::Null, |q| crate::json::Json::Str(q.to_owned())).encode();
+    format!(
+        "{{\"benchmark\":\"pty_throughput\",\"kind\":\"{kind}\",\"find\":{find},\"mib\":{:.1},\"seconds\":{:.3},\"in_app_mb_s\":{in_app:.1},\"grid_only_mb_s\":{grid_only:.1},\"in_app_share_of_grid\":{:.3}}}",
+        bytes as f64 / (1024.0 * 1024.0),
+        ns as f64 / 1e9,
+        if grid_only > 0.0 { in_app / grid_only } else { 0.0 },
+    )
+}
+
 /// Parent side: one JSON line per stream kind; `Err` on the first failure.
-pub fn run(mib: usize) -> Result<(), String> {
+pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
     let exe = crate::bench_input::current_exe()?;
     for kind in KINDS {
-        let (bytes, ns) = run_kind(&exe, kind, mib).map_err(|e| format!("{kind}: {e}"))?;
+        let (bytes, ns) = run_kind(&exe, kind, mib, find).map_err(|e| format!("{kind}: {e}"))?;
         let data = generate(kind, mib * 1024 * 1024).ok_or("unknown stream kind")?;
-        let in_app = mb_per_s(bytes, ns);
-        let grid_only = grid_only_mb_per_s(&data);
-        println!(
-            "{{\"benchmark\":\"pty_throughput\",\"kind\":\"{kind}\",\"mib\":{:.1},\"seconds\":{:.3},\"in_app_mb_s\":{in_app:.1},\"grid_only_mb_s\":{grid_only:.1},\"in_app_share_of_grid\":{:.3}}}",
-            bytes as f64 / (1024.0 * 1024.0),
-            ns as f64 / 1e9,
-            if grid_only > 0.0 { in_app / grid_only } else { 0.0 },
-        );
+        println!("{}", report_line(kind, bytes, ns, grid_only_mb_per_s(&data), find));
     }
     Ok(())
 }
@@ -210,6 +219,18 @@ pub fn run(mib: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_line_names_the_find_query_or_null() {
+        let with = report_line("ascii", 1024 * 1024, 1_000_000_000, 2.0, Some("err\"or"));
+        let json = crate::json::Json::parse(&with).expect("valid JSON");
+        assert_eq!(json.get("find").and_then(|v| v.as_str()), Some("err\"or"));
+        assert_eq!(json.get("kind").and_then(|v| v.as_str()), Some("ascii"));
+        assert!(with.contains("\"seconds\":1.000"));
+        let without = report_line("ascii", 1024 * 1024, 1_000_000_000, 2.0, None);
+        assert!(without.contains("\"kind\":\"ascii\",\"find\":null,"));
+        assert!(crate::json::Json::parse(&without).is_ok());
+    }
 
     #[test]
     fn every_kind_reaches_the_requested_size() {

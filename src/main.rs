@@ -117,14 +117,14 @@ fn main() {
             }
         }
         cli::Command::BenchFirstFrameChild { spawn_ns } => app::run_first_frame_child(spawn_ns),
-        cli::Command::BenchPtyThroughput { mib } => {
-            if let Err(e) = bench_throughput::run(mib) {
+        cli::Command::BenchPtyThroughput { mib, find } => {
+            if let Err(e) = bench_throughput::run(mib, find.as_deref()) {
                 eprintln!("litty: PTY throughput benchmark failed: {e}");
                 std::process::exit(1);
             }
         }
-        cli::Command::BenchPtyThroughputGui { kind, mib, out } => match bench_input::current_exe() {
-            Ok(exe) => app::run_throughput_gui(vec![exe, bench_throughput::CAT_CHILD_FLAG.into(), kind, mib.to_string(), out]),
+        cli::Command::BenchPtyThroughputGui { kind, mib, out, find } => match bench_input::current_exe() {
+            Ok(exe) => app::run_throughput_gui(vec![exe, bench_throughput::CAT_CHILD_FLAG.into(), kind, mib.to_string(), out], find),
             Err(e) => {
                 eprintln!("litty: {e}");
                 std::process::exit(1);

@@ -29,9 +29,19 @@ pub(crate) enum Command {
     /// Internal: one launch of `BenchFirstFrame`; `spawn_ns` is the parent's clock at spawn.
     BenchFirstFrameChild { spawn_ns: u64 },
     /// Bytes per second through PTY, parser and drawing, per stream kind.
-    BenchPtyThroughput { mib: usize },
+    BenchPtyThroughput {
+        mib: usize,
+        /// Query kept in the find box while the stream runs.
+        find: Option<String>,
+    },
     /// Internal: the app `BenchPtyThroughput` runs for one stream kind.
-    BenchPtyThroughputGui { kind: String, mib: usize, out: String },
+    BenchPtyThroughputGui {
+        kind: String,
+        mib: usize,
+        out: String,
+        /// Query kept in the find box while the stream runs.
+        find: Option<String>,
+    },
     /// Internal: the stream writer that app runs in its pane.
     BenchCatChild { kind: String, mib: usize, out: String },
     Run { bench_ram: bool, bench_all: bool, scroll_fps: bool },
@@ -41,6 +51,13 @@ pub(crate) enum Command {
 /// not a number) is `None` so the caller falls back to its default.
 fn count_arg(args: &[String], i: usize, max: usize) -> Option<usize> {
     args.get(i)?.parse().ok().filter(|n| (1..=max).contains(n))
+}
+
+/// The value after `--find` among `args[from..]`: the query the throughput
+/// benchmark keeps in the find box. `None` when absent or empty.
+fn find_arg(args: &[String], from: usize) -> Option<String> {
+    let i = args.iter().skip(from).position(|a| a == "--find")? + from;
+    args.get(i + 1).filter(|q| !q.is_empty()).cloned()
 }
 
 pub(crate) const VERSION_LINE: &str = concat!("litty ", env!("CARGO_PKG_VERSION"));
@@ -66,7 +83,8 @@ pub(crate) const HELP: &str = concat!(
     "  +bench-dsr [N]            Device status report round trips\n",
     "  +bench-input-latency [N]  Keystroke to GPU-completed frame\n",
     "  +bench-first-frame [N]    Launch to first GPU-completed frame\n",
-    "  +bench-pty-throughput [MIB]  Bytes per second through PTY, parser and drawing\n",
+    "  +bench-pty-throughput [MIB] [--find QUERY]\n",
+    "                            Bytes per second through PTY, parser and drawing\n",
     "  +bench-scroll-fps         Scrolling frame rate in a window\n",
     "  +version, -V              Print the version\n",
     "  +help, -h                 Print this help\n",
@@ -129,13 +147,15 @@ pub(crate) fn parse(args: &[String]) -> Command {
     } else if is(&["+bench-pty-throughput", "--bench-pty-throughput"]) {
         Command::BenchPtyThroughput {
             mib: count_arg(args, 2, crate::bench_throughput::MAX_MIB).unwrap_or(crate::bench_throughput::DEFAULT_MIB),
+            find: find_arg(args, 2),
         }
     } else if is(&[crate::bench_throughput::GUI_FLAG, crate::bench_throughput::CAT_CHILD_FLAG]) {
         let kind = args.get(2).cloned().unwrap_or_default();
         let mib = count_arg(args, 3, crate::bench_throughput::MAX_MIB).unwrap_or(crate::bench_throughput::DEFAULT_MIB);
         let out = args.get(4).cloned().unwrap_or_default();
+        let find = args.get(5).filter(|q| !q.is_empty()).cloned();
         if first == crate::bench_throughput::GUI_FLAG {
-            Command::BenchPtyThroughputGui { kind, mib, out }
+            Command::BenchPtyThroughputGui { kind, mib, out, find }
         } else {
             Command::BenchCatChild { kind, mib, out }
         }
@@ -242,12 +262,20 @@ mod tests {
 
     #[test]
     fn bench_pty_throughput_parses_size_and_internal_arguments() {
-        assert_eq!(parse(&argv(&["+bench-pty-throughput"])), Command::BenchPtyThroughput { mib: 64 });
-        assert_eq!(parse(&argv(&["--bench-pty-throughput", "8"])), Command::BenchPtyThroughput { mib: 8 });
-        assert_eq!(parse(&argv(&["+bench-pty-throughput", "18000000000000"])), Command::BenchPtyThroughput { mib: 64 });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput"])), Command::BenchPtyThroughput { mib: 64, find: None });
+        assert_eq!(parse(&argv(&["--bench-pty-throughput", "8"])), Command::BenchPtyThroughput { mib: 8, find: None });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "18000000000000"])), Command::BenchPtyThroughput { mib: 64, find: None });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "8", "--find", "err"])), Command::BenchPtyThroughput { mib: 8, find: Some("err".into()) });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "--find", "err"])), Command::BenchPtyThroughput { mib: 64, find: Some("err".into()) });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "8", "--find"])), Command::BenchPtyThroughput { mib: 8, find: None });
+        assert_eq!(parse(&argv(&["+bench-pty-throughput", "8", "--find", ""])), Command::BenchPtyThroughput { mib: 8, find: None });
         assert_eq!(
             parse(&argv(&["+bench-pty-throughput-gui", "sgr", "8", "/tmp/r"])),
-            Command::BenchPtyThroughputGui { kind: "sgr".into(), mib: 8, out: "/tmp/r".into() }
+            Command::BenchPtyThroughputGui { kind: "sgr".into(), mib: 8, out: "/tmp/r".into(), find: None }
+        );
+        assert_eq!(
+            parse(&argv(&["+bench-pty-throughput-gui", "sgr", "8", "/tmp/r", "err"])),
+            Command::BenchPtyThroughputGui { kind: "sgr".into(), mib: 8, out: "/tmp/r".into(), find: Some("err".into()) }
         );
         assert_eq!(
             parse(&argv(&["+bench-cat-child", "code", "4", "/tmp/r"])),
@@ -276,6 +304,7 @@ mod tests {
             assert!(HELP.contains(cmd), "help misses {cmd}");
             assert_ne!(parse(&argv(&[cmd])), parse(&argv(&[])), "{cmd} is not a command");
         }
+        assert!(HELP.contains("[--find QUERY]"), "help misses --find");
         assert!(!HELP.contains("child"), "internal flags stay hidden");
     }
 

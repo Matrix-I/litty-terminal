@@ -317,8 +317,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (7 characters or fewer) are not detected.
 - [ ] **Follow-up** (S4, M) — wide (CJK) characters that wrap with
   padding split a path across rows.
-- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
-  box, so live-find cost is measured manually only.
+- [x] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
+  box, so live-find cost is measured manually only. Done: `--find QUERY`.
+- [ ] **Follow-up** (S4, L) — `--find` reports the raw query while the find
+  box keeps only its first line without control characters
+  (`SearchBar::append_str`), so a multi-line query is mislabeled.
+- [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
+  with no live find but still names the query in the report.
+- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
+  `8` (the size is read only right after the command) and `--find --find`
+  takes `--find` as the query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
