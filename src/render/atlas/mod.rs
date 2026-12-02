@@ -234,7 +234,8 @@ impl Atlas {
         (underline, strike)
     }
 
-    /// Cell dimensions in logical points for a given font and point size.
+    /// Cell dimensions for a given font at any font size, in the unit of
+    /// the size given: points for layout, pixels for the renderer's cell.
     pub fn cell_size_pt(fonts: &FontSet, pt: f32) -> (f64, f64) {
         let font = &fonts.primary;
         let lm = line_metrics(font, pt);
