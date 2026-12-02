@@ -260,6 +260,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, M) — a root-run `litty +update` on a package
   install is not detected as package-managed (root can write `/usr/bin`)
   and would overwrite the package's file.
+  Fixed on fix/update-root-package, tick after merge: a binary under `/usr`
+  outside `/usr/local` is refused even when writable (user decision
+  2026-12-02: by path, no dpkg/rpm query).
 - [ ] **Follow-up** (S4, M) — user-writable package installs (for example
   a Homebrew Cellar) pass the write check and are still replaced in place.
 
