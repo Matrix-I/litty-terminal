@@ -195,12 +195,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **ISSUE-047** (S4, M) — Linux never withdraws a notification on
   focus; send `CloseNotification` (both platforms keep the same API).
   Fixed as withdraw on quit, like macOS (see the issue note). (#108, 93aaf01; branch 34ff716, 96ce932, 4440a78, 617fb9f)
-- [ ] **Follow-up** (S4, L) — other `$SHELL` readers
+- [x] **Follow-up** (S4, L) — other `$SHELL` readers
   (`src/terminal/history.rs`, `src/app/ai_bridge.rs`) read the raw value, not
   the shell that runs; with an unusable `$SHELL` history import picks no
   shell file and the AI context names the bad path. Found in the
   `fix/lifecycle-config` plan.
-  Fixed on fix/shell-readers, tick after merge: both read the shell the
+  Fixed in #129 (e84e610): both read the shell the
   last pane started (`pty::running_shell`).
 - [ ] **Follow-up** (S4, L) — `pty::running_shell` is process-wide and
   holds the last spawn's shell, not each pane's; a transient exec failure
