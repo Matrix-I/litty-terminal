@@ -9,14 +9,26 @@ pub fn close_progress_dialog() {}
 /// Closing the dialog, `Esc`, or a missing `zenity` all resolve to the last
 /// button so a dismissal never triggers a side effect.
 pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
-    let zenity_bin = if std::path::Path::new("/usr/bin/zenity").exists() { "/usr/bin/zenity" } else { "zenity" };
-    let mut cmd = std::process::Command::new(zenity_bin);
+    run_choice(zenity_bin(), title, text, buttons).unwrap_or(buttons.len().saturating_sub(1))
+}
+
+/// `None` when the dialog tool cannot be started at all (not installed or
+/// not executable), so a caller can tell that apart from a Cancel.
+fn run_choice(bin: &str, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
+    let mut cmd = std::process::Command::new(bin);
     cmd.args(zenity_args(title, text, buttons));
     cmd.stdout(std::process::Stdio::piped());
-    match cmd.output() {
-        Ok(out) => choice_index(out.status.success(), &String::from_utf8_lossy(&out.stdout), buttons),
-        Err(_) => buttons.len().saturating_sub(1),
-    }
+    let out = cmd.output().ok()?;
+    Some(choice_index(out.status.success(), &String::from_utf8_lossy(&out.stdout), buttons))
+}
+
+fn zenity_bin() -> &'static str {
+    crate::platform::process::system_bin("zenity")
+}
+
+/// Like `confirm`, but `None` when no dialog can be shown.
+pub fn confirm_if_available(title: &str, text: &str, button: &str) -> Option<bool> {
+    run_choice(zenity_bin(), title, text, &[button, "Cancel"]).map(|i| i == 0)
 }
 
 fn zenity_args(title: &str, text: &str, buttons: &[&str]) -> Vec<String> {
@@ -52,6 +64,7 @@ fn choice_index(ok: bool, stdout: &str, buttons: &[&str]) -> usize {
     cancel
 }
 
+#[allow(dead_code)] // Only macOS calls confirm (tabs.rs); the Linux twin keeps the API symmetric.
 pub fn confirm(title: &str, text: &str, button: &str) -> bool {
     alert_choice(title, text, &[button, "Cancel"]) == 0
 }
@@ -61,8 +74,7 @@ fn info_args(title: &str, text: &str) -> Vec<String> {
 }
 
 pub fn alert(title: &str, text: &str) {
-    let zenity_bin = if std::path::Path::new("/usr/bin/zenity").exists() { "/usr/bin/zenity" } else { "zenity" };
-    let _ = std::process::Command::new(zenity_bin)
+    let _ = std::process::Command::new(zenity_bin())
         .args(info_args(title, text))
         .status();
 }
@@ -109,6 +121,17 @@ mod tests {
     fn two_button_dialog_dismissal_is_not_the_confirm_choice() {
         assert_eq!(choice_index(false, "", &["Install", "Cancel"]), 1);
         assert_eq!(choice_index(true, "", &["Install", "Cancel"]), 0);
+    }
+
+    #[test]
+    fn a_dialog_tool_that_cannot_start_is_reported_as_missing() {
+        assert_eq!(run_choice("/nonexistent/zenity", "t", "x", &["Paste", "Cancel"]), None);
+    }
+
+    #[test]
+    fn a_dialog_tool_that_runs_returns_the_choice() {
+        assert_eq!(run_choice("/bin/true", "t", "x", &["Paste", "Cancel"]), Some(0));
+        assert_eq!(run_choice("/bin/false", "t", "x", &["Paste", "Cancel"]), Some(1));
     }
 
     #[test]

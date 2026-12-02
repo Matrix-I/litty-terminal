@@ -29,7 +29,7 @@
 - **Double-click text selection** follows Ghostty's word boundaries (whitespace and ``'"│`|:;,()[]{}<>$``) and selects the complete token across automatically wrapped lines. Double-clicking a selected single-row token again widens it to the line.
 - **Automatic shell integration** (zsh, bash, fish, nushell, elvish) and the **Kitty keyboard / graphics protocols**, Sixel and full Unicode support.
 - **`yo` AI shell assistant** with multiple providers, including local Ollama.
-- **Safer paste and updates**: clipboard LF/CRLF line endings become terminal Enter bytes, while escape filtering remains active. Updates require a signed manifest bound to the exact release tag; macOS app updates stage and sign the complete bundle before an atomic swap. See [Updates](docs/guide/updates-and-cli.md).
+- **Safer paste and updates**: clipboard LF/CRLF line endings become terminal Enter bytes, multi-line pastes into programs without bracketed paste ask first (`paste-confirm`), while escape filtering remains active. Updates require a signed manifest bound to the exact release tag; macOS app updates stage and sign the complete bundle before an atomic swap. See [Updates](docs/guide/updates-and-cli.md).
 
 
 See [Features](docs/guide/features.md) for the full list. All features have been tested

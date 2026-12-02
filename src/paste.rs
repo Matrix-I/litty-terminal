@@ -3,6 +3,8 @@
 //! `paste_payload` strips `ESC` so pasted text cannot terminate bracketed
 //! paste (`\x1b[201~`) early.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Quote a path for a POSIX shell: bare when it only has safe characters,
 /// otherwise in single quotes (with `'` written as `'\''`).
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -91,6 +93,43 @@ pub(crate) fn paste_confirm_message(text: &str) -> String {
     )
 }
 
+/// What to do with a paste into a pane.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PasteDecision {
+    Paste,
+    Cancel,
+    /// Cancelled because no confirmation dialog could be shown.
+    CancelNoDialog,
+}
+
+/// A multi-line paste into a program without bracketed paste needs a yes
+/// from `ask` unless `paste-confirm` is off. `ask` returns `None` when no
+/// dialog can be shown; the paste is then cancelled, never sent unasked.
+pub(crate) fn paste_decision(confirm: bool, bracketed: bool, text: &str, ask: impl FnOnce() -> Option<bool>) -> PasteDecision {
+    let has_newlines = text.contains('\n') || text.contains('\r');
+    if !confirm || bracketed || !has_newlines {
+        return PasteDecision::Paste;
+    }
+    match ask() {
+        Some(true) => PasteDecision::Paste,
+        Some(false) => PasteDecision::Cancel,
+        None => PasteDecision::CancelNoDialog,
+    }
+}
+
+/// Title of the notice shown once when a paste was cancelled for lack of a dialog.
+pub(crate) const NO_DIALOG_TITLE: &str = "Multi-line paste cancelled";
+/// Body of that notice.
+pub(crate) const NO_DIALOG_BODY: &str = "Litty found no confirmation dialog (zenity). Install zenity, or set `paste-confirm = false` in ~/.litty/config to paste without asking.";
+
+/// Set once the missing-dialog notice was shown in this process.
+pub(crate) static NO_DIALOG_NOTICE: AtomicBool = AtomicBool::new(false);
+
+/// True only for the first caller.
+pub(crate) fn take_once(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Relaxed)
+}
+
 /// Bytes that put a history entry on the shell's command line. Ctrl+E Ctrl+U
 /// clears the current line first; `run` appends Enter.
 ///
@@ -126,7 +165,36 @@ pub(crate) fn history_insert_payload(cmd: &str, run: bool, bracketed: bool) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_LINES, paste_confirm_message, paste_line_count, paste_payload, paste_preview, shell_quote};
+    use super::{
+        PREVIEW_LINES, PasteDecision, paste_confirm_message, paste_decision, paste_line_count, paste_payload, paste_preview,
+        shell_quote, take_once,
+    };
+
+    #[test]
+    fn multi_line_paste_without_bracketing_asks_and_follows_the_answer() {
+        assert_eq!(paste_decision(true, false, "a\nb", || Some(true)), PasteDecision::Paste);
+        assert_eq!(paste_decision(true, false, "a\rb", || Some(false)), PasteDecision::Cancel);
+    }
+
+    #[test]
+    fn a_missing_dialog_cancels_and_asks_for_the_notice() {
+        assert_eq!(paste_decision(true, false, "a\nb", || None), PasteDecision::CancelNoDialog);
+    }
+
+    #[test]
+    fn no_question_when_not_needed_or_turned_off() {
+        let never = || -> Option<bool> { panic!("must not ask") };
+        assert_eq!(paste_decision(true, false, "abc", never), PasteDecision::Paste, "single line");
+        assert_eq!(paste_decision(true, true, "a\nb", never), PasteDecision::Paste, "bracketed paste");
+        assert_eq!(paste_decision(false, false, "a\nb", never), PasteDecision::Paste, "paste-confirm = false");
+    }
+
+    #[test]
+    fn the_notice_flag_fires_once() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(take_once(&flag));
+        assert!(!take_once(&flag));
+    }
 
     #[test]
     fn confirm_message_counts_the_lines_the_paste_enters() {

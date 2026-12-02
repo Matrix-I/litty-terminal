@@ -28,7 +28,7 @@ pub(crate) use imp::{
 
     capture_startup_activation, activate_app, add_tabbed_window, alert, alert_choice, apply_window_config, beep, caps_lock,
     cleanup_window, clipboard_string, clipboard_write_string, init_clipboard, primary_string, primary_write_string, close_progress_dialog,
-    confirm, cpu_power_setting, install_menu,
+    confirm_if_available, cpu_power_setting, install_menu,
     register_reopen_handler, release_free_memory, select_native_tab, set_dock_icon,
     set_secure_input, set_secure_input_menu_state, set_tabbing_allowed,
     show_progress_dialog, system_dark,
@@ -39,6 +39,9 @@ pub(crate) use imp::{init_notifications, shutdown_notifications, consume_notific
 // docs/plans/2026-11-01-layered-layout.md); the Linux twin keeps the API symmetric.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use imp::set_window_represented_filename;
+// Only macOS calls confirm (tabs.rs); the Linux twin keeps the API symmetric.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+pub(crate) use imp::confirm;
 pub(crate) use types::{ColorSpace, EventSink, MenuCommand, PlatformEvent, WindowLook};
 // Only the macOS backend delivers events from OS callbacks through a slot.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]

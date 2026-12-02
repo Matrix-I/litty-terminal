@@ -21,7 +21,10 @@ use crate::{config, keymap, update};
 use crate::platform;
 use crate::Waker;
 
-use crate::paste::{paste_confirm_message, paste_payload};
+use crate::paste::{
+    NO_DIALOG_BODY, NO_DIALOG_NOTICE, NO_DIALOG_TITLE, PasteDecision, paste_confirm_message, paste_decision, paste_payload,
+    take_once,
+};
 use crate::platform::clipboard::{copy_to_clipboard, paste_from_clipboard};
 use crate::split::{Direction, SplitDirection};
 
@@ -173,8 +176,7 @@ pub(super) fn run_tab_action(
                         g.reset_display();
                         g.modes.bracketed_paste
                     };
-                    let has_newlines = text.contains('\n') || text.contains('\r');
-                    if !bracketed && has_newlines && !platform::confirm("Confirm Multi-Line Paste", &paste_confirm_message(&text), "Paste") {
+                    if !confirmed_paste(pane.id, &text, bracketed, s.config.paste_confirm) {
                         return true;
                     }
                     write_pane_input(pane,&mut s.ai,&paste_payload(&text, bracketed));
@@ -227,14 +229,30 @@ pub(super) fn paste_text(s: &mut State, text: &str) -> bool {
             g.reset_display();
             g.modes.bracketed_paste
         };
-        let has_newlines = text.contains('\n') || text.contains('\r');
-        if !bracketed && has_newlines && !platform::confirm("Confirm Multi-Line Paste", &paste_confirm_message(text), "Paste") {
+        if !confirmed_paste(pane.id, text, bracketed, s.config.paste_confirm) {
             return true;
         }
         write_pane_input(pane, &mut s.ai, &paste_payload(text, bracketed));
         s.window.request_redraw();
     }
     true
+}
+
+/// Asks before a multi-line paste where needed; explains a cancel caused
+/// by a missing dialog once per process.
+fn confirmed_paste(pane_id: u64, text: &str, bracketed: bool, confirm: bool) -> bool {
+    let ask = || platform::confirm_if_available("Confirm Multi-Line Paste", &paste_confirm_message(text), "Paste");
+    match paste_decision(confirm, bracketed, text, ask) {
+        PasteDecision::Paste => true,
+        PasteDecision::Cancel => false,
+        PasteDecision::CancelNoDialog => {
+            if take_once(&NO_DIALOG_NOTICE) {
+                eprintln!("litty: {NO_DIALOG_TITLE}: {NO_DIALOG_BODY}");
+                platform::notify_pane(None, pane_id, NO_DIALOG_TITLE, NO_DIALOG_BODY);
+            }
+            false
+        }
+    }
 }
 
 #[cfg(test)]

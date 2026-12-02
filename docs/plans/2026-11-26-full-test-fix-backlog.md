@@ -399,11 +399,24 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
   the line count (one line plus newline). Fixed in #113 (ff353c3; branch
   2d8e715); e2e 2026-12-02 on headless sway (see the issue note).
-- [ ] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
+- [x] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
   cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
-  the packages (#113, ff353c3; branch e7803d8); without it the paste is
-  still cancelled (e2e 2026-12-02, see the issue note).
-  `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
+  the packages (#113, ff353c3; branch e7803d8). Fixed on
+  `fix/paste-confirm-fallback` (PR pending): the cancel now shows a one-time
+  notice, and `paste-confirm = false` pastes without asking; e2e 2026-12-02
+  on X11/Xvfb (see the issue note).
+- [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
+- [ ] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
+  compile, clippy, and check that `paste-confirm = false` skips the NSAlert
+  (macOS not built on the Linux host).
+- [ ] **Follow-up** (S4, L) — Linux `confirm_close` closes without asking
+  when zenity is missing (no notice).
+- [ ] **Follow-up** (S4, L) — a zenity that runs but fails (for example no
+  display) cancels the multi-line paste without the notice.
+- [ ] **Follow-up** (S4, M) — an IME commit is written to the PTY raw
+  (`src/app/ime.rs:33`): no multi-line paste confirmation and no ESC
+  stripping, so an IME clipboard addon (e.g. Fcitx5) bypasses both. Found in
+  the `fix/paste-confirm-fallback` review; pre-existing.
 - [ ] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
   the `wl-paste` fallback ran past the 450 ms paste deadline

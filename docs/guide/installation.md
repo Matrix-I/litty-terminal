@@ -27,7 +27,7 @@ Open your applications menu and search for **Litty Terminal**. The package insta
 taskbar using your desktop's favorites/pin option. Requires x86_64, glibc 2.34+
 (Debian 12 or newer), and a working Vulkan driver. APT also installs the
 recommended `zenity`, which shows Litty's confirmation dialogs (multi-line
-paste, closing a running program).
+paste, closing a running program). Without it, a multi-line paste is cancelled and Litty says why once; `paste-confirm = false` pastes without asking.
 
 If you previously created `~/.local/share/applications/litty.desktop` manually,
 remove that old shortcut so it does not override the packaged launcher. A previous
@@ -77,7 +77,7 @@ sudo mv litty-linux-x86_64 /usr/local/bin/litty
 3. Install `zenity` (for example `sudo apt install zenity` or
    `sudo dnf install zenity`). Litty shows its confirmation dialogs with it;
    without it, a multi-line paste into a program that does not use bracketed
-   paste is cancelled, and closing a running program does not ask first.
+   paste is cancelled (with a one-time notice; set `paste-confirm = false` to paste without asking), and closing a running program does not ask first.
 
 ---
 
