@@ -8,6 +8,7 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
   - `litty +update` (or `--update`): Download and install the newest release directly in your terminal (use `--force` to reinstall current version).
   - `litty --version` (or `-V`, `+version`): Print the version and exit.
   - `litty --help` (or `-h`, `+help`): Print the list of commands and exit.
+  - Any other argument is an error: Litty prints `litty: unknown option '<arg>'` and exits with status 2 instead of opening a window.
 - **Install folder must be writable**: if Litty's install folder is not writable by you (for example a `.deb` / `.rpm` install in `/usr/bin`), `litty +update` and **Update Now** refuse before downloading (a system package install under `/usr` is pointed to its package manager; other folders are told to update manually), and `auto-update = download` only notifies. A binary under `/usr` outside `/usr/local` is refused the same way even when the folder is writable (for example `sudo litty +update`), so the updater never overwrites a file the package manager owns.
 - **Background checks** (at most once a day, at startup): `auto-update = check` notifies when a release is out; `auto-update = download` also downloads and verifies it, and the next **Check for Updates…** / `litty +update` installs that copy without downloading again. Nothing is installed without asking.
 - **Channels**: `stable` follows the latest release; `tip` also considers prereleases and picks the highest version.

@@ -198,6 +198,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
+  Fixed on fix/cli-followups, tick after merge: `litty: unknown option '<arg>'` (control
+  characters escaped) and exit 2, no window; an empty argument counts as
+  unknown; macOS ignores `-psn_*` (user decision 2026-12-02).
+- [ ] **Follow-up** (S4, M) — `litty -e <cmd>` (used by xdg-terminal-exec,
+  gio and other launchers for a `TerminalEmulator`) now exits 2 instead of
+  opening a shell that ignored the command. Add `-e` as a feature: run the
+  command in the first pane (user decision 2026-12-02: keep exit 2 until
+  then; mention it in the release notes).
+- [ ] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
+  and the benchmark reports still print with `println!`/`print!` and panic
+  on a closed pipe, like `+list-themes` did. Found in the
+  `fix/cli-followups` sweep.
 - [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
@@ -205,6 +217,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`src/main.rs`) and panics on a closed pipe
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
   found in the `fix/lifecycle-config` review.
+  Fixed on fix/cli-followups, tick after merge.
 - [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
   on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
   `wait_exec`); a shell on a hung filesystem delays a new window or tab.
@@ -376,11 +389,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `--find` reports the raw query while the find
   box keeps only its first line without control characters
   (`SearchBar::append_str`), so a multi-line query is mislabeled.
+  Fixed on fix/cli-followups, tick after merge: the bench uses and reports the query the
+  box keeps.
 - [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
   with no live find but still names the query in the report.
+  Fixed on fix/cli-followups, tick after merge: refused before anything runs.
 - [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
   `8` (the size is read only right after the command) and `--find --find`
   takes `--find` as the query.
+  Fixed on fix/cli-followups, tick after merge: size and `--find QUERY` in any order; a
+  `--find` followed by `--find` sets no query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
