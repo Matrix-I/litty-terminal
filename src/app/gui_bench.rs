@@ -214,6 +214,7 @@ impl InputLatencyRun {
             height_px: size.height,
             scale_factor: s.window.scale_factor(),
             monitor_millihz: s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz).unwrap_or(0),
+            cpu_power: crate::platform::cpu_power_setting(),
         };
         Some(Ok(bench_input::report(&self.samples, &info)))
     }
@@ -261,15 +262,16 @@ pub(super) enum GuiBench {
     InputLatency(InputLatencyRun),
     FirstFrame(FirstFrameRun),
     /// `+bench-pty-throughput-gui`: a normal app whose pane runs the stream
-    /// child; the parent process times and closes it.
-    Throughput,
+    /// child; the parent process times and closes it. `find` is kept in the
+    /// find box.
+    Throughput { find: Option<String> },
 }
 
 /// Draw `s`, letting a running benchmark observe the frame. Every draw of a
 /// window goes through here (redraw requests and PTY wake-ups).
 pub(super) fn render_observed(s: &mut State, bench: &mut Option<GuiBench>, result: &mut Option<Result<String, String>>) {
     let done = match bench {
-        None | Some(GuiBench::Throughput) => {
+        None | Some(GuiBench::Throughput { .. }) => {
             render_active(s);
             return;
         }

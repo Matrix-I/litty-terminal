@@ -24,7 +24,7 @@ impl Lifecycle {
         for benchmark in [
             gui_bench::GuiBench::FirstFrame(gui_bench::FirstFrameRun::new(0)),
             gui_bench::GuiBench::InputLatency(gui_bench::InputLatencyRun::new(1)),
-            gui_bench::GuiBench::Throughput,
+            gui_bench::GuiBench::Throughput { find: None },
         ] {
             self.app.gui_bench = Some(benchmark);
             self.app.start_activation_service();

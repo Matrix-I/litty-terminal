@@ -65,6 +65,8 @@ pub struct RunInfo {
     pub height_px: u32,
     pub scale_factor: f64,
     pub monitor_millihz: u32,
+    /// CPU power setting the run used (`None` when unreadable).
+    pub cpu_power: Option<String>,
 }
 
 /// Pseudo-random pause before the next key, `0..=MAX_GAP_MS` (xorshift; the
@@ -92,7 +94,7 @@ pub fn report(samples: &[Sample], info: &RunInfo) -> String {
     format!(
         concat!(
             "{{\"benchmark\":\"input_latency\",\"endpoint\":\"gpu_complete\",\"samples\":{},\"warmup\":{},",
-            "\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},{},{},{},{}}}"
+            "\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},{},{},{},{},{}}}"
         ),
         samples.len(),
         WARMUP,
@@ -100,6 +102,7 @@ pub fn report(samples: &[Sample], info: &RunInfo) -> String {
         info.height_px,
         info.scale_factor,
         info.monitor_millihz,
+        crate::bench::cpu_power_field(info.cpu_power.as_deref()),
         stats_json("total_ms", &stage(Sample::total_ms)),
         stats_json("input_ms", &stage(|s| s.input_ms)),
         stats_json("echo_ms", &stage(|s| s.echo_ms)),
@@ -201,8 +204,13 @@ mod tests {
         let samples: Vec<Sample> = (1..=4)
             .map(|i| Sample { input_ms: 0.0, echo_ms: i as f64, render_ms: 1.0, gpu_ms: 0.0 })
             .collect();
-        let info = RunInfo { width_px: 800, height_px: 600, scale_factor: 2.0, monitor_millihz: 120_000 };
+        let info = RunInfo { width_px: 800, height_px: 600, scale_factor: 2.0, monitor_millihz: 120_000, cpu_power: Some("balanced".into()) };
         let json = report(&samples, &info);
+        assert!(json.contains("\"monitor_millihz\":120000,\"cpu_power\":\"balanced\","));
+        let unknown = RunInfo { cpu_power: None, ..info };
+        let json_none = report(&samples, &unknown);
+        assert!(json_none.contains("\"cpu_power\":null"));
+        assert!(crate::json::Json::parse(&json_none).is_ok(), "{json_none}");
         assert!(json.starts_with("{\"benchmark\":\"input_latency\""));
         assert!(json.contains("\"samples\":4"));
         assert!(json.contains("\"echo_ms\":{\"min\":1.000,\"mean\":2.500,\"p50\":2.000,\"p95\":4.000,\"p99\":4.000,\"max\":4.000}"));

@@ -317,8 +317,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (7 characters or fewer) are not detected.
 - [ ] **Follow-up** (S4, M) — wide (CJK) characters that wrap with
   padding split a path across rows.
-- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
-  box, so live-find cost is measured manually only.
+- [x] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
+  box, so live-find cost is measured manually only. Done: `--find QUERY`.
+- [ ] **Follow-up** (S4, L) — `--find` reports the raw query while the find
+  box keeps only its first line without control characters
+  (`SearchBar::append_str`), so a multi-line query is mislabeled.
+- [ ] **Follow-up** (S4, L) — `--find` with an invalid regex (e.g. `(`) runs
+  with no live find but still names the query in the report.
+- [ ] **Follow-up** (S4, L) — `+bench-pty-throughput --find err 8` ignores
+  `8` (the size is read only right after the command) and `--find --find`
+  takes `--find` as the query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
@@ -454,16 +462,24 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
   `macos_stress_floor_stays_350k` were never compiled; this Linux host
   cannot cross-compile, `build.rs` panics).
-- [ ] **Follow-up** (S4, L) — print the CPU power setting in the other
+- [x] **Follow-up** (S4, L) — print the CPU power setting in the other
   benches (`+bench-dsr`, `+bench-input-latency`, `+bench-first-frame`,
   `+bench-pty-throughput`, `+bench-scroll-fps`, `+bench-ram`) if their
   results prove profile-sensitive.
-- [ ] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
+  Done for the three sensitive benches; dsr, pty-throughput and ram measured
+  insensitive (2026-12-02).
+- [x] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
   read, APC, Sixel, stress stall); they jump 3–5x under `balanced`,
   consistent with CPU frequency ramp-up.
-- [ ] **Follow-up** (S4, L) — the `// SLAs:` comment in
+  Closed, not reproduced (2026-12-02, Linux, this host): under `balanced` APC
+  and Sixel moved < 10% and the file read only with a compositor running; what
+  moved is sustained (`+bench-perf` stall 1.9 → 2.8–3.0 ms, throughput −13%),
+  and a 300 ms busy loop before the run changed nothing, so a warm-up would
+  not help. An in-process warm-up was not tried.
+- [x] **Follow-up** (S4, L) — the `// SLAs:` comment in
   `run_render_stress_benchmark` (`src/bench.rs`) lists limits that no longer
-  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000).
+  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed on
+  feat/bench-power-and-find.
 
 ## Already fixed
 
