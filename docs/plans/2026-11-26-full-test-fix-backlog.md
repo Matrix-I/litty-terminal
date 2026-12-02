@@ -416,6 +416,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   lone-CR paste previews as one line (pre-existing). Fixed on
   fix/paste-dialog-text (ee1bc65); reachable only through the xclip/xsel
   fallback, since the Wayland clipboard turns CR into LF.
+- [ ] **Follow-up** (S4, L, unconfirmed) — `notify-send` bodies come from
+  terminal text (`src/platform/process.rs` `show_notification`); many
+  notification servers read a subset of markup there, so `<` or `&` may
+  render oddly. Found in the `fix/paste-dialog-text` review.
+- [ ] **Follow-up** (S4, L) — `confirm_close` (`src/app/tabs.rs:123`)
+  runs zenity itself instead of `platform::confirm`, so it skips
+  `--no-markup`; harmless while its text is static. Found in the
+  `fix/paste-dialog-text` review.
 
 ## 8. Performance — `perf/<topic>`
 
