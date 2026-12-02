@@ -275,20 +275,20 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   in the container (the smoke opens real apps on a desktop). Noted in
   `docs/plans/2026-12-02-test-tooling-followups.md` but never added here;
   found in the `fix/hung-helper-noexec` review.
-- [ ] **Follow-up** (S4, L) — the login-shell tests in
+- [x] **Follow-up** (S4, L) — the login-shell tests in
   `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
   still read a host `$ENV`. Found in the `fix/test-tooling-followups`
   review.
-  Fixed on fix/login-shell-tests-env, tick after merge: these tests start
+  Fixed in #133 (ca08d2b): these tests start
   a login `/bin/sh` with `ENV=""` and `HOME` set to a path that does not
   exist (a login `/bin/sh` also runs `$HOME/.profile`), instead of the
   host's `$SHELL`; `shell_spawn_closes_inherited_fds` now also checks the
   shell is still running.
-- [ ] **Follow-up** (S4, L) — three other hidden-window helpers and the
+- [x] **Follow-up** (S4, L) — three other hidden-window helpers and the
   RandR skip in the `src/platform/linux/native/x11.rs` tests still skip
   silently under `LITTY_REQUIRE_X11`; none is in the CI Xvfb step today.
   Found in the `fix/test-tooling-followups` review.
-  Fixed on fix/x11-silent-skips, tick after merge: the three tests open
+  Fixed in #134 (c96e81d): the three tests open
   their window through `hidden_test_window`, the RandR skip goes through
   `x11_skip`, and all four run in the CI Xvfb step. So does
   `loads_all_symbols_when_libx11_is_installed`, whose "libX11 not
