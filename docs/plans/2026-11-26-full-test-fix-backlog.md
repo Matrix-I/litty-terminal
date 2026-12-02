@@ -195,12 +195,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **ISSUE-047** (S4, M) — Linux never withdraws a notification on
   focus; send `CloseNotification` (both platforms keep the same API).
   Fixed as withdraw on quit, like macOS (see the issue note). (#108, 93aaf01; branch 34ff716, 96ce932, 4440a78, 617fb9f)
-- [ ] **Follow-up** (S4, L) — other `$SHELL` readers
+- [x] **Follow-up** (S4, L) — other `$SHELL` readers
   (`src/terminal/history.rs`, `src/app/ai_bridge.rs`) read the raw value, not
   the shell that runs; with an unusable `$SHELL` history import picks no
   shell file and the AI context names the bad path. Found in the
   `fix/lifecycle-config` plan.
-  Fixed on fix/shell-readers, tick after merge: both read the shell the
+  Fixed in #129 (e84e610): both read the shell the
   last pane started (`pty::running_shell`).
 - [ ] **Follow-up** (S4, L) — `pty::running_shell` is process-wide and
   holds the last spawn's shell, not each pane's; a transient exec failure
@@ -232,20 +232,31 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   on a closed pipe, like `+list-themes` did. Found in the
   `fix/cli-followups` sweep.
   Fixed in #126 (314e12a).
-- [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
+- [x] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
+  Closed 2026-12-02 (user decision): won't fix. Matches the ISSUE-047
+  decision (withdraw on a clean quit only); GNOME closes them itself when
+  Litty exits.
 - [x] **Follow-up** (S4, L) — `+list-themes` prints with `println!`
   (`src/main.rs`) and panics on a closed pipe
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
   found in the `fix/lifecycle-config` review.
   Fixed in #125 (438b82e).
-- [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
+- [x] **Follow-up** (S4, M) — shell spawns now wait for the exec status
   on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
   `wait_exec`); a shell on a hung filesystem delays a new window or tab.
   On macOS `pipe()` is not atomically close-on-exec, so a concurrent
   helper fork can hold the write end and cause that delay. Found in the
   `fix/lifecycle-config` review.
+  Closed 2026-12-02 (user decision): accepted trade-off, won't fix. The
+  wait only delays a shell whose `execve` blocks (hung NFS/FUSE mount),
+  keeps that shell on timeout, and is what lets an unusable `$SHELL` fall
+  back (ISSUE-017). The macOS part moves to its own item below.
+- [ ] **Follow-up** (S4, L, macOS) — the exec-status `pipe()` in
+  `src/terminal/pty.rs` is not atomically close-on-exec on macOS, so a
+  concurrent helper fork can hold its write end and make a spawn wait
+  the full 2 s. Split from the `wait_exec` item above.
 - [x] **Follow-up** (S4, L) — the `ShellScript` test fixture in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
