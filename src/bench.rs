@@ -640,11 +640,11 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
     println!("      • Post-stress reaction : {:>8.3} ms (Instant)", probe_ms);
 
-    // SLAs:
+    // Limits (printed again in the evaluation below):
     // - Throughput >= STRESS_MIN_LINES_PER_SEC
-    // - Worst stall <= 25.0 ms
-    // - Probe <= 1.0 ms
-    // - Scrollback lines >= 10,000
+    // - Worst stall <= 3.0 ms
+    // - Post-stress probe <= 0.05 ms
+    // - Scrollback lines >= 1,000
     let pass_throughput = stress_throughput_ok(throughput_lines_s);
     let pass_stall = worst_stall_ms <= 3.0;
     let pass_probe = probe_ms <= 0.05;

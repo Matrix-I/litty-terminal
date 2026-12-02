@@ -458,12 +458,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   benches (`+bench-dsr`, `+bench-input-latency`, `+bench-first-frame`,
   `+bench-pty-throughput`, `+bench-scroll-fps`, `+bench-ram`) if their
   results prove profile-sensitive.
-- [ ] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
+- [x] **Follow-up** (S4, L) — add a warm-up to the single-pass benches (file
   read, APC, Sixel, stress stall); they jump 3–5x under `balanced`,
   consistent with CPU frequency ramp-up.
-- [ ] **Follow-up** (S4, L) — the `// SLAs:` comment in
+  Closed, not reproduced (2026-12-02, Linux, this host): under `balanced` APC
+  and Sixel moved < 10% and the file read only with a compositor running; what
+  moved is sustained (`+bench-perf` stall 1.9 → 2.8–3.0 ms, throughput −13%),
+  and a 300 ms busy loop before the run changed nothing, so a warm-up would
+  not help. An in-process warm-up was not tried.
+- [x] **Follow-up** (S4, L) — the `// SLAs:` comment in
   `run_render_stress_benchmark` (`src/bench.rs`) lists limits that no longer
-  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000).
+  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed on
+  feat/bench-power-and-find.
 
 ## Already fixed
 
