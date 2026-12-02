@@ -69,9 +69,8 @@ fn main() {
         }
 
         cli::Command::ListThemes => {
-            for name in config::bundled_theme_names() {
-                println!("{name}");
-            }
+            let text = cli::themes_text(config::bundled_theme_names());
+            std::process::exit(cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), &text));
         }
         cli::Command::QuickTerminalRemoved => {
             eprintln!("litty: the Quick Terminal was removed in 0.10.0");

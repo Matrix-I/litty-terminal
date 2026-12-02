@@ -107,6 +107,11 @@ pub(crate) fn print_text(out: &mut impl Write, err: &mut impl Write, text: &str)
     }
 }
 
+/// `+list-themes` output: one name per line.
+pub(crate) fn themes_text<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names.map(|n| format!("{n}\n")).collect()
+}
+
 pub(crate) fn parse(args: &[String]) -> Command {
     let first = args.get(1).map(String::as_str).unwrap_or("");
     let is = |names: &[&str]| names.contains(&first);
@@ -215,6 +220,12 @@ mod tests {
         // A desktop shortcut still running it must not start a new instance.
         assert_eq!(parse(&argv(&["+toggle-quick-terminal"])), Command::QuickTerminalRemoved);
         assert_eq!(parse(&argv(&["--toggle-quick-terminal"])), Command::Run { bench_ram: false, bench_all: false, scroll_fps: false });
+    }
+
+    #[test]
+    fn theme_list_is_one_name_per_line() {
+        assert_eq!(themes_text(["a", "b c"].into_iter()), "a\nb c\n");
+        assert_eq!(themes_text(std::iter::empty()), "");
     }
 
     #[test]

@@ -198,6 +198,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
+- [ ] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
+  and the benchmark reports still print with `println!`/`print!` and panic
+  on a closed pipe, like `+list-themes` did. Found in the
+  `fix/cli-followups` sweep.
 - [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
@@ -205,6 +209,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`src/main.rs`) and panics on a closed pipe
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
   found in the `fix/lifecycle-config` review.
+  Fixed on fix/cli-followups, tick after merge.
 - [ ] **Follow-up** (S4, M) — shell spawns now wait for the exec status
   on the calling (UI) thread, up to 2 s (`src/terminal/pty.rs`
   `wait_exec`); a shell on a hung filesystem delays a new window or tab.
