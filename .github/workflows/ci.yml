@@ -114,7 +114,18 @@ jobs:
           cargo test --bin litty --
           render::renderer::tests::the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size
           render::renderer::tests::resizing_to_the_same_size_keeps_the_swapchain
+          platform::linux::native::x11::tests::root_position_follows_a_move_the_app_did_not_make
           --exact
+      - name: xdg-open dispatch smoke
+        if: runner.os == 'Linux'
+        # Drives open_target through the real xdg-open with a stub $BROWSER
+        # (scripts/linux/run.sh runs it in the test image too).
+        env:
+          LITTY_XDG_OPEN_SMOKE: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends xdg-utils
+          command -v run-mailcap || echo "run-mailcap: not installed"
+          cargo test --bin litty -- platform::process::tests::linux_xdg_open_dispatch_smoke --exact --ignored --nocapture
 
   ci-ok:
     name: CI ok
