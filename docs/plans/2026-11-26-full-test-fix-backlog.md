@@ -216,9 +216,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   on a closed pipe, like `+list-themes` did. Found in the
   `fix/cli-followups` sweep.
   Fixed in #126 (314e12a).
-- [ ] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
+- [x] **Follow-up** (S4, M) — exits by SIGTERM/SIGHUP/SIGINT do not withdraw
   Linux notifications (D-Bus is not async-signal-safe). Found in the
   `fix/lifecycle-config` review.
+  Closed 2026-12-02 (user decision): won't fix. Matches the ISSUE-047
+  decision (withdraw on a clean quit only); GNOME closes them itself when
+  Litty exits.
 - [x] **Follow-up** (S4, L) — `+list-themes` prints with `println!`
   (`src/main.rs`) and panics on a closed pipe
   (`litty +list-themes | head -1`); use `cli::print_text`. Pre-existing,
