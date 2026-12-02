@@ -42,7 +42,8 @@ pub(crate) fn remove_on_exit_signal(socket: &Path, dir: &Path) -> io::Result<Exi
     DIR.store(dir.into_raw(), Ordering::SeqCst);
     OWNER.store(unsafe { libc::getpid() }, Ordering::SeqCst);
     let cleanup = ExitSignalCleanup(());
-    // On failure `cleanup` drops here and frees both slots for a retry.
+    // On failure `cleanup` drops here and frees both slots. `install` caches
+    // its result, so a later registration fails the same way.
     install()?;
     Ok(cleanup)
 }
