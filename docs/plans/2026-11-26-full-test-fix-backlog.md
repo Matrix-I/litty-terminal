@@ -128,16 +128,16 @@ the verification of every later group.
   when skipped, and its skip text says "unset" for any value other than 1
   (`src/platform/process.rs`). Found in the `fix/test-tooling` review.
   Done in #120 (0c1fd93).
-- [ ] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
+- [x] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
   struct literal (`src/platform/linux/native/xim.rs`); share a private
   constructor. Found in the `fix/test-tooling` review.
-  Fixed on chore/test-tooling-review-polish, tick after merge: private
+  Fixed in #128 (7a371af): private
   `XimContext::unopened`.
-- [ ] **Follow-up** (S4, L) — `scripts/manual-test.sh`: the Linux key note
+- [x] **Follow-up** (S4, L) — `scripts/manual-test.sh`: the Linux key note
   prints before argument handling (also for `-l`), does not name split down
   (Ctrl+Shift+E), and `clip()` gives no install hint when `wl-paste` or
   `xclip` is missing. Found in the `fix/test-tooling` review.
-  Fixed on chore/test-tooling-review-polish, tick after merge: the note
+  Fixed in #128 (7a371af): the note
   prints just before the groups run; a missing tool is the `clip` output
   (and so the logged `got` value) and `clip` fails.
 - [x] **Follow-up** (S4, L) — full test plan R-02 does not say to `cd
