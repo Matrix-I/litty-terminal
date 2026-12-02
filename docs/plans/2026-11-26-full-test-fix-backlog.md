@@ -266,6 +266,15 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`poc_cwe400_hung_paste_helpers_are_killed_and_bounded`) execs from the
   temp dir, so it fails on a `noexec` `/tmp`. Found in the
   `fix/test-tooling-followups` review.
+  Fixed on fix/hung-helper-noexec, tick after merge: the script lives
+  next to the test binary (`exec_fixture_path`).
+- [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke`
+  (`src/platform/process.rs`) writes its `$BROWSER` stub into the temp dir,
+  so `xdg-open` cannot run it on a `noexec` `/tmp` and the smoke fails.
+  Move it next to the test binary like the other exec fixtures; reproduce
+  in the container (the smoke opens real apps on a desktop). Noted in
+  `docs/plans/2026-12-02-test-tooling-followups.md` but never added here;
+  found in the `fix/hung-helper-noexec` review.
 - [ ] **Follow-up** (S4, L) — the login-shell tests in
   `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
   still read a host `$ENV`. Found in the `fix/test-tooling-followups`

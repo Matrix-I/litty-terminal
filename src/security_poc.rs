@@ -20,6 +20,28 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Where a test puts a script it executes: next to the test binary, which
+/// the kernel already executes from, so a `noexec` `/tmp` cannot fail it.
+fn exec_fixture_path(name: &str) -> PathBuf {
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    dir.join(format!("litty-poc-{}-{name}", std::process::id()))
+}
+
+/// Removes an exec fixture when the test ends, also on a failed assertion.
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0) { eprintln!("exec fixture cleanup failed: {}", error.kind()); }
+    }
+}
+
+#[test]
+fn exec_fixtures_live_next_to_the_test_binary() {
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let path = exec_fixture_path("location");
+    assert_eq!(path.parent(), Some(exe_dir.as_path()), "a noexec /tmp must not matter: {}", path.display());
+}
+
 fn b64(data: &[u8]) -> Vec<u8> {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
@@ -222,17 +244,18 @@ fn poc_cwe150_history_cannot_break_out_of_bracketed_paste() {
 fn poc_cwe400_hung_paste_helpers_are_killed_and_bounded() {
     let dir = temp_dir("paste");
     let pid_file = dir.join("pids");
-    let script = dir.join("hung_helper.sh");
+    let fixture = RemoveOnDrop(exec_fixture_path("hung_helper.sh"));
+    let script = &fixture.0;
     // A helper that records its PID to `pid_file` and then sleeps for 10s.
     std::fs::write(
-        &script,
+        script,
         format!("#!/bin/sh\necho $$ >> '{}'\nexec /bin/sleep 10\n", pid_file.display()),
     )
     .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let bin: &'static str = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
     let cmds: &'static [(&'static str, &'static [&'static str])] = Box::leak(vec![(bin, &[][..])].into_boxed_slice());
