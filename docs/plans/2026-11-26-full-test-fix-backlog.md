@@ -446,11 +446,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   when zenity is missing (no notice).
 - [ ] **Follow-up** (S4, L) — a zenity that runs but fails (for example no
   display) cancels the multi-line paste without the notice.
-- [ ] **Follow-up** (S4, M) — an IME commit is written to the PTY raw
+- [x] **Follow-up** (S4, M) — an IME commit is written to the PTY raw
   (`src/app/ime.rs:33`): no multi-line paste confirmation and no ESC
   stripping, so an IME clipboard addon (e.g. Fcitx5) bypasses both. Found in
   the `fix/paste-confirm-fallback` review; pre-existing.
-  Fixed on fix/ime-commit-paste (#123, 2947c90), tick after merge: a
+  Fixed in #123 (4b2bef7; branch 2947c90): a
   commit with LF, CR, ESC or a C1 control takes the paste path (user
   decision 2026-12-02). Confirmed and verified with the Fcitx5 5.1.19
   clipboard addon over XIM on Xvfb; Wayland text-input-v3 unit-tested only.
