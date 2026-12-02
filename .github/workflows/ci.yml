@@ -111,10 +111,15 @@ jobs:
           LITTY_REQUIRE_X11: "1"
         run: >-
           xvfb-run -a -s "-screen 0 1280x800x24"
-          cargo test --bin litty --
+          cargo test --bin litty -- --include-ignored
           render::renderer::tests::the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size
           render::renderer::tests::resizing_to_the_same_size_keeps_the_swapchain
           platform::linux::native::x11::tests::root_position_follows_a_move_the_app_did_not_make
+          platform::linux::native::x11::tests::request_inner_size_resizes_the_server_window
+          platform::linux::native::x11::tests::an_unmapped_window_without_a_position_is_recentred_for_the_requested_size
+          platform::linux::native::x11::tests::a_window_with_an_explicit_position_keeps_it_when_resized
+          platform::linux::native::x11::tests::a_mapped_window_keeps_its_origin_when_resized
+          platform::linux::native::window::tests::an_x11_size_request_updates_the_cached_inner_size
           --exact
       - name: xdg-open dispatch smoke
         if: runner.os == 'Linux'
