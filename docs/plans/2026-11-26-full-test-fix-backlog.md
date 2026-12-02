@@ -406,11 +406,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **Follow-up** (S4, L) — `docs/development/building.md` does not name
   zenity as a runtime need of source builds. Done 2026-12-02 (docs, on
   main).
-- [ ] **Follow-up** (S4, L) — zenity `--text` is Pango markup
+- [x] **Follow-up** (S4, L) — zenity `--text` is Pango markup
   (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
   garbled or empty; pass `--no-markup` or escape it (pre-existing).
-- [ ] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
-  lone-CR paste previews as one line (pre-existing).
+  Confirmed 2026-12-02 on sway (zenity 4.2.1 showed its default text);
+  question and info dialogs pass `--no-markup` (fix/paste-dialog-text,
+  0b105ba).
+- [x] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
+  lone-CR paste previews as one line (pre-existing). Fixed on
+  fix/paste-dialog-text (ee1bc65); reachable only through the xclip/xsel
+  fallback, since the Wayland clipboard turns CR into LF.
 
 ## 8. Performance — `perf/<topic>`
 
