@@ -127,7 +127,7 @@ the verification of every later group.
 - [x] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` reports ok
   when skipped, and its skip text says "unset" for any value other than 1
   (`src/platform/process.rs`). Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L) — `XimContext::builtin_only` copies `new`'s
   struct literal (`src/platform/linux/native/xim.rs`); share a private
   constructor. Found in the `fix/test-tooling` review.
@@ -149,11 +149,11 @@ the verification of every later group.
 - [x] **Follow-up** (S4, L) — the Task 3 PTY helper inherits `$ENV`; an
   interactive `sh` would source it (`src/terminal/pty.rs`
   `spawn_test_shell`). Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [x] **Follow-up** (S4, L) — CI (`.github/workflows/ci.yml`) never runs
   `scripts/linux/run.sh`, so the X11 tests (no DISPLAY) and the xdg-open
   smoke are not run in CI. Found in the `fix/test-tooling` review.
-  Done on fix/test-tooling-followups (xdg-open smoke only; the Python
+  Done in #120 (0c1fd93) (xdg-open smoke only; the Python
   smokes, the other X11 tests and a full Xvfb run stay out; pending the
   PR CI run).
 - [x] **Follow-up** (S4, L) — grid test
@@ -234,7 +234,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
   `CARGO_TARGET_TMPDIR`. Found in the `fix/lifecycle-config` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L) — `hung_helper.sh` in `src/security_poc.rs`
   (`poc_cwe400_hung_paste_helpers_are_killed_and_bounded`) execs from the
   temp dir, so it fails on a `noexec` `/tmp`. Found in the
@@ -347,7 +347,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Root cause: the window size was computed from the cell measured at
   the point size, while the renderer measures at round(pt × scale) px;
   at scale 2 the cell is 17 px, not 16, so 1600 / 17 = 94 columns.
-  Fixed on fix/x11-hidpi-columns (PR pending, plan
+  Fixed in #121 (38c0910) (plan
   `docs/plans/2026-12-02-x11-hidpi-columns.md`): the size is recomputed
   from the renderer's grid after creation (logical size rounded up);
   X11 `request_inner_size` resizes the still-unmapped window and
@@ -461,8 +461,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   2d8e715); e2e 2026-12-02 on headless sway (see the issue note).
 - [x] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
   cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
-  the packages (#113, ff353c3; branch e7803d8). Fixed on
-  `fix/paste-confirm-fallback` (PR pending): the cancel now shows a one-time
+  the packages (#113, ff353c3; branch e7803d8). Fixed in
+  #122 (f800a72): the cancel now shows a one-time
   notice, and `paste-confirm = false` pastes without asking; e2e 2026-12-02
   on X11/Xvfb (see the issue note).
 - [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
@@ -514,7 +514,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the ISSUE-025 test `root_position_follows_a_move_the_app_did_not_make`
   skips there; add it to the `LITTY_REQUIRE_X11` Xvfb step. Found in the
   `fix/linux-windows-dialogs` review.
-  Done on fix/test-tooling-followups.
+  Done in #120 (0c1fd93).
 - [ ] **Follow-up** (S4, L, unconfirmed) — under a reparenting window
   manager with server decorations, X11 `outer_position` is the client
   corner while `set_outer_position` places the frame, so cascaded new
@@ -524,7 +524,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `XTranslateCoordinates` (use override-redirect or poll). Confirmed
   2026-12-01 under GNOME Xwayland (fails 3 of 3; Mutter applies the move
   about 0.1 ms after the query); the test window is now override-redirect
-  (fix/x11-position-test-wm).
+  (#114, f0c3925).
 - [x] **Follow-up** (S4, L) — `docs/development/building.md` does not name
   zenity as a runtime need of source builds. Done 2026-12-02 (docs, on
   main).
@@ -532,11 +532,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`src/platform/linux/dialog.rs`): a paste preview with `<` or `&` shows
   garbled or empty; pass `--no-markup` or escape it (pre-existing).
   Confirmed 2026-12-02 on sway (zenity 4.2.1 showed its default text);
-  question and info dialogs pass `--no-markup` (fix/paste-dialog-text,
-  0b105ba).
+  question and info dialogs pass `--no-markup` (#118,
+  9a5c608).
 - [x] **Follow-up** (S4, L) — `paste_preview` splits only on LF/CRLF; a
-  lone-CR paste previews as one line (pre-existing). Fixed on
-  fix/paste-dialog-text (ee1bc65); reachable only through the xclip/xsel
+  lone-CR paste previews as one line (pre-existing). Fixed in
+  #118 (9a5c608); reachable only through the xclip/xsel
   fallback, since the Wayland clipboard turns CR into LF.
 - [ ] **Follow-up** (S4, L, unconfirmed) — `notify-send` bodies come from
   terminal text (`src/platform/process.rs` `show_notification`); many
@@ -585,8 +585,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   not help. An in-process warm-up was not tried.
 - [x] **Follow-up** (S4, L) — the `// SLAs:` comment in
   `run_render_stress_benchmark` (`src/bench.rs`) lists limits that no longer
-  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed on
-  feat/bench-power-and-find.
+  match the checks (stall 25 ms, probe 1 ms, scrollback 10,000). Fixed in
+  #119 (54d31d7).
 
 ## Already fixed
 
