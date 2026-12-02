@@ -11,6 +11,7 @@ mod verify;
 pub use client::fetch_latest_release;
 pub use install::apply_update;
 pub(crate) use install::download_and_verify_in;
+use crate::cli::{out, outln};
 use install::{install_release, platform_asset_candidates, prefetch_release, self_update_blocker, SelfUpdateBlocker, UpdateLock};
 
 // Exercised by the integration-style checks in `security_poc`.
@@ -253,23 +254,23 @@ pub fn check_on_startup(mode: AutoUpdateMode, channel: AutoUpdateChannel) {
 /// CLI command `litty +check-update`.
 pub fn cli_check_update() {
     let current = Version::current();
-    println!("Litty Terminal — Update Check");
-    println!("Current version: v{current}");
-    print!("Checking GitHub releases... ");
+    outln!("Litty Terminal — Update Check");
+    outln!("Current version: v{current}");
+    out!("Checking GitHub releases... ");
     match fetch_latest_release(AutoUpdateChannel::Stable) {
         Ok(release) => {
-            println!("done.");
-            println!("Latest version:  v{}", release.version);
+            outln!("done.");
+            outln!("Latest version:  v{}", release.version);
             if release.version > current {
-                println!("\n⚡ An update is available: v{current} -> v{}", release.version);
-                println!("Release URL: {}", release.html_url);
-                println!("\nRun `litty +update` to automatically download and install this update.");
+                outln!("\n⚡ An update is available: v{current} -> v{}", release.version);
+                outln!("Release URL: {}", release.html_url);
+                outln!("\nRun `litty +update` to automatically download and install this update.");
             } else {
-                println!("\n✓ You are running the latest version of Litty.");
+                outln!("\n✓ You are running the latest version of Litty.");
             }
         }
         Err(e) => {
-            println!("failed.");
+            outln!("failed.");
             eprintln!("Error: {e}");
             std::process::exit(1);
         }
@@ -279,24 +280,24 @@ pub fn cli_check_update() {
 /// CLI command `litty +update` (supports `--force`).
 pub fn cli_update(force: bool) {
     let current = Version::current();
-    println!("Litty Terminal — Self-Updater");
-    println!("Current version: v{current}");
-    print!("Checking for new releases... ");
+    outln!("Litty Terminal — Self-Updater");
+    outln!("Current version: v{current}");
+    out!("Checking for new releases... ");
     let release = match fetch_latest_release(AutoUpdateChannel::Stable) {
         Ok(r) => {
-            println!("done (found v{}).", r.version);
+            outln!("done (found v{}).", r.version);
             r
         }
         Err(e) => {
-            println!("failed.");
+            outln!("failed.");
             eprintln!("Error: {e}");
             std::process::exit(1);
         }
     };
 
     if release.version <= current && !force {
-        println!("✓ Litty is already up to date (v{current}).");
-        println!("(To reinstall anyway, run `litty +update --force`)");
+        outln!("✓ Litty is already up to date (v{current}).");
+        outln!("(To reinstall anyway, run `litty +update --force`)");
         return;
     }
 
@@ -321,14 +322,14 @@ pub fn cli_update(force: bool) {
     let downloaded = std::cell::Cell::new(false);
     let fetched = download_and_verify_in(&dir, &release, &platform_asset_candidates(), || {
         downloaded.set(true);
-        println!("Downloading the {}/{} build...", std::env::consts::OS, std::env::consts::ARCH);
+        outln!("Downloading the {}/{} build...", std::env::consts::OS, std::env::consts::ARCH);
     });
     let (dest_file, name) = match fetched {
         Ok(res) => {
             if !downloaded.get() {
-                println!("Using the v{} build downloaded earlier.", release.version);
+                outln!("Using the v{} build downloaded earlier.", release.version);
             }
-            println!("✓ `{}` ready. SHA-256 checksum verified.", res.1);
+            outln!("✓ `{}` ready. SHA-256 checksum verified.", res.1);
             res
         }
         Err(e) => {
@@ -337,16 +338,16 @@ pub fn cli_update(force: bool) {
         }
     };
 
-    print!("Installing update... ");
+    out!("Installing update... ");
     match apply_update(&dest_file, &name) {
         Ok(()) => {
             let _ = fs::remove_dir_all(dir.join(&release.tag_name));
-            println!("done!");
-            println!("\n🎉 Successfully updated Litty to v{}!", release.version);
-            println!("Please restart Litty to use the new version.");
+            outln!("done!");
+            outln!("\n🎉 Successfully updated Litty to v{}!", release.version);
+            outln!("Please restart Litty to use the new version.");
         }
         Err(e) => {
-            println!("failed.");
+            outln!("failed.");
             eprintln!("Error applying update: {e}");
             std::process::exit(1);
         }

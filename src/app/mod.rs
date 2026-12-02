@@ -28,6 +28,7 @@ mod window;
 mod window_event;
 mod winch;
 
+use crate::cli::outln;
 use actions::run_action;
 use ai_bridge::handle_ai_requests;
 use state::State;
@@ -367,7 +368,7 @@ impl EventHandler<AppEvent> for App {
             drop(g);
             let size = s.window.inner_size();
             let refresh = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz);
-            println!("{{\"benchmark\":\"scroll_swapchain\",\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},\"custom_shaders\":{},\"warmup_ms\":1000,\"scenario_ms\":5000}}",
+            outln!("{{\"benchmark\":\"scroll_swapchain\",\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},\"custom_shaders\":{},\"warmup_ms\":1000,\"scenario_ms\":5000}}",
                 size.width, size.height, s.window.scale_factor(), refresh.unwrap_or(0), crate::bench::cpu_power_json(), s.config.custom_shaders.len());
             s.renderer.start_frame_capture(s.occluded);
             self.scroll_fps_run = Some(frame_metrics::ScrollRun::new());
@@ -493,7 +494,9 @@ impl EventHandler<AppEvent> for App {
             let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
             if now.duration_since(run.start) >= std::time::Duration::from_secs(5) {
                 let (label, hz, _) = frame_metrics::ScrollRun::SCENARIOS[run.scenario];
-                s.renderer.finish_frame_capture(label, hz);
+                if let Some(report) = s.renderer.finish_frame_capture(label, hz) {
+                    outln!("{report}");
+                }
                 run.scenario += 1;
                 if run.scenario == frame_metrics::ScrollRun::SCENARIOS.len() {
                     event_loop.exit();
@@ -639,7 +642,7 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
 /// prints why and exits with status 1 right away (dropping the PTY children).
 fn finish_gui_bench(event_loop: &LoopCtx, result: Result<String, String>) {
     match result {
-        Ok(line) => println!("{line}"),
+        Ok(line) => outln!("{line}"),
         Err(e) => {
             eprintln!("litty: benchmark failed: {e}");
             std::process::exit(1);

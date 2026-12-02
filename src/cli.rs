@@ -1,6 +1,8 @@
 //! Command-line dispatch for `litty +<command>` / `--<command>`.
 
+use std::fmt;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -91,6 +93,51 @@ pub(crate) const HELP: &str = concat!(
     "\n",
     "Each +command can also be written --command.\n",
 );
+
+/// Set once a stdout write error other than a closed pipe has been reported.
+static STDOUT_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Writes `args` (and a newline if `newline`) to `out` for a command's
+/// progress output. Unlike `println!`, a closed reader (`litty +update |
+/// head -1`) does not panic: the output is dropped and the command goes on.
+/// Another write error is reported on `err` once per `reported` flag.
+pub(crate) fn write_to(out: &mut impl Write, err: &mut impl Write, args: fmt::Arguments, newline: bool, reported: &AtomicBool) {
+    let result = out.write_fmt(args).and_then(|()| if newline { out.write_all(b"\n") } else { Ok(()) });
+    match result {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            if !reported.swap(true, Ordering::Relaxed) {
+                // Nothing more can be reported if stderr fails too.
+                let _ = writeln!(err, "litty: cannot write to stdout: {e}");
+            }
+        }
+    }
+}
+
+/// Whether a command's stdout output failed for a reason other than a closed
+/// pipe; `main` then exits 1 once the command has finished.
+pub(crate) fn stdout_failed() -> bool {
+    STDOUT_ERROR_REPORTED.load(Ordering::Relaxed)
+}
+
+/// [`write_to`] on the process's stdout and stderr.
+pub(crate) fn write_stdout(args: fmt::Arguments, newline: bool) {
+    write_to(&mut io::stdout().lock(), &mut io::stderr(), args, newline, &STDOUT_ERROR_REPORTED);
+}
+
+/// `print!` for command output that must not panic on a closed pipe.
+macro_rules! out {
+    ($($arg:tt)*) => { $crate::cli::write_stdout(format_args!($($arg)*), false) };
+}
+
+/// `println!` for command output that must not panic on a closed pipe.
+macro_rules! outln {
+    () => { $crate::cli::write_stdout(format_args!(""), true) };
+    ($($arg:tt)*) => { $crate::cli::write_stdout(format_args!($($arg)*), true) };
+}
+
+pub(crate) use {out, outln};
 
 /// Writes `text` to `out` and flushes it, returning the process exit status.
 /// A closed reader (`litty --version | true`) is not an error; any other
@@ -323,6 +370,34 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Err(io::Error::from(self.kind))
         }
+    }
+
+    #[test]
+    fn stdout_writes_go_through_and_end_lines_on_request() {
+        let (mut out, mut err, reported) = (Vec::new(), Vec::new(), AtomicBool::new(false));
+        write_to(&mut out, &mut err, format_args!("a {}", 1), false, &reported);
+        write_to(&mut out, &mut err, format_args!("b"), true, &reported);
+        assert_eq!(out, b"a 1b\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn stdout_writes_ignore_a_closed_pipe() {
+        let (mut err, reported) = (Vec::new(), AtomicBool::new(false));
+        let mut out = FailingWriter { kind: io::ErrorKind::BrokenPipe, at_flush: false };
+        write_to(&mut out, &mut err, format_args!("x"), true, &reported);
+        write_to(&mut out, &mut err, format_args!("y"), true, &reported);
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn stdout_writes_report_another_error_once() {
+        let (mut err, reported) = (Vec::new(), AtomicBool::new(false));
+        let mut out = FailingWriter { kind: io::ErrorKind::StorageFull, at_flush: false };
+        write_to(&mut out, &mut err, format_args!("x"), true, &reported);
+        write_to(&mut out, &mut err, format_args!("y"), true, &reported);
+        let msg = String::from_utf8(err).unwrap();
+        assert_eq!(msg, format!("litty: cannot write to stdout: {}\n", io::Error::from(io::ErrorKind::StorageFull)));
     }
 
     #[test]

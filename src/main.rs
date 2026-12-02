@@ -153,4 +153,9 @@ fn main() {
             app::run(bench_ram, scroll_fps);
         }
     }
+    // A command whose output could not be written (other than to a closed
+    // pipe) finished its work but did not deliver its report.
+    if cli::stdout_failed() {
+        std::process::exit(1);
+    }
 }
