@@ -40,7 +40,6 @@ GROUP=""
 
 say() { printf '%s\n' "  $*"; }
 note() { printf '%s\n' "  ${D}$*${R}"; }
-[ "$OS" = Darwin ] || note "Prompts say Cmd; on Linux use Ctrl+Shift for terminal actions (copy, paste, tab, split, close), Option = Alt; see docs/guide/shortcuts.md for the rest."
 # Show a command, then run it.
 run() { printf '  %s$ %s%s\n' "$C" "$1" "$R"; eval "$1"; }
 # Show text to copy (config lines, commands for another tab).
@@ -49,11 +48,16 @@ paste_box() {
     while IFS= read -r l; do printf '  %s│%s %s\n' "$Y" "$R" "$l"; done
     printf '  %s└─────────────────────────────────────────────────%s\n' "$Y" "$R"
 }
-# Print the system clipboard (macOS, Wayland, or X11).
+# Print the system clipboard (macOS, Wayland, or X11). Without the tool it
+# prints why instead and fails, so `auto` shows and logs the reason.
 clip() {
     if [ "$OS" = Darwin ]; then pbpaste
-    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then wl-paste --no-newline
-    else xclip -o -selection clipboard
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        if command -v wl-paste >/dev/null; then wl-paste --no-newline
+        else printf '%s' "wl-paste not found: install wl-clipboard"; return 1; fi
+    else
+        if command -v xclip >/dev/null; then xclip -o -selection clipboard
+        else printf '%s' "xclip not found: install xclip"; return 1; fi
     fi
 }
 pause() { printf '  %s[Enter] %s%s' "$D" "${1:-continue}" "$R"; IFS= read -r _; }
@@ -421,6 +425,7 @@ fi
 printf '\n## %s (%s)\n\n| Group | Status | Item | Detail |\n|---|---|---|---|\n' "$(date '+%Y-%m-%d %H:%M')" "$(git -C "$REPO" rev-parse --short HEAD)" >>"$LOG"
 
 SEL=("$@"); [ $# -eq 0 ] && SEL=($(seq 1 28))
+[ "$OS" = Darwin ] || note "Prompts say Cmd; on Linux use Ctrl+Shift for terminal actions (copy, paste, tab, split right, close) and Ctrl+Shift+E to split down, Option = Alt; see docs/guide/shortcuts.md for the rest."
 for i in "${SEL[@]}"; do
     printf '\n%s━━ %d. %s ━━%s\n' "$B" "$i" "${NAMES[$i]}" "$R"
     "g$i"
