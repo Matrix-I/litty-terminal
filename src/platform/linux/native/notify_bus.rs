@@ -378,8 +378,7 @@ impl Bus {
 
     /// Like `dispatch`, but waits up to `timeout` for the socket to be readable.
     fn dispatch_within(&mut self, timeout: Duration, effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
-        let millis = timeout.as_millis().min(i32::MAX as u128) as std::ffi::c_int;
-        unsafe { (self.lib.dbus_connection_read_write)(self.conn, millis) };
+        unsafe { (self.lib.dbus_connection_read_write)(self.conn, read_write_millis(timeout)) };
         loop {
             let msg = unsafe { (self.lib.dbus_connection_pop_message)(self.conn) };
             if msg.is_null() {
@@ -395,9 +394,9 @@ impl Bus {
         Ok(())
     }
 
-    /// Ask the server to close every notification this process still shows,
-    /// without waiting for replies, so quitting never blocks on the server.
-    /// `window` bounds the wait for `Notify` replies still on their way.
+    /// Ask the server to close every notification this process still shows.
+    /// Only `Notify` replies still on their way are waited for, up to
+    /// `window`; `CloseNotification` replies are not awaited.
     fn withdraw_shown(&mut self, window: Duration) {
         // Effects are dropped: a click routed or a `notify-send` fallback
         // started after quit would outlive this process.
@@ -528,6 +527,12 @@ pub(super) fn dispatch(effects: &mut Vec<Effect>) -> Result<(), Disconnected> {
         State::Open(bus) => bus.dispatch(effects),
         _ => Err(Disconnected),
     }
+}
+
+/// `timeout` in the whole milliseconds `dbus_connection_read_write` takes,
+/// rounded up: a sub-millisecond wait rounded down to 0 would only poll.
+fn read_write_millis(timeout: Duration) -> std::ffi::c_int {
+    timeout.as_nanos().div_ceil(1_000_000).min(std::ffi::c_int::MAX as u128) as std::ffi::c_int
 }
 
 /// Keep reading while a call is unanswered, until its reply arrives or
@@ -815,6 +820,18 @@ mod tests {
             || { now += WITHDRAW_REPLY_WAIT / 4; now },
         );
         assert_eq!((waited, reads), (Ok(()), 3));
+    }
+
+    /// A wait shorter than 1 ms must block for 1 ms, not poll: rounding it
+    /// down to 0 made `wait_for_replies` spin until its deadline.
+    #[test]
+    fn read_write_timeouts_round_up_to_whole_milliseconds() {
+        assert_eq!(read_write_millis(Duration::ZERO), 0, "a zero wait still polls");
+        assert_eq!(read_write_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(read_write_millis(Duration::from_micros(999)), 1);
+        assert_eq!(read_write_millis(Duration::from_millis(1)), 1);
+        assert_eq!(read_write_millis(Duration::from_micros(1_001)), 2);
+        assert_eq!(read_write_millis(Duration::MAX), std::ffi::c_int::MAX);
     }
 
     #[test]
