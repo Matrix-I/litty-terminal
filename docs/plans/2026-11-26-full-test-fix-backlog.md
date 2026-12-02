@@ -33,7 +33,7 @@ Severity S1–S4 as defined in the issue note.
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 not reproduced) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
-| 7 | Windows, tabs, dialogs | M–H | 6 | 4 (#113; REV-02, REV-09 merged but unverified; ISSUE-048, REV-01 closed, not treated as bugs) |
+| 7 | Windows, tabs, dialogs | M–H | 6 | 5 (#113; REV-09 verified; REV-02 verified except the RPM test; ISSUE-048, REV-01 closed, not treated as bugs) |
 | 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 #115) |
 
 ## Decisions
@@ -368,13 +368,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
-- [ ] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
+- [x] **REV-09** (S4, L, unconfirmed) — multi-line paste dialog overstates
   the line count (one line plus newline). Fixed in #113 (ff353c3; branch
-  2d8e715); tick after an end-to-end paste check.
+  2d8e715); e2e 2026-12-02 on headless sway (see the issue note).
 - [ ] **REV-02** (S3, M) — Linux without zenity: multi-line paste is always
   cancelled; need a fallback. Decided 2026-12-01: zenity is a Recommends of
   the packages (#113, ff353c3; branch e7803d8); without it the paste is
-  still cancelled. `test-package-rpm.sh` not run yet.
+  still cancelled (e2e 2026-12-02, see the issue note).
+  `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
 - [x] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
   makes a new window instead of moving it there. X11 window position was
   cached at creation. (#113, ff353c3; branch bd21a1f)

@@ -103,14 +103,14 @@ Status after the automated macOS and Linux runs:
 | REV | Status |
 | --- | --- |
 | REV-01 | Closed 2026-12-01 (user decision): not treated as a bug, won't fix. E-26 blocked on X11 (no file manager in the headless session); Wayland drops pass (P2-10) |
-| REV-02 | Open: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`); without zenity the paste is still cancelled |
+| REV-02 | Open: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`); without zenity the paste is still cancelled (e2e 2026-12-02) |
 | REV-03 | Confirmed → ISSUE-006; fixed on main in #105 (`de11e29`; branch commit `09fa9d5`) |
 | REV-04 | Confirmed → ISSUE-008; fixed on main in #105 (`de11e29`; branch commit `00ed170`) |
 | REV-05 | Confirmed → ISSUE-005; fixed on main in #105 (`de11e29`; branch commit `1807f26`) |
 | REV-06 | Confirmed and extended → ISSUE-007; fixed on main in #105 (`de11e29`; branch commit `ce02d3b`) |
 | REV-07 | Confirmed → ISSUE-009; fixed on main in #105 (`de11e29`; branch commit `d7ebfa0`) |
 | REV-08 | Confirmed → ISSUE-004 |
-| REV-09 | Fixed on main in #113 (`ff353c3`; branch commit `2d8e715`); not verified end to end (no clipboard tool in the harness) |
+| REV-09 | Fixed on main in #113 (`ff353c3`; branch commit `2d8e715`); verified end to end 2026-12-02 (headless sway) |
 | REV-10 | Confirmed → ISSUE-019; fixed on main in #106 (`7e87de9`; branch commit `c5d79bb`) |
 
 Found while writing the plan, by reading the source and documentation at
@@ -153,7 +153,7 @@ rejected by its plan case on a real machine, then either becomes an
   (`resources/linux/litty.spec`).
 - Confirm: remove zenity, copy two lines, paste into `cat`; expected per
   design: a confirmation, or the paste. Record what happens.
-- Status: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host)
+- Status: mitigated by packaging on main in #113 (`ff353c3`; branch commit `e7803d8`), user decision 2026-12-01, no fallback in code: zenity is a Recommends of the `.deb` and the RPM (installed by default, removable), checked by the package tests, and the install guide tells prebuilt-binary users to install it. Without zenity (prebuilt binary, or removed), the paste is still cancelled. `test-package-deb.sh` passes; `test-package-rpm.sh` not run (no rpmbuild on this host). E2E 2026-12-02 at `3de9a5e` (release, headless sway 1.11, `cat` without bracketed paste, `/usr/bin/zenity` hidden with `bwrap --bind /dev/null`): pasting `a\nb` sends nothing (strace: Litty execs `/usr/bin/zenity`, which fails), pasting `abc` still arrives; `test-package-deb.sh` passes again
 
 ### REV-03 — `open_config` does not use `$EDITOR`
 
@@ -210,7 +210,7 @@ rejected by its plan case on a real machine, then either becomes an
 - `src/app/actions.rs:239` (and `:178`) uses
   `text.lines().count().max(2)`: a single line with a trailing newline
   (`"abc\n"`) is reported as "Pasting 2 lines".
-- Status: fixed on main in #113 (`ff353c3`; branch commit `2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Not verified end to end: the harness has no clipboard tool to paste from
+- Status: fixed on main in #113 (`ff353c3`; branch commit `2d8e715`): the count follows the line breaks the paste sends (LF, CRLF, lone CR) plus text after the last one, and says `1 line` (unit test `confirm_message_counts_the_lines_the_paste_enters`). Verified end to end 2026-12-02 at `3de9a5e` (release, headless sway 1.11, `wl-copy` then Ctrl+Shift+V into `cat`, dialog text read from zenity's argv): `abc\n` → "Pasting 1 line", `a\nb` and `x\ny\n` → "Pasting 2 lines"; Paste sends the text, Cancel sends nothing
 
 ### REV-10 — `scripts/manual-test.sh` assumes macOS in places
 
