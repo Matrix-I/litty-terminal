@@ -442,10 +442,15 @@ pub(crate) fn resolve_program(name: &str, path_var: Option<&str>, cwd: Option<&s
 /// threaded process is unsound), so readers ask here.
 static RUNNING_SHELL: Mutex<Option<String>> = Mutex::new(None);
 
-/// The shell panes run: the one the last spawn started, else a non-empty
-/// `$SHELL` (no pane yet).
+/// The shell panes run: the one the last spawn started, else `$SHELL` (no
+/// pane yet) unless it is empty or an account-lock shell, which no pane would
+/// run. `None` then, so callers use their default.
 pub fn running_shell() -> Option<String> {
-    RUNNING_SHELL.lock().clone().or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+    RUNNING_SHELL.lock().clone().or_else(|| shell_from_env(std::env::var("SHELL").ok()))
+}
+
+fn shell_from_env(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.is_empty() && !is_account_lock_shell(s))
 }
 
 /// The user's login shell from the passwd database.
@@ -1277,6 +1282,15 @@ pub(crate) fn pid_cwd(pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_fallback_skips_empty_and_lock_shells() {
+        assert_eq!(shell_from_env(Some("/usr/sbin/nologin".into())), None);
+        assert_eq!(shell_from_env(Some("/bin/false".into())), None);
+        assert_eq!(shell_from_env(Some(String::new())), None);
+        assert_eq!(shell_from_env(Some("/bin/zsh".into())), Some("/bin/zsh".into()));
+        assert_eq!(shell_from_env(None), None);
+    }
 
     #[test]
     fn the_fallback_warning_escapes_control_characters() {
