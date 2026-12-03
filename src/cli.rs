@@ -196,6 +196,15 @@ pub(crate) fn exec_not_found_message(program: &OsStr) -> String {
     format!("litty: cannot run '{}': not found, or not an executable file\n", escape_controls(&program.to_string_lossy()))
 }
 
+/// `-e` needs a launch directory to resolve a relative program and to run it in.
+pub(crate) fn exec_no_directory_message(program: &OsStr, error: &std::io::Error) -> String {
+    format!(
+        "litty: cannot run '{}': the launch directory is gone: {}\n",
+        escape_controls(&program.to_string_lossy()),
+        escape_controls(&error.to_string())
+    )
+}
+
 /// `+list-themes` output: one name per line.
 pub(crate) fn themes_text<'a>(names: impl Iterator<Item = &'a str>) -> String {
     names.map(|n| format!("{n}\n")).collect()
@@ -345,6 +354,16 @@ mod tests {
             exec_not_found_message(OsStr::new("a\x1b]0;x\x07b")),
             "litty: cannot run 'a\\u{1b}]0;x\\u{7}b': not found, or not an executable file\n"
         );
+    }
+
+    #[test]
+    fn a_missing_launch_directory_is_named() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            exec_no_directory_message(OsStr::new("prog"), &error),
+            format!("litty: cannot run 'prog': the launch directory is gone: {error}\n")
+        );
+        assert!(exec_no_directory_message(OsStr::new("a\x1bb"), &error).contains("'a\\u{1b}b'"));
     }
 
     #[test]

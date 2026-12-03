@@ -54,6 +54,35 @@ fn a_non_utf8_program_that_is_not_found_exits_127() {
     assert_eq!(out.status.code(), Some(127));
 }
 
+#[test]
+fn a_program_run_from_a_deleted_directory_exits_1_without_running() {
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = base.join(format!("exec-gone-{}", std::process::id()));
+    let marker = base.join(format!("exec-gone-{}.ran", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    std::fs::create_dir(&dir).unwrap();
+    let out = litty_command_from_gone_dir(&dir, &marker);
+    let _ = std::fs::remove_dir(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected = format!(
+        "litty: cannot run 'sh': the launch directory is gone: {}\n",
+        std::io::Error::from_raw_os_error(libc::ENOENT)
+    );
+    assert_eq!(stderr, expected);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(!marker.exists(), "the program ran");
+}
+
+/// Starts litty in `dir` after removing it; paths are positional arguments.
+fn litty_command_from_gone_dir(dir: &std::path::Path, marker: &std::path::Path) -> std::process::Output {
+    let mut command = Command::new("/bin/sh");
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    command
+        .args(["-c", r#"cd "$1" && rmdir "$1" && exec "$2" -e sh -c 'touch "$0"' "$3""#, "sh"])
+        .arg(dir).arg(env!("CARGO_BIN_EXE_litty")).arg(marker)
+        .output().expect("run litty")
+}
+
 /// A private home (`auto-update = off`: no network, no update notice) and a
 /// private activation registry, so the GUI run touches nothing of the user's;
 /// X11 only, so a local `xvfb-run` never opens the window on the desktop.

@@ -574,8 +574,8 @@ impl Pty {
     }
 
     /// `litty -e`: run `program` (resolved by `resolve_program`) with `argv`
-    /// (argv[0] as typed) in `cwd`, `$HOME` when that is gone, without shell
-    /// integration. A failed exec is an error rather than a pane that closes
+    /// (argv[0] as typed) in `cwd` (`$HOME` only if it was removed after
+    /// `main` checked it), without shell integration. A failed exec is an error rather than a pane that closes
     /// at once, and the pane counts as running while the program lives.
     pub(crate) fn spawn_exec(
         program: &Path,

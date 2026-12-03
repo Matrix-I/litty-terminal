@@ -81,13 +81,19 @@ fn main() {
             std::process::exit(2);
         }
         cli::Command::Exec(argv) => {
-            let cwd = std::env::current_dir().ok();
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    eprint!("{}", cli::exec_no_directory_message(&argv[0], &error));
+                    std::process::exit(1);
+                }
+            };
             let path_var = std::env::var_os("PATH");
-            let Some(program) = terminal::pty::resolve_program(&argv[0], path_var.as_deref(), cwd.as_deref()) else {
+            let Some(program) = terminal::pty::resolve_program(&argv[0], path_var.as_deref(), Some(cwd.as_path())) else {
                 eprint!("{}", cli::exec_not_found_message(&argv[0]));
                 std::process::exit(127);
             };
-            app::run_exec(program, argv, cwd);
+            app::run_exec(program, argv, Some(cwd));
         }
         cli::Command::QuickTerminalRemoved => {
             eprintln!("litty: the Quick Terminal was removed in 0.10.0");
