@@ -39,6 +39,7 @@ use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::shell::xdg::window::{DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler};
 use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::{
@@ -151,10 +152,19 @@ struct Configure {
     height: Option<u32>,
     maximized: bool,
     fullscreen: bool,
+    /// Tiled or in an interactive resize. With `maximized` or `fullscreen`
+    /// the size binds; otherwise it is only the compositor's suggestion.
+    constrained: bool,
     activated: bool,
     /// The compositor draws the frame (`xdg-decoration` server side).
     /// Without the protocol (GNOME) it never does.
     server_decorations: bool,
+}
+
+/// Tiled on any edge or in an interactive resize: xdg-shell then binds the
+/// configured size, as it does when maximized or fullscreen.
+fn constrains_size(state: WindowState) -> bool {
+    state.intersects(WindowState::TILED | WindowState::RESIZING)
 }
 
 impl From<&WindowConfigure> for Configure {
@@ -164,6 +174,7 @@ impl From<&WindowConfigure> for Configure {
             height: c.new_size.1.map(|v| v.get()),
             maximized: c.is_maximized(),
             fullscreen: c.is_fullscreen(),
+            constrained: constrains_size(c.state),
             activated: c.is_activated(),
             server_decorations: c.decoration_mode == DecorationMode::Server,
         }
@@ -215,8 +226,9 @@ struct Reported {
     fullscreen: bool,
     activated: bool,
     server_decorations: bool,
-    /// Per axis, whether the last configure left the size to the client
-    /// (no configure yet counts as left). Only those axes may be requested.
+    /// Per axis, whether the last configure left the size to the client: no
+    /// size, or only a suggested one (no configure yet counts as left). Only
+    /// those axes may be requested.
     client_sized: (bool, bool),
 }
 
@@ -272,7 +284,10 @@ impl Reported {
     /// (sway resizes as it floats or tiles a window), so the terminal is
     /// laid out once, for the right title band.
     fn apply(&mut self, c: Configure, out: &mut Vec<WindowEvent>) {
-        self.client_sized = (c.width.is_none(), c.height.is_none());
+        // xdg-shell: a size binds only when maximized, fullscreen, tiled or
+        // resizing; a floating window may pick its own (a size in cells).
+        let free = !(c.maximized || c.fullscreen || c.constrained);
+        self.client_sized = (c.width.is_none() || free, c.height.is_none() || free);
         self.logical = (c.width.unwrap_or(self.logical.0), c.height.unwrap_or(self.logical.1));
         let decorations = c.server_decorations != self.server_decorations;
         self.rescale(out, decorations);
@@ -1057,7 +1072,7 @@ mod tests {
     }
 
     fn configure(width: Option<u32>, height: Option<u32>) -> Configure {
-        Configure { width, height, maximized: false, fullscreen: false, activated: false, server_decorations: false }
+        Configure { width, height, maximized: false, fullscreen: false, constrained: false, activated: false, server_decorations: false }
     }
 
     /// A request before any sized configure sets the window's own size and
@@ -1079,11 +1094,48 @@ mod tests {
     fn request_keeps_an_axis_the_compositor_fixed() {
         let mut r = reported(968, 652);
         let mut out = Vec::new();
-        r.apply(configure(None, Some(700)), &mut out);
+        r.apply(Configure { constrained: true, ..configure(None, Some(700)) }, &mut out);
         out.clear();
         r.request((900, 620), &mut out);
         assert_eq!(r.logical, (900, 700));
         assert!(matches!(out[..], [WindowEvent::Resized(s)] if s == PhysicalSize::new(900, 700)), "{out:?}");
+    }
+
+    /// A floating window's configure only suggests a size (xdg-shell: it
+    /// binds when maximized, fullscreen, tiled or resizing): sway sends one
+    /// before the late scale, and the size in cells asked after it must win.
+    #[test]
+    fn request_resizes_a_window_the_compositor_only_suggested_a_size_for() {
+        let mut r = reported(808, 518);
+        let mut out = Vec::new();
+        r.apply(configure(Some(808), Some(518)), &mut out);
+        out.clear();
+        r.request((854, 501), &mut out);
+        assert_eq!(r.logical, (854, 501));
+        assert!(matches!(out[..], [WindowEvent::Resized(s)] if s == PhysicalSize::new(854, 501)), "{out:?}");
+    }
+
+    /// Maximized or fullscreen, the configured size binds as when tiled.
+    #[test]
+    fn request_keeps_the_size_of_a_maximized_or_fullscreen_window() {
+        for state in [Configure { maximized: true, ..configure(Some(1920), Some(1080)) }, Configure { fullscreen: true, ..configure(Some(1920), Some(1080)) }] {
+            let mut r = reported(808, 518);
+            let mut out = Vec::new();
+            r.apply(state, &mut out);
+            r.request((854, 501), &mut out);
+            assert_eq!(r.logical, (1920, 1080), "{state:?}");
+        }
+    }
+
+    /// Any tiled edge, or an interactive resize, makes the size bind; an
+    /// activated floating window's does not.
+    #[test]
+    fn tiled_and_resizing_states_constrain_the_configured_size() {
+        for state in [WindowState::TILED_LEFT, WindowState::TILED_RIGHT, WindowState::TILED_TOP, WindowState::TILED_BOTTOM, WindowState::RESIZING] {
+            assert!(constrains_size(state | WindowState::ACTIVATED), "{state:?}");
+        }
+        assert!(!constrains_size(WindowState::ACTIVATED));
+        assert!(!constrains_size(WindowState::empty()));
     }
 
     /// An unsized configure after a sized one hands the size back to the client.
