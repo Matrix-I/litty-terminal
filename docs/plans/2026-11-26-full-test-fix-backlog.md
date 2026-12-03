@@ -256,35 +256,35 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `+reuse -e PROGRAM`: `ActivationAction`
   carries only a cwd; forwarding a program needs a message format change.
   Found in the feat/exec-arg plan.
-- [ ] **Follow-up** (S4, L) — Litty exits 0 whatever the `-e` program's
+- [x] **Follow-up** (S4, L) — Litty exits 0 whatever the `-e` program's
   status; propagate it (`waitpid` status is discarded in the reaper).
   Found in the feat/exec-arg plan.
-  Fixed on feat/exec-followups, tick after merge: Litty exits with the
+  Fixed in #147 (04e26ff): Litty exits with the
   program's code, 128+signal when killed, 0 when the user ended it.
-- [ ] **Follow-up** (S4, L) — `std::env::args()` in `main` panics on a
+- [x] **Follow-up** (S4, L) — `std::env::args()` in `main` panics on a
   non-UTF-8 argument (pre-existing); use `args_os` so `-e` can take any
   file name. A non-UTF-8 launch directory makes `-e` run in `$HOME`
   (`into_string().ok()`) and fail a relative name with 127. Found in the
   feat/exec-arg plan.
-  Fixed on feat/exec-followups, tick after merge: `args_os` and byte
+  Fixed in #147 (04e26ff): `args_os` and byte
   paths; non-UTF-8 arguments and launch directories work.
-- [ ] **Follow-up** (S4, L) — desktop entry `X-TerminalArg*` keys (title,
+- [x] **Follow-up** (S4, L) — desktop entry `X-TerminalArg*` keys (title,
   directory, app id) for launchers that support them. Found in the
   feat/exec-arg plan.
-  Partly done on feat/exec-followups, tick after merge:
+  Partly done in #147 (04e26ff):
   X-TerminalArgExec=-e added; title/dir/app id need new CLI options →
   follow-up below.
-- [ ] **Follow-up** (S4, L) — when the launch directory is gone, `-e`
+- [x] **Follow-up** (S4, L) — when the launch directory is gone, `-e`
   runs its program in `$HOME` without a warning (the shell-pane fallback);
   for a one-shot command such as `litty -e make clean` that silently
   changes its target. Warn, or refuse with an error. Found in the
   feat/exec-arg review.
-  Fixed on feat/exec-followups, tick after merge: `-e` refuses with
+  Fixed in #147 (04e26ff): `-e` refuses with
   `the launch directory is gone` and exits 1, no window.
-- [ ] **Follow-up** (S4, L) — glibc `execvp` (xterm, foot) re-runs a file
+- [x] **Follow-up** (S4, L) — glibc `execvp` (xterm, foot) re-runs a file
   without `#!` through `/bin/sh`; `litty -e` exits 126 instead. Add the
   fallback if launcher parity needs it. Found in the feat/exec-arg review.
-  Fixed on feat/exec-followups, tick after merge: ENOEXEC is retried
+  Fixed in #147 (04e26ff): ENOEXEC is retried
   through `/bin/sh`; other failures still exit 126.
 - [ ] **Follow-up** (S4, L) — `X-TerminalArgTitle/AppId/Dir/Hold` in the
   desktop entry need `--title`, `--app-id`, `--dir` and `--hold` CLI
@@ -295,11 +295,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Suggested fix: open the directory in `main` (`O_PATH` / `StrictSetup`)
   and `fchdir` to it in the child. Found in the feat/exec-followups
   review.
-- [ ] **Follow-up** (S4, L) — `std::env::vars()` in
+- [x] **Follow-up** (S4, L) — `std::env::vars()` in
   `spawn_prepared_command` panics on a non-UTF-8 inherited environment
   variable, for every pane (pre-existing). Found in the
   feat/exec-followups review.
-  Fixed on feat/exec-followups, tick after merge: env built from
+  Fixed in #147 (04e26ff): env built from
   `vars_os`.
 - [ ] **Follow-up** (S4, L) — macOS: `run_exec` reads the -e exit code
   after the event loop returns, but a `terminate:` path may exit without
