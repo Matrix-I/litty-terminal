@@ -14,7 +14,7 @@ Litty reads its configuration from:
 
 | Category | Option Key | Type / Accepted Values | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **Window & Layout** | `window-width` | Integer $\ge 10$ | `None` (auto) | Initial terminal width in grid columns (must be set with `window-height`) |
+| **Window & Layout** | `window-width` | Integer $\ge 10$ | `None` (auto) | Initial terminal width in grid columns (must be set with `window-height`); on Linux, kept when the display scale changes, until the window is resized |
 | | `window-height` | Integer $\ge 4$ | `None` (auto) | Initial terminal height in grid rows (must be set with `window-width`) |
 | | `background-opacity` | Float `0.0` .. `1.0` | `1.0` | Window transparency (0 = transparent, 1 = opaque) |
 | | `background-blur` | `true`, `false`, or uint `0`..`255` | `0` (off) | macOS vibrancy blur radius behind transparent windows (`true` = 20 pt). Alias: `background-blur-radius` |

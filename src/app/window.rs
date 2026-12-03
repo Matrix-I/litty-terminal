@@ -88,9 +88,14 @@ fn build_window(
     let font_px = (font_pt * scale as f32).round();
     // The renderer's cell: the grid is laid out on it, not on `cell_pt`.
     let cell_px = atlas::Atlas::cell_size_pt(&font, font_px);
-    if let Some(size) = config_size_correction(&cfg, cell_px, scale, own_frame, csd, adopt.is_some(), inner_size) {
+    let correction = config_size_correction(&cfg, cell_px, scale, own_frame, csd, adopt.is_some(), inner_size);
+    if let Some(size) = correction {
         window.request_inner_size(size);
     }
+    // Kept in cells across scale changes (one may only now report the real
+    // scale: sway) until something else resizes the window.
+    let config_size = (cfg.window_width.is_some() && cfg.window_height.is_some() && adopt.is_none())
+        .then(|| correction.unwrap_or(inner_size));
     platform::init_clipboard(&window);
     platform::set_tabbing_allowed(&window, false);
     window.set_visible(true);
@@ -215,6 +220,7 @@ fn build_window(
         },
         occluded: false,
         csd,
+        config_size,
         bar_title,
         inspector: InspectorState { shown: false, last_key: String::new() },
     };
@@ -467,6 +473,13 @@ pub(super) fn reload_config(s: &mut State) {
     atlas::set_font_features(&font_features(&new));
     let tweaks_changed = (new.adjust_cell_width, new.adjust_cell_height, new.font_thicken, &new.font_features)
         != (old.adjust_cell_width, old.adjust_cell_height, old.font_thicken, &old.font_features);
+    if font_changed || size_changed || tweaks_changed
+        || (new.window_width, new.window_height, new.window_padding_x, new.window_padding_y)
+            != (old.window_width, old.window_height, old.window_padding_x, old.window_padding_y)
+    {
+        // A reload sizes nothing: a scale change must not resize the window to it.
+        s.config_size = None;
+    }
     if font_changed || size_changed || tweaks_changed {
         s.font_pt = new.font_size;
         let font = atlas::load_font(&new.font_family);
@@ -644,6 +657,8 @@ pub(super) fn sync_all_tabs(s: &mut State) {
 }
 
 pub(super) fn zoom(s: &mut State, delta_pt: f32) {
+    // The cells changed, not the window: a scale change must not resize it.
+    s.config_size = None;
     s.font_pt = if delta_pt == 0.0 {
         s.config.font_size
     } else {
@@ -718,6 +733,38 @@ fn config_size_correction(
     let height = (f64::from(rows) + band) * cell_px.1 + 2.0 * pad(cfg.window_padding_y);
     let wanted = LogicalSize::new((width / scale).ceil(), (height / scale).ceil());
     (wanted != initial).then_some(wanted)
+}
+
+/// The size a config-sized window takes when its scale changes, while it is
+/// still at `set`, the size Litty last gave it: the config size at the new
+/// scale. `None` once anything else resized it (the user, a tiling WM), so
+/// Litty stops keeping its size in cells.
+fn rescaled_config_size(
+    cfg: &config::Config,
+    cell_px: (f64, f64),
+    scale: f64,
+    own_frame: bool,
+    csd: bool,
+    set: LogicalSize<f64>,
+    current: LogicalSize<f64>,
+) -> Option<LogicalSize<f64>> {
+    // A backend reads a size back through its own pixel rounding.
+    const ROUNDING: f64 = 1.0;
+    if (current.width - set.width).abs() > ROUNDING || (current.height - set.height).abs() > ROUNDING {
+        return None;
+    }
+    Some(config_size_correction(cfg, cell_px, scale, own_frame, csd, false, set).unwrap_or(set))
+}
+
+/// After a scale change, keep a config-sized window at its size in cells.
+pub(super) fn keep_config_size(s: &mut State, scale: f64) {
+    let Some(set) = s.config_size.take() else { return };
+    let current = s.window.inner_size().to_logical(scale);
+    let (w, h) = s.renderer.cell_size();
+    s.config_size = rescaled_config_size(&s.config, (f64::from(w), f64::from(h)), scale, cfg!(target_os = "linux"), s.csd, set, current);
+    if let Some(size) = s.config_size.filter(|size| *size != set) {
+        s.window.request_inner_size(size);
+    }
 }
 
 /// Whether a frame now would show a pane's screen half updated: during an
@@ -845,7 +892,7 @@ mod spec_tests {
 
 #[cfg(test)]
 mod size_tests {
-    use super::{config_size_correction, initial_inner_size, LogicalSize};
+    use super::{config_size_correction, initial_inner_size, rescaled_config_size, LogicalSize};
     use crate::config::Config;
 
     fn sized(cols: u32, rows: u32) -> Config {
@@ -891,6 +938,42 @@ mod size_tests {
         let cfg = sized(100, 30);
         let initial = initial_inner_size(&cfg, (8.0, 16.0), true);
         assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, true, true, false, initial), Some(logical(854.0, 518.0)));
+    }
+
+    /// Sway reports the scale only after the window exists (2026-12-02:
+    /// `window-width = 100` gave 94 columns at scale 2): the window Litty
+    /// sized at scale 1 is resized for the renderer's cell at the new scale.
+    #[test]
+    fn a_late_scale_resizes_an_untouched_config_sized_window() {
+        let cfg = sized(100, 30);
+        let set = initial_inner_size(&cfg, (8.0, 16.0), false);
+        // 100·17 + 2·4 = 1708 px wide, 30·32 + 2·6 = 972 px high, at scale 2.
+        assert_eq!(rescaled_config_size(&cfg, (17.0, 32.0), 2.0, false, false, set, set), Some(logical(854.0, 486.0)));
+    }
+
+    #[test]
+    fn a_scale_change_keeps_tracking_a_window_that_needs_no_correction() {
+        let cfg = sized(100, 30);
+        let set = initial_inner_size(&cfg, (8.0, 16.0), false);
+        assert_eq!(rescaled_config_size(&cfg, (8.0, 16.0), 1.0, false, false, set, set), Some(set));
+    }
+
+    #[test]
+    fn backend_rounding_still_counts_as_the_size_litty_set() {
+        // A backend reads the size back through its pixel rounding (X11 at
+        // 1.5 turns 807 logical px into 1211 px, read back as 807.33).
+        let cfg = sized(100, 30);
+        let set = initial_inner_size(&cfg, (8.0, 16.0), false);
+        let read_back = logical(set.width + 0.34, set.height - 0.34);
+        assert_eq!(rescaled_config_size(&cfg, (17.0, 32.0), 2.0, false, false, set, read_back), Some(logical(854.0, 486.0)));
+    }
+
+    #[test]
+    fn a_window_resized_by_someone_else_keeps_its_size() {
+        let cfg = sized(100, 30);
+        let set = initial_inner_size(&cfg, (8.0, 16.0), false);
+        let resized = logical(set.width + 40.0, set.height);
+        assert_eq!(rescaled_config_size(&cfg, (17.0, 32.0), 2.0, false, false, set, resized), None);
     }
 
     #[test]
