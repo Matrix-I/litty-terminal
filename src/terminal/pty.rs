@@ -2471,4 +2471,16 @@ mod tests {
         // The user ended the program (closed its pane): it has no status of its own.
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
     }
+
+    #[test]
+    fn a_child_that_must_be_killed_reports_no_exit_code() {
+        // Lets go of the tty (the reader sees EIO) but keeps running, so the
+        // reaper's grace runs out and it kills the child: not a status of its own.
+        let argv: Vec<OsString> = ["sh", "-c", "exec </dev/null >/dev/null 2>&1; sleep 30"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
+    }
 }

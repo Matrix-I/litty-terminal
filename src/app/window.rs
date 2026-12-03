@@ -291,6 +291,12 @@ pub(super) fn exec_exit_code() -> i32 {
     EXEC_EXIT.lock().code()
 }
 
+/// Only the pane that runs the `-e` program decides litty's exit status;
+/// a shell in a later tab or split exiting with a code does not.
+fn exec_code_for_pane(runs_exec: bool, code: Option<i32>) -> Option<i32> {
+    code.filter(|_| runs_exec)
+}
+
 fn spawn_pane_with_directory(
     pane_id: u64,
     cols: usize,
@@ -320,7 +326,7 @@ fn spawn_pane_with_directory(
     let on_output = waker.clone();
     let proxy = waker.proxy.clone();
     pty.spawn_reader(grid.clone(), move || on_output.wake(), move |code| {
-        let exec_code = code.filter(|_| runs_exec);
+        let exec_code = exec_code_for_pane(runs_exec, code);
         let _ = proxy.send_event(AppEvent::ChildExit { pane: pane_id, exec_code });
     })?;
     Ok(Pane {
@@ -1090,7 +1096,14 @@ mod first_pane_command_tests {
 
 #[cfg(test)]
 mod exec_exit_tests {
-    use super::ExecExit;
+    use super::{exec_code_for_pane, ExecExit};
+
+    #[test]
+    fn only_the_exec_pane_passes_on_its_exit_code() {
+        assert_eq!(exec_code_for_pane(false, Some(5)), None, "a later shell's exit code is not litty's");
+        assert_eq!(exec_code_for_pane(true, Some(5)), Some(5));
+        assert_eq!(exec_code_for_pane(true, None), None);
+    }
 
     #[test]
     fn only_a_program_status_is_recorded_and_a_later_none_keeps_it() {
