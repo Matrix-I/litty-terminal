@@ -219,22 +219,22 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed in #140 (a6f48c0): `resolve_shell` skips
   account-lock shells (`nologin`, `false`), a locked `$SHELL` is reported
   and still consults passwd.
-- [ ] **Follow-up** (S4, L) — the warning for a locked `$SHELL` says
+- [x] **Follow-up** (S4, L) — the warning for a locked `$SHELL` says
   `SHELL=/usr/sbin/nologin cannot be executed`, though `nologin` can be
   executed; say it locks the account. Found in the `fix/linux-p1` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: the warning
+  Fixed in #145 (83d084d): the warning
   reads `SHELL=<value> locks the account; starting <shell>`.
-- [ ] **Follow-up** (S4, L) — `running_shell()` (`src/terminal/pty.rs`)
+- [x] **Follow-up** (S4, L) — `running_shell()` (`src/terminal/pty.rs`)
   falls back to the raw `$SHELL` before the first pane starts, so an
   account-lock `$SHELL` is still named there (read only, never started).
   Pre-existing, found in the `fix/linux-p1` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge:
+  Fixed in #145 (83d084d):
   `running_shell()` skips an account-lock `$SHELL` before the first pane
   starts.
-- [ ] **Follow-up** (S4, L) — the `SHELL=<value> cannot be executed`
+- [x] **Follow-up** (S4, L) — the `SHELL=<value> cannot be executed`
   warning prints the user's `$SHELL` to stderr without escaping control
   characters. Pre-existing, found in the `fix/linux-p1` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: control
+  Fixed in #145 (83d084d): control
   characters in the value are escaped (`\u{1b}`) in the warning.
 - [x] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
@@ -316,14 +316,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `fix/test-tooling-followups` review.
   Fixed in #131 (356742c): the script lives
   next to the test binary (`exec_fixture_path`).
-- [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke`
+- [x] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke`
   (`src/platform/process.rs`) writes its `$BROWSER` stub into the temp dir,
   so `xdg-open` cannot run it on a `noexec` `/tmp` and the smoke fails.
   Move it next to the test binary like the other exec fixtures; reproduce
   in the container (the smoke opens real apps on a desktop). Noted in
   `docs/plans/2026-12-02-test-tooling-followups.md` but never added here;
   found in the `fix/hung-helper-noexec` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: the stub
+  Fixed in #145 (83d084d): the stub
   lives next to the test binary.
 - [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` fails on a
   live GNOME session: `xdg-open` takes the gio path and ignores
@@ -378,12 +378,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L, macOS) — no macOS test of the
   `register_signal_cleanup` wiring. Split from the
   `fix/lifecycle-config` polish item above; macOS deferred.
-- [ ] **Follow-up** (S4, L) — the clipboard helper waits in
+- [x] **Follow-up** (S4, L) — the clipboard helper waits in
   `src/platform/clipboard.rs` (write, exit and read loops) truncate the
   time left with `as_millis`, so under 1 ms before the deadline they
   `poll` with 0 ms and spin until it; round up like `read_write_millis`
   in `notify_bus.rs`. Found in the `fix/lifecycle-polish` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: the helper
+  Fixed in #145 (83d084d): the helper
   waits round the time left up to whole milliseconds.
 
 ## 4. Update and AI — `fix/update-ai-errors`
@@ -663,16 +663,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `fix/ime-commit-paste` review.
   Fixed in #140 (a6f48c0): `paste_payload` strips every
   C1 control (U+0080 to U+009F) along with ESC.
-- [ ] **Follow-up** (S4, L) — a multi-line IME commit into the history
+- [x] **Follow-up** (S4, L) — a multi-line IME commit into the history
   bar keeps `\n` (`append_char` does not filter controls), and the search
   bar joins its lines while a clipboard paste keeps only the first line.
   Found in the `fix/ime-commit-paste` review; pre-existing.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: an IME
+  Fixed in #145 (83d084d): an IME
   commit into a bar becomes one clean line.
-- [ ] **Follow-up** (S4, L) — `A::Paste` (`src/app/actions.rs:171`)
+- [x] **Follow-up** (S4, L) — `A::Paste` (`src/app/actions.rs:171`)
   duplicates `paste_text`; a change to one can miss the other. Found in
   the `fix/ime-commit-paste` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: `A::Paste`
+  Fixed in #145 (83d084d): `A::Paste`
   goes through `paste_text`.
 - [ ] **Follow-up** (S4, L) — a clipboard paste while the history bar is
   open does nothing on Linux: `Ctrl+Shift+V` is swallowed by
@@ -749,18 +749,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L, macOS) — macOS `confirm`
   (`src/platform/macos/dialog.rs`) is only used by
   `confirm_if_available`; make it private.
-- [ ] **Follow-up** (S4, L) — zenity reads `ZENITY_*`/`DIALOG_*`
+- [x] **Follow-up** (S4, L) — zenity reads `ZENITY_*`/`DIALOG_*`
   environment variables that change its exit codes (e.g.
   `DIALOG_CANCEL=255`); inherited by the dialog, a Cancel then reads as
   "no dialog" and a close goes ahead. Remove them from the dialog's
   environment in `run_choice` (`src/platform/linux/dialog.rs`). Found in
   the `fix/linux-p1` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: the dialog
+  Fixed in #145 (83d084d): the dialog
   runs without the inherited `ZENITY_*`/`DIALOG_*` variables.
-- [ ] **Follow-up** (S4, L) — `alert_choice` (update dialog) resolves a
+- [x] **Follow-up** (S4, L) — `alert_choice` (update dialog) resolves a
   zenity that cannot show its dialog to the last button without telling
   the user. Pre-existing, found in the `fix/linux-p1` review.
-  Fixed on fix/linux-dialog-shell-polish, tick after merge: a zenity
+  Fixed in #145 (83d084d): a zenity
   that cannot show the update prompt is reported on stderr and by a
   desktop notification each time; other alerts notify once per title.
 - [ ] **Follow-up** (S4, L) — the update prompt's no-dialog notification
