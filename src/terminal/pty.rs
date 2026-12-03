@@ -1,9 +1,11 @@
 //! POSIX pseudo-terminal: spawns the user's shell on the slave side and runs
 //! the reader thread that parses output straight into the shared grid.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -409,9 +411,7 @@ fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable
 
 /// `execve` does not search `PATH`, so only an absolute runnable file works.
 pub(super) fn is_executable_file(path: &str) -> bool {
-    let Ok(c) = CString::new(path) else { return false };
-    path.starts_with('/') && std::fs::metadata(path).is_ok_and(|m| m.is_file())
-        && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
+    is_executable_path(Path::new(path))
 }
 
 /// `PATH` when the environment has none.
@@ -422,19 +422,25 @@ const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// empty entry means `cwd`. Only executable regular files count. Resolved in
 /// the parent because the child's `execve` does not search `PATH`. Unlike
 /// glibc `execvp`, a file without `#!` is not retried with `/bin/sh`:
-/// `Pty::spawn_exec` reports its ENOEXEC instead.
-pub(crate) fn resolve_program(name: &str, path_var: Option<&str>, cwd: Option<&std::path::Path>) -> Option<String> {
-    use std::path::Path;
+/// `Pty::spawn_exec` reports its ENOEXEC instead. Names are bytes, not text.
+pub(crate) fn resolve_program(name: &OsStr, path_var: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
     let absolute = |path: &Path| if path.is_absolute() { Some(path.to_path_buf()) } else { cwd.map(|dir| dir.join(path)) };
-    let runnable = |path: std::path::PathBuf| path.to_str().filter(|p| is_executable_file(p)).map(String::from);
+    let runnable = |path: PathBuf| is_executable_path(&path).then_some(path);
     if name.is_empty() {
         return None;
     }
-    if name.contains('/') {
+    if name.as_bytes().contains(&b'/') {
         return absolute(Path::new(name)).and_then(runnable);
     }
-    path_var.unwrap_or(DEFAULT_PATH).split(':')
-        .find_map(|dir| absolute(Path::new(dir)).and_then(|dir| runnable(dir.join(name))))
+    path_var.unwrap_or(OsStr::new(DEFAULT_PATH)).as_bytes().split(|&b| b == b':')
+        .find_map(|dir| absolute(Path::new(OsStr::from_bytes(dir))).and_then(|dir| runnable(dir.join(name))))
+}
+
+/// `is_executable_file` for a path that need not be UTF-8.
+fn is_executable_path(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    path.is_absolute() && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
 }
 
 /// The shell the last pane started (ISSUE-017 follow-up). Litty's own
@@ -536,7 +542,7 @@ impl Pty {
                 None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
                 None => StrictSetup::exec_status()?,
             };
-            match Self::spawn_prepared_command(shell, None, &extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
+            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup)) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
                         warn(rejected_shell_warning(bad, shell, env_exec_error.as_deref()));
@@ -572,15 +578,15 @@ impl Pty {
     /// integration. A failed exec is an error rather than a pane that closes
     /// at once, and the pane counts as running while the program lives.
     pub(crate) fn spawn_exec(
-        program: &str,
-        argv: &[String],
-        cwd: Option<&str>,
+        program: &Path,
+        argv: &[OsString],
+        cwd: Option<&Path>,
         (cols, rows): (u16, u16),
         (cell_w, cell_h): (u32, u32),
     ) -> io::Result<Pty> {
-        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         let setup = StrictSetup::exec_status()?;
-        let mut pty = Self::spawn_prepared_command(program, Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup))
+        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup))
             .map_err(|error| if is_exec_failure(&error) { io::Error::new(error.kind(), ProgramExecFailed(error)) } else { error })?;
         pty.runs_command = true;
         Ok(pty)
@@ -602,28 +608,30 @@ impl Pty {
         let setup = if strict {
             Some(StrictSetup::open(cwd.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory"))?)?)
         } else { None };
-        Self::spawn_prepared_command(shell, argv_override, extra_env, cols, rows, cell_w, cell_h, cwd, integration, setup)
+        let argv_override: Option<Vec<&OsStr>> = argv_override.map(|args| args.iter().map(OsStr::new).collect());
+        Self::spawn_prepared_command(OsStr::new(shell), argv_override.as_deref(), extra_env, cols, rows, cell_w, cell_h,
+            cwd.map(Path::new), integration, setup)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_prepared_command(
-        shell: &str, argv_override: Option<&[&str]>, extra_env: &[(&str, &str)],
-        cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&str>,
+        shell: &OsStr, argv_override: Option<&[&OsStr]>, extra_env: &[(&str, &str)],
+        cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&Path>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, setup: Option<StrictSetup>,
     ) -> io::Result<Pty> {
         let strict = setup.as_ref().is_some_and(|s| s.directory.is_some());
         let setup_write = setup.as_ref().map_or(-1, |s| s.write.as_raw_fd());
         let setup_read = setup.as_ref().map_or(-1, |s| s.read.as_raw_fd());
         let setup_dir = setup.as_ref().and_then(|s| s.directory.as_ref()).map_or(-1, |d| d.as_raw_fd());
-        let shell_name = shell.rsplit('/').next().unwrap_or("sh").to_string();
+        let shell_name = shell.as_bytes().rsplit(|&b| b == b'/').next().map_or_else(|| "sh".into(), |name| String::from_utf8_lossy(name).into_owned());
 
         // Everything the child needs is prepared before fork(): after fork only
         // async-signal-safe calls are allowed.
-        let path = cstr(shell);
+        let path = cstr(shell.as_bytes());
         let injection = shell_integration_for(&shell_name, integration.as_ref().map(|(kind, _, _)| *kind));
         // A leading '-' in argv[0] makes a login shell; injected bash emulates one.
         let args: Vec<CString> = match (argv_override, injection.as_ref().and_then(|i| i.argv.as_ref())) {
-            (Some(a), _) => a.iter().map(|s| cstr(*s)).collect(),
+            (Some(a), _) => a.iter().map(|s| cstr(s.as_bytes())).collect(),
             (None, Some(a)) => a.iter().map(|s| cstr(s.as_str())).collect(),
             (None, None) => vec![cstr(format!("-{shell_name}"))],
         };
@@ -631,10 +639,10 @@ impl Pty {
         argv.push(std::ptr::null());
         let injected_env = injection.map(|i| i.env).unwrap_or_default();
 
-        let target_dir = cwd
-            .filter(|d| !d.is_empty() && (strict || std::path::Path::new(d).is_dir()))
-            .map( String::from )
-            .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+        let target_dir: Vec<u8> = cwd
+            .filter(|d| !d.as_os_str().is_empty() && (strict || d.is_dir()))
+            .map(|d| d.as_os_str().as_bytes().to_vec())
+            .unwrap_or_else(|| std::env::var_os("HOME").map_or_else(|| b"/".to_vec(), |home| home.into_vec()));
 
         let mut env: Vec<CString> = std::env::vars()
             .filter(|(k, _)| {
@@ -672,7 +680,7 @@ impl Pty {
         for (k, v) in extra_env {
             env.push(cstr(format!("{k}={v}")));
         }
-        env.push(cstr(format!("PWD={target_dir}")));
+        env.push(cstr([b"PWD=", target_dir.as_slice()].concat()));
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
             env.push(cstr("LANG=en_US.UTF-8"));
         }
@@ -2085,8 +2093,8 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         let setup = StrictSetup::open(original.to_str().unwrap()).unwrap();
         std::fs::rename(&original, &renamed).unwrap();
-        let pty = Pty::spawn_prepared_command("/bin/pwd", Some(&["pwd", "-P"]), &[], 80, 24, 8, 16,
-            Some(original.to_str().unwrap()), None, Some(setup)).unwrap();
+        let pty = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
+            Some(&original), None, Some(setup)).unwrap();
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let (done, received) = mpsc::sync_channel(1);
         pty.spawn_reader(grid.clone(), || {}, move || { done.send(()).unwrap(); }).unwrap();
@@ -2099,8 +2107,8 @@ mod tests {
         std::fs::create_dir(&removed).unwrap();
         let setup = StrictSetup::open(removed.to_str().unwrap()).unwrap();
         std::fs::remove_dir(&removed).unwrap();
-        let result = Pty::spawn_prepared_command("/bin/pwd", Some(&["pwd", "-P"]), &[], 80, 24, 8, 16,
-            Some(removed.to_str().unwrap()), None, Some(setup));
+        let result = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
+            Some(&removed), None, Some(setup));
         let rejected = result.is_err();
         drop(result);
         std::fs::remove_dir(&renamed).unwrap();
@@ -2204,23 +2212,23 @@ mod tests {
         let fixture = resolve_fixture("bare");
         let root = fixture.0.to_str().unwrap();
         let path = format!("{root}/missing:{root}/bin:{root}/other");
-        assert_eq!(resolve_program("tool", Some(&path), None), Some(format!("{root}/bin/tool")));
+        assert_eq!(resolve_program(OsStr::new("tool"), Some(OsStr::new(&path)), None), Some(format!("{root}/bin/tool").into()));
         // Like execvp: a file without execute permission and a directory are skipped.
         let path = format!("{root}/bin:{root}/other");
-        assert_eq!(resolve_program("plain", Some(&path), None), None);
-        assert_eq!(resolve_program("sub", Some(&path), None), None);
-        assert_eq!(resolve_program("", Some(&path), None), None);
+        assert_eq!(resolve_program(OsStr::new("plain"), Some(OsStr::new(&path)), None), None);
+        assert_eq!(resolve_program(OsStr::new("sub"), Some(OsStr::new(&path)), None), None);
+        assert_eq!(resolve_program(OsStr::new(""), Some(OsStr::new(&path)), None), None);
     }
 
     #[test]
     fn a_name_with_a_slash_is_taken_relative_to_the_launch_directory_and_not_searched() {
         let fixture = resolve_fixture("slash");
         let root = fixture.0.to_str().unwrap();
-        assert_eq!(resolve_program("bin/tool", None, Some(&fixture.0)), Some(format!("{root}/bin/tool")));
-        assert_eq!(resolve_program(&format!("{root}/other/tool"), None, None), Some(format!("{root}/other/tool")));
+        assert_eq!(resolve_program(OsStr::new("bin/tool"), None, Some(&fixture.0)), Some(format!("{root}/bin/tool").into()));
+        assert_eq!(resolve_program(OsStr::new(&format!("{root}/other/tool")), None, None), Some(format!("{root}/other/tool").into()));
         let bin = format!("{root}/bin");
-        assert_eq!(resolve_program("./tool", Some(&bin), Some(std::path::Path::new("/"))), None);
-        assert_eq!(resolve_program("bin/tool", None, None), None, "no launch directory, no relative path");
+        assert_eq!(resolve_program(OsStr::new("./tool"), Some(OsStr::new(&bin)), Some(std::path::Path::new("/"))), None);
+        assert_eq!(resolve_program(OsStr::new("bin/tool"), None, None), None, "no launch directory, no relative path");
     }
 
     #[test]
@@ -2228,17 +2236,17 @@ mod tests {
         let fixture = resolve_fixture("empty");
         let root = fixture.0.to_str().unwrap();
         let other = fixture.0.join("other");
-        assert_eq!(resolve_program("tool", Some(":/nonexistent"), Some(&other)), Some(format!("{root}/other/tool")));
-        assert!(resolve_program("sh", None, None).is_some_and(|p| p.starts_with('/') && p.ends_with("/sh")));
+        assert_eq!(resolve_program(OsStr::new("tool"), Some(OsStr::new(":/nonexistent")), Some(&other)), Some(format!("{root}/other/tool").into()));
+        assert!(resolve_program(OsStr::new("sh"), None, None).is_some_and(|p| p.is_absolute() && p.ends_with("sh")));
     }
 
     #[test]
     fn an_exec_pane_runs_its_arguments_in_the_given_directory_and_counts_as_running() {
         let dir = std::fs::canonicalize(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
         let dir = dir.to_str().unwrap();
-        let argv: Vec<String> = ["sh", "-c", "printf 'arg=%s cwd=%s\\n' \"$1\" \"$(pwd -P)\"; read _", "sh", "a b"]
-            .map(String::from).to_vec();
-        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(dir), (80, 24), (8, 16)).expect("spawn the -e program");
+        let argv: Vec<OsString> = ["sh", "-c", "printf 'arg=%s cwd=%s\\n' \"$1\" \"$(pwd -P)\"; read _", "sh", "a b"]
+            .map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(Path::new(dir)), (80, 24), (8, 16)).expect("spawn the -e program");
         assert!(pty_output_contains(&pty, format!("arg=a b cwd={dir}").as_bytes()));
         assert!(pty.has_running_process(), "closing a -e pane ends its program");
         pty.write(b"\n").ok();
@@ -2248,12 +2256,77 @@ mod tests {
     fn an_exec_pane_whose_directory_is_gone_runs_in_home() {
         let home = std::fs::canonicalize(std::env::var("HOME").expect("HOME")).unwrap();
         let home = home.to_str().unwrap();
-        let argv: Vec<String> = ["sh", "-c", "printf 'cwd=%s|\\n' \"$(pwd -P)\"; read _"].map(String::from).to_vec();
+        let argv: Vec<OsString> = ["sh", "-c", "printf 'cwd=%s|\\n' \"$(pwd -P)\"; read _"].map(OsString::from).to_vec();
         let gone = format!("/nonexistent/litty-exec-{}", std::process::id());
-        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(&gone), (80, 24), (8, 16)).expect("spawn the -e program");
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(Path::new(&gone)), (80, 24), (8, 16)).expect("spawn the -e program");
         // The `|` ends the path: the test runs under $HOME, so a prefix match would pass without the fallback.
         assert!(pty_output_contains(&pty, format!("cwd={home}|").as_bytes()));
         pty.write(b"\n").ok();
+    }
+
+    /// A unique name next to the test binary, with a non-UTF-8 byte in it.
+    fn non_utf8_name(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        let mut name = format!("litty-exec-{tag}-").into_bytes();
+        name.push(0xff);
+        name.extend_from_slice(format!("-{}", std::process::id()).as_bytes());
+        std::env::current_exe().unwrap().parent().unwrap().join(OsString::from_vec(name))
+    }
+
+    /// An ASCII file name next to the test binary, usable inside `sh -c` text.
+    fn ascii_marker(tag: &str) -> std::path::PathBuf {
+        std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-exec-{tag}-{}.out", std::process::id()))
+    }
+
+    /// Removes a file or directory fixture when dropped.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_program_with_a_non_utf8_name_is_resolved() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = non_utf8_name("program");
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_program(path.as_os_str(), None, None), Some(path.clone()));
+        let dir = path.parent().unwrap();
+        assert_eq!(resolve_program(path.file_name().unwrap(), Some(dir.as_os_str()), None), Some(path));
+    }
+
+    #[test]
+    fn an_exec_pane_passes_non_utf8_arguments_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let marker = ascii_marker("arg");
+        let _cleanup = RemoveOnDrop(marker.clone());
+        let script = format!("printf %s \"$1\" > '{}'; printf finished", marker.display());
+        let argv = [OsString::from("sh"), "-c".into(), script.into(), "sh".into(), OsString::from_vec(b"a\xffb".to_vec())];
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        assert!(pty_output_contains(&pty, b"finished"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"a\xffb");
+    }
+
+    #[test]
+    fn an_exec_pane_runs_in_a_non_utf8_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = non_utf8_name("cwd");
+        let _cleanup = RemoveOnDrop(dir.clone());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = ascii_marker("pwd");
+        let _marker_cleanup = RemoveOnDrop(marker.clone());
+        let script = format!("pwd -P > '{}'; printf \"%s\" \"$PWD\" >> '{}'; printf finished", marker.display(), marker.display());
+        let argv = ["sh", "-c", script.as_str()].map(OsString::from);
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(&dir), (80, 24), (8, 16)).expect("spawn the -e program");
+        assert!(pty_output_contains(&pty, b"finished"));
+        let mut expected = std::fs::canonicalize(&dir).unwrap().as_os_str().as_bytes().to_vec();
+        expected.push(b'\n');
+        expected.extend_from_slice(dir.as_os_str().as_bytes());
+        assert_eq!(std::fs::read(&marker).unwrap(), expected, "the directory and $PWD, byte for byte");
     }
 
     #[test]
@@ -2272,8 +2345,7 @@ mod tests {
         let path = fixture.0.join("not-a-program");
         std::fs::write(&path, "plain text\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = path.to_str().unwrap();
-        let error = Pty::spawn_exec(path, &[path.to_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
+        let error = Pty::spawn_exec(&path, &[path.clone().into_os_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
         assert!(is_program_exec_failure(&error), "{error:?}");
         let errno = error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
             .and_then(|e| e.0.get_ref()).and_then(|e| e.downcast_ref::<ExecFailed>())

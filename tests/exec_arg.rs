@@ -33,6 +33,27 @@ fn a_program_that_is_not_found_exits_127_without_a_window() {
     assert_eq!(out.status.code(), Some(127));
 }
 
+#[test]
+fn a_non_utf8_argument_does_not_panic() {
+    use std::os::unix::ffi::OsStringExt;
+    let out = litty().arg(std::ffi::OsString::from_vec(b"\xff".to_vec())).output().expect("run litty");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown option"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_non_utf8_program_that_is_not_found_exits_127() {
+    use std::os::unix::ffi::OsStringExt;
+    let program = std::ffi::OsString::from_vec(b"\xff".to_vec());
+    let out = litty().arg("-e").arg(program).env("PATH", "/nonexistent").output().expect("run litty -e");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot run"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(out.status.code(), Some(127));
+}
+
 /// A private home (`auto-update = off`: no network, no update notice) and a
 /// private activation registry, so the GUI run touches nothing of the user's;
 /// X11 only, so a local `xvfb-run` never opens the window on the desktop.

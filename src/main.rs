@@ -50,7 +50,7 @@ const _: fn() = app::run_native_activation_test;
 fn main() {
     platform::capture_startup_activation();
     bench_startup::mark_main();
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match cli::parse(&args) {
         cli::Command::Version => {
             let line = format!("{}\n", cli::VERSION_LINE);
@@ -82,12 +82,12 @@ fn main() {
         }
         cli::Command::Exec(argv) => {
             let cwd = std::env::current_dir().ok();
-            let path_var = std::env::var("PATH").ok();
+            let path_var = std::env::var_os("PATH");
             let Some(program) = terminal::pty::resolve_program(&argv[0], path_var.as_deref(), cwd.as_deref()) else {
                 eprint!("{}", cli::exec_not_found_message(&argv[0]));
                 std::process::exit(127);
             };
-            app::run_exec(program, argv, cwd.and_then(|dir| dir.into_os_string().into_string().ok()));
+            app::run_exec(program, argv, cwd);
         }
         cli::Command::QuickTerminalRemoved => {
             eprintln!("litty: the Quick Terminal was removed in 0.10.0");

@@ -241,9 +241,9 @@ pub(super) fn spawn_pane(
 
 /// `litty -e`: the program the first pane runs instead of the shell.
 pub(super) struct FirstPaneCommand {
-    pub(super) program: String,
-    pub(super) argv: Vec<String>,
-    pub(super) cwd: Option<String>,
+    pub(super) program: std::path::PathBuf,
+    pub(super) argv: Vec<std::ffi::OsString>,
+    pub(super) cwd: Option<std::path::PathBuf>,
 }
 
 /// Set before the event loop starts and taken by the first pane, so later
@@ -1047,7 +1047,7 @@ mod first_pane_command_tests {
     #[test]
     fn the_first_pane_command_is_taken_once() {
         set_first_pane_command(FirstPaneCommand { program: "/bin/true".into(), argv: vec!["true".into()], cwd: None });
-        assert_eq!(take_first_pane_command().map(|c| c.program), Some("/bin/true".to_string()));
+        assert_eq!(take_first_pane_command().map(|c| c.program), Some("/bin/true".into()));
         assert!(take_first_pane_command().is_none(), "later panes get the shell");
     }
 }

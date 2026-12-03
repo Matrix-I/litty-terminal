@@ -603,7 +603,7 @@ pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
 
 /// `litty -e`: a normal start whose first pane runs `program` with `argv`
 /// in `cwd` instead of the shell.
-pub(crate) fn run_exec(program: String, argv: Vec<String>, cwd: Option<String>) {
+pub(crate) fn run_exec(program: std::path::PathBuf, argv: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>) {
     window::set_first_pane_command(window::FirstPaneCommand { program, argv, cwd });
     run_app(false, None, None, None);
 }
