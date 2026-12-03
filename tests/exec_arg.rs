@@ -121,3 +121,38 @@ fn a_program_that_passes_the_check_but_cannot_exec_exits_126() {
     assert!(stderr.contains("litty: cannot run the -e program: Exec format error"), "{stderr}");
     assert_eq!(out.status.code(), Some(126), "{stderr}");
 }
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn a_non_utf8_launch_directory_is_the_programs_directory() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let sandbox = sandbox("non-utf8-cwd");
+    let mut name = b"cwd-".to_vec();
+    name.push(0xff);
+    let work = sandbox.0.join(std::ffi::OsString::from_vec(name));
+    std::fs::create_dir(&work).unwrap();
+    let marker = sandbox.0.join("written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
+    command.current_dir(&work).args(["-e", "sh", "-c", "pwd -P > \"$0\""]).arg(&marker)
+        .env("HOME", sandbox.0.join("home"))
+        .env("XDG_RUNTIME_DIR", sandbox.0.join("run"))
+        .env("LITTY_ACTIVATION_DIR", sandbox.0.join("run"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let child = command.spawn().expect("start litty -e");
+    let pid = child.id() as libc::pid_t;
+    let (done, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { done.send(child.wait_with_output()).ok(); });
+    let out = match exited.recv_timeout(Duration::from_secs(30)) {
+        Ok(output) => output.expect("wait for litty"),
+        Err(_) => {
+            // SAFETY: pid is our own child, still unreaped (its waiter has not returned).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("litty did not exit after its -e program ended");
+        }
+    };
+    let mut expected = std::fs::canonicalize(&work).unwrap().as_os_str().as_bytes().to_vec();
+    expected.push(b'\n');
+    assert_eq!(std::fs::read(&marker).expect("the program ran"), expected, "{}", String::from_utf8_lossy(&out.stderr));
+}
