@@ -241,9 +241,9 @@ pub(super) fn spawn_pane(
 
 /// `litty -e`: the program the first pane runs instead of the shell.
 pub(super) struct FirstPaneCommand {
-    pub(super) program: String,
-    pub(super) argv: Vec<String>,
-    pub(super) cwd: Option<String>,
+    pub(super) program: std::path::PathBuf,
+    pub(super) argv: Vec<std::ffi::OsString>,
+    pub(super) cwd: Option<std::path::PathBuf>,
 }
 
 /// Set before the event loop starts and taken by the first pane, so later
@@ -258,6 +258,46 @@ fn take_first_pane_command() -> Option<FirstPaneCommand> {
     FIRST_PANE_COMMAND.lock().take()
 }
 
+/// The status `litty -e` exits with: the program's exit code once it ended
+/// (137 when it had to be killed after letting go of its terminal), else 0
+/// (it is still running, or the user ended it).
+pub(super) struct ExecExit(Option<i32>);
+
+impl ExecExit {
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    /// `None` (the user ended the program) never replaces a recorded code.
+    fn record(&mut self, code: Option<i32>) {
+        if code.is_some() {
+            self.0 = code;
+        }
+    }
+
+    fn code(&self) -> i32 {
+        self.0.unwrap_or(0)
+    }
+}
+
+/// Process-global because `App` is dropped inside the event loop, which
+/// returns nothing to `run_exec`.
+static EXEC_EXIT: parking_lot::Mutex<ExecExit> = parking_lot::Mutex::new(ExecExit::new());
+
+pub(super) fn record_exec_exit(code: Option<i32>) {
+    EXEC_EXIT.lock().record(code);
+}
+
+pub(super) fn exec_exit_code() -> i32 {
+    EXEC_EXIT.lock().code()
+}
+
+/// Only the pane that runs the `-e` program decides litty's exit status;
+/// a shell in a later tab or split exiting with a code does not.
+fn exec_code_for_pane(runs_exec: bool, code: Option<i32>) -> Option<i32> {
+    code.filter(|_| runs_exec)
+}
+
 fn spawn_pane_with_directory(
     pane_id: u64,
     cols: usize,
@@ -268,7 +308,9 @@ fn spawn_pane_with_directory(
     waker: &Waker,
 ) -> std::io::Result<Pane> {
     let grid = Arc::new(Mutex::new(Grid::new(cols, rows)));
-    let pty = if let Some(command) = take_first_pane_command() {
+    let first_pane_command = take_first_pane_command();
+    let runs_exec = first_pane_command.is_some();
+    let pty = if let Some(command) = first_pane_command {
         Pty::spawn_exec(&command.program, &command.argv, command.cwd.as_deref(), (cols as u16, rows as u16), (cw, ch))?
     } else {
         match super::gui_bench::take_pane_program() {
@@ -284,8 +326,9 @@ fn spawn_pane_with_directory(
     };
     let on_output = waker.clone();
     let proxy = waker.proxy.clone();
-    pty.spawn_reader(grid.clone(), move || on_output.wake(), move || {
-        let _ = proxy.send_event(AppEvent::ChildExit(pane_id));
+    pty.spawn_reader(grid.clone(), move || on_output.wake(), move |code| {
+        let exec_code = exec_code_for_pane(runs_exec, code);
+        let _ = proxy.send_event(AppEvent::ChildExit { pane: pane_id, exec_code });
     })?;
     Ok(Pane {
         id: pane_id,
@@ -1047,7 +1090,31 @@ mod first_pane_command_tests {
     #[test]
     fn the_first_pane_command_is_taken_once() {
         set_first_pane_command(FirstPaneCommand { program: "/bin/true".into(), argv: vec!["true".into()], cwd: None });
-        assert_eq!(take_first_pane_command().map(|c| c.program), Some("/bin/true".to_string()));
+        assert_eq!(take_first_pane_command().map(|c| c.program), Some("/bin/true".into()));
         assert!(take_first_pane_command().is_none(), "later panes get the shell");
+    }
+}
+
+#[cfg(test)]
+mod exec_exit_tests {
+    use super::{exec_code_for_pane, ExecExit};
+
+    #[test]
+    fn only_the_exec_pane_passes_on_its_exit_code() {
+        assert_eq!(exec_code_for_pane(false, Some(5)), None, "a later shell's exit code is not litty's");
+        assert_eq!(exec_code_for_pane(true, Some(5)), Some(5));
+        assert_eq!(exec_code_for_pane(true, None), None);
+    }
+
+    #[test]
+    fn only_a_program_status_is_recorded_and_a_later_none_keeps_it() {
+        let mut exit = ExecExit::new();
+        assert_eq!(exit.code(), 0, "nothing recorded: success");
+        exit.record(None);
+        assert_eq!(exit.code(), 0, "ended by the user: no status of its own");
+        exit.record(Some(3));
+        assert_eq!(exit.code(), 3);
+        exit.record(None);
+        assert_eq!(exit.code(), 3, "a later None does not clear the status");
     }
 }

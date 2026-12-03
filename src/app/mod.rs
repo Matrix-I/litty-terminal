@@ -444,7 +444,7 @@ impl EventHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::ChildExit(exited_id) => self.on_child_exit(event_loop, exited_id),
+            AppEvent::ChildExit { pane, exec_code } => self.on_child_exit(event_loop, pane, exec_code),
             AppEvent::Menu(action) if self.windows.is_empty() => self.run_windowless_action(event_loop, action),
             AppEvent::Menu(action) => {
                 // The focused window, else the first one.
@@ -602,10 +602,13 @@ pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
 }
 
 /// `litty -e`: a normal start whose first pane runs `program` with `argv`
-/// in `cwd` instead of the shell.
-pub(crate) fn run_exec(program: String, argv: Vec<String>, cwd: Option<String>) {
+/// in `cwd` instead of the shell. Returns the status to exit with: the
+/// program's exit code (137 when it had to be killed after letting go of
+/// its terminal), else 0 when the user ended it.
+pub(crate) fn run_exec(program: std::path::PathBuf, argv: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>) -> i32 {
     window::set_first_pane_command(window::FirstPaneCommand { program, argv, cwd });
     run_app(false, None, None, None);
+    window::exec_exit_code()
 }
 
 /// `+bench-input-latency`: the first pane runs `echo_child` (argv) instead of a

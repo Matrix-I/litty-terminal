@@ -59,13 +59,29 @@ running). New tabs and splits start your shell. Closing the pane while the
 program runs asks first, as for a running program in a shell
 (`confirm-close-surface`).
 
+Litty exits with the status of the `-e` program, like a shell's `$?`: its
+exit code, or 128 plus the signal number when a signal killed it. It exits
+with 0 only when you ended the program yourself (closed its pane or window,
+or quit Litty first). A program that lets go of the terminal (redirects or
+closes every descriptor on it) but keeps running is killed after a 2 s
+grace, and Litty exits with 137. With other windows open, the recorded
+status is used when Litty finally quits. Arguments and the launch directory
+may be any bytes, not only valid UTF-8.
+
 If PROGRAM cannot be found or is not executable, Litty prints
 `litty: cannot run '<PROGRAM>': not found, or not an executable file` and
-exits with status 127 without opening a window. A file that is executable but
-is no program (no `#!` line, another architecture) makes Litty print
-`litty: cannot run the -e program: <error>` and exit with status 126. `-e`
-with nothing after it exits with status 2. `-e` is only recognised as the
-first argument and always starts a new process (`+reuse` does not take it).
+exits with status 127 without opening a window. If the directory Litty was
+started in no longer exists, Litty prints
+`litty: cannot run '<PROGRAM>': the launch directory is gone: <error>` and
+exits with status 1 without opening a window, rather than running PROGRAM
+somewhere else. An executable file without a `#!` line is run through
+`/bin/sh`, as `execvp` does in other terminals; a file for another
+architecture is also handed to `/bin/sh`, which then fails inside the pane.
+A file that cannot run at all (for example, a `#!` line naming a missing
+interpreter) makes Litty print `litty: cannot run the -e program: <error>`
+and exit with status 126. `-e` with nothing after it exits with status 2.
+`-e` is only recognised as the first argument and always starts a new
+process (`+reuse` does not take it).
 
 ## Reuse an existing process
 

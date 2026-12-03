@@ -1,5 +1,6 @@
 //! Command-line dispatch for `litty +<command>` / `--<command>`.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +50,7 @@ pub(crate) enum Command {
     /// Internal: the stream writer that app runs in its pane.
     BenchCatChild { kind: String, mib: usize, out: String },
     /// `-e PROGRAM [ARGS...]`: run that argv in the first pane instead of the shell.
-    Exec(Vec<String>),
+    Exec(Vec<OsString>),
     /// `-e` with nothing after it: reported, no window opens.
     ExecMissing,
     Run { bench_ram: bool, bench_all: bool, scroll_fps: bool },
@@ -191,8 +192,17 @@ pub(crate) fn unknown_message(arg: &str) -> String {
 
 pub(crate) const EXEC_MISSING_MESSAGE: &str = "litty: -e needs a command, e.g. litty -e htop\nRun 'litty --help' for the commands.\n";
 
-pub(crate) fn exec_not_found_message(program: &str) -> String {
-    format!("litty: cannot run '{}': not found, or not an executable file\n", escape_controls(program))
+pub(crate) fn exec_not_found_message(program: &OsStr) -> String {
+    format!("litty: cannot run '{}': not found, or not an executable file\n", escape_controls(&program.to_string_lossy()))
+}
+
+/// `-e` needs a launch directory to resolve a relative program and to run it in.
+pub(crate) fn exec_no_directory_message(program: &OsStr, error: &std::io::Error) -> String {
+    format!(
+        "litty: cannot run '{}': the launch directory is gone: {}\n",
+        escape_controls(&program.to_string_lossy()),
+        escape_controls(&error.to_string())
+    )
 }
 
 /// `+list-themes` output: one name per line.
@@ -205,18 +215,27 @@ fn is_process_serial_number(arg: &str) -> bool {
     cfg!(target_os = "macos") && arg.starts_with("-psn_")
 }
 
-pub(crate) fn parse(args: &[String]) -> Command {
+/// `-e` keeps its arguments as the raw `OsString`s the program must receive;
+/// every other command is text, so a non-UTF-8 argument is converted lossily
+/// (and then reported as unknown or ignored by the numeric parsers).
+pub(crate) fn parse(args: &[OsString]) -> Command {
+    if args.get(1).is_some_and(|first| first == "-e") {
+        return match args.get(2..) {
+            Some(rest) if !rest.is_empty() => Command::Exec(rest.to_vec()),
+            _ => Command::ExecMissing,
+        };
+    }
+    let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    parse_text(&text)
+}
+
+fn parse_text(args: &[String]) -> Command {
     let first = args.get(1).map(String::as_str).unwrap_or("");
     let is = |names: &[&str]| names.contains(&first);
     if is(&["--version", "-V", "+version"]) {
         Command::Version
     } else if is(&["--help", "-h", "+help"]) {
         Command::Help
-    } else if first == "-e" {
-        match args.get(2..) {
-            Some(rest) if !rest.is_empty() => Command::Exec(rest.to_vec()),
-            _ => Command::ExecMissing,
-        }
     } else if is(&["+reuse", "--reuse"]) {
         Command::Reuse
     } else if is(&["+list-themes", "--list-themes"]) {
@@ -283,9 +302,28 @@ pub(crate) fn parse(args: &[String]) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
 
-    fn argv(a: &[&str]) -> Vec<String> {
-        std::iter::once("litty").chain(a.iter().copied()).map(String::from).collect()
+    fn argv(a: &[&str]) -> Vec<OsString> {
+        std::iter::once("litty").chain(a.iter().copied()).map(OsString::from).collect()
+    }
+
+    fn os(s: &str) -> OsString {
+        OsString::from(s)
+    }
+
+    #[test]
+    fn a_non_utf8_argument_is_an_unknown_option() {
+        let Command::Unknown(arg) = parse(&[os("litty"), OsString::from_vec(b"\xffx".to_vec())]) else {
+            panic!("a non-UTF-8 first argument is no command");
+        };
+        assert!(unknown_message(&arg).contains("\u{fffd}x"), "{arg:?}");
+    }
+
+    #[test]
+    fn dash_e_keeps_non_utf8_arguments_verbatim() {
+        let raw = OsString::from_vec(b"\xff.txt".to_vec());
+        assert_eq!(parse(&[os("litty"), os("-e"), os("prog"), raw.clone()]), Command::Exec(vec![os("prog"), raw]));
     }
 
     #[test]
@@ -313,14 +351,24 @@ mod tests {
     #[test]
     fn a_program_that_cannot_run_is_named_without_control_characters() {
         assert_eq!(
-            exec_not_found_message("a\x1b]0;x\x07b"),
+            exec_not_found_message(OsStr::new("a\x1b]0;x\x07b")),
             "litty: cannot run 'a\\u{1b}]0;x\\u{7}b': not found, or not an executable file\n"
         );
     }
 
     #[test]
+    fn a_missing_launch_directory_is_named() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            exec_no_directory_message(OsStr::new("prog"), &error),
+            format!("litty: cannot run 'prog': the launch directory is gone: {error}\n")
+        );
+        assert!(exec_no_directory_message(OsStr::new("a\x1bb"), &error).contains("'a\\u{1b}b'"));
+    }
+
+    #[test]
     fn a_program_name_escapes_a_bare_escape() {
-        assert!(exec_not_found_message("a\x1bb").contains("a\\u{1b}b"));
+        assert!(exec_not_found_message(OsStr::new("a\x1bb")).contains("a\\u{1b}b"));
     }
 
     #[test]

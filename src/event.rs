@@ -16,7 +16,9 @@ pub enum AppEvent {
     },
     AiStatus { pane_id: u64, generation: u64, text: String },
     AiResult { pane_id: u64, generation: u64, outcome: Box<crate::ai::Outcome> },
-    ChildExit(u64),
+    /// A pane's child ended. `exec_code` is the exit code of the `litty -e`
+    /// program (only for its pane, and only when it ended by itself).
+    ChildExit { pane: u64, exec_code: Option<i32> },
     Reopen,
     /// A menu bar item (macOS) was chosen.
     Menu(keymap::Action),

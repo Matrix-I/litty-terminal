@@ -259,22 +259,63 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — Litty exits 0 whatever the `-e` program's
   status; propagate it (`waitpid` status is discarded in the reaper).
   Found in the feat/exec-arg plan.
+  Fixed on feat/exec-followups, tick after merge: Litty exits with the
+  program's code, 128+signal when killed, 0 when the user ended it.
 - [ ] **Follow-up** (S4, L) — `std::env::args()` in `main` panics on a
   non-UTF-8 argument (pre-existing); use `args_os` so `-e` can take any
   file name. A non-UTF-8 launch directory makes `-e` run in `$HOME`
   (`into_string().ok()`) and fail a relative name with 127. Found in the
   feat/exec-arg plan.
+  Fixed on feat/exec-followups, tick after merge: `args_os` and byte
+  paths; non-UTF-8 arguments and launch directories work.
 - [ ] **Follow-up** (S4, L) — desktop entry `X-TerminalArg*` keys (title,
   directory, app id) for launchers that support them. Found in the
   feat/exec-arg plan.
+  Partly done on feat/exec-followups, tick after merge:
+  X-TerminalArgExec=-e added; title/dir/app id need new CLI options →
+  follow-up below.
 - [ ] **Follow-up** (S4, L) — when the launch directory is gone, `-e`
   runs its program in `$HOME` without a warning (the shell-pane fallback);
   for a one-shot command such as `litty -e make clean` that silently
   changes its target. Warn, or refuse with an error. Found in the
   feat/exec-arg review.
+  Fixed on feat/exec-followups, tick after merge: `-e` refuses with
+  `the launch directory is gone` and exits 1, no window.
 - [ ] **Follow-up** (S4, L) — glibc `execvp` (xterm, foot) re-runs a file
   without `#!` through `/bin/sh`; `litty -e` exits 126 instead. Add the
   fallback if launcher parity needs it. Found in the feat/exec-arg review.
+  Fixed on feat/exec-followups, tick after merge: ENOEXEC is retried
+  through `/bin/sh`; other failures still exit 126.
+- [ ] **Follow-up** (S4, L) — `X-TerminalArgTitle/AppId/Dir/Hold` in the
+  desktop entry need `--title`, `--app-id`, `--dir` and `--hold` CLI
+  options first. Found in the feat/exec-followups review.
+- [ ] **Follow-up** (S4, L) — a launch directory removed between main's
+  check and the spawn still falls back to `$HOME`. The window spans
+  event-loop, window and GPU initialisation (tens of ms, not measured).
+  Suggested fix: open the directory in `main` (`O_PATH` / `StrictSetup`)
+  and `fchdir` to it in the child. Found in the feat/exec-followups
+  review.
+- [ ] **Follow-up** (S4, L) — `std::env::vars()` in
+  `spawn_prepared_command` panics on a non-UTF-8 inherited environment
+  variable, for every pane (pre-existing). Found in the
+  feat/exec-followups review.
+  Fixed on feat/exec-followups, tick after merge: env built from
+  `vars_os`.
+- [ ] **Follow-up** (S4, L) — macOS: `run_exec` reads the -e exit code
+  after the event loop returns, but a `terminate:` path may exit without
+  returning (`src/platform/macos/app.rs:48-50`). Unverified; macOS
+  deferred. Found in the feat/exec-followups review.
+- [ ] **Follow-up** (S4, L) — every `current_dir()` error is worded "the
+  launch directory is gone", including EACCES from getcwd. Found in the
+  feat/exec-followups review.
+- [ ] **Follow-up** (S4, L) — test gaps: `on_child_exit` records the
+  code only after finding the pane (ordering untested);
+  `exec_no_directory_message` error escaping untested; the failed
+  `/bin/sh` retry reporting the original ENOEXEC untested;
+  `tests/exec_arg.rs`'s non-UTF-8 cwd test duplicates `run_gui` and does
+  not assert Litty's exit status; the deleted-directory fixture has no
+  drop guard; the desktop-entry test lives in the X11 test module. Found
+  in the feat/exec-followups review.
 - [x] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
   and the benchmark reports still print with `println!`/`print!` and panic
   on a closed pipe, like `+list-themes` did. Found in the

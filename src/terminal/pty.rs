@@ -1,9 +1,11 @@
 //! POSIX pseudo-terminal: spawns the user's shell on the slave side and runs
 //! the reader thread that parses output straight into the shared grid.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -268,15 +270,20 @@ unsafe fn child_setup_failure(fd: RawFd) -> ! {
     unsafe { child_setup_failure_code(fd, errno) }
 }
 
-/// Like `child_setup_failure`, but marks the errno as an exec failure by
-/// sending it negated (errno values are positive).
-unsafe fn child_exec_failure(fd: RawFd) -> ! {
+/// The calling thread's errno; only TLS access, so safe after fork.
+unsafe fn child_errno() -> i32 {
     #[cfg(target_os = "macos")]
     let errno = unsafe { *libc::__error() };
     #[cfg(target_os = "linux")]
     let errno = unsafe { *libc::__errno_location() };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let errno = libc::EIO;
+    errno
+}
+
+/// Like `child_setup_failure_code`, but marks `errno` as an exec failure by
+/// sending it negated (errno values are positive).
+unsafe fn child_exec_failure(fd: RawFd, errno: i32) -> ! {
     unsafe { child_setup_failure_code(fd, -errno) }
 }
 
@@ -409,9 +416,7 @@ fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable
 
 /// `execve` does not search `PATH`, so only an absolute runnable file works.
 pub(super) fn is_executable_file(path: &str) -> bool {
-    let Ok(c) = CString::new(path) else { return false };
-    path.starts_with('/') && std::fs::metadata(path).is_ok_and(|m| m.is_file())
-        && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
+    is_executable_path(Path::new(path))
 }
 
 /// `PATH` when the environment has none.
@@ -420,21 +425,27 @@ const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The file `execvp` would run for `name` (`litty -e`): a name with a `/` is
 /// taken relative to `cwd`, a bare name is searched in `path_var`, where an
 /// empty entry means `cwd`. Only executable regular files count. Resolved in
-/// the parent because the child's `execve` does not search `PATH`. Unlike
-/// glibc `execvp`, a file without `#!` is not retried with `/bin/sh`:
-/// `Pty::spawn_exec` reports its ENOEXEC instead.
-pub(crate) fn resolve_program(name: &str, path_var: Option<&str>, cwd: Option<&std::path::Path>) -> Option<String> {
-    use std::path::Path;
+/// the parent because the child's `execve` does not search `PATH`. As with
+/// glibc `execvp`, `Pty::spawn_exec` runs a file without `#!` (ENOEXEC) with
+/// `/bin/sh`. Names are bytes, not text.
+pub(crate) fn resolve_program(name: &OsStr, path_var: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
     let absolute = |path: &Path| if path.is_absolute() { Some(path.to_path_buf()) } else { cwd.map(|dir| dir.join(path)) };
-    let runnable = |path: std::path::PathBuf| path.to_str().filter(|p| is_executable_file(p)).map(String::from);
+    let runnable = |path: PathBuf| is_executable_path(&path).then_some(path);
     if name.is_empty() {
         return None;
     }
-    if name.contains('/') {
+    if name.as_bytes().contains(&b'/') {
         return absolute(Path::new(name)).and_then(runnable);
     }
-    path_var.unwrap_or(DEFAULT_PATH).split(':')
-        .find_map(|dir| absolute(Path::new(dir)).and_then(|dir| runnable(dir.join(name))))
+    path_var.unwrap_or(OsStr::new(DEFAULT_PATH)).as_bytes().split(|&b| b == b':')
+        .find_map(|dir| absolute(Path::new(OsStr::from_bytes(dir))).and_then(|dir| runnable(dir.join(name))))
+}
+
+/// `is_executable_file` for a path that need not be UTF-8.
+fn is_executable_path(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    path.is_absolute() && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
 }
 
 /// The shell the last pane started (ISSUE-017 follow-up). Litty's own
@@ -536,7 +547,7 @@ impl Pty {
                 None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
                 None => StrictSetup::exec_status()?,
             };
-            match Self::spawn_prepared_command(shell, None, &extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
+            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup), false) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
                         warn(rejected_shell_warning(bad, shell, env_exec_error.as_deref()));
@@ -568,19 +579,22 @@ impl Pty {
     }
 
     /// `litty -e`: run `program` (resolved by `resolve_program`) with `argv`
-    /// (argv[0] as typed) in `cwd`, `$HOME` when that is gone, without shell
-    /// integration. A failed exec is an error rather than a pane that closes
-    /// at once, and the pane counts as running while the program lives.
+    /// (argv[0] as typed) in `cwd` (`$HOME` only if it was removed after
+    /// `main` checked it), without shell integration. Like glibc `execvp`, a
+    /// file the kernel rejects with ENOEXEC (no `#!`) runs as `/bin/sh program
+    /// argv[1..]`. A failed exec (the original ENOEXEC when `/bin/sh` fails
+    /// too) is an error rather than a pane that closes at once, and the pane
+    /// counts as running while the program lives.
     pub(crate) fn spawn_exec(
-        program: &str,
-        argv: &[String],
-        cwd: Option<&str>,
+        program: &Path,
+        argv: &[OsString],
+        cwd: Option<&Path>,
         (cols, rows): (u16, u16),
         (cell_w, cell_h): (u32, u32),
     ) -> io::Result<Pty> {
-        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         let setup = StrictSetup::exec_status()?;
-        let mut pty = Self::spawn_prepared_command(program, Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup))
+        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup), true)
             .map_err(|error| if is_exec_failure(&error) { io::Error::new(error.kind(), ProgramExecFailed(error)) } else { error })?;
         pty.runs_command = true;
         Ok(pty)
@@ -602,53 +616,68 @@ impl Pty {
         let setup = if strict {
             Some(StrictSetup::open(cwd.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory"))?)?)
         } else { None };
-        Self::spawn_prepared_command(shell, argv_override, extra_env, cols, rows, cell_w, cell_h, cwd, integration, setup)
+        let argv_override: Option<Vec<&OsStr>> = argv_override.map(|args| args.iter().map(OsStr::new).collect());
+        Self::spawn_prepared_command(OsStr::new(shell), argv_override.as_deref(), extra_env, cols, rows, cell_w, cell_h,
+            cwd.map(Path::new), integration, setup, false)
     }
 
+    /// `sh_on_enoexec`: when `execve` fails with ENOEXEC, retry as
+    /// `/bin/sh shell argv[1..]` (glibc `execvp`); only `spawn_exec` sets it.
     #[allow(clippy::too_many_arguments)]
     fn spawn_prepared_command(
-        shell: &str, argv_override: Option<&[&str]>, extra_env: &[(&str, &str)],
-        cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&str>,
+        shell: &OsStr, argv_override: Option<&[&OsStr]>, extra_env: &[(&str, &str)],
+        cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&Path>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, setup: Option<StrictSetup>,
+        sh_on_enoexec: bool,
     ) -> io::Result<Pty> {
         let strict = setup.as_ref().is_some_and(|s| s.directory.is_some());
         let setup_write = setup.as_ref().map_or(-1, |s| s.write.as_raw_fd());
         let setup_read = setup.as_ref().map_or(-1, |s| s.read.as_raw_fd());
         let setup_dir = setup.as_ref().and_then(|s| s.directory.as_ref()).map_or(-1, |d| d.as_raw_fd());
-        let shell_name = shell.rsplit('/').next().unwrap_or("sh").to_string();
+        let shell_name = shell.as_bytes().rsplit(|&b| b == b'/').next().map_or_else(|| "sh".into(), |name| String::from_utf8_lossy(name).into_owned());
 
         // Everything the child needs is prepared before fork(): after fork only
         // async-signal-safe calls are allowed.
-        let path = cstr(shell);
+        let path = cstr(shell.as_bytes());
         let injection = shell_integration_for(&shell_name, integration.as_ref().map(|(kind, _, _)| *kind));
         // A leading '-' in argv[0] makes a login shell; injected bash emulates one.
         let args: Vec<CString> = match (argv_override, injection.as_ref().and_then(|i| i.argv.as_ref())) {
-            (Some(a), _) => a.iter().map(|s| cstr(*s)).collect(),
+            (Some(a), _) => a.iter().map(|s| cstr(s.as_bytes())).collect(),
             (None, Some(a)) => a.iter().map(|s| cstr(s.as_str())).collect(),
             (None, None) => vec![cstr(format!("-{shell_name}"))],
         };
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
+        // The ENOEXEC retry: `sh`, the file, then the arguments after argv[0].
+        let sh_argv: Vec<*const libc::c_char> = if sh_on_enoexec {
+            [c"sh".as_ptr(), path.as_ptr()].into_iter()
+                .chain(args.iter().skip(1).map(|a| a.as_ptr()))
+                .chain(std::iter::once(std::ptr::null()))
+                .collect()
+        } else { Vec::new() };
         let injected_env = injection.map(|i| i.env).unwrap_or_default();
 
-        let target_dir = cwd
-            .filter(|d| !d.is_empty() && (strict || std::path::Path::new(d).is_dir()))
-            .map( String::from )
-            .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+        let target_dir: Vec<u8> = cwd
+            .filter(|d| !d.as_os_str().is_empty() && (strict || d.is_dir()))
+            .map(|d| d.as_os_str().as_bytes().to_vec())
+            .unwrap_or_else(|| std::env::var_os("HOME").map_or_else(|| b"/".to_vec(), |home| home.into_vec()));
 
-        let mut env: Vec<CString> = std::env::vars()
+        // Raw bytes: `vars()` panics on any non-UTF-8 variable, such as the
+        // `PWD` a shell exports in a non-UTF-8 directory.
+        let mut env: Vec<CString> = std::env::vars_os()
             .filter(|(k, _)| {
+                let k = k.as_bytes();
                 !matches!(
-                    k.as_str(),
-                    "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "PWD" | "OLDPWD"
-                ) && !injected_env.iter().any(|(ik, _)| ik == k)
-                    && !extra_env.iter().any(|(ek, _)| ek == k)
-                    && !k.starts_with("GHOSTTY_")
-                    && !k.starts_with("KITTY_")
-                    && !k.starts_with("ITERM_")
-                    && !k.starts_with("WEZTERM_")
+                    k,
+                    b"TERM" | b"COLORTERM" | b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION" | b"PWD" | b"OLDPWD"
+                ) && !injected_env.iter().any(|(ik, _)| ik.as_bytes() == k)
+                    && !extra_env.iter().any(|(ek, _)| ek.as_bytes() == k)
+                    && !k.starts_with(b"GHOSTTY_")
+                    && !k.starts_with(b"KITTY_")
+                    && !k.starts_with(b"ITERM_")
+                    && !k.starts_with(b"WEZTERM_")
             })
-            .map(|(k, v)| cstr(format!("{k}={v}")))
+            .map(|(k, v)| cstr([k.as_bytes(), b"=", v.as_bytes()].concat()))
             .collect();
         env.push(cstr("TERM=xterm-256color"));
         env.push(cstr("COLORTERM=truecolor"));
@@ -672,7 +701,7 @@ impl Pty {
         for (k, v) in extra_env {
             env.push(cstr(format!("{k}={v}")));
         }
-        env.push(cstr(format!("PWD={target_dir}")));
+        env.push(cstr([b"PWD=", target_dir.as_slice()].concat()));
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
             env.push(cstr("LANG=en_US.UTF-8"));
         }
@@ -824,7 +853,13 @@ impl Pty {
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 if setup_dir < 0 { libc::chdir(start_dir.as_ptr()); }
                 libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                if setup_write >= 0 { child_exec_failure(setup_write); }
+                // Read before any other call can change it.
+                let exec_errno = child_errno();
+                if sh_on_enoexec && exec_errno == libc::ENOEXEC {
+                    libc::execve(c"/bin/sh".as_ptr(), sh_argv.as_ptr(), envp.as_ptr());
+                }
+                // A failed `/bin/sh` retry still reports the file's own ENOEXEC.
+                if setup_write >= 0 { child_exec_failure(setup_write, exec_errno); }
                 libc::_exit(127);
             }
 
@@ -954,11 +989,15 @@ impl Pty {
     /// (e.g. `\r\n` + `PROMPT_SP` + multi-line Powerline prompt) so intermediate
     /// incomplete states don't trigger redundant GPU frames. When the shell exits
     /// or the `Pty` is dropped, the thread closes its descriptor and reaps the child.
+    /// `on_exit` then gets the child's exit code (`exit_code_from_wait_status`),
+    /// 137 when it let go of the tty but kept running and had to be killed, or
+    /// `None` when Litty ended it: the `Pty` was dropped or a reply could not be
+    /// queued.
     pub fn spawn_reader(
         &self,
         grid: Arc<Mutex<Grid>>,
         notify: impl Fn() + Send + 'static,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
     ) -> io::Result<()> {
         self.spawn_reader_using(grid, notify, on_exit, OutputBatching::DEFAULT, dup_cloexec, |task| {
             std::thread::Builder::new().name("pty-reader".into()).stack_size(256 * 1024).spawn(task)
@@ -969,7 +1008,7 @@ impl Pty {
         &self,
         grid: Arc<Mutex<Grid>>,
         notify: impl Fn() + Send + 'static,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
         batching: OutputBatching,
         duplicate: impl FnOnce(RawFd) -> io::Result<OwnedFd>,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>,
@@ -987,14 +1026,25 @@ impl Pty {
         let tx = self.tx.clone();
         let resized = self.resized.clone();
         let pid = self.pid;
-        struct ChildReaper(libc::pid_t);
+        /// Reaps the child when the thread ends, even by a panic; `finish` reaps
+        /// it on the normal path and returns its status.
+        struct ChildReaper(Option<libc::pid_t>);
+        impl ChildReaper {
+            fn finish(mut self) -> Option<libc::c_int> {
+                self.0.take().and_then(reap_child)
+            }
+        }
         impl Drop for ChildReaper {
             fn drop(&mut self) {
-                reap_child(self.0);
+                if let Some(pid) = self.0.take() {
+                    reap_child(pid);
+                }
             }
         }
         let result = spawn(Box::new(move || {
-                let _reaper = ChildReaper(pid);
+                let reaper = ChildReaper(Some(pid));
+                // Whether the child hung up on its own (EOF/EIO), so its status is its own.
+                let mut child_ended = false;
                 let raw = fd.as_raw_fd();
                 let mut buf = [0u8; 65536];
                 let mut parser = vte::Parser::new();
@@ -1010,9 +1060,11 @@ impl Pty {
                         if matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                             continue;
                         }
+                        child_ended = true;
                         break; // EIO: slave closed (shell exited)
                     }
                     if n == 0 {
+                        child_ended = true;
                         break;
                     }
 
@@ -1077,8 +1129,8 @@ impl Pty {
                 // (the writer thread exits once every sender is gone).
                 drop(tx);
                 drop(fd);
-                drop(_reaper);
-                on_exit();
+                let status = reaper.finish();
+                on_exit(status.filter(|_| child_ended).map(exit_code_from_wait_status));
             }));
         if let Err(e) = result {
             self.reaper.reader_failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1222,19 +1274,37 @@ fn wait_killed_child(job: FailedReap) {
 /// Reap the shell. Give it a moment to exit on hangup, then SIGKILL so a shell that
 /// ignores SIGHUP can never linger as an orphan. Safe to signal `pid` here: it cannot
 /// be reused until it has been waited for, and this is the only place that waits.
-fn reap_child(pid: libc::pid_t) {
+/// Returns the raw wait status, including the SIGKILL of a child that had to be
+/// killed (it let go of the tty but kept running); `None` when `waitpid` failed
+/// (not our child).
+fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status = 0;
     for _ in 0..40 {
         // SAFETY: plain libc FFI with a valid pointer.
         let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            return Some(status);
+        }
         if r != 0 {
-            return; // reaped, or not our child (ECHILD)
+            return None; // not our child (ECHILD)
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    unsafe {
+    // SAFETY: plain libc FFI with a valid pointer.
+    let r = unsafe {
         libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, &mut status, 0);
+        libc::waitpid(pid, &mut status, 0)
+    };
+    (r == pid).then_some(status)
+}
+
+/// A shell's `$?` for a raw wait status: the exit code, or 128 + the signal
+/// that killed the process.
+pub fn exit_code_from_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        libc::WEXITSTATUS(status)
     }
 }
 
@@ -1396,7 +1466,7 @@ mod tests {
             .expect("spawn env");
         let grid = Arc::new(Mutex::new(Grid::new(200, rows as usize)));
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(grid.clone(), || {}, move || { let _ = tx.send(()); }).expect("spawn reader");
+        pty.spawn_reader(grid.clone(), || {}, move |_| { let _ = tx.send(()); }).expect("spawn reader");
         rx.recv_timeout(std::time::Duration::from_secs(10)).expect("env exits");
         let g = grid.lock();
         let rows: Vec<String> = (0..rows as usize).map(|r| g.display_row(r).iter()
@@ -1579,7 +1649,7 @@ mod tests {
             let pty = Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
             let pid = pty.pid;
             let error = pty.spawn_reader_using(
-                Arc::new(Mutex::new(Grid::new(80, 24))), || {}, || {},
+                Arc::new(Mutex::new(Grid::new(80, 24))), || {}, |_| {},
                 OutputBatching::DEFAULT,
                 |fd| if fail_dup { Err(io::Error::from_raw_os_error(libc::EMFILE)) } else { dup_cloexec(fd) },
                 |_| Err(io::Error::from_raw_os_error(libc::EAGAIN)),
@@ -1616,7 +1686,7 @@ mod tests {
         let pty = spawn_hermetic_login_shell();
         let pid = pty.pid;
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move || {
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |_| {
             let _ = tx.send(());
         })
         .expect("spawn reader");
@@ -1648,7 +1718,7 @@ mod tests {
         pty.spawn_reader(grid, move || {
             let g = notify_grid.lock();
             let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
         let wait_for = |text: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1678,7 +1748,7 @@ mod tests {
         pty.spawn_reader_using(grid, move || {
             let g = notify_grid.lock();
             let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
-        }, || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+        }, |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(10);
         let until = deadline();
@@ -1719,7 +1789,7 @@ mod tests {
         let notify_grid = grid.clone();
         let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
         pty.spawn_reader_using(grid.clone(), move || { let _ = tx.send(row(&notify_grid.lock())); },
-            || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+            |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while let Ok(text) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
@@ -1955,7 +2025,7 @@ mod tests {
         let notify_grid = grid.clone();
         pty.spawn_reader(grid, move || {
             let _ = tx.send(screen(&notify_grid.lock()));
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
         // `%s` keeps the marker out of the echoed command line.
         pty.write(b"printf 'env%s=[%s]\\n' '' \"${ENV-unset}\"\r").unwrap();
@@ -1976,7 +2046,7 @@ mod tests {
         let pty = spawn_test_shell();
         let pid = pty.pid;
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move || {
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |_| {
             let _ = tx.send(());
         })
         .expect("spawn reader");
@@ -1999,7 +2069,7 @@ mod tests {
         let notify_grid = grid.clone();
         pty.spawn_reader(grid, move || {
             let _ = tx.send(screen(&notify_grid.lock()));
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
 
         // Let the shell finish starting up before typing.
@@ -2085,11 +2155,11 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         let setup = StrictSetup::open(original.to_str().unwrap()).unwrap();
         std::fs::rename(&original, &renamed).unwrap();
-        let pty = Pty::spawn_prepared_command("/bin/pwd", Some(&["pwd", "-P"]), &[], 80, 24, 8, 16,
-            Some(original.to_str().unwrap()), None, Some(setup)).unwrap();
+        let pty = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
+            Some(&original), None, Some(setup), false).unwrap();
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let (done, received) = mpsc::sync_channel(1);
-        pty.spawn_reader(grid.clone(), || {}, move || { done.send(()).unwrap(); }).unwrap();
+        pty.spawn_reader(grid.clone(), || {}, move |_| { done.send(()).unwrap(); }).unwrap();
         received.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         let text: String = grid.lock().display_row(0).iter()
             .filter_map(|cell| char::from_u32(cell.codepoint)).collect();
@@ -2099,8 +2169,8 @@ mod tests {
         std::fs::create_dir(&removed).unwrap();
         let setup = StrictSetup::open(removed.to_str().unwrap()).unwrap();
         std::fs::remove_dir(&removed).unwrap();
-        let result = Pty::spawn_prepared_command("/bin/pwd", Some(&["pwd", "-P"]), &[], 80, 24, 8, 16,
-            Some(removed.to_str().unwrap()), None, Some(setup));
+        let result = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
+            Some(&removed), None, Some(setup), false);
         let rejected = result.is_err();
         drop(result);
         std::fs::remove_dir(&renamed).unwrap();
@@ -2204,23 +2274,23 @@ mod tests {
         let fixture = resolve_fixture("bare");
         let root = fixture.0.to_str().unwrap();
         let path = format!("{root}/missing:{root}/bin:{root}/other");
-        assert_eq!(resolve_program("tool", Some(&path), None), Some(format!("{root}/bin/tool")));
+        assert_eq!(resolve_program(OsStr::new("tool"), Some(OsStr::new(&path)), None), Some(format!("{root}/bin/tool").into()));
         // Like execvp: a file without execute permission and a directory are skipped.
         let path = format!("{root}/bin:{root}/other");
-        assert_eq!(resolve_program("plain", Some(&path), None), None);
-        assert_eq!(resolve_program("sub", Some(&path), None), None);
-        assert_eq!(resolve_program("", Some(&path), None), None);
+        assert_eq!(resolve_program(OsStr::new("plain"), Some(OsStr::new(&path)), None), None);
+        assert_eq!(resolve_program(OsStr::new("sub"), Some(OsStr::new(&path)), None), None);
+        assert_eq!(resolve_program(OsStr::new(""), Some(OsStr::new(&path)), None), None);
     }
 
     #[test]
     fn a_name_with_a_slash_is_taken_relative_to_the_launch_directory_and_not_searched() {
         let fixture = resolve_fixture("slash");
         let root = fixture.0.to_str().unwrap();
-        assert_eq!(resolve_program("bin/tool", None, Some(&fixture.0)), Some(format!("{root}/bin/tool")));
-        assert_eq!(resolve_program(&format!("{root}/other/tool"), None, None), Some(format!("{root}/other/tool")));
+        assert_eq!(resolve_program(OsStr::new("bin/tool"), None, Some(&fixture.0)), Some(format!("{root}/bin/tool").into()));
+        assert_eq!(resolve_program(OsStr::new(&format!("{root}/other/tool")), None, None), Some(format!("{root}/other/tool").into()));
         let bin = format!("{root}/bin");
-        assert_eq!(resolve_program("./tool", Some(&bin), Some(std::path::Path::new("/"))), None);
-        assert_eq!(resolve_program("bin/tool", None, None), None, "no launch directory, no relative path");
+        assert_eq!(resolve_program(OsStr::new("./tool"), Some(OsStr::new(&bin)), Some(std::path::Path::new("/"))), None);
+        assert_eq!(resolve_program(OsStr::new("bin/tool"), None, None), None, "no launch directory, no relative path");
     }
 
     #[test]
@@ -2228,17 +2298,17 @@ mod tests {
         let fixture = resolve_fixture("empty");
         let root = fixture.0.to_str().unwrap();
         let other = fixture.0.join("other");
-        assert_eq!(resolve_program("tool", Some(":/nonexistent"), Some(&other)), Some(format!("{root}/other/tool")));
-        assert!(resolve_program("sh", None, None).is_some_and(|p| p.starts_with('/') && p.ends_with("/sh")));
+        assert_eq!(resolve_program(OsStr::new("tool"), Some(OsStr::new(":/nonexistent")), Some(&other)), Some(format!("{root}/other/tool").into()));
+        assert!(resolve_program(OsStr::new("sh"), None, None).is_some_and(|p| p.is_absolute() && p.ends_with("sh")));
     }
 
     #[test]
     fn an_exec_pane_runs_its_arguments_in_the_given_directory_and_counts_as_running() {
         let dir = std::fs::canonicalize(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
         let dir = dir.to_str().unwrap();
-        let argv: Vec<String> = ["sh", "-c", "printf 'arg=%s cwd=%s\\n' \"$1\" \"$(pwd -P)\"; read _", "sh", "a b"]
-            .map(String::from).to_vec();
-        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(dir), (80, 24), (8, 16)).expect("spawn the -e program");
+        let argv: Vec<OsString> = ["sh", "-c", "printf 'arg=%s cwd=%s\\n' \"$1\" \"$(pwd -P)\"; read _", "sh", "a b"]
+            .map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(Path::new(dir)), (80, 24), (8, 16)).expect("spawn the -e program");
         assert!(pty_output_contains(&pty, format!("arg=a b cwd={dir}").as_bytes()));
         assert!(pty.has_running_process(), "closing a -e pane ends its program");
         pty.write(b"\n").ok();
@@ -2248,12 +2318,81 @@ mod tests {
     fn an_exec_pane_whose_directory_is_gone_runs_in_home() {
         let home = std::fs::canonicalize(std::env::var("HOME").expect("HOME")).unwrap();
         let home = home.to_str().unwrap();
-        let argv: Vec<String> = ["sh", "-c", "printf 'cwd=%s|\\n' \"$(pwd -P)\"; read _"].map(String::from).to_vec();
+        let argv: Vec<OsString> = ["sh", "-c", "printf 'cwd=%s|\\n' \"$(pwd -P)\"; read _"].map(OsString::from).to_vec();
         let gone = format!("/nonexistent/litty-exec-{}", std::process::id());
-        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(&gone), (80, 24), (8, 16)).expect("spawn the -e program");
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(Path::new(&gone)), (80, 24), (8, 16)).expect("spawn the -e program");
         // The `|` ends the path: the test runs under $HOME, so a prefix match would pass without the fallback.
         assert!(pty_output_contains(&pty, format!("cwd={home}|").as_bytes()));
         pty.write(b"\n").ok();
+    }
+
+    /// A unique name next to the test binary, with a non-UTF-8 byte in it.
+    /// Linux only: APFS refuses names that are not valid UTF-8 (EILSEQ).
+    #[cfg(target_os = "linux")]
+    fn non_utf8_name(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        let mut name = format!("litty-exec-{tag}-").into_bytes();
+        name.push(0xff);
+        name.extend_from_slice(format!("-{}", std::process::id()).as_bytes());
+        std::env::current_exe().unwrap().parent().unwrap().join(OsString::from_vec(name))
+    }
+
+    /// An ASCII file name next to the test binary, usable inside `sh -c` text.
+    fn ascii_marker(tag: &str) -> std::path::PathBuf {
+        std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-exec-{tag}-{}.out", std::process::id()))
+    }
+
+    /// Removes a file or directory fixture when dropped.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_with_a_non_utf8_name_is_resolved() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = non_utf8_name("program");
+        let _cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_program(path.as_os_str(), None, None), Some(path.clone()));
+        let dir = path.parent().unwrap();
+        assert_eq!(resolve_program(path.file_name().unwrap(), Some(dir.as_os_str()), None), Some(path));
+    }
+
+    #[test]
+    fn an_exec_pane_passes_non_utf8_arguments_verbatim() {
+        use std::os::unix::ffi::OsStringExt;
+        let marker = ascii_marker("arg");
+        let _cleanup = RemoveOnDrop(marker.clone());
+        let script = format!("printf %s \"$1\" > '{}'; printf finished", marker.display());
+        let argv = [OsString::from("sh"), "-c".into(), script.into(), "sh".into(), OsString::from_vec(b"a\xffb".to_vec())];
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        assert!(pty_output_contains(&pty, b"finished"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"a\xffb");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_exec_pane_runs_in_a_non_utf8_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = non_utf8_name("cwd");
+        let _cleanup = RemoveOnDrop(dir.clone());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = ascii_marker("pwd");
+        let _marker_cleanup = RemoveOnDrop(marker.clone());
+        let script = format!("pwd -P > '{}'; printf \"%s\" \"$PWD\" >> '{}'; printf finished", marker.display(), marker.display());
+        let argv = ["sh", "-c", script.as_str()].map(OsString::from);
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, Some(&dir), (80, 24), (8, 16)).expect("spawn the -e program");
+        assert!(pty_output_contains(&pty, b"finished"));
+        let mut expected = std::fs::canonicalize(&dir).unwrap().as_os_str().as_bytes().to_vec();
+        expected.push(b'\n');
+        expected.extend_from_slice(dir.as_os_str().as_bytes());
+        assert_eq!(std::fs::read(&marker).unwrap(), expected, "the directory and $PWD, byte for byte");
     }
 
     #[test]
@@ -2264,20 +2403,100 @@ mod tests {
         pty.write(b"\n").ok();
     }
 
-    #[test]
-    fn an_exec_program_that_cannot_be_executed_is_an_error_not_a_pane() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = resolve_fixture("noexec");
-        // Passes the executable-file check but has no `#!`: execve fails with ENOEXEC.
-        let path = fixture.0.join("not-a-program");
-        std::fs::write(&path, "plain text\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = path.to_str().unwrap();
-        let error = Pty::spawn_exec(path, &[path.to_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
-        assert!(is_program_exec_failure(&error), "{error:?}");
-        let errno = error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
+    /// An executable `-e` file with `body`, next to the test binary. A child
+    /// writes it, so no write descriptor of this process can leak into a
+    /// parallel test's fork and make the exec fail with ETXTBSY.
+    fn exec_fixture(tag: &str, body: &str) -> (std::path::PathBuf, RemoveOnDrop) {
+        let path = std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-exec-{tag}-{}", std::process::id()));
+        let cleanup = RemoveOnDrop(path.clone());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", body])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing the fixture failed: {status}");
+        (path, cleanup)
+    }
+
+    /// The errno of a `ProgramExecFailed` from `spawn_exec`.
+    fn program_exec_errno(error: &io::Error) -> Option<i32> {
+        error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
             .and_then(|e| e.0.get_ref()).and_then(|e| e.downcast_ref::<ExecFailed>())
-            .and_then(|e| e.0.raw_os_error());
-        assert_eq!(errno, Some(libc::ENOEXEC));
+            .and_then(|e| e.0.raw_os_error())
+    }
+
+    #[test]
+    fn an_exec_file_without_a_shebang_runs_through_sh() {
+        let marker = ascii_marker("no-shebang");
+        let _marker_cleanup = RemoveOnDrop(marker.clone());
+        // No `#!`: execve fails with ENOEXEC and, like glibc `execvp`, `/bin/sh` runs it.
+        let (path, _cleanup) = exec_fixture("no-shebang", &format!("printf %s \"$1\" > '{}'\nprintf finished\n", marker.display()));
+        let argv = [path.clone().into_os_string(), OsString::from("hi")];
+        let pty = Pty::spawn_exec(&path, &argv, None, (80, 24), (8, 16)).expect("the file runs through /bin/sh");
+        assert!(pty_output_contains(&pty, b"finished"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"hi", "the arguments after argv[0] reach the script");
+    }
+
+    #[test]
+    fn an_exec_file_with_a_missing_interpreter_is_still_an_error() {
+        // ENOENT, not ENOEXEC: only a file without `#!` goes to `/bin/sh`.
+        let (path, _cleanup) = exec_fixture("missing-interp", "#!/nonexistent/interp\n");
+        let error = Pty::spawn_exec(&path, &[path.clone().into_os_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
+        assert!(is_program_exec_failure(&error), "{error:?}");
+        assert_eq!(program_exec_errno(&error), Some(libc::ENOENT));
+    }
+
+    /// The raw `waitpid` status of `sh -c script`.
+    fn wait_status_of(script: &str) -> libc::c_int {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Command::new("/bin/sh").args(["-c", script]).status().expect("run sh").into_raw()
+    }
+
+    #[test]
+    fn wait_statuses_map_to_shell_exit_codes() {
+        assert_eq!(exit_code_from_wait_status(wait_status_of("exit 0")), 0);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("exit 3")), 3);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("kill -KILL $$")), 128 + libc::SIGKILL);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("kill -TERM $$")), 128 + libc::SIGTERM);
+    }
+
+    #[test]
+    fn the_reader_reports_the_child_exit_code() {
+        let argv: Vec<OsString> = ["sh", "-c", "exit 7"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(7));
+    }
+
+    #[test]
+    fn a_reader_shut_down_by_drop_reports_no_exit_code() {
+        let argv: Vec<OsString> = ["sh", "-c", "sleep 30"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        drop(pty);
+        // The user ended the program (closed its pane): it has no status of its own.
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
+    }
+
+    /// Linux only: on macOS the controlling terminal of the session leader keeps
+    /// the slave open after it closes fds 0-2, so the reader never sees EIO and
+    /// this fixture cannot reach the reaper's kill path.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_that_must_be_killed_reports_the_kill() {
+        // Lets go of the tty (the reader sees EIO) but keeps running, so the
+        // reaper's grace runs out and it kills the child. The user did not end
+        // it, so the kill is its status, not a success. `exec` so no orphaned
+        // `sleep` outlives the killed shell.
+        let argv: Vec<OsString> = ["sh", "-c", "exec </dev/null >/dev/null 2>&1; exec sleep 30"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(128 + libc::SIGKILL));
     }
 }
