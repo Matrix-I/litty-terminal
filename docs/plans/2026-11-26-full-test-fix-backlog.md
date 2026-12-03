@@ -763,6 +763,36 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed on fix/linux-dialog-shell-polish, tick after merge: a zenity
   that cannot show the update prompt is reported on stderr and by a
   desktop notification each time; other alerts notify once per title.
+- [ ] **Follow-up** (S4, L) — the update prompt's no-dialog notification
+  repeats the question ("Would you like to download and install…") and
+  resolves to Cancel without saying so; add "No action was taken" and how
+  to update (`litty +update`). Found in the `fix/linux-dialog-shell-polish`
+  review.
+- [ ] **Follow-up** (S4, L) — `docs/guide/installation.md` (lines 29-30,
+  77-80) describes the no-zenity behavior only for paste and close; add
+  that other alerts go to stderr and a desktop notification. Found in the
+  `fix/linux-dialog-shell-polish` review.
+- [ ] **Follow-up** (S4, L, unconfirmed) — Linux `alert` now waits with
+  `.output()` (EOF on zenity's stdout/stderr) instead of `.status()`; a
+  GTK/D-Bus helper that inherits the pipe and outlives zenity would block
+  the event loop after OK. Check with `strace -f` on a session without a
+  bus; if real, read only until zenity exits. Found in the
+  `fix/linux-dialog-shell-polish` review.
+- [ ] **Follow-up** (S4, L) — no-dialog stderr lines keep the body's
+  newlines, so a multi-line alert (curl error, release tag) prints extra
+  lines that can look like separate `litty:` lines; indent continuation
+  lines. Found in the `fix/linux-dialog-shell-polish` review.
+- [ ] **Follow-up** (S4, L) — the `$SHELL` warning picks the lock wording
+  by basename, so a missing `SHELL=/home/u/bin/false` says "locks the
+  account" instead of "cannot be executed" (wording only; `resolve_shell`
+  classifies the same way). Found in the `fix/linux-dialog-shell-polish`
+  review.
+- [ ] **Follow-up** (S4, L) — test gaps left by
+  `fix/linux-dialog-shell-polish`: `report_no_dialog`'s stderr and
+  notification plumbing, `running_shell()` calling `shell_from_env`, the
+  `A::Paste` arm and the IME routing in `src/app/ime.rs` have no test of
+  their own (their helpers do); the xdg-open smoke's `$BROWSER` now lives
+  under `target/`, which `xdg-open` splits on spaces and `:`.
 
 ## 8. Performance — `perf/<topic>`
 
