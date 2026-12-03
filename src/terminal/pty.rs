@@ -2324,6 +2324,8 @@ mod tests {
     }
 
     /// A unique name next to the test binary, with a non-UTF-8 byte in it.
+    /// Linux only: APFS refuses names that are not valid UTF-8 (EILSEQ).
+    #[cfg(target_os = "linux")]
     fn non_utf8_name(tag: &str) -> std::path::PathBuf {
         use std::os::unix::ffi::OsStringExt;
         let mut name = format!("litty-exec-{tag}-").into_bytes();
@@ -2347,6 +2349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_program_with_a_non_utf8_name_is_resolved() {
         use std::os::unix::fs::PermissionsExt;
         let path = non_utf8_name("program");
@@ -2371,6 +2374,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn an_exec_pane_runs_in_a_non_utf8_directory() {
         use std::os::unix::ffi::OsStrExt;
         let dir = non_utf8_name("cwd");
