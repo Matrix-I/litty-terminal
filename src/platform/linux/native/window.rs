@@ -190,10 +190,12 @@ impl NativeWindow {
             WindowEvent::ScaleFactorChanged(scale) => {
                 let mut guard = self.inner.lock();
                 guard.scale_factor = scale;
-                // A Wayland scale change resizes the buffer without a
-                // `Resized` of its own; the app re-reads the size next.
-                if let Some(Backend::Wayland(wl)) = &guard.backend {
-                    guard.inner_size = wl.inner_size();
+                // A scale change resizes the window (Wayland: its buffer)
+                // before any `Resized`; the app re-reads the size next.
+                match &guard.backend {
+                    Some(Backend::Wayland(wl)) => guard.inner_size = wl.inner_size(),
+                    Some(Backend::X11(x11)) => guard.inner_size = x11.inner_size(),
+                    None => {}
                 }
             }
             WindowEvent::StateChanged { maximized, fullscreen } => {
@@ -572,6 +574,37 @@ mod tests {
         let served = server_size(&x11);
         assert_ne!(served, created, "the server window was resized");
         assert_eq!(win.inner_size(), served);
+    }
+
+    /// An `Xft.dpi` change resizes the window to keep its logical size, and
+    /// the app re-reads `inner_size()` right then (a config-sized window is
+    /// resized in cells from it): it must already be the new size.
+    #[test]
+    fn an_x11_scale_change_updates_the_cached_inner_size() {
+        use super::super::x11::tests::{apply_configures_at_once, apply_scale, test_window_from};
+        let spec = WindowSpec {
+            title: "litty-native-scale-change-test",
+            decorations: true,
+            visible: false,
+            transparent: false,
+            inner_size: LogicalSize::new(200.0, 100.0),
+            position: None,
+        };
+        let Some(x11) = test_window_from(&spec) else { return };
+        apply_configures_at_once(&x11);
+        let win = with_x11_backend(x11.clone());
+        // The host's own `Xft.dpi` may already give any fixed scale.
+        let (size, host_scale) = x11.geometry();
+        let scale = host_scale + 1.0;
+        let logical = size.to_logical(host_scale);
+        let mut events = Vec::new();
+        apply_scale(&x11, scale, &mut events);
+        for event in &events {
+            win.observe(event);
+        }
+        assert!(events.iter().any(|e| matches!(e, WindowEvent::ScaleFactorChanged(s) if *s == scale)), "{events:?}");
+        let expected = PhysicalSize::new((logical.width * scale).round() as u32, (logical.height * scale).round() as u32);
+        assert_eq!(win.inner_size(), expected);
     }
 
     /// The app re-reads `inner_size()` on focus changes; a stale size makes

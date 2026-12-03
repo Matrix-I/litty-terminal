@@ -1080,6 +1080,12 @@ impl X11Window {
         self.send_wm_message(c"_NET_WM_STATE", [c_long::from(maximized), vert, horz, 1, 0]);
     }
 
+    /// The size last requested or reported, in pixels: ahead of the
+    /// `ConfigureNotify` for a resize Litty made itself.
+    pub fn inner_size(&self) -> PhysicalSize<u32> {
+        self.0.geometry.lock().size
+    }
+
     /// Resize to a logical size at the window's scale. The WM may grant
     /// another size; its `ConfigureNotify` then updates the geometry.
     /// Before the first map, a window `create` centred moves with it, so
@@ -1318,6 +1324,12 @@ impl X11Window {
     fn update_scale(&self, events: &mut Vec<WindowEvent>) {
         let w = &self.0;
         let scale = unsafe { read_scale(&w.lib, w.display, w.resources_root) };
+        self.apply_scale(scale, events);
+    }
+
+    /// Take `scale` (from `Xft.dpi`), keeping the logical size.
+    fn apply_scale(&self, scale: f64, events: &mut Vec<WindowEvent>) {
+        let w = &self.0;
         let mut geometry = w.geometry.lock();
         if scale == geometry.scale {
             return;
@@ -1588,6 +1600,12 @@ pub(super) mod tests {
             position: None,
         };
         test_window_from(&spec)
+    }
+
+    /// `Xft.dpi` changed to `scale`, without touching the shared display's
+    /// resources that parallel tests read.
+    pub(in crate::platform::linux::native) fn apply_scale(win: &X11Window, scale: f64, events: &mut Vec<WindowEvent>) {
+        win.apply_scale(scale, events);
     }
 
     /// A window of `spec`, or `None` (a skip) without a usable X display.
