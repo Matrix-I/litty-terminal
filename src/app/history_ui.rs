@@ -121,7 +121,18 @@ impl HistorySearch {
 
     /// Append a character to the search query and update results.
     pub(super) fn append_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
         self.query.push(c);
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.refilter();
+    }
+
+    /// Append committed text: only its first line, without control characters.
+    pub(super) fn append_str(&mut self, text: &str) {
+        self.query.extend(text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()));
         self.selected = 0;
         self.scroll_offset = 0;
         self.refilter();
@@ -267,6 +278,44 @@ mod tests {
         let ctrl = crate::keymap::Mods { ctrl: true, ..Default::default() };
         assert!(!s.type_key(&Key::Named(NamedKey::Space), ctrl));
         assert_eq!(s.query, "zeta !neg");
+    }
+
+    #[test]
+    fn committed_text_keeps_only_its_first_line() {
+        let mut s = search(&["ab one", "cd two"]);
+        s.append_str("ab\ncd");
+        assert_eq!(s.query, "ab");
+    }
+
+    #[test]
+    fn committed_text_drops_control_characters() {
+        let mut s = search(&["ab one", "cd two"]);
+        s.append_str("a\x1bb");
+        assert_eq!(s.query, "ab");
+    }
+
+    #[test]
+    fn a_typed_line_break_leaves_the_query_unchanged() {
+        let mut s = search(&["ab one", "cd two"]);
+        s.append_str("ab");
+        s.append_char('\n');
+        assert_eq!(s.query, "ab");
+    }
+
+    #[test]
+    fn committed_text_resets_selection_and_refilters() {
+        let items = ["cmd 1", "cmd 2", "cmd 3", "zzz"];
+        let mut s = search(&items);
+        s.selected = 2;
+        s.scroll_offset = 1;
+        s.append_str("cmd");
+        assert_eq!((s.selected, s.scroll_offset), (0, 0));
+        let mut fresh = search(&items);
+        fresh.query = "cmd".into();
+        fresh.refilter();
+        let rows = |h: &HistorySearch| h.filtered.iter().map(|m| (m.item_index, m.score)).collect::<Vec<_>>();
+        assert_eq!(rows(&s).len(), 3);
+        assert_eq!(rows(&s), rows(&fresh));
     }
 
     #[test]

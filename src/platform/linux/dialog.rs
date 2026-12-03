@@ -7,18 +7,125 @@ pub fn close_progress_dialog() {}
 /// Returns the index of the chosen button. The first button is the default
 /// action, the last one is Cancel, and any in between become extra buttons.
 /// Closing the dialog, `Esc`, or a missing `zenity` all resolve to the last
-/// button so a dismissal never triggers a side effect.
+/// button so a dismissal never triggers a side effect. When no dialog can be
+/// shown, the title and text go to stderr and a desktop notification every
+/// time: the caller asked a question the user never saw.
 pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
-    run_choice(zenity_bin(), title, text, buttons).unwrap_or(buttons.len().saturating_sub(1))
+    alert_choice_with(zenity_bin(), title, text, buttons, report_no_dialog)
+}
+
+/// `alert_choice` with the dialog tool and the no-dialog report injected.
+/// Its report always notifies: the caller asked a question the user never saw.
+fn alert_choice_with(bin: &str, title: &str, text: &str, buttons: &[&str], notify: impl FnOnce(NoDialog)) -> usize {
+    run_choice(bin, title, text, buttons).unwrap_or_else(|| {
+        notify(NoDialog { title: title.to_string(), body: no_dialog_notice(text), always: true, error: None });
+        buttons.len().saturating_sub(1)
+    })
+}
+
+/// An alert that no dialog showed, as handed to the reporter.
+#[derive(Debug, PartialEq)]
+struct NoDialog {
+    title: String,
+    /// The alert text plus why no dialog appeared.
+    body: String,
+    /// Notify on every failure, not only the first one per title.
+    always: bool,
+    /// Why the dialog tool could not be started, if it could not.
+    error: Option<String>,
+}
+
+/// Titles whose no-dialog notification was already shown by `alert`.
+static NOTIFIED_TITLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The message plus why it arrives as a notification instead of a dialog.
+fn no_dialog_notice(text: &str) -> String {
+    format!("{text}\n\nLitty could not show a dialog (zenity is missing or cannot open a window).")
+}
+
+/// Escapes control characters other than newline, so text from a remote
+/// release note or a shell history file cannot drive the user's terminal.
+fn escape_for_stderr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() && c != '\n' {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// True the first time `title` is seen, which records it. Keyed by title so
+/// one failing alert cannot silence a different one.
+fn first_for_title(seen: &std::sync::Mutex<Vec<String>>, title: &str) -> bool {
+    // A poisoned lock only means another thread panicked mid-push; the list is still usable.
+    let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.iter().any(|t| t == title) {
+        return false;
+    }
+    seen.push(title.to_string());
+    true
+}
+
+/// Writes the alert to stderr every time and shows it as a desktop
+/// notification as `report_no_dialog_with` decides.
+fn report_no_dialog(report: NoDialog) {
+    eprintln!("{}", stderr_report(&report));
+    report_no_dialog_with(
+        &NOTIFIED_TITLES,
+        &report.title,
+        &report.body,
+        report.always,
+        crate::platform::process::show_notification,
+    );
+}
+
+/// The stderr line for `report`, control characters escaped.
+fn stderr_report(report: &NoDialog) -> String {
+    let mut line = format!("litty: {}: {}", escape_for_stderr(&report.title), escape_for_stderr(&report.body));
+    if let Some(error) = &report.error {
+        line.push_str(&format!(" (cannot start zenity: {})", escape_for_stderr(error)));
+    }
+    line
+}
+
+/// Calls `show` when `always` or the first time `title` is seen in `seen`,
+/// so a repeating alert cannot flood the desktop while a different title is
+/// still reported.
+fn report_no_dialog_with(
+    seen: &std::sync::Mutex<Vec<String>>, title: &str, body: &str, always: bool, show: impl FnOnce(&str, &str),
+) {
+    if always || first_for_title(seen, title) {
+        show(title, body);
+    }
 }
 
 /// `None` when the dialog tool cannot be started at all (not installed or
 /// not executable) or ran without showing its dialog, so a caller can tell
 /// that apart from a Cancel.
 fn run_choice(bin: &str, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
+    run_command(dialog_command(bin, zenity_args(title, text, buttons)), buttons)
+}
+
+/// A dialog command with stdout piped and every inherited `ZENITY_*` and
+/// `DIALOG_*` variable removed: zenity reads these for its exit codes, so an
+/// inherited `DIALOG_CANCEL=255` made a Cancel read as "no dialog".
+fn dialog_command(bin: &str, args: Vec<String>) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
-    cmd.args(zenity_args(title, text, buttons));
+    cmd.args(args);
     cmd.stdout(std::process::Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        let bytes = key.as_encoded_bytes();
+        if bytes.starts_with(b"ZENITY_") || bytes.starts_with(b"DIALOG_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+fn run_command(mut cmd: std::process::Command, buttons: &[&str]) -> Option<usize> {
     let out = cmd.output().ok()?;
     if !dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) {
         return None;
@@ -85,10 +192,22 @@ fn info_args(title: &str, text: &str) -> Vec<String> {
     ["--info", "--title", title, "--text", text, "--no-markup"].into_iter().map(String::from).collect()
 }
 
+/// Shows an informational dialog. When it cannot be shown, the title and
+/// text go to stderr every time and to a desktop notification the first time
+/// each title fails.
 pub fn alert(title: &str, text: &str) {
-    let _ = std::process::Command::new(zenity_bin())
-        .args(info_args(title, text))
-        .status();
+    alert_with(zenity_bin(), title, text, report_no_dialog);
+}
+
+/// `alert` with the dialog tool and the no-dialog report injected. Its
+/// report notifies once per title: an informational alert may repeat.
+fn alert_with(bin: &str, title: &str, text: &str, notify: impl FnOnce(NoDialog)) {
+    let error = match dialog_command(bin, info_args(title, text)).output() {
+        Ok(out) if dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) => return,
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    notify(NoDialog { title: title.to_string(), body: no_dialog_notice(text), always: false, error });
 }
 
 #[cfg(test)]
@@ -96,6 +215,155 @@ mod tests {
     use super::*;
 
     const UPDATE: [&str; 3] = ["Update Now", "View Release", "Cancel"];
+
+    /// Removes a test fixture file when dropped.
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// An executable `/bin/sh` fixture named `litty-dialog-<name>-<pid>` next
+    /// to the test binary (a `noexec` /tmp cannot stop it running). It touches
+    /// the returned `.ran` marker first, then runs `body`. The guards remove
+    /// both files.
+    ///
+    /// A child shell writes the file: had this process written it, a test
+    /// thread forking at that moment could inherit the write descriptor and
+    /// make the exec fail with ETXTBSY.
+    fn script_fixture(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf, [Remove; 2]) {
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let path = dir.join(format!("litty-dialog-{name}-{}", std::process::id()));
+        let marker = dir.join(format!("litty-dialog-{name}-{}.ran", std::process::id()));
+        let guards = [Remove(path.clone()), Remove(marker.clone())];
+        let script = format!("#!/bin/sh\n: > '{}'\n{body}", marker.display());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", &script])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing the fixture failed: {status}");
+        (path, marker, guards)
+    }
+
+    /// Records every report a notify closure receives.
+    type Calls = std::cell::RefCell<Vec<NoDialog>>;
+
+    fn record(calls: &Calls) -> impl FnOnce(NoDialog) + '_ {
+        |report| calls.borrow_mut().push(report)
+    }
+
+    /// The report `alert_choice_with` gives for title "T" and text "x".
+    fn choice_report() -> NoDialog {
+        NoDialog { title: "T".into(), body: no_dialog_notice("x"), always: true, error: None }
+    }
+
+    /// The report `alert_with` gives for title "T" and text "x".
+    fn alert_report(error: Option<String>) -> NoDialog {
+        NoDialog { title: "T".into(), body: no_dialog_notice("x"), always: false, error }
+    }
+
+    #[test]
+    fn an_alert_choice_without_zenity_resolves_to_cancel_and_notifies() {
+        let calls = Calls::default();
+        assert_eq!(alert_choice_with("/nonexistent/zenity", "T", "x", &UPDATE, record(&calls)), 2);
+        assert_eq!(*calls.borrow(), [choice_report()]);
+    }
+
+    #[test]
+    fn an_alert_choice_that_cannot_open_a_display_notifies() {
+        let (path, marker, _guards) =
+            script_fixture("alert-nodisplay", "echo 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n");
+        let calls = Calls::default();
+        assert_eq!(alert_choice_with(path.to_str().unwrap(), "T", "x", &UPDATE, record(&calls)), 2);
+        assert!(marker.exists(), "the dialog script must have run");
+        assert_eq!(*calls.borrow(), [choice_report()]);
+    }
+
+    #[test]
+    fn a_cancelled_alert_choice_does_not_notify() {
+        let (path, marker, _guards) = script_fixture("alert-cancel", "exit 1\n");
+        let calls = Calls::default();
+        assert_eq!(alert_choice_with(path.to_str().unwrap(), "T", "x", &UPDATE, record(&calls)), 2);
+        assert!(marker.exists(), "the dialog script must have run");
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+    }
+
+    #[test]
+    fn an_alert_notifies_only_when_it_cannot_be_shown() {
+        let missing = Calls::default();
+        alert_with("/nonexistent/zenity", "T", "x", record(&missing));
+        let missing = missing.into_inner();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        let error = missing[0].error.clone();
+        assert!(error.as_deref().is_some_and(|e| e.contains("No such file")), "{error:?}");
+        assert_eq!(missing, [alert_report(error)]);
+
+        let (path, marker, _guards) =
+            script_fixture("alert-info-nodisplay", "echo 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n");
+        let no_display = Calls::default();
+        alert_with(path.to_str().unwrap(), "T", "x", record(&no_display));
+        assert!(marker.exists(), "the dialog script must have run");
+        assert_eq!(*no_display.borrow(), [alert_report(None)]);
+
+        let (path, marker, _guards) = script_fixture("alert-ok", "exit 0\n");
+        let shown = Calls::default();
+        alert_with(path.to_str().unwrap(), "T", "x", record(&shown));
+        assert!(marker.exists(), "the dialog script must have run");
+        assert!(shown.borrow().is_empty(), "{:?}", shown.borrow());
+    }
+
+    #[test]
+    fn a_report_that_always_notifies_shows_every_time() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let shown = std::cell::RefCell::new(Vec::new());
+        for _ in 0..2 {
+            report_no_dialog_with(&seen, "Update Available", "b", true, |t, b| shown.borrow_mut().push(format!("{t}|{b}")));
+        }
+        assert_eq!(*shown.borrow(), ["Update Available|b", "Update Available|b"]);
+    }
+
+    #[test]
+    fn a_report_that_does_not_always_notify_shows_once_per_title() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let shown = std::cell::RefCell::new(Vec::new());
+        for title in ["History", "History", "Update Check Failed"] {
+            report_no_dialog_with(&seen, title, "b", false, |t, _| shown.borrow_mut().push(t.to_string()));
+        }
+        assert_eq!(*shown.borrow(), ["History", "Update Check Failed"]);
+    }
+
+    #[test]
+    fn the_stderr_report_names_a_spawn_error_escaped() {
+        let mut report = alert_report(None);
+        report.title = "T\x1b".into();
+        assert_eq!(stderr_report(&report), format!("litty: T\\u{{1b}}: {}", no_dialog_notice("x")));
+        report.error = Some("No such file\x07".into());
+        assert!(stderr_report(&report).ends_with(" (cannot start zenity: No such file\\u{7})"), "{}", stderr_report(&report));
+    }
+
+    #[test]
+    fn the_no_dialog_notice_keeps_the_message_and_explains_why() {
+        assert_eq!(
+            no_dialog_notice("x"),
+            "x\n\nLitty could not show a dialog (zenity is missing or cannot open a window)."
+        );
+    }
+
+    #[test]
+    fn control_characters_are_escaped_for_stderr_but_newlines_kept() {
+        assert_eq!(escape_for_stderr("a\x1b]0;p\x07\nb"), "a\\u{1b}]0;p\\u{7}\nb");
+    }
+
+    #[test]
+    fn each_title_is_notified_once_independently() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        assert!(first_for_title(&seen, "History"));
+        assert!(!first_for_title(&seen, "History"));
+        // A history failure must not silence the update notice.
+        assert!(first_for_title(&seen, "Update Check Failed"));
+    }
 
     #[test]
     fn three_buttons_map_to_ok_extra_and_cancel() {
@@ -174,29 +442,44 @@ mod tests {
 
     #[test]
     fn a_dialog_tool_that_fails_to_open_is_reported_as_missing() {
-        use std::os::unix::fs::PermissionsExt;
-        // Next to the test binary: a `noexec` /tmp cannot stop it running.
-        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        let path = dir.join(format!("litty-dialog-nodisplay-{}", std::process::id()));
-        struct Remove(std::path::PathBuf);
-        impl Drop for Remove {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let marker = dir.join(format!("litty-dialog-nodisplay-{}.ran", std::process::id()));
-        let _remove_marker = Remove(marker.clone());
         // The marker proves the script ran: an exec failure (e.g. ETXTBSY) must not pass the test.
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\n: > '{}'\necho 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _remove = Remove(path.clone());
+        let (path, marker, _guards) =
+            script_fixture("nodisplay", "echo 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n");
         assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &["Paste", "Cancel"]), None);
         assert!(marker.exists(), "the dialog script must have run");
         // The update dialog keeps resolving a failure to its last button.
         assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &UPDATE).unwrap_or(UPDATE.len() - 1), 2);
+    }
+
+    /// Child of `inherited_dialog_exit_code_variables_do_not_reach_zenity`:
+    /// runs with `DIALOG_CANCEL` and `ZENITY_CANCEL` set to 255.
+    #[test]
+    #[ignore = "run in a child process by inherited_dialog_exit_code_variables_do_not_reach_zenity"]
+    fn inherited_dialog_env_child() {
+        let Some(path) = std::env::var_os("LITTY_DIALOG_FIXTURE") else { return };
+        assert!(std::env::var_os("DIALOG_CANCEL").is_some(), "the variable must be inherited");
+        assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &["Paste", "Cancel"]), Some(1));
+    }
+
+    #[test]
+    fn inherited_dialog_exit_code_variables_do_not_reach_zenity() {
+        // Exits like zenity's Cancel unless an inherited variable remaps it.
+        let (path, marker, _guards) =
+            script_fixture("inherited-env", "exit \"${DIALOG_CANCEL:-${ZENITY_CANCEL:-1}}\"\n");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::linux::dialog::tests::inherited_dialog_env_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LITTY_DIALOG_FIXTURE", &path)
+            .env("DIALOG_CANCEL", "255")
+            .env("ZENITY_CANCEL", "255")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child failed: {status}");
+        assert!(marker.exists(), "the dialog script must have run");
     }
 }

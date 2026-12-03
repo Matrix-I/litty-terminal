@@ -105,6 +105,13 @@ fn run_copy(request: CopyRequest) {
     eprintln!("litty: clipboard helper failed or timed out");
 }
 
+/// Milliseconds to hand to `poll`, rounded up and capped at 5. A sub-millisecond
+/// remainder rounded down to 0 would only poll without waiting and spin until
+/// the deadline (same rule as `read_write_millis` in notify_bus.rs).
+fn poll_wait_millis(left: std::time::Duration) -> i32 {
+    left.as_nanos().div_ceil(1_000_000).min(5) as i32
+}
+
 /// Nonblocking writes bound both a helper that stops reading and one that never exits.
 fn write_clipboard_child(command: &mut std::process::Command, text: &[u8], deadline: std::time::Instant) -> bool {
     write_clipboard_child_using(command, text, deadline, std::time::Instant::now, |command| command.spawn())
@@ -136,7 +143,7 @@ fn write_clipboard_child_using(
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-                    let wait = deadline.saturating_duration_since(now()).as_millis().min(5) as i32;
+                    let wait = poll_wait_millis(deadline.saturating_duration_since(now()));
                     unsafe { libc::poll(&mut pfd, 1, wait); }
                 }
                 Err(_) => return None,
@@ -146,7 +153,7 @@ fn write_clipboard_child_using(
         loop {
             if let Some(status) = child.try_wait().ok()? { return status.success().then_some(()); }
             if now() >= deadline { return None; }
-            let wait = deadline.saturating_duration_since(now()).as_millis().min(5) as i32;
+            let wait = poll_wait_millis(deadline.saturating_duration_since(now()));
             unsafe { libc::poll(std::ptr::null_mut(), 0, wait); }
         }
     })().is_some();
@@ -215,7 +222,7 @@ fn read_clipboard_child(command: &mut std::process::Command, deadline: std::time
             if eof && status.is_some() { return Some(output); }
             // EOF can precede process exit; avoid polling a permanently hung-up fd.
             let mut pfd = libc::pollfd { fd: if eof { -1 } else { fd }, events: libc::POLLIN, revents: 0 };
-            let wait = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().min(5) as i32;
+            let wait = poll_wait_millis(deadline.saturating_duration_since(std::time::Instant::now()));
             unsafe { libc::poll(&mut pfd, 1, wait); }
         }
     })();
@@ -270,6 +277,17 @@ pub(crate) fn read_clipboard_with(cmds: &'static [(&'static str, &'static [&'sta
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poll_waits_round_up_and_stay_capped() {
+        use std::time::Duration;
+        assert_eq!(super::poll_wait_millis(Duration::ZERO), 0);
+        assert_eq!(super::poll_wait_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(super::poll_wait_millis(Duration::from_micros(999)), 1);
+        assert_eq!(super::poll_wait_millis(Duration::from_millis(1)), 1);
+        assert_eq!(super::poll_wait_millis(Duration::from_micros(1001)), 2);
+        assert_eq!(super::poll_wait_millis(Duration::from_secs(1)), 5);
+    }
+
     #[test]
     fn clipboard_accepts_a_copy_while_two_helpers_are_busy() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();

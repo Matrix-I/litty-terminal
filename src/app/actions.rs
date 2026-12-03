@@ -169,19 +169,9 @@ pub(super) fn run_tab_action(
             }
         }
         A::Paste => {
-            if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty())
-                && let Some(pane) = s.tabs[s.active].active_pane() {
-                    let bracketed = {
-                        let mut g = pane.grid.lock();
-                        g.reset_display();
-                        g.modes.bracketed_paste
-                    };
-                    if !confirmed_paste(pane.id, &text, bracketed, s.config.paste_confirm) {
-                        return true;
-                    }
-                    write_pane_input(pane,&mut s.ai,&paste_payload(&text, bracketed));
-                    s.window.request_redraw();
-                }
+            if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty()) {
+                return paste_text(s, &text);
+            }
         }
         // A single in-window tab: move between native macOS tabs, if any.
         A::PrevTab if tabs < 2 => return platform::select_native_tab(&s.window, -1, None),

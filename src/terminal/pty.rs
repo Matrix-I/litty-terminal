@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::terminal::escape_controls;
 use crate::terminal::grid::Grid;
 
 #[derive(Debug)]
@@ -370,6 +371,23 @@ pub(super) fn is_account_lock_shell(path: &str) -> bool {
     matches!(path.rsplit('/').next(), Some("nologin" | "false"))
 }
 
+/// The warning for a rejected `$SHELL` `bad` replaced by `shell`, with the
+/// exec `error` if one was seen. A lock shell is named as such, since it is
+/// rejected by design rather than because it failed. Every part is escaped:
+/// `$SHELL` comes from the environment and must not drive the terminal.
+fn rejected_shell_warning(bad: &str, shell: &str, error: Option<&str>) -> String {
+    let (bad_shown, shell_shown) = (escape_controls(bad), escape_controls(shell));
+    let reason = if is_account_lock_shell(bad) {
+        "locks the account".to_string()
+    } else {
+        match error {
+            Some(error) => format!("cannot be executed: {}", escape_controls(error)),
+            None => "cannot be executed".to_string(),
+        }
+    };
+    format!("litty: SHELL={bad_shown} {reason}; starting {shell_shown}")
+}
+
 struct ShellChoice { path: String, rejected: Option<String> }
 
 /// The shell a new pane runs (ISSUE-017): `$SHELL` when it can be executed.
@@ -424,10 +442,15 @@ pub(crate) fn resolve_program(name: &str, path_var: Option<&str>, cwd: Option<&s
 /// threaded process is unsound), so readers ask here.
 static RUNNING_SHELL: Mutex<Option<String>> = Mutex::new(None);
 
-/// The shell panes run: the one the last spawn started, else a non-empty
-/// `$SHELL` (no pane yet).
+/// The shell panes run: the one the last spawn started, else `$SHELL` (no
+/// pane yet) unless it is empty or an account-lock shell, which no pane would
+/// run. `None` then, so callers use their default.
 pub fn running_shell() -> Option<String> {
-    RUNNING_SHELL.lock().clone().or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+    RUNNING_SHELL.lock().clone().or_else(|| shell_from_env(std::env::var("SHELL").ok()))
+}
+
+fn shell_from_env(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.is_empty() && !is_account_lock_shell(s))
 }
 
 /// The user's login shell from the passwd database.
@@ -516,10 +539,7 @@ impl Pty {
             match Self::spawn_prepared_command(shell, None, &extra_env, cols, rows, cell_w, cell_h, cwd, integration.clone(), Some(setup)) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
-                        warn(match &env_exec_error {
-                            Some(error) => format!("litty: SHELL={bad} cannot be executed: {error}; starting {shell}"),
-                            None => format!("litty: SHELL={bad} cannot be executed; starting {shell}"),
-                        });
+                        warn(rejected_shell_warning(bad, shell, env_exec_error.as_deref()));
                     }
                     return Ok((pty, choice.path));
                 }
@@ -1264,6 +1284,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn env_fallback_skips_empty_and_lock_shells() {
+        assert_eq!(shell_from_env(Some("/usr/sbin/nologin".into())), None);
+        assert_eq!(shell_from_env(Some("/bin/false".into())), None);
+        assert_eq!(shell_from_env(Some(String::new())), None);
+        assert_eq!(shell_from_env(Some("/bin/zsh".into())), Some("/bin/zsh".into()));
+        assert_eq!(shell_from_env(None), None);
+    }
+
+    #[test]
+    fn the_fallback_warning_escapes_control_characters() {
+        assert_eq!(rejected_shell_warning("/x\x1b]0;pwned\x07", "/bin/bash", None),
+            "litty: SHELL=/x\\u{1b}]0;pwned\\u{7} cannot be executed; starting /bin/bash");
+        assert_eq!(rejected_shell_warning("/x", "/bin/bash", Some("Permission denied (os error 13)")),
+            "litty: SHELL=/x cannot be executed: Permission denied (os error 13); starting /bin/bash");
+    }
+
+    #[test]
+    fn the_fallback_warning_names_an_account_lock_shell() {
+        assert_eq!(rejected_shell_warning("/usr/sbin/nologin", "/bin/bash", None),
+            "litty: SHELL=/usr/sbin/nologin locks the account; starting /bin/bash");
+        assert_eq!(rejected_shell_warning("/usr/sbin/nologin", "/bin/bash", Some("Permission denied (os error 13)")),
+            "litty: SHELL=/usr/sbin/nologin locks the account; starting /bin/bash");
+    }
+
+    #[test]
     fn an_executable_shell_env_is_used_as_given() {
         let c = resolve_shell(Some("/usr/bin/fish"), Some("/bin/bash"), |_| true);
         assert_eq!(c.path, "/usr/bin/fish");
@@ -1766,7 +1811,7 @@ mod tests {
             None, None, false, |w| warning = Some(w)).expect("spawn a shell");
         pty.write(b"exit\r").ok();
         assert_eq!(shell, login, "the passwd shell must be consulted");
-        assert_eq!(warning.as_deref(), Some(format!("litty: SHELL={lock} cannot be executed; starting {login}").as_str()));
+        assert_eq!(warning.as_deref(), Some(format!("litty: SHELL={lock} locks the account; starting {login}").as_str()));
     }
 
     /// A pane running a login `/bin/sh` through the production spawn path,

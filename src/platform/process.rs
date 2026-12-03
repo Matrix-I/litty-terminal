@@ -262,6 +262,9 @@ mod tests {
     /// `$BROWSER` records what the utility dispatches. Runs only when
     /// `LITTY_XDG_OPEN_SMOKE=1` (set by `scripts/linux/run.sh`): on a desktop
     /// session `xdg-open` can reach real apps through the shared `HOME`.
+    /// Its fixtures (the stub handler included) live in a directory next to
+    /// the test binary, which the kernel already executes from, so a `noexec`
+    /// `TMPDIR` cannot stop the stub from running; a drop guard removes it.
     /// A skip still reports `ok` (libtest has no skipped state); look for the
     /// skip line with `--nocapture`.
     #[test]
@@ -277,8 +280,17 @@ mod tests {
             }
             Err(e) => panic!("{e}"),
         }
-        let dir = std::env::temp_dir().join(format!("litty-xdg-open-{}", std::process::id()));
+        /// Removes the fixture directory when the test ends, also on a failed assertion.
+        struct RemoveDirOnDrop(std::path::PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                if let Err(error) = std::fs::remove_dir_all(&self.0) { eprintln!("smoke fixture cleanup failed: {}", error.kind()); }
+            }
+        }
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-xdg-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = RemoveDirOnDrop(dir.clone());
         let log = dir.join("dispatched.log");
         let stub = dir.join("stub-handler.sh");
         std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display())).unwrap();
@@ -321,7 +333,6 @@ mod tests {
         seen.sort();
         let mut wanted = wanted.to_vec();
         wanted.sort();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(seen, wanted, "executable/script paths must open their containing directory");
     }
 

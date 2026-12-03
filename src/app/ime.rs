@@ -19,8 +19,9 @@ enum CommitTarget {
     Typed,
 }
 
-/// Open bars take every commit; otherwise a commit that holds a line break
-/// or an escape (an IME clipboard addon) is pasted, anything else is typed.
+/// Open bars take every commit (as the first line of it, control characters
+/// dropped); otherwise a commit that holds a line break or an escape (an IME
+/// clipboard addon) is pasted, anything else is typed.
 fn commit_target(history_open: bool, search_open: bool, text: &str) -> CommitTarget {
     if history_open {
         CommitTarget::HistorySearch
@@ -49,13 +50,11 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
             }
             match commit_target(s.history_search.is_open, s.search.is_open, &text) {
                 CommitTarget::HistorySearch => {
-                    for c in text.chars() {
-                        s.history_search.append_char(c);
-                    }
+                    s.history_search.append_str(&text);
                     s.renderer.invalidate();
                 }
                 CommitTarget::Search => {
-                    text.chars().for_each(|c| s.search.append_char(c));
+                    s.search.append_str(&text);
                     refresh_search(s);
                 }
                 CommitTarget::Paste => {
