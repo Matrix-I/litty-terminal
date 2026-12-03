@@ -348,12 +348,19 @@ fn exec_wait_fails_spawn(error: &io::Error, strict: bool) -> bool {
 
 pub(super) const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
 
+/// Shells an administrator sets to lock an account: they exit at once, so a
+/// pane must never start one while another shell is usable.
+pub(super) fn is_account_lock_shell(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("nologin" | "false"))
+}
+
 struct ShellChoice { path: String, rejected: Option<String> }
 
 /// The shell a new pane runs (ISSUE-017): `$SHELL` when it can be executed.
 /// A set but unusable `$SHELL` falls back to the passwd login shell, the
 /// platform default, then `/bin/sh`, and is returned in `rejected` to be
 /// reported. An unset `$SHELL` keeps the old order: default, passwd, `/bin/sh`.
+/// Account-lock shells (`nologin`, `false`) are never chosen.
 fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable: impl Fn(&str) -> bool) -> ShellChoice {
     let env_shell = env_shell.filter(|s| !s.is_empty());
     let passwd_shell = passwd_shell.filter(|s| !s.is_empty());
@@ -361,7 +368,7 @@ fn resolve_shell(env_shell: Option<&str>, passwd_shell: Option<&str>, executable
         Some(env) => [Some(env), passwd_shell, Some(DEFAULT_SHELL)],
         None => [Some(DEFAULT_SHELL), passwd_shell, None],
     };
-    let path = order.into_iter().flatten().find(|p| executable(p)).unwrap_or("/bin/sh").to_string();
+    let path = order.into_iter().flatten().find(|p| !is_account_lock_shell(p) && executable(p)).unwrap_or("/bin/sh").to_string();
     let rejected = env_shell.filter(|s| *s != path).map(String::from);
     ShellChoice { path, rejected }
 }
@@ -440,7 +447,7 @@ impl Pty {
         let env_shell = env_shell.filter(|s| !s.is_empty());
         // The passwd lookup (NSS, maybe LDAP) only runs when it can matter.
         let needs_passwd = match env_shell {
-            Some(env) => !is_executable_file(env),
+            Some(env) => is_account_lock_shell(env) || !is_executable_file(env),
             None => !is_executable_file(DEFAULT_SHELL),
         };
         let mut passwd_shell = needs_passwd.then(&passwd);
@@ -1236,6 +1243,32 @@ mod tests {
     }
 
     #[test]
+    fn an_account_lock_login_shell_is_skipped() {
+        let ok = |p: &str| p != "/nonexistent/shell";
+        for lock in ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"] {
+            let c = resolve_shell(Some("/nonexistent/shell"), Some(lock), ok);
+            assert_eq!(c.path, DEFAULT_SHELL, "{lock}");
+            assert_eq!(c.rejected.as_deref(), Some("/nonexistent/shell"));
+        }
+    }
+
+    #[test]
+    fn an_account_lock_shell_env_is_rejected_and_reported() {
+        let c = resolve_shell(Some("/usr/sbin/nologin"), Some("/usr/bin/zsh"), |_| true);
+        assert_eq!(c.path, "/usr/bin/zsh");
+        assert_eq!(c.rejected.as_deref(), Some("/usr/sbin/nologin"));
+    }
+
+    #[test]
+    fn only_exact_account_lock_names_count() {
+        assert!(is_account_lock_shell("/usr/sbin/nologin"));
+        assert!(is_account_lock_shell("/bin/false"));
+        assert!(!is_account_lock_shell("/usr/bin/falsehood"));
+        assert!(!is_account_lock_shell("/opt/nologin-tools/bash"));
+        assert!(!is_account_lock_shell("/bin/bash"));
+    }
+
+    #[test]
     fn executable_check_needs_an_absolute_runnable_file() {
         assert!(is_executable_file("/bin/sh"));
         assert!(!is_executable_file("sh"));
@@ -1648,6 +1681,34 @@ mod tests {
     /// A login `/bin/sh` runs `$ENV` and `$HOME/.profile`: tests keep the host's
     /// out with an empty `ENV` and a `HOME` that does not exist.
     const HERMETIC_LOGIN_ENV: [(&str, &str); 2] = [("ENV", ""), ("HOME", "/nonexistent/litty-test-home")];
+
+    #[test]
+    fn an_account_lock_shell_env_still_consults_the_login_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        // An executable named `nologin` next to the test binary, so the
+        // pre-check sees a runnable file whatever the host has installed.
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-lock-{}", std::process::id()));
+        struct RemoveDir(std::path::PathBuf);
+        impl Drop for RemoveDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        std::fs::create_dir_all(&dir).unwrap();
+        let _remove = RemoveDir(dir.clone());
+        let lock = dir.join("nologin");
+        std::fs::write(&lock, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lock = lock.to_str().unwrap().to_string();
+        // A distinct passwd shell, so a skipped lookup cannot end at the
+        // `/bin/sh` last resort and still pass.
+        let login = dir.join("login");
+        std::fs::write(&login, "#!/bin/sh\nexec /bin/sh\n").unwrap();
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let login = login.to_str().unwrap().to_string();
+        let mut warning = None;
+        let (pty, shell) = Pty::spawn_first_shell(Some(&lock), || Some(login.clone()), &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
+            None, None, false, |w| warning = Some(w)).expect("spawn a shell");
+        pty.write(b"exit\r").ok();
+        assert_eq!(shell, login, "the passwd shell must be consulted");
+        assert_eq!(warning.as_deref(), Some(format!("litty: SHELL={lock} cannot be executed; starting {login}").as_str()));
+    }
 
     /// A pane running a login `/bin/sh` through the production spawn path,
     /// without the host's `$SHELL` or startup files.
