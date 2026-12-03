@@ -222,13 +222,20 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — the warning for a locked `$SHELL` says
   `SHELL=/usr/sbin/nologin cannot be executed`, though `nologin` can be
   executed; say it locks the account. Found in the `fix/linux-p1` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: the warning
+  reads `SHELL=<value> locks the account; starting <shell>`.
 - [ ] **Follow-up** (S4, L) — `running_shell()` (`src/terminal/pty.rs`)
   falls back to the raw `$SHELL` before the first pane starts, so an
   account-lock `$SHELL` is still named there (read only, never started).
   Pre-existing, found in the `fix/linux-p1` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge:
+  `running_shell()` skips an account-lock `$SHELL` before the first pane
+  starts.
 - [ ] **Follow-up** (S4, L) — the `SHELL=<value> cannot be executed`
   warning prints the user's `$SHELL` to stderr without escaping control
   characters. Pre-existing, found in the `fix/linux-p1` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: control
+  characters in the value are escaped (`\u{1b}`) in the warning.
 - [x] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
@@ -316,6 +323,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   in the container (the smoke opens real apps on a desktop). Noted in
   `docs/plans/2026-12-02-test-tooling-followups.md` but never added here;
   found in the `fix/hung-helper-noexec` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: the stub
+  lives next to the test binary.
+- [ ] **Follow-up** (S4, L) — `linux_xdg_open_dispatch_smoke` fails on a
+  live GNOME session: `xdg-open` takes the gio path and ignores
+  `$BROWSER` unless the desktop variables are unset; consider unsetting
+  them in the test. Found in the `fix/linux-dialog-shell-polish` review.
 - [x] **Follow-up** (S4, L) — the login-shell tests in
   `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
   still read a host `$ENV`. Found in the `fix/test-tooling-followups`
@@ -370,6 +383,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   time left with `as_millis`, so under 1 ms before the deadline they
   `poll` with 0 ms and spin until it; round up like `read_write_millis`
   in `notify_bus.rs`. Found in the `fix/lifecycle-polish` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: the helper
+  waits round the time left up to whole milliseconds.
 
 ## 4. Update and AI — `fix/update-ai-errors`
 
@@ -652,9 +667,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   bar keeps `\n` (`append_char` does not filter controls), and the search
   bar joins its lines while a clipboard paste keeps only the first line.
   Found in the `fix/ime-commit-paste` review; pre-existing.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: an IME
+  commit into a bar becomes one clean line.
 - [ ] **Follow-up** (S4, L) — `A::Paste` (`src/app/actions.rs:171`)
   duplicates `paste_text`; a change to one can miss the other. Found in
   the `fix/ime-commit-paste` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: `A::Paste`
+  goes through `paste_text`.
+- [ ] **Follow-up** (S4, L) — a clipboard paste while the history bar is
+  open does nothing on Linux: `Ctrl+Shift+V` is swallowed by
+  `handle_history_search_key` (`src/app/search_ui.rs`), while on macOS
+  `A::Paste` reaches the pane. Found in the
+  `fix/linux-dialog-shell-polish` review.
 - [x] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
   the `wl-paste` fallback ran past the 450 ms paste deadline
@@ -731,9 +755,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   "no dialog" and a close goes ahead. Remove them from the dialog's
   environment in `run_choice` (`src/platform/linux/dialog.rs`). Found in
   the `fix/linux-p1` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: the dialog
+  runs without the inherited `ZENITY_*`/`DIALOG_*` variables.
 - [ ] **Follow-up** (S4, L) — `alert_choice` (update dialog) resolves a
   zenity that cannot show its dialog to the last button without telling
   the user. Pre-existing, found in the `fix/linux-p1` review.
+  Fixed on fix/linux-dialog-shell-polish, tick after merge: a zenity
+  that cannot show the alert is reported (stderr, one-time notice).
 
 ## 8. Performance — `perf/<topic>`
 

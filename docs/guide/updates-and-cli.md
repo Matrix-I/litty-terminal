@@ -31,7 +31,9 @@ it is set but unusable, Litty falls back to your login shell from the passwd
 database, then `/bin/bash` (`/bin/zsh` on macOS), then `/bin/sh`, and prints
 one warning (`litty: SHELL=<value> cannot be executed; starting <shell>`) on
 stderr. Account-lock shells (`nologin`, `false`) are never started, whether
-`$SHELL` or passwd names them. A `$SHELL` that passes the executable check
+`$SHELL` or passwd names them; a locked `$SHELL` is reported as
+`litty: SHELL=<value> locks the account; starting <shell>`. Control
+characters in the value are escaped in either warning. A `$SHELL` that passes the executable check
 but still fails to start (for example a script without a `#!` line) is
 reported the same way, with the reason, and the next shell is started. The
 fallback shell also gets the corrected `SHELL` value. An unset or empty
