@@ -290,12 +290,17 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   desktop entry need `--title`, `--app-id`, `--dir` and `--hold` CLI
   options first. Found in the feat/exec-followups review.
 - [ ] **Follow-up** (S4, L) — a launch directory removed between main's
-  check and the spawn still falls back to `$HOME` (tiny race). Found in
-  the feat/exec-followups review.
+  check and the spawn still falls back to `$HOME`. The window spans
+  event-loop, window and GPU initialisation (tens of ms, not measured).
+  Suggested fix: open the directory in `main` (`O_PATH` / `StrictSetup`)
+  and `fchdir` to it in the child. Found in the feat/exec-followups
+  review.
 - [ ] **Follow-up** (S4, L) — `std::env::vars()` in
   `spawn_prepared_command` panics on a non-UTF-8 inherited environment
   variable, for every pane (pre-existing). Found in the
   feat/exec-followups review.
+  Fixed on feat/exec-followups, tick after merge: env built from
+  `vars_os`.
 - [ ] **Follow-up** (S4, L) — macOS: `run_exec` reads the -e exit code
   after the event loop returns, but a `terminate:` path may exit without
   returning (`src/platform/macos/app.rs:48-50`). Unverified; macOS
