@@ -327,6 +327,10 @@ impl EventHandler<AppEvent> for App {
         };
         let state = match initial {
             Ok(state) => state,
+            Err(error) if crate::terminal::pty::is_program_exec_failure(&error) => {
+                eprintln!("litty: cannot run the -e program: {error}");
+                std::process::exit(126);
+            }
             Err(error) => { eprintln!("litty: cannot create initial window: {}", error.kind()); std::process::exit(1); }
         };
         self.windows.push(state);
@@ -595,6 +599,13 @@ impl EventHandler<AppEvent> for App {
 
 pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
     run_app(bench_ram_mode, scroll_fps.then(frame_metrics::ScrollRun::new), None, None);
+}
+
+/// `litty -e`: a normal start whose first pane runs `program` with `argv`
+/// in `cwd` instead of the shell.
+pub(crate) fn run_exec(program: String, argv: Vec<String>, cwd: Option<String>) {
+    window::set_first_pane_command(window::FirstPaneCommand { program, argv, cwd });
+    run_app(false, None, None, None);
 }
 
 /// `+bench-input-latency`: the first pane runs `echo_child` (argv) instead of a

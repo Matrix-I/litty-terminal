@@ -1,0 +1,102 @@
+//! End-to-end: `litty -e` runs a program in the first pane, or says why not
+//! before opening a window.
+
+#![cfg(target_os = "linux")]
+
+use std::process::Command;
+use std::time::Duration;
+
+fn litty() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
+    // The error paths must not need a display.
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    command
+}
+
+#[test]
+fn dash_e_without_a_command_exits_2_without_a_window() {
+    let out = litty().arg("-e").output().expect("run litty -e");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "litty: -e needs a command, e.g. litty -e htop\nRun 'litty --help' for the commands.\n"
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_program_that_is_not_found_exits_127_without_a_window() {
+    let out = litty().args(["-e", "litty-no-such-program", "x"]).env("PATH", "/nonexistent").output().expect("run litty -e");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "litty: cannot run 'litty-no-such-program': not found, or not an executable file\n"
+    );
+    assert_eq!(out.status.code(), Some(127));
+}
+
+/// A private home (`auto-update = off`: no network, no update notice) and a
+/// private activation registry, so the GUI run touches nothing of the user's;
+/// X11 only, so a local `xvfb-run` never opens the window on the desktop.
+struct Sandbox(std::path::PathBuf);
+impl Drop for Sandbox {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+fn sandbox(tag: &str) -> Sandbox {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap().join(format!("exec-arg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["home/.litty", "run", "work"] { std::fs::create_dir_all(root.join(dir)).unwrap(); }
+    std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("home/.litty/config"), "auto-update = off\n").unwrap();
+    Sandbox(root)
+}
+
+/// Runs `litty -e argv…` in the sandbox and waits up to 30 s for it to exit.
+fn run_gui(sandbox: &Sandbox, argv: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
+    command.current_dir(sandbox.0.join("work")).arg("-e").args(argv)
+        .env("HOME", sandbox.0.join("home"))
+        .env("XDG_RUNTIME_DIR", sandbox.0.join("run"))
+        .env("LITTY_ACTIVATION_DIR", sandbox.0.join("run"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().expect("start litty -e");
+    let pid = child.id() as libc::pid_t;
+    let (done, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { done.send(child.wait_with_output()).ok(); });
+    match exited.recv_timeout(Duration::from_secs(30)) {
+        Ok(output) => output.expect("wait for litty"),
+        Err(_) => {
+            // SAFETY: pid is our own child, still unreaped (its waiter has not returned).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("litty did not exit after its -e program ended");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn the_program_runs_in_the_launch_directory_and_litty_exits_after_it() {
+    let sandbox = sandbox("run");
+    let work = sandbox.0.join("work");
+    let out = run_gui(&sandbox, &["sh", "-c", "pwd -P > written", "sh"]);
+    let written = std::fs::read_to_string(work.join("written")).expect("the program ran and wrote its directory");
+    assert_eq!(written, format!("{}\n", work.display()));
+    assert!(out.status.success(), "{:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn a_program_that_passes_the_check_but_cannot_exec_exits_126() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = sandbox("noexec");
+    // Executable, but no `#!` and no ELF header: execve fails with ENOEXEC.
+    let program = sandbox.0.join("work/not-a-program");
+    std::fs::write(&program, "plain text\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run_gui(&sandbox, &["./not-a-program"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("litty: cannot run the -e program: Exec format error"), "{stderr}");
+    assert_eq!(out.status.code(), Some(126), "{stderr}");
+}

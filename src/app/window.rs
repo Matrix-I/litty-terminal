@@ -239,6 +239,25 @@ pub(super) fn spawn_pane(
     spawn_pane_with_directory(pane_id, cols, rows, cell, cwd.map(|path| (path, false)), shell, waker)
 }
 
+/// `litty -e`: the program the first pane runs instead of the shell.
+pub(super) struct FirstPaneCommand {
+    pub(super) program: String,
+    pub(super) argv: Vec<String>,
+    pub(super) cwd: Option<String>,
+}
+
+/// Set before the event loop starts and taken by the first pane, so later
+/// windows, tabs and splits get the shell.
+static FIRST_PANE_COMMAND: parking_lot::Mutex<Option<FirstPaneCommand>> = parking_lot::Mutex::new(None);
+
+pub(super) fn set_first_pane_command(command: FirstPaneCommand) {
+    *FIRST_PANE_COMMAND.lock() = Some(command);
+}
+
+fn take_first_pane_command() -> Option<FirstPaneCommand> {
+    FIRST_PANE_COMMAND.lock().take()
+}
+
 fn spawn_pane_with_directory(
     pane_id: u64,
     cols: usize,
@@ -249,15 +268,19 @@ fn spawn_pane_with_directory(
     waker: &Waker,
 ) -> std::io::Result<Pane> {
     let grid = Arc::new(Mutex::new(Grid::new(cols, rows)));
-    let pty = match super::gui_bench::take_pane_program() {
-        Some(argv) => {
-            let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-            Pty::spawn_program(&argv[0], &args, &[], (cols as u16, rows as u16), (cw, ch))?
+    let pty = if let Some(command) = take_first_pane_command() {
+        Pty::spawn_exec(&command.program, &command.argv, command.cwd.as_deref(), (cols as u16, rows as u16), (cw, ch))?
+    } else {
+        match super::gui_bench::take_pane_program() {
+            Some(argv) => {
+                let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+                Pty::spawn_program(&argv[0], &args, &[], (cols as u16, rows as u16), (cw, ch))?
+            }
+            None => match cwd {
+                Some((path, true)) => Pty::spawn_in_checked(cols as u16, rows as u16, cw, ch, path, shell)?,
+                _ => Pty::spawn_in(cols as u16, rows as u16, cw, ch, cwd.map(|(path, _)| path), shell)?,
+            },
         }
-        None => match cwd {
-            Some((path, true)) => Pty::spawn_in_checked(cols as u16, rows as u16, cw, ch, path, shell)?,
-            _ => Pty::spawn_in(cols as u16, rows as u16, cw, ch, cwd.map(|(path, _)| path), shell)?,
-        },
     };
     let on_output = waker.clone();
     let proxy = waker.proxy.clone();
@@ -1012,5 +1035,19 @@ mod size_tests {
         assert_eq!(config_size_correction(&cfg, cell, 1.0, false, false, false, native), None, "no own frame (macOS), scale 1");
         assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, true, true, true, own), None, "torn-off tab keeps its size");
         assert_eq!(config_size_correction(&Config::default(), (17.0, 32.0), 2.0, true, true, false, logical(960.0, 600.0)), None, "default size");
+    }
+}
+
+#[cfg(test)]
+mod first_pane_command_tests {
+    use super::{set_first_pane_command, take_first_pane_command, FirstPaneCommand};
+
+    // No other test sets or takes the slot, and no test spawns panes through
+    // `spawn_pane_with_directory`, so it is not shared with parallel tests.
+    #[test]
+    fn the_first_pane_command_is_taken_once() {
+        set_first_pane_command(FirstPaneCommand { program: "/bin/true".into(), argv: vec!["true".into()], cwd: None });
+        assert_eq!(take_first_pane_command().map(|c| c.program), Some("/bin/true".to_string()));
+        assert!(take_first_pane_command().is_none(), "later panes get the shell");
     }
 }

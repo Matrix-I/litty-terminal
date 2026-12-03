@@ -46,6 +46,10 @@ pub(crate) enum Command {
     },
     /// Internal: the stream writer that app runs in its pane.
     BenchCatChild { kind: String, mib: usize, out: String },
+    /// `-e PROGRAM [ARGS...]`: run that argv in the first pane instead of the shell.
+    Exec(Vec<String>),
+    /// `-e` with nothing after it: reported, no window opens.
+    ExecMissing,
     Run { bench_ram: bool, bench_all: bool, scroll_fps: bool },
     /// An argument that is no command: reported, no window opens.
     Unknown(String),
@@ -89,11 +93,13 @@ pub(crate) const HELP: &str = concat!(
     "litty ", env!("CARGO_PKG_VERSION"), " — GPU terminal emulator\n",
     "\n",
     "Usage: litty [COMMAND]\n",
+    "       litty -e PROGRAM [ARGS...]\n",
     "\n",
     "With no command, Litty opens a terminal window.\n",
     "\n",
     "Commands:\n",
     "  +reuse                    Open a window in the newest running Litty, or start one\n",
+    "  -e PROGRAM [ARGS...]      Run PROGRAM in the first pane instead of the shell\n",
     "  +list-themes              List the bundled themes\n",
     "  +check-update             Check whether a newer release is available\n",
     "  +update [--force|-f]      Download and install the newest release\n",
@@ -174,15 +180,22 @@ pub(crate) fn print_text(out: &mut impl Write, err: &mut impl Write, text: &str)
     }
 }
 
+/// `arg` with control characters escaped, so a message cannot drive the terminal.
+fn shown(arg: &str) -> String {
+    arg.chars().map(|c| if c.is_control() { c.escape_default().collect() } else { c.to_string() }).collect()
+}
+
 /// What `litty <arg>` prints on stderr for an argument that is no command.
 /// Control characters are escaped, so an argument cannot send escape
 /// sequences to the user's terminal.
 pub(crate) fn unknown_message(arg: &str) -> String {
-    let shown: String = arg
-        .chars()
-        .map(|c| if c.is_control() { c.escape_default().collect() } else { c.to_string() })
-        .collect();
-    format!("litty: unknown option '{shown}'\nRun 'litty --help' for the commands.\n")
+    format!("litty: unknown option '{}'\nRun 'litty --help' for the commands.\n", shown(arg))
+}
+
+pub(crate) const EXEC_MISSING_MESSAGE: &str = "litty: -e needs a command, e.g. litty -e htop\nRun 'litty --help' for the commands.\n";
+
+pub(crate) fn exec_not_found_message(program: &str) -> String {
+    format!("litty: cannot run '{}': not found, or not an executable file\n", shown(program))
 }
 
 /// `+list-themes` output: one name per line.
@@ -202,6 +215,11 @@ pub(crate) fn parse(args: &[String]) -> Command {
         Command::Version
     } else if is(&["--help", "-h", "+help"]) {
         Command::Help
+    } else if first == "-e" {
+        match args.get(2..) {
+            Some(rest) if !rest.is_empty() => Command::Exec(rest.to_vec()),
+            _ => Command::ExecMissing,
+        }
     } else if is(&["+reuse", "--reuse"]) {
         Command::Reuse
     } else if is(&["+list-themes", "--list-themes"]) {
@@ -271,6 +289,42 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         std::iter::once("litty").chain(a.iter().copied()).map(String::from).collect()
+    }
+
+    #[test]
+    fn dash_e_takes_every_following_argument_verbatim() {
+        assert_eq!(parse(&argv(&["-e", "htop"])), Command::Exec(vec!["htop".into()]));
+        assert_eq!(
+            parse(&argv(&["-e", "vim", "-e", "--help", "a b"])),
+            Command::Exec(vec!["vim".into(), "-e".into(), "--help".into(), "a b".into()])
+        );
+        assert_eq!(parse(&argv(&["-e", ""])), Command::Exec(vec!["".into()]));
+    }
+
+    #[test]
+    fn dash_e_without_a_command_is_an_error() {
+        assert_eq!(parse(&argv(&["-e"])), Command::ExecMissing);
+        assert_eq!(EXEC_MISSING_MESSAGE, "litty: -e needs a command, e.g. litty -e htop\nRun 'litty --help' for the commands.\n");
+    }
+
+    #[test]
+    fn dash_e_counts_only_as_the_first_argument() {
+        assert_eq!(parse(&argv(&["foo", "-e", "htop"])), Command::Unknown("foo".into()));
+        assert_eq!(parse(&argv(&["+reuse", "-e", "htop"])), Command::Reuse);
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_named_without_control_characters() {
+        assert_eq!(
+            exec_not_found_message("a\x1b]0;x\x07b"),
+            "litty: cannot run 'a\\u{1b}]0;x\\u{7}b': not found, or not an executable file\n"
+        );
+    }
+
+    #[test]
+    fn help_documents_dash_e() {
+        assert!(HELP.contains("       litty -e PROGRAM [ARGS...]\n"));
+        assert!(HELP.contains("  -e PROGRAM [ARGS...]      Run PROGRAM in the first pane instead of the shell\n"));
     }
 
     #[test]

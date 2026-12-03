@@ -135,6 +135,13 @@ jobs:
         run: >-
           xvfb-run -a -s "-screen 0 1280x800x24"
           cargo test --test stdout_errors -- --include-ignored
+      - name: litty -e test (Xvfb, lavapipe)
+        if: runner.os == 'Linux'
+        # The program runs in a window, so its test is ignored in the
+        # headless run above.
+        run: >-
+          xvfb-run -a -s "-screen 0 1280x800x24"
+          cargo test --test exec_arg -- --include-ignored
       - name: xdg-open dispatch smoke
         if: runner.os == 'Linux'
         # Drives open_target through the real xdg-open with a stub $BROWSER
