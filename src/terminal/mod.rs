@@ -14,3 +14,8 @@ pub(crate) mod search;
 pub(crate) mod shell_integration;
 pub(crate) mod text;
 pub(crate) mod x11colors;
+
+/// `s` with control characters escaped, so a message cannot drive the terminal.
+pub(crate) fn escape_controls(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { c.escape_default().collect() } else { c.to_string() }).collect()
+}

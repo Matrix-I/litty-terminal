@@ -4,6 +4,8 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::terminal::escape_controls;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     /// Print the version and exit.
@@ -180,22 +182,17 @@ pub(crate) fn print_text(out: &mut impl Write, err: &mut impl Write, text: &str)
     }
 }
 
-/// `arg` with control characters escaped, so a message cannot drive the terminal.
-fn shown(arg: &str) -> String {
-    arg.chars().map(|c| if c.is_control() { c.escape_default().collect() } else { c.to_string() }).collect()
-}
-
 /// What `litty <arg>` prints on stderr for an argument that is no command.
 /// Control characters are escaped, so an argument cannot send escape
 /// sequences to the user's terminal.
 pub(crate) fn unknown_message(arg: &str) -> String {
-    format!("litty: unknown option '{}'\nRun 'litty --help' for the commands.\n", shown(arg))
+    format!("litty: unknown option '{}'\nRun 'litty --help' for the commands.\n", escape_controls(arg))
 }
 
 pub(crate) const EXEC_MISSING_MESSAGE: &str = "litty: -e needs a command, e.g. litty -e htop\nRun 'litty --help' for the commands.\n";
 
 pub(crate) fn exec_not_found_message(program: &str) -> String {
-    format!("litty: cannot run '{}': not found, or not an executable file\n", shown(program))
+    format!("litty: cannot run '{}': not found, or not an executable file\n", escape_controls(program))
 }
 
 /// `+list-themes` output: one name per line.
@@ -319,6 +316,11 @@ mod tests {
             exec_not_found_message("a\x1b]0;x\x07b"),
             "litty: cannot run 'a\\u{1b}]0;x\\u{7}b': not found, or not an executable file\n"
         );
+    }
+
+    #[test]
+    fn a_program_name_escapes_a_bare_escape() {
+        assert!(exec_not_found_message("a\x1bb").contains("a\\u{1b}b"));
     }
 
     #[test]
