@@ -17,6 +17,9 @@ open ones so they can be ticked off.
   [Decisions](#decisions) first.
 - Items marked **unconfirmed** come from source reading: reproduce first;
   if it does not reproduce, close it in the issue note instead of fixing.
+- Items marked **Parked until a user reports it** stay `[ ]` but are not
+  worked on: low user impact for their cost. Reopen one when a user
+  reports it.
 
 Effort: **L** low (one function or file, obvious fix) · **M** medium
 (several files or a design choice inside one module) · **H** high
@@ -207,11 +210,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   in one pane (e.g. `ETXTBSY` during an upgrade) makes the `yo` context of
   every pane name that pane's fallback. Store the shell per pane. Found in
   the `fix/shell-readers` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — the `fix/shell-readers` regression test maps
   a shell to its history file by exact name, history import by
   `ends_with` (`src/terminal/history.rs`); a passwd shell such as
   `/bin/rzsh` fails the test on correct code. Found in the
   `fix/shell-readers` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — `resolve_shell` (`src/terminal/pty.rs`)
   takes any executable passwd shell, including `/usr/sbin/nologin`, before
   `/bin/bash`; with an unusable `$SHELL` the pane then exits at once.
@@ -256,6 +261,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `+reuse -e PROGRAM`: `ActivationAction`
   carries only a cwd; forwarding a program needs a message format change.
   Found in the feat/exec-arg plan.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — Litty exits 0 whatever the `-e` program's
   status; propagate it (`waitpid` status is discarded in the reaper).
   Found in the feat/exec-arg plan.
@@ -289,12 +295,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `X-TerminalArgTitle/AppId/Dir/Hold` in the
   desktop entry need `--title`, `--app-id`, `--dir` and `--hold` CLI
   options first. Found in the feat/exec-followups review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — a launch directory removed between main's
   check and the spawn still falls back to `$HOME`. The window spans
   event-loop, window and GPU initialisation (tens of ms, not measured).
   Suggested fix: open the directory in `main` (`O_PATH` / `StrictSetup`)
   and `fchdir` to it in the child. Found in the feat/exec-followups
   review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — `std::env::vars()` in
   `spawn_prepared_command` panics on a non-UTF-8 inherited environment
   variable, for every pane (pre-existing). Found in the
@@ -308,6 +316,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — every `current_dir()` error is worded "the
   launch directory is gone", including EACCES from getcwd. Found in the
   feat/exec-followups review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — test gaps: `on_child_exit` records the
   code only after finding the pane (ordering untested);
   `exec_no_directory_message` error escaping untested; the failed
@@ -316,6 +325,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   not assert Litty's exit status; the deleted-directory fixture has no
   drop guard; the desktop-entry test lives in the X11 test module. Found
   in the feat/exec-followups review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
   and the benchmark reports still print with `println!`/`print!` and panic
   on a closed pipe, like `+list-themes` did. Found in the
@@ -370,6 +380,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   live GNOME session: `xdg-open` takes the gio path and ignores
   `$BROWSER` unless the desktop variables are unset; consider unsetting
   them in the test. Found in the `fix/linux-dialog-shell-polish` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — the login-shell tests in
   `src/terminal/pty.rs` (`shell_exec_fallback`, the `Pty::spawn_in` tests)
   still read a host `$ENV`. Found in the `fix/test-tooling-followups`
@@ -441,6 +452,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `auto-update = check` notification and
   `litty +check-update` could carry the same package-manager hint as
   `auto-update = download`.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — the macOS Check for Updates dialog does not
   warn before offering Update Now when the install folder is not
   writable (the install itself now refuses before downloading).
@@ -488,12 +500,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   user report. GNOME Shell, where it was seen, was not retried.
 - [ ] **ISSUE-033** (S4, H) — Devanagari and some combining marks are not
   shaped (complex script shaping). Moved to its own ADR (shaping engine).
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, M) — multi-row hover underline: hover underlines
   only the hovered row of a wrapped link.
   Kept open (user decision 2026-12-02): cosmetic, the click already
   opens the whole link; a fix turns `Hyperlink` (one row) into a
   multi-row span across grid links, selection, the pointer cache and the
   renderer.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S3, M) — SSD window size (ISSUE-032): on compositors
   that force a frame on a client-sized window (sway floating with
   `border normal`) a new window opened 2 rows taller than configured,
@@ -519,6 +533,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Seen on headless sway, floating (2026-12-02, during the late-scale
   repro): decoration mode server, then client, so `30 100` became
   `28 100`. Still excluded; recorded as evidence only.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S3, M) — X11 column shortfall: on the dev host's X11
   (Xwayland, GNOME session) `window-width = 100`, `window-height = 30`
   gives `stty size` `30 94`, before and after fix/ssd-window-size; cause
@@ -565,6 +580,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   resize may report it after the second, so the grid could reflow
   100 → 94 → 100 and the shell get two SIGWINCHes. Not seen on Xvfb.
   Found in the `fix/wayland-late-scale-size` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — macOS pass for fix/x11-hidpi-columns:
   compile and clippy on a Mac; Retina has the same rounding,
   `request_inner_size` is a no-op there, so config-sized windows may
@@ -577,6 +593,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   KWin X11, i3) not checked.
   Kept open (user decision 2026-12-02): check with those WMs installed
   or on a user report.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — the test
   `an_unmapped_window_without_a_position_is_recentred_for_the_requested_size`
   queries the pointer twice; on a multi-monitor desktop DISPLAY a
@@ -595,11 +612,15 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `surface_size` (minimum side `MIN_SURFACE_SIDE`), with a unit test.
 - [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
   bash-preexec users.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — nushell title check (`src/shell/litty.nu`).
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — short plain-text links such as `ftp://a`
   (7 characters or fewer) are not detected.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, M) — wide (CJK) characters that wrap with
   padding split a path across rows.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — `+bench-pty-throughput` cannot open the find
   box, so live-find cost is measured manually only. Done: `--find QUERY`.
 - [x] **Follow-up** (S4, L) — `--find` reports the raw query while the find
@@ -620,6 +641,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
   input parameter" when `XDG_RUNTIME_DIR` is a long path; investigate
   whether it is a path-length limit.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — bash 3.2 (macOS DEBUG-trap) title path not
   verified at runtime (ISSUE-037).
 - [ ] **Follow-up** (S4, M) — bash < 4.4: the DEBUG trap also fires for
@@ -627,11 +649,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   on all < 4.4) and disarms early, so `133;C` comes too soon and on
   4.0–4.3 the running command is never titled (pre-existing; fix: skip
   `_litty_*` commands in `_litty_debug`).
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
   (`MAX_MATCHES`), so a long live stream stops counting and highlighting
   new output; keep the newest when the cap is hit (pre-existing).
 - [ ] **Follow-up** (S4, L) — zsh titles an ignorespace command with its
   leading space.
+  Parked until a user reports it (user decision 2026-12-03).
 
 ## 6. Linux input and IME — `fix/linux-input`
 
@@ -661,8 +685,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   untested there.
 - [ ] **Follow-up** (S4, L) — Kitty keyboard protocol: AltGr (`AltGraph`)
   has no functional code yet (Kitty uses 57453 for ISO_Level3_Shift).
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — `Mode_switch` and `ISO_Level5_Shift` are still
   unnamed keysyms, so pressed alone they are not modifier presses.
+  Parked until a user reports it (user decision 2026-12-03).
 
 ## 7. Windows, tabs, dialogs — `fix/linux-windows-dialogs`
 
@@ -676,6 +702,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   notice, and `paste-confirm = false` pastes without asking; e2e 2026-12-02
   on X11/Xvfb (see the issue note).
 - [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
   compile, clippy, and check that `paste-confirm = false` skips the NSAlert
   (macOS not built on the Linux host).
@@ -753,6 +780,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   manager with server decorations, X11 `outer_position` is the client
   corner while `set_outer_position` places the frame, so cascaded new
   windows may also shift by the decoration size.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — the ISSUE-025 X11 test moves a
   managed window; under a window manager the move may land after
   `XTranslateCoordinates` (use override-redirect or poll). Confirmed
@@ -776,6 +804,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   terminal text (`src/platform/process.rs` `show_notification`); many
   notification servers read a subset of markup there, so `<` or `&` may
   render oddly. Found in the `fix/paste-dialog-text` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [x] **Follow-up** (S4, L) — `confirm_close` (`src/app/tabs.rs:123`)
   runs zenity itself instead of `platform::confirm`, so it skips
   `--no-markup`; harmless while its text is static. Found in the
@@ -809,10 +838,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   resolves to Cancel without saying so; add "No action was taken" and how
   to update (`litty +update`). Found in the `fix/linux-dialog-shell-polish`
   review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — `docs/guide/installation.md` (lines 29-30,
   77-80) describes the no-zenity behavior only for paste and close; add
   that other alerts go to stderr and a desktop notification. Found in the
   `fix/linux-dialog-shell-polish` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L, unconfirmed) — Linux `alert` now waits with
   `.output()` (EOF on zenity's stdout/stderr) instead of `.status()`; a
   GTK/D-Bus helper that inherits the pipe and outlives zenity would block
@@ -823,17 +854,20 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   newlines, so a multi-line alert (curl error, release tag) prints extra
   lines that can look like separate `litty:` lines; indent continuation
   lines. Found in the `fix/linux-dialog-shell-polish` review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — the `$SHELL` warning picks the lock wording
   by basename, so a missing `SHELL=/home/u/bin/false` says "locks the
   account" instead of "cannot be executed" (wording only; `resolve_shell`
   classifies the same way). Found in the `fix/linux-dialog-shell-polish`
   review.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — test gaps left by
   `fix/linux-dialog-shell-polish`: `report_no_dialog`'s stderr and
   notification plumbing, `running_shell()` calling `shell_from_env`, the
   `A::Paste` arm and the IME routing in `src/app/ime.rs` have no test of
   their own (their helpers do); the xdg-open smoke's `$BROWSER` now lives
   under `target/`, which `xdg-open` splits on spaces and `:`.
+  Parked until a user reports it (user decision 2026-12-03).
 
 ## 8. Performance — `perf/<topic>`
 
