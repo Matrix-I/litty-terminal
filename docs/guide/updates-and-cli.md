@@ -61,10 +61,12 @@ program runs asks first, as for a running program in a shell
 
 Litty exits with the status of the `-e` program, like a shell's `$?`: its
 exit code, or 128 plus the signal number when a signal killed it. It exits
-with 0 when you ended the program yourself (closed its pane or window, or
-quit Litty first). With other windows open, the recorded status is used when
-Litty finally quits. Arguments and the launch directory may be any bytes, not
-only valid UTF-8.
+with 0 only when you ended the program yourself (closed its pane or window,
+or quit Litty first). A program that lets go of the terminal (redirects or
+closes every descriptor on it) but keeps running is killed after a 2 s
+grace, and Litty exits with 137. With other windows open, the recorded
+status is used when Litty finally quits. Arguments and the launch directory
+may be any bytes, not only valid UTF-8.
 
 If PROGRAM cannot be found or is not executable, Litty prints
 `litty: cannot run '<PROGRAM>': not found, or not an executable file` and

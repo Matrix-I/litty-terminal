@@ -258,8 +258,9 @@ fn take_first_pane_command() -> Option<FirstPaneCommand> {
     FIRST_PANE_COMMAND.lock().take()
 }
 
-/// The status `litty -e` exits with: the program's own exit code once it
-/// ended by itself, else 0 (it is still running, or the user ended it).
+/// The status `litty -e` exits with: the program's exit code once it ended
+/// (137 when it had to be killed after letting go of its terminal), else 0
+/// (it is still running, or the user ended it).
 pub(super) struct ExecExit(Option<i32>);
 
 impl ExecExit {

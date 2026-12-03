@@ -989,9 +989,10 @@ impl Pty {
     /// (e.g. `\r\n` + `PROMPT_SP` + multi-line Powerline prompt) so intermediate
     /// incomplete states don't trigger redundant GPU frames. When the shell exits
     /// or the `Pty` is dropped, the thread closes its descriptor and reaps the child.
-    /// `on_exit` then gets the child's exit code (`exit_code_from_wait_status`), or
-    /// `None` when the child did not end on its own: the `Pty` was dropped, a reply
-    /// could not be queued, or it had to be killed.
+    /// `on_exit` then gets the child's exit code (`exit_code_from_wait_status`),
+    /// 137 when it let go of the tty but kept running and had to be killed, or
+    /// `None` when Litty ended it: the `Pty` was dropped or a reply could not be
+    /// queued.
     pub fn spawn_reader(
         &self,
         grid: Arc<Mutex<Grid>>,
@@ -1273,8 +1274,9 @@ fn wait_killed_child(job: FailedReap) {
 /// Reap the shell. Give it a moment to exit on hangup, then SIGKILL so a shell that
 /// ignores SIGHUP can never linger as an orphan. Safe to signal `pid` here: it cannot
 /// be reused until it has been waited for, and this is the only place that waits.
-/// Returns the raw wait status of a child that ended by itself; `None` when `waitpid`
-/// failed (not our child) or the child had to be killed.
+/// Returns the raw wait status, including the SIGKILL of a child that had to be
+/// killed (it let go of the tty but kept running); `None` when `waitpid` failed
+/// (not our child).
 fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status = 0;
     for _ in 0..40 {
@@ -1288,11 +1290,12 @@ fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    unsafe {
+    // SAFETY: plain libc FFI with a valid pointer.
+    let r = unsafe {
         libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, &mut status, 0);
-    }
-    None
+        libc::waitpid(pid, &mut status, 0)
+    };
+    (r == pid).then_some(status)
 }
 
 /// A shell's `$?` for a raw wait status: the exit code, or 128 + the signal
@@ -2480,14 +2483,16 @@ mod tests {
     }
 
     #[test]
-    fn a_child_that_must_be_killed_reports_no_exit_code() {
+    fn a_child_that_must_be_killed_reports_the_kill() {
         // Lets go of the tty (the reader sees EIO) but keeps running, so the
-        // reaper's grace runs out and it kills the child: not a status of its own.
-        let argv: Vec<OsString> = ["sh", "-c", "exec </dev/null >/dev/null 2>&1; sleep 30"].map(OsString::from).to_vec();
+        // reaper's grace runs out and it kills the child. The user did not end
+        // it, so the kill is its status, not a success. `exec` so no orphaned
+        // `sleep` outlives the killed shell.
+        let argv: Vec<OsString> = ["sh", "-c", "exec </dev/null >/dev/null 2>&1; exec sleep 30"].map(OsString::from).to_vec();
         let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
         let (tx, rx) = std::sync::mpsc::channel();
         pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
             .expect("spawn reader");
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(128 + libc::SIGKILL));
     }
 }
