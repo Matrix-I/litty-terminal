@@ -761,7 +761,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   zenity that cannot show its dialog to the last button without telling
   the user. Pre-existing, found in the `fix/linux-p1` review.
   Fixed on fix/linux-dialog-shell-polish, tick after merge: a zenity
-  that cannot show the alert is reported (stderr, one-time notice).
+  that cannot show the update prompt is reported on stderr and by a
+  desktop notification each time; other alerts notify once per title.
 
 ## 8. Performance — `perf/<topic>`
 
