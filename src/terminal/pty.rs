@@ -2482,7 +2482,11 @@ mod tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
     }
 
+    /// Linux only: on macOS the controlling terminal of the session leader keeps
+    /// the slave open after it closes fds 0-2, so the reader never sees EIO and
+    /// this fixture cannot reach the reaper's kill path.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_child_that_must_be_killed_reports_the_kill() {
         // Lets go of the tty (the reader sees EIO) but keeps running, so the
         // reaper's grace runs out and it kills the child. The user did not end
