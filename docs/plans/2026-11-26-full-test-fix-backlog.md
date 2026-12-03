@@ -216,6 +216,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   takes any executable passwd shell, including `/usr/sbin/nologin`, before
   `/bin/bash`; with an unusable `$SHELL` the pane then exits at once.
   Pre-existing, found in the `fix/shell-readers` review.
+  Fixed on fix/linux-p1, tick after merge: `resolve_shell` skips
+  account-lock shells (`nologin`, `false`), a locked `$SHELL` is reported
+  and still consults passwd.
 - [x] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
@@ -584,8 +587,15 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (macOS not built on the Linux host).
 - [ ] **Follow-up** (S4, L) — Linux `confirm_close` closes without asking
   when zenity is missing (no notice).
+  Fixed on fix/linux-p1, tick after merge: `confirm_close` goes through
+  `platform::confirm_if_available` and shows a one-time notice (through
+  `notice_once`) when no dialog can be shown.
 - [ ] **Follow-up** (S4, L) — a zenity that runs but fails (for example no
   display) cancels the multi-line paste without the notice.
+  Fixed on fix/linux-p1, tick after merge: a zenity that cannot show a
+  dialog (exit 1 with GTK's 'open display' error, another non-zero exit
+  code, or a missing binary) counts as unavailable and shows the notice; a
+  plain exit 1 is Cancel and a kill counts as Cancel.
 - [x] **Follow-up** (S4, M) — an IME commit is written to the PTY raw
   (`src/app/ime.rs:33`): no multi-line paste confirmation and no ESC
   stripping, so an IME clipboard addon (e.g. Fcitx5) bypasses both. Found in
@@ -598,6 +608,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   ESC and U+009B; other C1 controls (U+009D OSC, U+0090 DCS) still reach
   the PTY on every paste path (pre-existing). Found in the
   `fix/ime-commit-paste` review.
+  Fixed on fix/linux-p1, tick after merge: `paste_payload` strips every
+  C1 control (U+0080 to U+009F) along with ESC.
 - [ ] **Follow-up** (S4, L) — a multi-line IME commit into the history
   bar keeps `\n` (`append_char` does not filter controls), and the search
   bar joins its lines while a clipboard paste keeps only the first line.
@@ -659,6 +671,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   runs zenity itself instead of `platform::confirm`, so it skips
   `--no-markup`; harmless while its text is static. Found in the
   `fix/paste-dialog-text` review.
+  Fixed on fix/linux-p1, tick after merge: closed by `confirm_close`
+  routing through `platform::confirm_if_available` (`--no-markup`); the
+  unused `platform::confirm` export and Linux `confirm` were removed.
+- [ ] **Follow-up** (S4, L, macOS) — macOS pass for fix/linux-p1: compile
+  and clippy `confirm_close` through `confirm_if_available` and the
+  removal of the `platform::confirm` export (macOS not built on the Linux
+  host).
+- [ ] **Follow-up** (S4, L, macOS) — macOS `confirm`
+  (`src/platform/macos/dialog.rs`) is only used by
+  `confirm_if_available`; make it private.
 
 ## 8. Performance — `perf/<topic>`
 
