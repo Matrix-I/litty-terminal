@@ -627,13 +627,19 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — `A::Paste` (`src/app/actions.rs:171`)
   duplicates `paste_text`; a change to one can miss the other. Found in
   the `fix/ime-commit-paste` review.
-- [ ] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
+- [x] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
   the `wl-paste` fallback ran past the 450 ms paste deadline
   (`src/platform/clipboard.rs` `read_clipboard_with`), so `xclip` was never
   tried and the paste did nothing. Seen only in the `fix/paste-dialog-text`
   X11 test setup (Xvfb plus the host's GNOME session socket); check a real
   desktop session first.
+  Not reproduced 2026-12-03 (GNOME Shell 50.1, wl-clipboard 2.2.1):
+  `wl-paste -n` returns in 20–40 ms on the desktop and under Xvfb. In the
+  Xvfb setup it reads the host's Wayland clipboard instead of the X11 one
+  (first helper wins, even with empty output), so `xclip` is not tried;
+  on a real session XWayland keeps both clipboards in sync. Not a bug
+  (user decision 2026-12-03): only a separate X server shows it.
 - [x] **ISSUE-025** (S3, M) — dropping a tab on another window's tab strip
   makes a new window instead of moving it there. X11 window position was
   cached at creation. (#113, ff353c3; branch bd21a1f)
