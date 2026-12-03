@@ -3,6 +3,8 @@
 
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -100,10 +102,11 @@ fn sandbox(tag: &str) -> Sandbox {
     Sandbox(root)
 }
 
-/// Runs `litty -e argv…` in the sandbox and waits up to 30 s for it to exit.
-fn run_gui(sandbox: &Sandbox, argv: &[&str]) -> std::process::Output {
+/// `litty -e argv…` started in `dir`, with the sandbox's home and runtime
+/// directories.
+fn gui_command(sandbox: &Sandbox, dir: &Path, argv: &[impl AsRef<OsStr>]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
-    command.current_dir(sandbox.0.join("work")).arg("-e").args(argv)
+    command.current_dir(dir).arg("-e").args(argv)
         .env("HOME", sandbox.0.join("home"))
         .env("XDG_RUNTIME_DIR", sandbox.0.join("run"))
         .env("LITTY_ACTIVATION_DIR", sandbox.0.join("run"))
@@ -111,6 +114,16 @@ fn run_gui(sandbox: &Sandbox, argv: &[&str]) -> std::process::Output {
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    command
+}
+
+/// Runs `litty -e argv…` in `dir` and waits up to 30 s for it to exit.
+fn run_gui(sandbox: &Sandbox, dir: &Path, argv: &[impl AsRef<OsStr>]) -> std::process::Output {
+    wait_gui(gui_command(sandbox, dir, argv))
+}
+
+/// Starts `command` and waits up to 30 s for it to exit.
+fn wait_gui(mut command: Command) -> std::process::Output {
     let child = command.spawn().expect("start litty -e");
     let pid = child.id() as libc::pid_t;
     let (done, exited) = std::sync::mpsc::channel();
@@ -130,7 +143,7 @@ fn run_gui(sandbox: &Sandbox, argv: &[&str]) -> std::process::Output {
 fn the_program_runs_in_the_launch_directory_and_litty_exits_after_it() {
     let sandbox = sandbox("run");
     let work = sandbox.0.join("work");
-    let out = run_gui(&sandbox, &["sh", "-c", "pwd -P > written", "sh"]);
+    let out = run_gui(&sandbox, &work, &["sh", "-c", "pwd -P > written", "sh"]);
     let written = std::fs::read_to_string(work.join("written")).expect("the program ran and wrote its directory");
     assert_eq!(written, format!("{}\n", work.display()));
     assert!(out.status.success(), "{:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
@@ -145,7 +158,7 @@ fn a_program_that_passes_the_check_but_cannot_exec_exits_126() {
     let program = sandbox.0.join("work/not-a-program");
     std::fs::write(&program, "#!/nonexistent/interp\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = run_gui(&sandbox, &["./not-a-program"]);
+    let out = run_gui(&sandbox, &sandbox.0.join("work"), &["./not-a-program"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!("litty: cannot run the -e program: {}", std::io::Error::from_raw_os_error(libc::ENOENT));
     assert!(stderr.contains(&expected), "{stderr}");
@@ -162,7 +175,7 @@ fn a_file_without_a_shebang_runs_through_sh() {
     let program = work.join("script");
     std::fs::write(&program, "printf %s \"$1\" > written\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = run_gui(&sandbox, &["./script", "hi"]);
+    let out = run_gui(&sandbox, &work, &["./script", "hi"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(std::fs::read_to_string(work.join("written")).ok().as_deref(), Some("hi"), "{stderr}");
     assert!(out.status.success(), "{:?} {stderr}", out.status);
@@ -178,36 +191,19 @@ fn a_non_utf8_launch_directory_is_the_programs_directory() {
     let work = sandbox.0.join(std::ffi::OsString::from_vec(name));
     std::fs::create_dir(&work).unwrap();
     let marker = sandbox.0.join("written");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
-    command.current_dir(&work).args(["-e", "sh", "-c", "pwd -P > \"$0\""]).arg(&marker)
-        .env("HOME", sandbox.0.join("home"))
-        .env("XDG_RUNTIME_DIR", sandbox.0.join("run"))
-        .env("LITTY_ACTIVATION_DIR", sandbox.0.join("run"))
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let child = command.spawn().expect("start litty -e");
-    let pid = child.id() as libc::pid_t;
-    let (done, exited) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { done.send(child.wait_with_output()).ok(); });
-    let out = match exited.recv_timeout(Duration::from_secs(30)) {
-        Ok(output) => output.expect("wait for litty"),
-        Err(_) => {
-            // SAFETY: pid is our own child, still unreaped (its waiter has not returned).
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            panic!("litty did not exit after its -e program ended");
-        }
-    };
+    let out = run_gui(&sandbox, &work, &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new("pwd -P > \"$0\""), marker.as_os_str()]);
     let mut expected = std::fs::canonicalize(&work).unwrap().as_os_str().as_bytes().to_vec();
     expected.push(b'\n');
-    assert_eq!(std::fs::read(&marker).expect("the program ran"), expected, "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(std::fs::read(&marker).expect("the program ran"), expected, "{stderr}");
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
 }
 
 #[test]
 #[ignore = "needs a display; CI runs it under Xvfb"]
 fn litty_exits_with_the_programs_status() {
     let sandbox = sandbox("status");
-    let out = run_gui(&sandbox, &["sh", "-c", "exit 3"]);
+    let out = run_gui(&sandbox, &sandbox.0.join("work"), &["sh", "-c", "exit 3"]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -215,6 +211,6 @@ fn litty_exits_with_the_programs_status() {
 #[ignore = "needs a display; CI runs it under Xvfb"]
 fn a_program_killed_by_a_signal_exits_128_plus_signal() {
     let sandbox = sandbox("signal");
-    let out = run_gui(&sandbox, &["sh", "-c", "kill -TERM $$"]);
+    let out = run_gui(&sandbox, &sandbox.0.join("work"), &["sh", "-c", "kill -TERM $$"]);
     assert_eq!(out.status.code(), Some(128 + libc::SIGTERM), "{}", String::from_utf8_lossy(&out.stderr));
 }
