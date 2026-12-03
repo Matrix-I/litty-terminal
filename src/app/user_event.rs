@@ -3,6 +3,7 @@
 use super::tabs::duplicate_active_tab;
 use super::tabs::open_fresh_tab;
 use super::window::apply_system_appearance;
+use super::window::record_exec_exit;
 use super::window::refresh_tab_titles;
 use super::window::sync_size;
 use super::actions::{start_update_check, windowless_action, WindowlessAction};
@@ -18,7 +19,7 @@ use crate::platform::process::spawn_detached;
 use crate::platform::process::linux_open_command;
 
 impl App {
-    pub(super) fn on_child_exit(&mut self, event_loop: &crate::platform::gui::LoopCtx, exited_id: u64) {
+    pub(super) fn on_child_exit(&mut self, event_loop: &crate::platform::gui::LoopCtx, exited_id: u64, exec_code: Option<i32>) {
         // A pane of a window that was already closed: nothing to do.
         let Some(s) = self
             .windows
@@ -27,6 +28,8 @@ impl App {
         else {
             return;
         };
+        // Only a pane still open ended by itself; a closed one was ended by the user.
+        record_exec_exit(exec_code);
         if let Some(tab_pos) = s.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == exited_id)) {
             let tab = &mut s.tabs[tab_pos];
             if tab.panes.len() > 1 {

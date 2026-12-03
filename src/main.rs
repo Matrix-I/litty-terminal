@@ -93,7 +93,10 @@ fn main() {
                 eprint!("{}", cli::exec_not_found_message(&argv[0]));
                 std::process::exit(127);
             };
-            app::run_exec(program, argv, Some(cwd));
+            let code = app::run_exec(program, argv, Some(cwd));
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         cli::Command::QuickTerminalRemoved => {
             eprintln!("litty: the Quick Terminal was removed in 0.10.0");

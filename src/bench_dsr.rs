@@ -222,7 +222,7 @@ fn run_parent(exe: &Path, out: &Path, iterations: usize) -> Result<Vec<f64>, Str
         .map_err(|e| format!("PTY spawn failed: {e}"))?;
     let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
     let (done_tx, done_rx) = mpsc::channel();
-    pty.spawn_reader(grid, || {}, move || {
+    pty.spawn_reader(grid, || {}, move |_| {
         let _ = done_tx.send(());
     })
     .map_err(|e| format!("PTY reader failed: {e}"))?;

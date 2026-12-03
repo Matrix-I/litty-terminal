@@ -202,3 +202,19 @@ fn a_non_utf8_launch_directory_is_the_programs_directory() {
     expected.push(b'\n');
     assert_eq!(std::fs::read(&marker).expect("the program ran"), expected, "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn litty_exits_with_the_programs_status() {
+    let sandbox = sandbox("status");
+    let out = run_gui(&sandbox, &["sh", "-c", "exit 3"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn a_program_killed_by_a_signal_exits_128_plus_signal() {
+    let sandbox = sandbox("signal");
+    let out = run_gui(&sandbox, &["sh", "-c", "kill -TERM $$"]);
+    assert_eq!(out.status.code(), Some(128 + libc::SIGTERM), "{}", String::from_utf8_lossy(&out.stderr));
+}

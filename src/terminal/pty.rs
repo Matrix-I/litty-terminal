@@ -986,11 +986,14 @@ impl Pty {
     /// (e.g. `\r\n` + `PROMPT_SP` + multi-line Powerline prompt) so intermediate
     /// incomplete states don't trigger redundant GPU frames. When the shell exits
     /// or the `Pty` is dropped, the thread closes its descriptor and reaps the child.
+    /// `on_exit` then gets the child's exit code (`exit_code_from_wait_status`), or
+    /// `None` when the child did not end on its own: the `Pty` was dropped, a reply
+    /// could not be queued, or it had to be killed.
     pub fn spawn_reader(
         &self,
         grid: Arc<Mutex<Grid>>,
         notify: impl Fn() + Send + 'static,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
     ) -> io::Result<()> {
         self.spawn_reader_using(grid, notify, on_exit, OutputBatching::DEFAULT, dup_cloexec, |task| {
             std::thread::Builder::new().name("pty-reader".into()).stack_size(256 * 1024).spawn(task)
@@ -1001,7 +1004,7 @@ impl Pty {
         &self,
         grid: Arc<Mutex<Grid>>,
         notify: impl Fn() + Send + 'static,
-        on_exit: impl FnOnce() + Send + 'static,
+        on_exit: impl FnOnce(Option<i32>) + Send + 'static,
         batching: OutputBatching,
         duplicate: impl FnOnce(RawFd) -> io::Result<OwnedFd>,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>,
@@ -1019,14 +1022,25 @@ impl Pty {
         let tx = self.tx.clone();
         let resized = self.resized.clone();
         let pid = self.pid;
-        struct ChildReaper(libc::pid_t);
+        /// Reaps the child when the thread ends, even by a panic; `finish` reaps
+        /// it on the normal path and returns its status.
+        struct ChildReaper(Option<libc::pid_t>);
+        impl ChildReaper {
+            fn finish(mut self) -> Option<libc::c_int> {
+                self.0.take().and_then(reap_child)
+            }
+        }
         impl Drop for ChildReaper {
             fn drop(&mut self) {
-                reap_child(self.0);
+                if let Some(pid) = self.0.take() {
+                    reap_child(pid);
+                }
             }
         }
         let result = spawn(Box::new(move || {
-                let _reaper = ChildReaper(pid);
+                let reaper = ChildReaper(Some(pid));
+                // Whether the child hung up on its own (EOF/EIO), so its status is its own.
+                let mut child_ended = false;
                 let raw = fd.as_raw_fd();
                 let mut buf = [0u8; 65536];
                 let mut parser = vte::Parser::new();
@@ -1042,9 +1056,11 @@ impl Pty {
                         if matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                             continue;
                         }
+                        child_ended = true;
                         break; // EIO: slave closed (shell exited)
                     }
                     if n == 0 {
+                        child_ended = true;
                         break;
                     }
 
@@ -1109,8 +1125,8 @@ impl Pty {
                 // (the writer thread exits once every sender is gone).
                 drop(tx);
                 drop(fd);
-                drop(_reaper);
-                on_exit();
+                let status = reaper.finish();
+                on_exit(status.filter(|_| child_ended).map(exit_code_from_wait_status));
             }));
         if let Err(e) = result {
             self.reaper.reader_failed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1254,19 +1270,35 @@ fn wait_killed_child(job: FailedReap) {
 /// Reap the shell. Give it a moment to exit on hangup, then SIGKILL so a shell that
 /// ignores SIGHUP can never linger as an orphan. Safe to signal `pid` here: it cannot
 /// be reused until it has been waited for, and this is the only place that waits.
-fn reap_child(pid: libc::pid_t) {
+/// Returns the raw wait status of a child that ended by itself; `None` when `waitpid`
+/// failed (not our child) or the child had to be killed.
+fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status = 0;
     for _ in 0..40 {
         // SAFETY: plain libc FFI with a valid pointer.
         let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            return Some(status);
+        }
         if r != 0 {
-            return; // reaped, or not our child (ECHILD)
+            return None; // not our child (ECHILD)
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     unsafe {
         libc::kill(pid, libc::SIGKILL);
         libc::waitpid(pid, &mut status, 0);
+    }
+    None
+}
+
+/// A shell's `$?` for a raw wait status: the exit code, or 128 + the signal
+/// that killed the process.
+pub fn exit_code_from_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        libc::WEXITSTATUS(status)
     }
 }
 
@@ -1428,7 +1460,7 @@ mod tests {
             .expect("spawn env");
         let grid = Arc::new(Mutex::new(Grid::new(200, rows as usize)));
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(grid.clone(), || {}, move || { let _ = tx.send(()); }).expect("spawn reader");
+        pty.spawn_reader(grid.clone(), || {}, move |_| { let _ = tx.send(()); }).expect("spawn reader");
         rx.recv_timeout(std::time::Duration::from_secs(10)).expect("env exits");
         let g = grid.lock();
         let rows: Vec<String> = (0..rows as usize).map(|r| g.display_row(r).iter()
@@ -1611,7 +1643,7 @@ mod tests {
             let pty = Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
             let pid = pty.pid;
             let error = pty.spawn_reader_using(
-                Arc::new(Mutex::new(Grid::new(80, 24))), || {}, || {},
+                Arc::new(Mutex::new(Grid::new(80, 24))), || {}, |_| {},
                 OutputBatching::DEFAULT,
                 |fd| if fail_dup { Err(io::Error::from_raw_os_error(libc::EMFILE)) } else { dup_cloexec(fd) },
                 |_| Err(io::Error::from_raw_os_error(libc::EAGAIN)),
@@ -1648,7 +1680,7 @@ mod tests {
         let pty = spawn_hermetic_login_shell();
         let pid = pty.pid;
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move || {
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |_| {
             let _ = tx.send(());
         })
         .expect("spawn reader");
@@ -1680,7 +1712,7 @@ mod tests {
         pty.spawn_reader(grid, move || {
             let g = notify_grid.lock();
             let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
         let wait_for = |text: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1710,7 +1742,7 @@ mod tests {
         pty.spawn_reader_using(grid, move || {
             let g = notify_grid.lock();
             let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
-        }, || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+        }, |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(10);
         let until = deadline();
@@ -1751,7 +1783,7 @@ mod tests {
         let notify_grid = grid.clone();
         let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
         pty.spawn_reader_using(grid.clone(), move || { let _ = tx.send(row(&notify_grid.lock())); },
-            || {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
+            |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while let Ok(text) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
@@ -1987,7 +2019,7 @@ mod tests {
         let notify_grid = grid.clone();
         pty.spawn_reader(grid, move || {
             let _ = tx.send(screen(&notify_grid.lock()));
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
         // `%s` keeps the marker out of the echoed command line.
         pty.write(b"printf 'env%s=[%s]\\n' '' \"${ENV-unset}\"\r").unwrap();
@@ -2008,7 +2040,7 @@ mod tests {
         let pty = spawn_test_shell();
         let pid = pty.pid;
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move || {
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |_| {
             let _ = tx.send(());
         })
         .expect("spawn reader");
@@ -2031,7 +2063,7 @@ mod tests {
         let notify_grid = grid.clone();
         pty.spawn_reader(grid, move || {
             let _ = tx.send(screen(&notify_grid.lock()));
-        }, || {})
+        }, |_| {})
         .expect("spawn reader");
 
         // Let the shell finish starting up before typing.
@@ -2121,7 +2153,7 @@ mod tests {
             Some(&original), None, Some(setup), false).unwrap();
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let (done, received) = mpsc::sync_channel(1);
-        pty.spawn_reader(grid.clone(), || {}, move || { done.send(()).unwrap(); }).unwrap();
+        pty.spawn_reader(grid.clone(), || {}, move |_| { done.send(()).unwrap(); }).unwrap();
         received.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         let text: String = grid.lock().display_row(0).iter()
             .filter_map(|cell| char::from_u32(cell.codepoint)).collect();
@@ -2402,5 +2434,41 @@ mod tests {
         let error = Pty::spawn_exec(&path, &[path.clone().into_os_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
         assert!(is_program_exec_failure(&error), "{error:?}");
         assert_eq!(program_exec_errno(&error), Some(libc::ENOENT));
+    }
+
+    /// The raw `waitpid` status of `sh -c script`.
+    fn wait_status_of(script: &str) -> libc::c_int {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Command::new("/bin/sh").args(["-c", script]).status().expect("run sh").into_raw()
+    }
+
+    #[test]
+    fn wait_statuses_map_to_shell_exit_codes() {
+        assert_eq!(exit_code_from_wait_status(wait_status_of("exit 0")), 0);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("exit 3")), 3);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("kill -KILL $$")), 128 + libc::SIGKILL);
+        assert_eq!(exit_code_from_wait_status(wait_status_of("kill -TERM $$")), 128 + libc::SIGTERM);
+    }
+
+    #[test]
+    fn the_reader_reports_the_child_exit_code() {
+        let argv: Vec<OsString> = ["sh", "-c", "exit 7"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(7));
+    }
+
+    #[test]
+    fn a_reader_shut_down_by_drop_reports_no_exit_code() {
+        let argv: Vec<OsString> = ["sh", "-c", "sleep 30"].map(OsString::from).to_vec();
+        let pty = Pty::spawn_exec(Path::new("/bin/sh"), &argv, None, (80, 24), (8, 16)).expect("spawn the -e program");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
+            .expect("spawn reader");
+        drop(pty);
+        // The user ended the program (closed its pane): it has no status of its own.
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), None);
     }
 }
