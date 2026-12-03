@@ -1545,8 +1545,8 @@ mod tests {
     /// The shell a pane runs for an unusable `$SHELL`, as
     /// docs/guide/updates-and-cli.md (Shell) defines it.
     fn documented_fallback_shell() -> String {
-        use crate::terminal::pty::{is_executable_file, passwd_shell, DEFAULT_SHELL};
-        passwd_shell().filter(|p| is_executable_file(p))
+        use crate::terminal::pty::{is_account_lock_shell, is_executable_file, passwd_shell, DEFAULT_SHELL};
+        passwd_shell().filter(|p| !is_account_lock_shell(p) && is_executable_file(p))
             .or_else(|| is_executable_file(DEFAULT_SHELL).then(|| DEFAULT_SHELL.to_string()))
             .unwrap_or_else(|| "/bin/sh".into())
     }

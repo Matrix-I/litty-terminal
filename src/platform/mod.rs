@@ -39,9 +39,6 @@ pub(crate) use imp::{init_notifications, shutdown_notifications, consume_notific
 // docs/plans/2026-11-01-layered-layout.md); the Linux twin keeps the API symmetric.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use imp::set_window_represented_filename;
-// Only macOS calls confirm (tabs.rs); the Linux twin keeps the API symmetric.
-#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
-pub(crate) use imp::confirm;
 pub(crate) use types::{ColorSpace, EventSink, MenuCommand, PlatformEvent, WindowLook};
 // Only the macOS backend delivers events from OS callbacks through a slot.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
