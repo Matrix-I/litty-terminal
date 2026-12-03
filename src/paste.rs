@@ -1,7 +1,7 @@
 //! Pure byte payloads for pasting into the PTY.
 //!
-//! `paste_payload` strips `ESC` so pasted text cannot terminate bracketed
-//! paste (`\x1b[201~`) early.
+//! `paste_payload` strips ESC and C1 controls so pasted text cannot terminate
+//! bracketed paste (`\x1b[201~`) early or start an escape sequence.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,9 +17,10 @@ pub(crate) fn shell_quote(s: &str) -> String {
 
 /// Build the bytes sent to the PTY for a clipboard paste.
 ///
-/// ESC (and the 8-bit C1 CSI, U+009B) is stripped so clipboard content can never
-/// smuggle in `\x1b[201~` to terminate bracketed paste early and execute the rest
-/// as typed input, nor inject escape sequences into programs without bracketed paste.
+/// ESC and every 8-bit C1 control (U+0080..=U+009F: CSI, OSC, DCS, ...) are
+/// stripped so clipboard content can never smuggle in `\x1b[201~` to terminate
+/// bracketed paste early and execute the rest as typed input, nor inject escape
+/// sequences into programs without bracketed paste.
 /// LF and CRLF line endings become CR, the PTY Enter byte; lone CR is preserved.
 pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     let mut payload = Vec::with_capacity(text.len() + 12);
@@ -30,7 +31,7 @@ pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\x1b' | '\u{9b}' => {}
+            '\x1b' | '\u{80}'..='\u{9f}' => {}
             '\r' => {
                 payload.push(b'\r');
                 if chars.peek() == Some(&'\n') {
@@ -318,5 +319,22 @@ mod tests {
     #[test]
     fn paste_strips_escape_and_c1_csi_but_keeps_unicode() {
         assert_eq!(paste_payload("Việt\x1b[31m\u{9b}2Jnam", false), "Việt[31m2Jnam".as_bytes());
+    }
+
+    #[test]
+    fn paste_strips_every_c1_control() {
+        for c in '\u{80}'..='\u{9f}' {
+            let text = format!("a{c}b");
+            assert_eq!(paste_payload(&text, false), b"ab", "U+{:04X}", c as u32);
+            assert_eq!(paste_payload(&text, true), b"\x1b[200~ab\x1b[201~", "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn paste_keeps_unicode_next_to_the_c1_range() {
+        // U+00A0 (NBSP) and U+007E are outside U+0080..=U+009F.
+        assert_eq!(paste_payload("~\u{a0}é", false), "~\u{a0}é".as_bytes());
+        // C0 other than ESC is kept: tab, Ctrl+C, DEL.
+        assert_eq!(paste_payload("a\tb\x03c\x7f", false), b"a\tb\x03c\x7f");
     }
 }
