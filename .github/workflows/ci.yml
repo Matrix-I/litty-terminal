@@ -123,6 +123,7 @@ jobs:
           platform::linux::native::x11::tests::new_window_has_the_desktop_entry_wm_class
           platform::linux::native::x11::tests::titles_are_published_as_utf8_net_wm_name
           platform::linux::native::x11::tests::current_monitor_holds_the_window
+          platform::linux::native::x11::tests::monitors_are_queried_while_other_threads_close_their_displays
           platform::linux::native::x11::tests::loads_all_symbols_when_libx11_is_installed
           platform::linux::native::window::tests::an_x11_size_request_updates_the_cached_inner_size
           --exact

@@ -625,9 +625,19 @@ impl Drop for X11WindowInner {
             if self.colormap != 0 {
                 (self.lib.XFreeColormap)(self.display, self.colormap);
             }
-            (self.lib.XCloseDisplay)(self.display);
+            close_display(&self.lib, self.display);
         }
     }
+}
+
+/// Close `display` under `EXTENSION_DISPLAYS`: its extension hooks unlink
+/// it from lists every display shares.
+///
+/// # Safety
+/// `display` must be a live handle from `lib`, not used afterwards.
+unsafe fn close_display(lib: &X11Lib, display: *mut c_void) {
+    let _displays = super::monitor::EXTENSION_DISPLAYS.lock();
+    unsafe { (lib.XCloseDisplay)(display) };
 }
 
 /// Publish `title` as `WM_NAME` and as `_NET_WM_NAME`. EWMH window
@@ -875,7 +885,7 @@ impl X11Window {
                 None => ((lib.XCreateSimpleWindow)(display, root, x, y, width, height, 0, 0, 0), 0),
             };
             if window == 0 {
-                (lib.XCloseDisplay)(display);
+                close_display(&lib, display);
                 return None;
             }
 
@@ -2077,6 +2087,32 @@ pub(super) mod tests {
         // Xvfb's only mode has no timings (dot clock 0), so no rate is
         // reported there; `monitor.rs` tests the timing math.
         assert!(monitor.refresh_rate_millihertz.is_none_or(|hz| hz > 0), "{monitor:?}");
+    }
+
+    /// Windows of several threads (tests run in parallel) query RandR while
+    /// others close their displays. libXext keeps one process-wide record
+    /// of displays per extension, so without the shared lock this corrupted
+    /// the heap (`malloc(): smallbin double linked list corrupted`) in CI.
+    #[test]
+    fn monitors_are_queried_while_other_threads_close_their_displays() {
+        const THREADS: usize = 8;
+        const WINDOWS_PER_THREAD: usize = 40;
+        let Some(probe) = hidden_test_window("litty-randr-race-probe") else { return };
+        if probe.current_monitor(PhysicalSize::new(200, 100)).is_none() {
+            x11_skip(std::env::var_os("LITTY_REQUIRE_X11").as_deref(), "no RandR on this X server");
+            return;
+        }
+        drop(probe);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..WINDOWS_PER_THREAD {
+                        let win = hidden_test_window("litty-randr-race-test").expect("X display went away");
+                        assert!(win.current_monitor(PhysicalSize::new(200, 100)).is_some(), "no RandR monitor");
+                    }
+                });
+            }
+        });
     }
 
     /// ISSUE-025: a window moved by someone else (the window manager, or the
