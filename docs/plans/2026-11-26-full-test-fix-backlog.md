@@ -212,11 +212,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `ends_with` (`src/terminal/history.rs`); a passwd shell such as
   `/bin/rzsh` fails the test on correct code. Found in the
   `fix/shell-readers` review.
-- [ ] **Follow-up** (S4, L) — `resolve_shell` (`src/terminal/pty.rs`)
+- [x] **Follow-up** (S4, L) — `resolve_shell` (`src/terminal/pty.rs`)
   takes any executable passwd shell, including `/usr/sbin/nologin`, before
   `/bin/bash`; with an unusable `$SHELL` the pane then exits at once.
   Pre-existing, found in the `fix/shell-readers` review.
-  Fixed on fix/linux-p1, tick after merge: `resolve_shell` skips
+  Fixed in #140 (a6f48c0): `resolve_shell` skips
   account-lock shells (`nologin`, `false`), a locked `$SHELL` is reported
   and still consults passwd.
 - [ ] **Follow-up** (S4, L) — the warning for a locked `$SHELL` says
@@ -235,12 +235,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed in #125 (438b82e): `litty: unknown option '<arg>'` (control
   characters escaped) and exit 2, no window; an empty argument counts as
   unknown; macOS ignores `-psn_*` (user decision 2026-12-02).
-- [ ] **Follow-up** (S4, M) — `litty -e <cmd>` (used by xdg-terminal-exec,
+- [x] **Follow-up** (S4, M) — `litty -e <cmd>` (used by xdg-terminal-exec,
   gio and other launchers for a `TerminalEmulator`) now exits 2 instead of
   opening a shell that ignored the command. Add `-e` as a feature: run the
   command in the first pane (user decision 2026-12-02: keep exit 2 until
   then; mention it in the release notes).
-  Fixed on feat/exec-arg, tick after merge: `litty -e PROGRAM [ARGS...]`
+  Fixed in #141 (52eb3d8): `litty -e PROGRAM [ARGS...]`
   runs the argv directly in the first pane; not found exits 127, found but
   not executable by `execve` exits 126, `-e` alone exits 2.
 - [ ] **Follow-up** (S4, L) — macOS: an exiting `-e` program leaves the app
@@ -337,7 +337,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Left as is: the `rig()` skip in `render/backend/linux_gpu/surface.rs`
   also needs a GPU that presents to Xvfb, and GPU tests still skip in CI
   by design.
-- [ ] **Follow-up** (S4, L) — polish from the `fix/lifecycle-config`
+- [x] **Follow-up** (S4, L) — polish from the `fix/lifecycle-config`
   review: `wait_for_replies` busy-spins for < 1 ms (`as_millis`
   truncation, `notify_bus.rs`); stale doc comment on
   `Bus::withdraw_shown`; the quit-time `dbus_connection_flush` is
@@ -348,7 +348,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `docs/guide/updates-and-cli.md` omits the passwd and `/bin/sh` fallback
   when the default shell is missing; the `+bench-pty-throughput` help
   line is misaligned; no macOS test of `register_signal_cleanup` wiring.
-  Fixed on fix/lifecycle-polish, tick after merge: sub-millisecond waits
+  Fixed in #135 (497dd00): sub-millisecond waits
   round up to 1 ms (`read_write_millis`), so `wait_for_replies` no
   longer spins; the `Bus::withdraw_shown` and `exit_signals.rs` comments
   are corrected; a test covers the `needs_passwd` rule; the Shell
@@ -529,13 +529,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   CRTCs, and Xvfb has one CRTC even with two Xinerama screens; Xwayland
   does not track the pointer away from X surfaces, and no Xorg dummy
   driver is installed. Reopen if it fails on a multi-monitor host.
-- [ ] **Follow-up** (S4, S) — Wayland logical size rounding: the
+- [x] **Follow-up** (S4, S) — Wayland logical size rounding: the
   `LogicalSize` → `(u32, u32)` conversion (`.max(100.0).round()`) is
   copied in `WaylandWindow::create` and `request_inner_size`
   (`src/platform/linux/native/wayland.rs`); a shared helper keeps the
   initial size and a request from drifting apart. Review finding on
   fix/ssd-window-size, user decision 2026-12-01.
-  Fixed on refactor/wayland-logical-size, tick after merge: both use
+  Fixed in #138 (c0c962f): both use
   `surface_size` (minimum side `MIN_SURFACE_SIDE`), with a unit test.
 - [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
   bash-preexec users.
@@ -623,14 +623,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
   compile, clippy, and check that `paste-confirm = false` skips the NSAlert
   (macOS not built on the Linux host).
-- [ ] **Follow-up** (S4, L) — Linux `confirm_close` closes without asking
+- [x] **Follow-up** (S4, L) — Linux `confirm_close` closes without asking
   when zenity is missing (no notice).
-  Fixed on fix/linux-p1, tick after merge: `confirm_close` goes through
+  Fixed in #140 (a6f48c0): `confirm_close` goes through
   `platform::confirm_if_available` and shows a one-time notice (through
   `notice_once`) when no dialog can be shown.
-- [ ] **Follow-up** (S4, L) — a zenity that runs but fails (for example no
+- [x] **Follow-up** (S4, L) — a zenity that runs but fails (for example no
   display) cancels the multi-line paste without the notice.
-  Fixed on fix/linux-p1, tick after merge: a zenity that cannot show a
+  Fixed in #140 (a6f48c0): a zenity that cannot show a
   dialog (exit 1 with GTK's 'open display' error, another non-zero exit
   code, or a missing binary) counts as unavailable and shows the notice; a
   plain exit 1 is Cancel and a kill counts as Cancel.
@@ -642,11 +642,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   commit with LF, CR, ESC or a C1 control takes the paste path (user
   decision 2026-12-02). Confirmed and verified with the Fcitx5 5.1.19
   clipboard addon over XIM on Xvfb; Wayland text-input-v3 unit-tested only.
-- [ ] **Follow-up** (S4, L) — `paste_payload` (`src/paste.rs`) strips only
+- [x] **Follow-up** (S4, L) — `paste_payload` (`src/paste.rs`) strips only
   ESC and U+009B; other C1 controls (U+009D OSC, U+0090 DCS) still reach
   the PTY on every paste path (pre-existing). Found in the
   `fix/ime-commit-paste` review.
-  Fixed on fix/linux-p1, tick after merge: `paste_payload` strips every
+  Fixed in #140 (a6f48c0): `paste_payload` strips every
   C1 control (U+0080 to U+009F) along with ESC.
 - [ ] **Follow-up** (S4, L) — a multi-line IME commit into the history
   bar keeps `\n` (`append_char` does not filter controls), and the search
@@ -711,11 +711,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   terminal text (`src/platform/process.rs` `show_notification`); many
   notification servers read a subset of markup there, so `<` or `&` may
   render oddly. Found in the `fix/paste-dialog-text` review.
-- [ ] **Follow-up** (S4, L) — `confirm_close` (`src/app/tabs.rs:123`)
+- [x] **Follow-up** (S4, L) — `confirm_close` (`src/app/tabs.rs:123`)
   runs zenity itself instead of `platform::confirm`, so it skips
   `--no-markup`; harmless while its text is static. Found in the
   `fix/paste-dialog-text` review.
-  Fixed on fix/linux-p1, tick after merge: closed by `confirm_close`
+  Fixed in #140 (a6f48c0): closed by `confirm_close`
   routing through `platform::confirm_if_available` (`--no-markup`); the
   unused `platform::confirm` export and Linux `confirm` were removed.
 - [ ] **Follow-up** (S4, L, macOS) — macOS pass for fix/linux-p1: compile
