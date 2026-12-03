@@ -331,8 +331,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed in #124 (e0474f2): a binary under `/usr`
   outside `/usr/local` is refused even when writable (user decision
   2026-12-02: by path, no dpkg/rpm query).
-- [ ] **Follow-up** (S4, M) — user-writable package installs (for example
-  a Homebrew Cellar) pass the write check and are still replaced in place.
+- [ ] **Follow-up** (S4, M, macOS) — user-writable package installs (for
+  example a Homebrew Cellar) pass the write check and are still replaced
+  in place.
+  Not reproducible on Linux (2026-12-02): Litty ships only `.deb`/`.rpm`
+  (under `/usr`, refused since #124) and the tarball, and no Linuxbrew,
+  Nix, Flatpak or Snap package. Deferred with the macOS work (user
+  decision 2026-12-02).
 
 ## 5. Search, links, text, render — `fix/search-links-render`
 
@@ -366,6 +371,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   shaped (complex script shaping). Moved to its own ADR (shaping engine).
 - [ ] **Follow-up** (S4, M) — multi-row hover underline: hover underlines
   only the hovered row of a wrapped link.
+  Kept open (user decision 2026-12-02): cosmetic, the click already
+  opens the whole link; a fix turns `Hyperlink` (one row) into a
+  multi-row span across grid links, selection, the pointer cache and the
+  renderer.
 - [x] **Follow-up** (S3, M) — SSD window size (ISSUE-032): on compositors
   that force a frame on a client-sized window (sway floating with
   `border normal`) a new window opened 2 rows taller than configured,
@@ -388,6 +397,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (`ServerDecorations(false)`, `src/app/csd.rs` `set_server_decorations`):
   Litty's title band then costs 2 rows. Excluded by the 2026-12-01
   decision; reopen on a user report.
+  Seen on headless sway, floating (2026-12-02, during the late-scale
+  repro): decoration mode server, then client, so `30 100` became
+  `28 100`. Still excluded; recorded as evidence only.
 - [x] **Follow-up** (S3, M) — X11 column shortfall: on the dev host's X11
   (Xwayland, GNOME session) `window-width = 100`, `window-height = 30`
   gives `stty size` `30 94`, before and after fix/ssd-window-size; cause
@@ -408,20 +420,44 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   only after creation (`scale_factor()` 1.0 at creation): re-apply the
   config size on the first scale change; not reproduced on GNOME (scale
   known at creation there).
-- [ ] **Follow-up** (S4, L) — Wayland startup sends a SIGWINCH with an
+  Reproduced on headless sway, floating (2026-12-02): `window-width =
+  100` gave 94 columns at scale 2 and 92 at 1.5, as sway reports the
+  scale after creation. Fixed on fix/wayland-late-scale-size, tick after
+  merge: a config-sized window keeps its size in cells across scale
+  changes until something else resizes it, and a floating window's
+  configure only suggests a size (xdg-shell: it binds when maximized,
+  fullscreen, tiled or resizing), so the request wins; 100 columns at
+  scales 1, 2 and 1.5, tiled sway and GNOME unchanged.
+- [x] **Follow-up** (S4, L) — Wayland startup sends a SIGWINCH with an
   unchanged size (`stty size` printed twice, `30 100`, on GNOME Wayland
   scale 2; also on main `30 90` twice); harmless, found during the e2e
   of fix/x11-hidpi-columns.
+  Closed 2026-12-02 (user decision): harmless, won't fix.
 - [ ] **Follow-up** (S4, M) — X11 after a runtime DPI change
   (`Xft.dpi`): `update_scale` keeps the logical size, so the column
   count may drift from the renderer's cell; not checked.
+  Reproduced on Xvfb (2026-12-02): `Xft.dpi` 96 → 192 at runtime took a
+  100-column window to 94. Fixed on fix/wayland-late-scale-size, tick
+  after merge, by the same rule (the cached size now follows the X11
+  resize at once): 100 columns after the change.
+- [ ] **Follow-up** (S4, L, unconfirmed) — X11 `Xft.dpi` change: the
+  backend resizes to keep the logical size, then the app asks for the
+  size in cells in the same pass; a late `ConfigureNotify` for the first
+  resize may report it after the second, so the grid could reflow
+  100 → 94 → 100 and the shell get two SIGWINCHes. Not seen on Xvfb.
+  Found in the `fix/wayland-late-scale-size` review.
 - [ ] **Follow-up** (S4, L) — macOS pass for fix/x11-hidpi-columns:
   compile and clippy on a Mac; Retina has the same rounding,
   `request_inner_size` is a no-op there, so config-sized windows may
-  still be short of columns.
+  still be short of columns. Same for fix/wayland-late-scale-size: a
+  scale change keeps the size in cells only on Linux; on a Mac an
+  untouched window moved to another backing scale keeps its logical
+  size.
 - [ ] **Follow-up** (S4, L) — X11 pre-map resize and re-centre checked
   only under GNOME Xwayland and Xvfb; reparenting/tiling WMs (xfwm,
   KWin X11, i3) not checked.
+  Kept open (user decision 2026-12-02): check with those WMs installed
+  or on a user report.
 - [ ] **Follow-up** (S4, L) — the test
   `an_unmapped_window_without_a_position_is_recentred_for_the_requested_size`
   queries the pointer twice; on a multi-monitor desktop DISPLAY a
