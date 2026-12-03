@@ -127,12 +127,21 @@ pub fn centered_origin(monitor: &Monitor, width: u32, height: u32) -> PhysicalPo
     )
 }
 
+/// Held by every RandR call and every `XCloseDisplay`. libXext keeps one
+/// process-wide list of displays per extension, which a RandR call reads
+/// and a closing display's hooks unlink from and free. Its lookup reads
+/// the last entry used before it takes Xlib's lock, so Xlib's locking does
+/// not keep the two apart: with displays on several threads (tests run in
+/// parallel) the heap was corrupted in CI.
+pub(super) static EXTENSION_DISPLAYS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Active CRTCs of the screen with `root`, in X order.
 ///
 /// # Safety
 /// `display` and `root` must be live handles.
 unsafe fn active_monitors(lib: &XrandrLib, display: *mut c_void, root: c_ulong) -> Vec<Monitor> {
     let mut monitors = Vec::new();
+    let _displays = EXTENSION_DISPLAYS.lock();
     unsafe {
         let res = (lib.XRRGetScreenResourcesCurrent)(display, root);
         if res.is_null() {

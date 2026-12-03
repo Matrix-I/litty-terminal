@@ -307,6 +307,28 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `docs/guide/updates-and-cli.md` omits the passwd and `/bin/sh` fallback
   when the default shell is missing; the `+bench-pty-throughput` help
   line is misaligned; no macOS test of `register_signal_cleanup` wiring.
+  Fixed on fix/lifecycle-polish, tick after merge: sub-millisecond waits
+  round up to 1 ms (`read_write_millis`), so `wait_for_replies` no
+  longer spins; the `Bus::withdraw_shown` and `exit_signals.rs` comments
+  are corrected; a test covers the `needs_passwd` rule; the Shell
+  section documents the passwd and `/bin/sh` fallback for an unset
+  `$SHELL`. The help line was already fixed in #119 (54d31d7): the
+  description wraps to its own aligned line.
+  Closed 2026-12-02 (user decision), won't fix: the unbounded quit-time
+  flush (the plan accepted "flushed once, no reply awaited"; bounding it
+  needs a non-blocking write loop); the tombstone left by a signal in
+  the slot CAS window (a few instructions, only on re-registration,
+  pruned on next start like a crash's); the second `is_executable_file`
+  on `$SHELL` (one extra stat and access per pane, off the hot path).
+  The macOS part moves to its own item below.
+- [ ] **Follow-up** (S4, L, macOS) — no macOS test of the
+  `register_signal_cleanup` wiring. Split from the
+  `fix/lifecycle-config` polish item above; macOS deferred.
+- [ ] **Follow-up** (S4, L) — the clipboard helper waits in
+  `src/platform/clipboard.rs` (write, exit and read loops) truncate the
+  time left with `as_millis`, so under 1 ms before the deadline they
+  `poll` with 0 ms and spin until it; round up like `read_write_millis`
+  in `notify_bus.rs`. Found in the `fix/lifecycle-polish` review.
 
 ## 4. Update and AI — `fix/update-ai-errors`
 
