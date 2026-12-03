@@ -84,6 +84,7 @@ impl App {
             WindowEvent::ScaleFactorChanged(scale_factor) => {
                 let px = (s.font_pt * scale_factor as f32).round();
                 s.renderer.set_font_px(px, scale_factor);
+                super::window::keep_config_size(s, scale_factor);
                 let sz = s.window.inner_size();
                 s.renderer.resize(sz.width, sz.height);
                 update_corner_radius(s);

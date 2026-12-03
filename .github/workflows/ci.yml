@@ -126,6 +126,7 @@ jobs:
           platform::linux::native::x11::tests::monitors_are_queried_while_other_threads_close_their_displays
           platform::linux::native::x11::tests::loads_all_symbols_when_libx11_is_installed
           platform::linux::native::window::tests::an_x11_size_request_updates_the_cached_inner_size
+          platform::linux::native::window::tests::an_x11_scale_change_updates_the_cached_inner_size
           --exact
       - name: Stdout error test (Xvfb, lavapipe)
         if: runner.os == 'Linux'

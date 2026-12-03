@@ -65,6 +65,10 @@ pub(super) struct State {
     pub(super) occluded: bool,
     /// The tab strip is this window's title bar (Linux, no native frame): always shown.
     pub(super) csd: bool,
+    /// The logical size Litty last gave a config-sized window
+    /// (`window-width` x `window-height`), kept in cells across scale
+    /// changes; `None` once anything else resized it, or without a config size.
+    pub(super) config_size: Option<crate::platform::gui::LogicalSize<f64>>,
     /// Title bar text: the active tab's title as `user@host:path`.
     pub(super) bar_title: String,
     pub(super) inspector: InspectorState,
