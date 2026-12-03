@@ -146,7 +146,7 @@ Interfaces: Produces (private) `fn dialog_command(bin: &str, args: Vec<String>) 
 `ZENITY_*`/`DIALOG_*` key) and `fn run_command(cmd: std::process::Command, buttons: &[&str]) -> Option<usize>`
 (today's `run_choice` body after the command is built).
 
-- [ ] Write the failing tests in dialog.rs tests:
+- [x] Write the failing tests in dialog.rs tests:
   `#[test] #[ignore = "run in a child process by inherited_dialog_exit_code_variables_do_not_reach_zenity"] fn inherited_dialog_env_child()`:
   starts with `let Some(path) = std::env::var_os("LITTY_DIALOG_FIXTURE") else { return };`
   (pattern history.rs:1559, so `--include-ignored` runs stay green), asserts
@@ -161,16 +161,16 @@ Interfaces: Produces (private) `fn dialog_command(bin: &str, args: Vec<String>) 
   `.env("LITTY_DIALOG_FIXTURE", &path).env("DIALOG_CANCEL", "255").env("ZENITY_CANCEL", "255")`;
   asserts the child exited 0 and the marker exists. (Before the fix the
   fixture exits 255 → `None` → the child's assert fails.)
-- [ ] Run `cargo test --bin litty platform::linux::dialog`; expect FAIL in the
+- [x] Run `cargo test --bin litty platform::linux::dialog`; expect FAIL in the
   parent test (child assertion `None != Some(1)`).
-- [ ] Implement `dialog_command` and `run_command`; `run_choice(bin, ..)` =
+- [x] Implement `dialog_command` and `run_command`; `run_choice(bin, ..)` =
   `run_command(dialog_command(bin, zenity_args(..)), buttons)`; `alert` spawns
   `dialog_command(zenity_bin(), info_args(..))`. Key match on the `OsStr`
   bytes (`as_encoded_bytes().starts_with(b"ZENITY_") || …(b"DIALOG_")`) over
   `std::env::vars_os()`. Doc comment: zenity reads these for its exit codes,
   so an inherited `DIALOG_CANCEL=255` made a Cancel read as "no dialog".
-- [ ] Run the module tests; PASS. Run the full pre-commit list (Global Constraints).
-- [ ] Commit `fix(linux): keep inherited zenity exit-code variables out of dialogs`.
+- [x] Run the module tests; PASS. Run the full pre-commit list (Global Constraints).
+- [x] Commit `fix(linux): keep inherited zenity exit-code variables out of dialogs`.
 
 ### Task 2: Tell the user when a Linux alert cannot be shown
 Type: feature · Test level: unit + process (fixtures)
@@ -185,7 +185,7 @@ Interfaces: Produces (private) `fn no_dialog_notice(text: &str) -> String`,
 time; notification when `always` or `first_for_title(&NOTIFIED_TITLES, title)`).
 Consumes: `dialog_command`, `run_command`, `dialog_was_shown` (task 1 / existing).
 
-- [ ] Failing tests (each fixture uniquely named, e.g.
+- [x] Failing tests (each fixture uniquely named, e.g.
   `litty-dialog-alert-nodisplay-<pid>`, `litty-dialog-alert-cancel-<pid>`,
   `litty-dialog-alert-ok-<pid>`, all with `.ran` markers):
   (1) `alert_choice_with("/nonexistent/zenity", "T", "x", &UPDATE, notify)`
@@ -203,8 +203,8 @@ Consumes: `dialog_command`, `run_command`, `dialog_was_shown` (task 1 / existing
   the update title is not silenced by an earlier history failure.
   Use a `std::cell::Cell<usize>` / `RefCell<Vec<(String, String)>>` in the
   closure to record calls.
-- [ ] Run `cargo test --bin litty platform::linux::dialog`; expect FAIL.
-- [ ] Implement: `alert_choice_with` = `run_command(dialog_command(bin, zenity_args(..)), buttons)`,
+- [x] Run `cargo test --bin litty platform::linux::dialog`; expect FAIL.
+- [x] Implement: `alert_choice_with` = `run_command(dialog_command(bin, zenity_args(..)), buttons)`,
   on `None` `notify(title, &no_dialog_notice(text))`, return the last button.
   `alert_with`: `.output()` on `dialog_command(bin, info_args(..))`; spawn
   error or `!dialog_was_shown(status, stderr)` → notify. `report_no_dialog`:
@@ -213,23 +213,23 @@ Consumes: `dialog_command`, `run_command`, `dialog_was_shown` (task 1 / existing
   first_for_title(&NOTIFIED_TITLES, title)`. Public `alert_choice` calls
   `alert_choice_with(zenity_bin(), .., |t, b| report_no_dialog(t, b, true))`;
   public `alert` calls `alert_with(.., |t, b| report_no_dialog(t, b, false))`. Update both doc comments.
-- [ ] Run module tests (existing test at :200 still passes); full pre-commit list.
-- [ ] Commit `fix(linux): report alerts that zenity cannot show`.
+- [x] Run module tests (existing test at :200 still passes); full pre-commit list.
+- [x] Commit `fix(linux): report alerts that zenity cannot show`.
 
 ### Task 3: Round clipboard helper waits up to whole milliseconds
 Type: feature · Test level: unit
 Files: `src/platform/clipboard.rs` (:139, :149, :218)
 Interfaces: Produces (private) `fn poll_wait_millis(left: std::time::Duration) -> i32` (capped at 5).
 
-- [ ] Failing test `poll_waits_round_up_and_stay_capped`: `ZERO → 0`,
+- [x] Failing test `poll_waits_round_up_and_stay_capped`: `ZERO → 0`,
   `1ns → 1`, `999µs → 1`, `1ms → 1`, `1001µs → 2`, `1s → 5`.
-- [ ] Run `cargo test --bin litty platform::clipboard`; expect FAIL (fn missing).
-- [ ] Implement `left.as_nanos().div_ceil(1_000_000).min(5) as i32` with a doc
+- [x] Run `cargo test --bin litty platform::clipboard`; expect FAIL (fn missing).
+- [x] Implement `left.as_nanos().div_ceil(1_000_000).min(5) as i32` with a doc
   comment (a sub-ms wait rounded down to 0 only polls and spins to the
   deadline; same rule as `read_write_millis`, notify_bus.rs:534); use it at
   the three sites.
-- [ ] Run tests; full pre-commit list.
-- [ ] Commit `fix(clipboard): round helper waits up to whole milliseconds`.
+- [x] Run tests; full pre-commit list.
+- [x] Commit `fix(clipboard): round helper waits up to whole milliseconds`.
 
 ### Task 4: Escape `$SHELL` in the fallback warning and name a lock shell
 Type: feature · Test level: unit
@@ -238,59 +238,59 @@ Files: `src/terminal/mod.rs` (new fn), `src/cli.rs` (:183-199, tests),
 Interfaces: Produces `pub fn escape_controls(s: &str) -> String` in
 `crate::terminal`; (private) `fn rejected_shell_warning(bad: &str, shell: &str, error: Option<&str>) -> String` in pty.rs.
 
-- [ ] Failing tests in pty.rs:
+- [x] Failing tests in pty.rs:
   `rejected_shell_warning("/x\x1b]0;pwned\x07", "/bin/bash", None) == "litty: SHELL=/x\\u{1b}]0;pwned\\u{7} cannot be executed; starting /bin/bash"`;
   `rejected_shell_warning("/x", "/bin/bash", Some("Permission denied (os error 13)")) == "litty: SHELL=/x cannot be executed: Permission denied (os error 13); starting /bin/bash"`;
   `rejected_shell_warning("/usr/sbin/nologin", "/bin/bash", None) == "litty: SHELL=/usr/sbin/nologin locks the account; starting /bin/bash"`
   (also with `Some(..)`: same lock wording). Update the assertion at
   pty.rs:1769 to the lock wording. In cli.rs add a test that
   `exec_not_found_message("a\x1bb")` contains `a\\u{1b}b`.
-- [ ] Run `cargo test --bin litty terminal::pty`; expect FAIL.
-- [ ] Implement: move `shown`'s body to `terminal::escape_controls` (doc:
+- [x] Run `cargo test --bin litty terminal::pty`; expect FAIL.
+- [x] Implement: move `shown`'s body to `terminal::escape_controls` (doc:
   control characters escaped so a message cannot drive the terminal); `cli.rs`
   uses it in `unknown_message` and `exec_not_found_message` and drops `shown`;
   `rejected_shell_warning` picks the lock wording when
   `is_account_lock_shell(bad)` and escapes `bad`, `shell` and `error`;
   pty.rs:519-522 calls it.
-- [ ] Run `cargo test --bin litty terminal::` and `cargo test --bin litty cli::`
+- [x] Run `cargo test --bin litty terminal::` and `cargo test --bin litty cli::`
   (cli.rs:378 still passes) and `cargo test --bin litty layering`; full
   pre-commit list.
-- [ ] Commit `fix(pty): escape $SHELL in the fallback warning and name lock shells`.
+- [x] Commit `fix(pty): escape $SHELL in the fallback warning and name lock shells`.
 
 ### Task 5: `running_shell()` never names an account-lock `$SHELL`
 Type: feature · Test level: unit
 Files: `src/terminal/pty.rs` (:425-430)
 Interfaces: Produces (private) `fn shell_from_env(value: Option<String>) -> Option<String>`.
 
-- [ ] Failing test `env_fallback_skips_empty_and_lock_shells`:
+- [x] Failing test `env_fallback_skips_empty_and_lock_shells`:
   `Some("/usr/sbin/nologin")` → `None`, `Some("/bin/false")` → `None`,
   `Some("")` → `None`, `Some("/bin/zsh")` → `Some("/bin/zsh")`, `None` → `None`.
-- [ ] Run `cargo test --bin litty terminal::pty`; FAIL (fn missing).
-- [ ] Implement: `running_shell()` =
+- [x] Run `cargo test --bin litty terminal::pty`; FAIL (fn missing).
+- [x] Implement: `running_shell()` =
   `RUNNING_SHELL.lock().clone().or_else(|| shell_from_env(std::env::var("SHELL").ok()))`;
   `shell_from_env` filters empty and `is_account_lock_shell`; update the doc
   comment (callers then use their default: `unknown` in ai_bridge, the generic
   history list).
-- [ ] Run `cargo test --bin litty terminal::` (history test
+- [x] Run `cargo test --bin litty terminal::` (history test
   `unusable_shell_env_reads_the_running_shells_history` passes); full pre-commit list.
-- [ ] Commit `fix(pty): skip account-lock shells in the running shell fallback`.
+- [x] Commit `fix(pty): skip account-lock shells in the running shell fallback`.
 
 ### Task 6: Put the xdg-open smoke's exec fixtures next to the test binary
 Type: feature (test tooling) · Test level: e2e smoke (ignored, opt-in)
 Files: `src/platform/process.rs` (smoke at :261-325)
 
-- [ ] Reproduce: using the no-root noexec TMPDIR recipe in memory
+- [x] Reproduce: using the no-root noexec TMPDIR recipe in memory
   `noexec-repro-fuse-overlayfs`, run
   `TMPDIR=<noexec dir> LITTY_XDG_OPEN_SMOKE=1 cargo test --bin litty linux_xdg_open_dispatch_smoke -- --ignored --nocapture`;
   expect FAIL (stub not run, log empty → `seen` empty). If the recipe cannot
   run here, record why and continue, verifying on a normal `/tmp` only.
-- [ ] Implement: the smoke's directory is
+- [x] Implement: the smoke's directory is
   `current_exe().parent().join(format!("litty-xdg-open-{}", process::id()))`,
   removed by a drop guard (cleans up on a failed assert); the other files
   stay in it. Update the doc comment.
-- [ ] Re-run the smoke on the noexec TMPDIR and on a normal one; expect PASS
+- [x] Re-run the smoke on the noexec TMPDIR and on a normal one; expect PASS
   both. Full pre-commit list.
-- [ ] Commit `test(linux): run the xdg-open smoke's stub from next to the test binary`.
+- [x] Commit `test(linux): run the xdg-open smoke's stub from next to the test binary`.
 
 ### Task 7: IME commits into the history and search bars keep one clean line
 Type: feature · Test level: unit
@@ -298,18 +298,18 @@ Files: `src/app/history_ui.rs` (:122-128, tests :238+), `src/app/ime.rs` (:50-60
 Interfaces: Produces `pub(super) fn append_str(&mut self, text: &str)` on the
 history bar type in history_ui.rs (next to `append_char`).
 
-- [ ] Failing tests in history_ui.rs (build the bar as the existing tests at
+- [x] Failing tests in history_ui.rs (build the bar as the existing tests at
   :238+ do): `append_str("ab\ncd")` → query `"ab"`; `append_str("a\x1bb")` →
   `"ab"`; `append_char('\n')` leaves the query unchanged; after setting
   `selected`/`scroll_offset` non-zero, `append_str("x")` leaves both 0 and the
   filtered list equals the list a fresh bar gets for the same query (end state).
-- [ ] Run `cargo test --bin litty app::history_ui`; FAIL.
-- [ ] Implement: `append_char` ignores `c.is_control()`; `append_str` pushes
+- [x] Run `cargo test --bin litty app::history_ui`; FAIL.
+- [x] Implement: `append_char` ignores `c.is_control()`; `append_str` pushes
   the first line's (`lines().next()`) non-control chars, resets selection and
   refilters. ime.rs: `HistorySearch` → `s.history_search.append_str(&text)`;
   `Search` → `s.search.append_str(&text)`; update the `commit_target` doc.
-- [ ] Run `cargo test --bin litty app::`; full pre-commit list.
-- [ ] Commit `fix(app): keep one clean line when an ime commit enters a bar`.
+- [x] Run `cargo test --bin litty app::`; full pre-commit list.
+- [x] Commit `fix(app): keep one clean line when an ime commit enters a bar`.
 
 ### Task 8: `A::Paste` goes through `paste_text`
 Type: refactor · Test level: unit (existing) + reading
@@ -320,17 +320,17 @@ and `src/app/actions.rs` (they cover `paste_payload`/`confirmed_paste`, not the
 `paste_payload(text, bracketed)` after `confirmed_paste`, and the arm's
 fall-through returns `true` at actions.rs:221 like `paste_text`).
 
-- [ ] List the paste tests (`grep -n "fn .*paste" src/paste.rs src/app/actions.rs`);
+- [x] List the paste tests (`grep -n "fn .*paste" src/paste.rs src/app/actions.rs`);
   run them; PASS.
-- [ ] Change: `A::Paste => { if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty()) { return paste_text(s, &text); } }`.
-- [ ] Re-run the same tests; full pre-commit list.
-- [ ] Commit `refactor(app): send the paste action through paste_text`.
+- [x] Change: `A::Paste => { if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty()) { return paste_text(s, &text); } }`.
+- [x] Re-run the same tests; full pre-commit list.
+- [x] Commit `refactor(app): send the paste action through paste_text`.
 
 ### Task 9: Verification & Docs
 Type: docs · RED: n/a — checked by the verification commands below
 
-- [ ] Full verification list (Global Constraints); quote results.
-- [ ] E2E on the Linux desktop, release or debug build:
+- [x] Full verification list (Global Constraints); quote results.
+- [x] E2E on the Linux desktop, release or debug build:
   (a) `DIALOG_CANCEL=255 ZENITY_CANCEL=255 ./target/debug/litty`, run
   `sleep 100` in the pane, close the tab with its shortcut → the zenity
   confirm appears → Cancel → the tab stays open and no "closed without
@@ -340,12 +340,12 @@ Type: docs · RED: n/a — checked by the verification commands below
   unchanged; (c) Task 2 and IME (task 7) are not scriptable here (zenity is
   found by a fixed path, IME needs an input method) — state "covered by unit
   tests only".
-- [ ] Backlog `docs/plans/2026-11-26-full-test-fix-backlog.md`: each of the
+- [x] Backlog `docs/plans/2026-11-26-full-test-fix-backlog.md`: each of the
   nine items gets `Fixed on fix/linux-dialog-shell-polish, tick after merge: …`;
   add the out-of-scope follow-up (history bar clipboard paste). No README
   change (no keys, config or visible defaults change). Commit
   `docs: record the linux dialog and shell polish in the backlog`.
-- [ ] CI note for the PR: CI runs the xdg-open smoke with
+- [x] CI note for the PR: CI runs the xdg-open smoke with
   `LITTY_XDG_OPEN_SMOKE=1` (`.github/workflows/ci.yml:146-154`); also quote
   the local noexec run. `report_no_dialog`'s stderr/notification side is
   untested (only its parts are); macOS not compiled.
