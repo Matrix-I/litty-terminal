@@ -480,16 +480,22 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   KWin X11, i3) not checked.
   Kept open (user decision 2026-12-02): check with those WMs installed
   or on a user report.
-- [ ] **Follow-up** (S4, L) — the test
+- [x] **Follow-up** (S4, L) — the test
   `an_unmapped_window_without_a_position_is_recentred_for_the_requested_size`
   queries the pointer twice; on a multi-monitor desktop DISPLAY a
   pointer move between the queries could fail it (CI Xvfb unaffected).
+  Closed 2026-12-03, not reproducible here: the monitor comes from RandR
+  CRTCs, and Xvfb has one CRTC even with two Xinerama screens; Xwayland
+  does not track the pointer away from X surfaces, and no Xorg dummy
+  driver is installed. Reopen if it fails on a multi-monitor host.
 - [ ] **Follow-up** (S4, S) — Wayland logical size rounding: the
   `LogicalSize` → `(u32, u32)` conversion (`.max(100.0).round()`) is
   copied in `WaylandWindow::create` and `request_inner_size`
   (`src/platform/linux/native/wayland.rs`); a shared helper keeps the
   initial size and a request from drifting apart. Review finding on
   fix/ssd-window-size, user decision 2026-12-01.
+  Fixed on refactor/wayland-logical-size, tick after merge: both use
+  `surface_size` (minimum side `MIN_SURFACE_SIDE`), with a unit test.
 - [ ] **Follow-up** (S4, L) — bash-preexec title: interplay with
   bash-preexec users.
 - [ ] **Follow-up** (S4, L) — nushell title check (`src/shell/litty.nu`).
