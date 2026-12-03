@@ -89,6 +89,8 @@ pub struct Pty {
     /// Set by a size change, taken by the reader: the program is about to
     /// clear and redraw the screen, so its output is gathered before a frame.
     resized: Arc<std::sync::atomic::AtomicBool>,
+    /// A `litty -e` program: the pane exists to run it, so it counts as running.
+    runs_command: bool,
     /// Must stay the last field: fields drop in declaration order, so the master,
     /// the writer's channel and the shutdown pipe are released before it waits.
     reaper: ReapOnDrop,
@@ -339,6 +341,20 @@ fn is_exec_failure(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<ExecFailed>())
 }
 
+/// A `litty -e` program could not be executed (`Pty::spawn_exec`).
+#[derive(Debug)]
+struct ProgramExecFailed(io::Error);
+impl std::fmt::Display for ProgramExecFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+impl std::error::Error for ProgramExecFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+}
+
+pub(crate) fn is_program_exec_failure(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<ProgramExecFailed>())
+}
+
 /// Whether a failed exec-status wait ends the spawn. A lenient spawn never
 /// waited before the pipe existed, so a timeout keeps its shell (it may
 /// still be exec'ing); only a reported exec failure triggers the fallback.
@@ -378,6 +394,29 @@ pub(super) fn is_executable_file(path: &str) -> bool {
     let Ok(c) = CString::new(path) else { return false };
     path.starts_with('/') && std::fs::metadata(path).is_ok_and(|m| m.is_file())
         && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
+}
+
+/// `PATH` when the environment has none.
+const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The file `execvp` would run for `name` (`litty -e`): a name with a `/` is
+/// taken relative to `cwd`, a bare name is searched in `path_var`, where an
+/// empty entry means `cwd`. Only executable regular files count. Resolved in
+/// the parent because the child's `execve` does not search `PATH`. Unlike
+/// glibc `execvp`, a file without `#!` is not retried with `/bin/sh`:
+/// `Pty::spawn_exec` reports its ENOEXEC instead.
+pub(crate) fn resolve_program(name: &str, path_var: Option<&str>, cwd: Option<&std::path::Path>) -> Option<String> {
+    use std::path::Path;
+    let absolute = |path: &Path| if path.is_absolute() { Some(path.to_path_buf()) } else { cwd.map(|dir| dir.join(path)) };
+    let runnable = |path: std::path::PathBuf| path.to_str().filter(|p| is_executable_file(p)).map(String::from);
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        return absolute(Path::new(name)).and_then(runnable);
+    }
+    path_var.unwrap_or(DEFAULT_PATH).split(':')
+        .find_map(|dir| absolute(Path::new(dir)).and_then(|dir| runnable(dir.join(name))))
 }
 
 /// The shell the last pane started (ISSUE-017 follow-up). Litty's own
@@ -506,6 +545,25 @@ impl Pty {
         (cell_w, cell_h): (u32, u32),
     ) -> io::Result<Pty> {
         Self::spawn_command(program, Some(args), env, cols, rows, cell_w, cell_h, None, None, false)
+    }
+
+    /// `litty -e`: run `program` (resolved by `resolve_program`) with `argv`
+    /// (argv[0] as typed) in `cwd`, `$HOME` when that is gone, without shell
+    /// integration. A failed exec is an error rather than a pane that closes
+    /// at once, and the pane counts as running while the program lives.
+    pub(crate) fn spawn_exec(
+        program: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        (cols, rows): (u16, u16),
+        (cell_w, cell_h): (u32, u32),
+    ) -> io::Result<Pty> {
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let setup = StrictSetup::exec_status()?;
+        let mut pty = Self::spawn_prepared_command(program, Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup))
+            .map_err(|error| if is_exec_failure(&error) { io::Error::new(error.kind(), ProgramExecFailed(error)) } else { error })?;
+        pty.runs_command = true;
+        Ok(pty)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -816,6 +874,7 @@ impl Pty {
                 shutdown_rx,
                 _shutdown_tx: shutdown_tx,
                 resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                runs_command: false,
                 reaper: ReapOnDrop { pid, reader_spawned: std::sync::atomic::AtomicBool::new(false), reader_failed: std::sync::atomic::AtomicBool::new(false), #[cfg(test)] failure_reaped: Mutex::new(None) },
             })
         }
@@ -823,12 +882,12 @@ impl Pty {
 
     /// Query the current working directory of the foreground process group (or
     /// the login shell itself) directly from the OS kernel.
-    /// A program other than the shell owns the terminal (the foreground
-    /// process group is not the shell's).
+    /// A program other than the shell owns the terminal (the foreground process
+    /// group is not the shell's), or the pane runs a `litty -e` program.
     pub fn has_running_process(&self) -> bool {
         // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        pgrp > 0 && pgrp != self.pid
+        pgrp > 0 && (self.runs_command || pgrp != self.pid)
     }
 
     pub fn cwd(&self) -> Option<String> {
@@ -2074,5 +2133,106 @@ mod tests {
         let pid = unsafe { libc::getpid() };
         let cwd = pid_cwd(pid).expect("pid_cwd for current process");
         assert!(std::path::Path::new(&cwd).is_dir());
+    }
+
+    /// Executables next to the test binary: `$TMPDIR` may be mounted noexec.
+    struct ResolveFixture(std::path::PathBuf);
+    impl Drop for ResolveFixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    fn resolve_fixture(tag: &str) -> ResolveFixture {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = std::env::current_exe().unwrap();
+        let root = exe.parent().unwrap().join(format!("litty-resolve-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["bin/sub", "other"] { std::fs::create_dir_all(root.join(dir)).unwrap(); }
+        for (file, mode) in [("bin/tool", 0o755), ("other/tool", 0o755), ("bin/plain", 0o644)] {
+            let path = root.join(file);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        ResolveFixture(root)
+    }
+
+    #[test]
+    fn a_bare_name_is_found_in_the_first_path_entry_that_runs_it() {
+        let fixture = resolve_fixture("bare");
+        let root = fixture.0.to_str().unwrap();
+        let path = format!("{root}/missing:{root}/bin:{root}/other");
+        assert_eq!(resolve_program("tool", Some(&path), None), Some(format!("{root}/bin/tool")));
+        // Like execvp: a file without execute permission and a directory are skipped.
+        let path = format!("{root}/bin:{root}/other");
+        assert_eq!(resolve_program("plain", Some(&path), None), None);
+        assert_eq!(resolve_program("sub", Some(&path), None), None);
+        assert_eq!(resolve_program("", Some(&path), None), None);
+    }
+
+    #[test]
+    fn a_name_with_a_slash_is_taken_relative_to_the_launch_directory_and_not_searched() {
+        let fixture = resolve_fixture("slash");
+        let root = fixture.0.to_str().unwrap();
+        assert_eq!(resolve_program("bin/tool", None, Some(&fixture.0)), Some(format!("{root}/bin/tool")));
+        assert_eq!(resolve_program(&format!("{root}/other/tool"), None, None), Some(format!("{root}/other/tool")));
+        let bin = format!("{root}/bin");
+        assert_eq!(resolve_program("./tool", Some(&bin), Some(std::path::Path::new("/"))), None);
+        assert_eq!(resolve_program("bin/tool", None, None), None, "no launch directory, no relative path");
+    }
+
+    #[test]
+    fn an_empty_path_entry_is_the_launch_directory_and_an_unset_path_has_a_default() {
+        let fixture = resolve_fixture("empty");
+        let root = fixture.0.to_str().unwrap();
+        let other = fixture.0.join("other");
+        assert_eq!(resolve_program("tool", Some(":/nonexistent"), Some(&other)), Some(format!("{root}/other/tool")));
+        assert!(resolve_program("sh", None, None).is_some_and(|p| p.starts_with('/') && p.ends_with("/sh")));
+    }
+
+    #[test]
+    fn an_exec_pane_runs_its_arguments_in_the_given_directory_and_counts_as_running() {
+        let dir = std::fs::canonicalize(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let dir = dir.to_str().unwrap();
+        let argv: Vec<String> = ["sh", "-c", "printf 'arg=%s cwd=%s\\n' \"$1\" \"$(pwd -P)\"; read _", "sh", "a b"]
+            .map(String::from).to_vec();
+        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(dir), (80, 24), (8, 16)).expect("spawn the -e program");
+        assert!(pty_output_contains(&pty, format!("arg=a b cwd={dir}").as_bytes()));
+        assert!(pty.has_running_process(), "closing a -e pane ends its program");
+        pty.write(b"\n").ok();
+    }
+
+    #[test]
+    fn an_exec_pane_whose_directory_is_gone_runs_in_home() {
+        let home = std::fs::canonicalize(std::env::var("HOME").expect("HOME")).unwrap();
+        let home = home.to_str().unwrap();
+        let argv: Vec<String> = ["sh", "-c", "printf 'cwd=%s|\\n' \"$(pwd -P)\"; read _"].map(String::from).to_vec();
+        let gone = format!("/nonexistent/litty-exec-{}", std::process::id());
+        let pty = Pty::spawn_exec("/bin/sh", &argv, Some(&gone), (80, 24), (8, 16)).expect("spawn the -e program");
+        // The `|` ends the path: the test runs under $HOME, so a prefix match would pass without the fallback.
+        assert!(pty_output_contains(&pty, format!("cwd={home}|").as_bytes()));
+        pty.write(b"\n").ok();
+    }
+
+    #[test]
+    fn a_pane_with_only_its_own_process_in_the_foreground_is_not_running() {
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", "printf ready; read _"], &[], (80, 24), (8, 16)).unwrap();
+        assert!(pty_output_contains(&pty, b"ready"));
+        assert!(!pty.has_running_process(), "shell and benchmark panes keep the foreground-group rule");
+        pty.write(b"\n").ok();
+    }
+
+    #[test]
+    fn an_exec_program_that_cannot_be_executed_is_an_error_not_a_pane() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = resolve_fixture("noexec");
+        // Passes the executable-file check but has no `#!`: execve fails with ENOEXEC.
+        let path = fixture.0.join("not-a-program");
+        std::fs::write(&path, "plain text\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = path.to_str().unwrap();
+        let error = Pty::spawn_exec(path, &[path.to_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
+        assert!(is_program_exec_failure(&error), "{error:?}");
+        let errno = error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
+            .and_then(|e| e.0.get_ref()).and_then(|e| e.downcast_ref::<ExecFailed>())
+            .and_then(|e| e.0.raw_os_error());
+        assert_eq!(errno, Some(libc::ENOEXEC));
     }
 }
