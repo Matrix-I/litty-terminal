@@ -662,19 +662,22 @@ impl Pty {
             .map(|d| d.as_os_str().as_bytes().to_vec())
             .unwrap_or_else(|| std::env::var_os("HOME").map_or_else(|| b"/".to_vec(), |home| home.into_vec()));
 
-        let mut env: Vec<CString> = std::env::vars()
+        // Raw bytes: `vars()` panics on any non-UTF-8 variable, such as the
+        // `PWD` a shell exports in a non-UTF-8 directory.
+        let mut env: Vec<CString> = std::env::vars_os()
             .filter(|(k, _)| {
+                let k = k.as_bytes();
                 !matches!(
-                    k.as_str(),
-                    "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION" | "PWD" | "OLDPWD"
-                ) && !injected_env.iter().any(|(ik, _)| ik == k)
-                    && !extra_env.iter().any(|(ek, _)| ek == k)
-                    && !k.starts_with("GHOSTTY_")
-                    && !k.starts_with("KITTY_")
-                    && !k.starts_with("ITERM_")
-                    && !k.starts_with("WEZTERM_")
+                    k,
+                    b"TERM" | b"COLORTERM" | b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION" | b"PWD" | b"OLDPWD"
+                ) && !injected_env.iter().any(|(ik, _)| ik.as_bytes() == k)
+                    && !extra_env.iter().any(|(ek, _)| ek.as_bytes() == k)
+                    && !k.starts_with(b"GHOSTTY_")
+                    && !k.starts_with(b"KITTY_")
+                    && !k.starts_with(b"ITERM_")
+                    && !k.starts_with(b"WEZTERM_")
             })
-            .map(|(k, v)| cstr(format!("{k}={v}")))
+            .map(|(k, v)| cstr([k.as_bytes(), b"=", v.as_bytes()].concat()))
             .collect();
         env.push(cstr("TERM=xterm-256color"));
         env.push(cstr("COLORTERM=truecolor"));

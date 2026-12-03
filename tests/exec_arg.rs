@@ -201,6 +201,40 @@ fn a_non_utf8_launch_directory_is_the_programs_directory() {
 
 #[test]
 #[ignore = "needs a display; CI runs it under Xvfb"]
+fn a_non_utf8_inherited_pwd_reaches_the_program() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let sandbox = sandbox("non-utf8-pwd");
+    let mut name = b"pwd-".to_vec();
+    name.push(0xff);
+    let work = sandbox.0.join(std::ffi::OsString::from_vec(name));
+    std::fs::create_dir(&work).unwrap();
+    let marker = sandbox.0.join("written");
+    // A shell started litty here, so it inherits this non-UTF-8 `PWD`.
+    let mut command = gui_command(&sandbox, &work, &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new("printf %s \"$PWD\" > \"$0\""), marker.as_os_str()]);
+    command.env("PWD", &work);
+    let out = wait_gui(command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(std::fs::read(&marker).ok(), Some(work.as_os_str().as_bytes().to_vec()), "{stderr}");
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn the_program_gets_litty_terminal_variables_and_other_variables_verbatim() {
+    use std::os::unix::ffi::OsStringExt;
+    let sandbox = sandbox("env");
+    let work = sandbox.0.join("work");
+    let mut command = gui_command(&sandbox, &work, &["sh", "-c", "printf '%s|%s|%s|%s' \"$TERM_PROGRAM\" \"${OLDPWD-unset}\" \"${GHOSTTY_RESOURCES_DIR-unset}\" \"$LITTY_TEST_RAW\" > written"]);
+    command.env("TERM_PROGRAM", "other").env("OLDPWD", "/").env("GHOSTTY_RESOURCES_DIR", "/")
+        .env("LITTY_TEST_RAW", std::ffi::OsString::from_vec(b"a\xffb".to_vec()));
+    let out = wait_gui(command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(std::fs::read(work.join("written")).ok(), Some(b"litty|unset|unset|a\xffb".to_vec()), "{stderr}");
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
 fn litty_exits_with_the_programs_status() {
     let sandbox = sandbox("status");
     let out = run_gui(&sandbox, &sandbox.0.join("work"), &["sh", "-c", "exit 3"]);
