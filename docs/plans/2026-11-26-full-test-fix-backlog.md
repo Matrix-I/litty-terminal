@@ -219,6 +219,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed on fix/linux-p1, tick after merge: `resolve_shell` skips
   account-lock shells (`nologin`, `false`), a locked `$SHELL` is reported
   and still consults passwd.
+- [ ] **Follow-up** (S4, L) — the warning for a locked `$SHELL` says
+  `SHELL=/usr/sbin/nologin cannot be executed`, though `nologin` can be
+  executed; say it locks the account. Found in the `fix/linux-p1` review.
+- [ ] **Follow-up** (S4, L) — `running_shell()` (`src/terminal/pty.rs`)
+  falls back to the raw `$SHELL` before the first pane starts, so an
+  account-lock `$SHELL` is still named there (read only, never started).
+  Pre-existing, found in the `fix/linux-p1` review.
+- [ ] **Follow-up** (S4, L) — the `SHELL=<value> cannot be executed`
+  warning prints the user's `$SHELL` to stderr without escaping control
+  characters. Pre-existing, found in the `fix/linux-p1` review.
 - [x] **Follow-up** (S4, L) — unknown CLI options still start the terminal
   (`src/cli.rs`); report them instead. Found in the `fix/lifecycle-config`
   plan.
@@ -681,6 +691,15 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, L, macOS) — macOS `confirm`
   (`src/platform/macos/dialog.rs`) is only used by
   `confirm_if_available`; make it private.
+- [ ] **Follow-up** (S4, L) — zenity reads `ZENITY_*`/`DIALOG_*`
+  environment variables that change its exit codes (e.g.
+  `DIALOG_CANCEL=255`); inherited by the dialog, a Cancel then reads as
+  "no dialog" and a close goes ahead. Remove them from the dialog's
+  environment in `run_choice` (`src/platform/linux/dialog.rs`). Found in
+  the `fix/linux-p1` review.
+- [ ] **Follow-up** (S4, L) — `alert_choice` (update dialog) resolves a
+  zenity that cannot show its dialog to the last button without telling
+  the user. Pre-existing, found in the `fix/linux-p1` review.
 
 ## 8. Performance — `perf/<topic>`
 
