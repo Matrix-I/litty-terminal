@@ -1,6 +1,7 @@
 //! Dispatches `keymap::Action` (keybindings and menu items) to window operations.
 
 use super::search_ui::close_search;
+use super::search_ui::paste_into_history;
 use super::search_ui::refresh_search;
 use super::state::State;
 use super::tabs::close_active_pane_or_tab;
@@ -162,6 +163,7 @@ pub(super) fn run_tab_action(
                 copy_to_clipboard(&text);
             }
         }
+        A::Paste if s.history_search.is_open => paste_into_history(s),
         A::Paste if s.search.is_open => {
             if let Some(text) = paste_from_clipboard() {
                 s.search.append_str(&text);
