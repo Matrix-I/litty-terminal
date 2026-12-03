@@ -206,6 +206,16 @@ impl ScaleSource {
     }
 }
 
+/// Smallest surface side, in logical pixels, a window is created or resized to.
+const MIN_SURFACE_SIDE: f64 = 100.0;
+
+/// The whole-pixel logical surface size for a requested one. Creation and
+/// later requests share it, so the same request always gives the same size.
+fn surface_size(size: LogicalSize<f64>) -> (u32, u32) {
+    let side = |v: f64| v.max(MIN_SURFACE_SIDE).round() as u32;
+    (side(size.width), side(size.height))
+}
+
 /// Buffer pixels for a logical length, rounded half away from zero as
 /// `wp_fractional_scale_v1` asks.
 fn scaled(logical: u32, scale: f64) -> u32 {
@@ -624,7 +634,7 @@ impl WaylandWindow {
         window.set_app_id(APP_ID);
         // The spec is in logical pixels; the scale arrives later (on the
         // first configure's round trips, or once the surface is shown).
-        let logical = (spec.inner_size.width.max(100.0).round() as u32, spec.inner_size.height.max(100.0).round() as u32);
+        let logical = surface_size(spec.inner_size);
         let shared = Arc::new(WindowShared {
             id,
             state: Mutex::new(SharedState {
@@ -792,7 +802,7 @@ impl WaylandWindow {
     /// Ask for a logical size. The compositor's size wins on any axis its
     /// last configure fixed; the change is reported like a configure's.
     pub fn request_inner_size(&self, size: LogicalSize<f64>) {
-        let logical = (size.width.max(100.0).round() as u32, size.height.max(100.0).round() as u32);
+        let logical = surface_size(size);
         {
             let mut st = self.0.shared.state.lock();
             let SharedState { events, reported, .. } = &mut *st;
@@ -1136,6 +1146,12 @@ mod tests {
         }
         assert!(!constrains_size(WindowState::ACTIVATED));
         assert!(!constrains_size(WindowState::empty()));
+    }
+
+    #[test]
+    fn surface_sizes_round_to_whole_pixels_with_a_minimum_side() {
+        assert_eq!(surface_size(LogicalSize::new(807.5, 486.4)), (808, 486));
+        assert_eq!(surface_size(LogicalSize::new(12.0, 99.6)), (100, 100));
     }
 
     /// An unsized configure after a sized one hands the size back to the client.
