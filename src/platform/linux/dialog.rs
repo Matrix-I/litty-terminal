@@ -43,7 +43,7 @@ fn zenity_bin() -> &'static str {
     crate::platform::process::system_bin("zenity")
 }
 
-/// Like `confirm`, but `None` when no dialog can be shown.
+/// Ask with `button` and Cancel; `None` when no dialog can be shown.
 pub fn confirm_if_available(title: &str, text: &str, button: &str) -> Option<bool> {
     run_choice(zenity_bin(), title, text, &[button, "Cancel"]).map(|i| i == 0)
 }
@@ -79,11 +79,6 @@ fn choice_index(ok: bool, stdout: &str, buttons: &[&str]) -> usize {
         return i + 1;
     }
     cancel
-}
-
-#[allow(dead_code)] // Only macOS calls confirm (tabs.rs); the Linux twin keeps the API symmetric.
-pub fn confirm(title: &str, text: &str, button: &str) -> bool {
-    alert_choice(title, text, &[button, "Cancel"]) == 0
 }
 
 fn info_args(title: &str, text: &str) -> Vec<String> {

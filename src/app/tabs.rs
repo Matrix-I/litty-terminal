@@ -10,8 +10,6 @@ use crate::render::renderer::tab_span;
 use crate::platform::gui::WindowId;
 
 use crate::platform;
-#[cfg(target_os = "linux")]
-use crate::platform::process::system_bin;
 use crate::{config, split};
 use crate::{next_id, Pane, Tab, Waker};
 
@@ -101,8 +99,37 @@ pub(super) fn duplicate_active_tab(
     }
 }
 
+/// Title of the notice shown once when a close went ahead without a dialog.
+const CLOSE_NO_DIALOG_TITLE: &str = "Closed without confirmation";
+/// Body of that notice.
+const CLOSE_NO_DIALOG_BODY: &str = "Litty could not show a confirmation dialog (zenity is missing or cannot open a window), so it closed without asking. Install zenity, or set `confirm-close-surface = false` in ~/.litty/config to close without asking.";
+/// Set once the close notice was shown in this process.
+static CLOSE_NO_DIALOG_NOTICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Ask before closing `panes` per `confirm-close-surface`; `true` = go ahead.
-pub(super) fn confirm_close<'a>(cfg: &config::Config, mut panes: impl Iterator<Item = &'a Pane>, what: &str) -> bool {
+pub(super) fn confirm_close<'a>(cfg: &config::Config, panes: impl Iterator<Item = &'a Pane>, what: &str) -> bool {
+    confirm_close_with(cfg, panes, what, platform::confirm_if_available, || {
+        notice_once(&CLOSE_NO_DIALOG_NOTICE, || {
+            eprintln!("litty: {CLOSE_NO_DIALOG_TITLE}: {CLOSE_NO_DIALOG_BODY}");
+            crate::platform::process::show_notification(CLOSE_NO_DIALOG_TITLE, CLOSE_NO_DIALOG_BODY);
+        });
+    })
+}
+
+/// Run `show` only the first time `flag` is taken.
+fn notice_once(flag: &std::sync::atomic::AtomicBool, show: impl FnOnce()) {
+    if crate::paste::take_once(flag) {
+        show();
+    }
+}
+
+/// `confirm_close` with the dialog and the notice injected. A dialog that
+/// cannot be shown (`ask` returns `None`) never traps the user: the close
+/// goes ahead and `on_no_dialog` explains it.
+fn confirm_close_with<'a>(
+    cfg: &config::Config, mut panes: impl Iterator<Item = &'a Pane>, what: &str,
+    ask: impl FnOnce(&str, &str, &str) -> Option<bool>, on_no_dialog: impl FnOnce(),
+) -> bool {
     use config::ConfirmClose;
     if cfg.confirm_close_surface == ConfirmClose::Never {
         return true;
@@ -116,14 +143,13 @@ pub(super) fn confirm_close<'a>(cfg: &config::Config, mut panes: impl Iterator<I
         "Litty" => ("Quit Litty?".to_string(), "Quit"),
         _ => (format!("Close {what}?"), "Close"),
     };
-    #[cfg(target_os = "macos")]
-    return platform::confirm(&title, text, button);
-    // Linux: zenity when installed; without a dialog tool, close as asked.
-    #[cfg(not(target_os = "macos"))]
-    std::process::Command::new(system_bin("zenity"))
-        .args(["--question", "--title", &title, "--text", text, "--ok-label", button])
-        .status()
-        .map_or(true, |status| status.success())
+    match ask(&title, text, button) {
+        Some(answer) => answer,
+        None => {
+            on_no_dialog();
+            true
+        }
+    }
 }
 
 /// The window's last tab is gone: `App` closes the window. Closing the last
@@ -417,6 +443,50 @@ pub(super) fn resize_active_split(s: &mut State, delta: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn always_ask() -> config::Config {
+        config::Config { confirm_close_surface: config::ConfirmClose::Always, ..Default::default() }
+    }
+
+    #[test]
+    fn close_goes_ahead_and_explains_when_no_dialog_can_be_shown() {
+        let mut noticed = 0;
+        assert!(confirm_close_with(&always_ask(), std::iter::empty(), "this tab", |_, _, _| None, || noticed += 1));
+        assert_eq!(noticed, 1);
+    }
+
+    #[test]
+    fn a_shown_dialog_decides_and_no_notice_is_given() {
+        let mut noticed = 0;
+        assert!(!confirm_close_with(&always_ask(), std::iter::empty(), "this tab", |_, _, _| Some(false), || noticed += 1));
+        assert!(confirm_close_with(&always_ask(), std::iter::empty(), "this tab", |_, _, _| Some(true), || noticed += 1));
+        assert_eq!(noticed, 0);
+    }
+
+    #[test]
+    fn the_notice_is_shown_only_once_per_flag() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let mut shown = 0;
+        notice_once(&flag, || shown += 1);
+        notice_once(&flag, || shown += 1);
+        assert_eq!(shown, 1);
+    }
+
+    #[test]
+    fn close_dialog_names_what_is_closed() {
+        let mut asked = None;
+        confirm_close_with(
+            &always_ask(),
+            std::iter::empty(),
+            "Litty",
+            |t, x, b| {
+                asked = Some((t.to_string(), x.to_string(), b.to_string()));
+                Some(true)
+            },
+            || {},
+        );
+        assert_eq!(asked, Some(("Quit Litty?".into(), "The terminal will be closed.".into(), "Quit".into())));
+    }
 
     #[test]
     fn test_tab_active_pane_empty_panes_does_not_panic() {
