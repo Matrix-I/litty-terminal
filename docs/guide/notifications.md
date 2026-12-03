@@ -12,6 +12,24 @@ printf '\033]9;Task finished\007'
 printf '\033]777;notify;Build finished;The build completed successfully\007'
 ```
 
+## Claude Code
+
+Claude Code's default notification channel (`auto`) recognizes only a few
+terminals and sends nothing in Litty, so permission prompts and "waiting for
+your input" go unnoticed. Choose a channel that Litty understands, either in
+`/config` or by setting this key in `~/.claude.json`:
+
+```json
+"preferredNotifChannel": "ghostty"
+```
+
+`ghostty` sends OSC 777 with the title "Claude Code"; `iterm2` sends OSC 9,
+shown under the title "Litty". Litty shows at most one notification per
+second, so prompts that arrive together may produce a single notification.
+Checked with Claude Code 2.1.335 on Linux (2026-12-03): with
+`TERM_PROGRAM=litty`, the `ghostty` channel emitted
+`ESC ] 777;notify;Claude Code;Claude is waiting for your input`.
+
 ## macOS app builds
 
 Run the packaged `Litty.app` for native notifications under Litty's identity.
