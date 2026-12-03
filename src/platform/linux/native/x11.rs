@@ -1898,6 +1898,14 @@ pub(super) mod tests {
         assert_eq!(class.as_deref(), Some(expected));
     }
 
+    /// xdg-terminal-exec launchers read `X-TerminalArgExec` to learn which
+    /// argument precedes the command to run; litty takes it as `-e`.
+    #[test]
+    fn the_desktop_entry_declares_the_exec_argument() {
+        let entry = include_str!("../../../../resources/linux/litty.desktop");
+        assert!(entry.lines().any(|l| l == "X-TerminalArgExec=-e"), "missing X-TerminalArgExec=-e");
+    }
+
     /// `_NET_WM_NAME` of `win` as a `UTF8_STRING`, or `None` when unset.
     fn net_wm_name(win: &X11Window) -> Option<String> {
         type GetProperty = unsafe extern "C" fn(

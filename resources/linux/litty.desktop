@@ -9,4 +9,6 @@ Icon=litty
 StartupWMClass=litty
 Terminal=false
 Categories=System;TerminalEmulator;
+# xdg-terminal-exec appends the command to run after this argument.
+X-TerminalArgExec=-e
 StartupNotify=false
