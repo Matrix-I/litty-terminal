@@ -11,15 +11,28 @@ pub fn close_progress_dialog() {}
 /// shown, the title and text go to stderr and a desktop notification every
 /// time: the caller asked a question the user never saw.
 pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
-    alert_choice_with(zenity_bin(), title, text, buttons, |t, b| report_no_dialog(t, b, true))
+    alert_choice_with(zenity_bin(), title, text, buttons, report_no_dialog)
 }
 
 /// `alert_choice` with the dialog tool and the no-dialog report injected.
-fn alert_choice_with(bin: &str, title: &str, text: &str, buttons: &[&str], notify: impl FnOnce(&str, &str)) -> usize {
+/// Its report always notifies: the caller asked a question the user never saw.
+fn alert_choice_with(bin: &str, title: &str, text: &str, buttons: &[&str], notify: impl FnOnce(NoDialog)) -> usize {
     run_choice(bin, title, text, buttons).unwrap_or_else(|| {
-        notify(title, &no_dialog_notice(text));
+        notify(NoDialog { title: title.to_string(), body: no_dialog_notice(text), always: true, error: None });
         buttons.len().saturating_sub(1)
     })
+}
+
+/// An alert that no dialog showed, as handed to the reporter.
+#[derive(Debug, PartialEq)]
+struct NoDialog {
+    title: String,
+    /// The alert text plus why no dialog appeared.
+    body: String,
+    /// Notify on every failure, not only the first one per title.
+    always: bool,
+    /// Why the dialog tool could not be started, if it could not.
+    error: Option<String>,
 }
 
 /// Titles whose no-dialog notification was already shown by `alert`.
@@ -56,13 +69,36 @@ fn first_for_title(seen: &std::sync::Mutex<Vec<String>>, title: &str) -> bool {
     true
 }
 
-/// Writes the alert to stderr every time; shows a notification when `always`
-/// or the first time this title fails, so a repeating alert cannot flood the
-/// desktop.
-fn report_no_dialog(title: &str, body: &str, always: bool) {
-    eprintln!("litty: {}: {}", escape_for_stderr(title), escape_for_stderr(body));
-    if always || first_for_title(&NOTIFIED_TITLES, title) {
-        crate::platform::process::show_notification(title, body);
+/// Writes the alert to stderr every time and shows it as a desktop
+/// notification as `report_no_dialog_with` decides.
+fn report_no_dialog(report: NoDialog) {
+    eprintln!("{}", stderr_report(&report));
+    report_no_dialog_with(
+        &NOTIFIED_TITLES,
+        &report.title,
+        &report.body,
+        report.always,
+        crate::platform::process::show_notification,
+    );
+}
+
+/// The stderr line for `report`, control characters escaped.
+fn stderr_report(report: &NoDialog) -> String {
+    let mut line = format!("litty: {}: {}", escape_for_stderr(&report.title), escape_for_stderr(&report.body));
+    if let Some(error) = &report.error {
+        line.push_str(&format!(" (cannot start zenity: {})", escape_for_stderr(error)));
+    }
+    line
+}
+
+/// Calls `show` when `always` or the first time `title` is seen in `seen`,
+/// so a repeating alert cannot flood the desktop while a different title is
+/// still reported.
+fn report_no_dialog_with(
+    seen: &std::sync::Mutex<Vec<String>>, title: &str, body: &str, always: bool, show: impl FnOnce(&str, &str),
+) {
+    if always || first_for_title(seen, title) {
+        show(title, body);
     }
 }
 
@@ -160,18 +196,18 @@ fn info_args(title: &str, text: &str) -> Vec<String> {
 /// text go to stderr every time and to a desktop notification the first time
 /// each title fails.
 pub fn alert(title: &str, text: &str) {
-    alert_with(zenity_bin(), title, text, |t, b| report_no_dialog(t, b, false));
+    alert_with(zenity_bin(), title, text, report_no_dialog);
 }
 
-/// `alert` with the dialog tool and the no-dialog report injected.
-fn alert_with(bin: &str, title: &str, text: &str, notify: impl FnOnce(&str, &str)) {
-    let shown = match dialog_command(bin, info_args(title, text)).output() {
-        Ok(out) => dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)),
-        Err(_) => false,
+/// `alert` with the dialog tool and the no-dialog report injected. Its
+/// report notifies once per title: an informational alert may repeat.
+fn alert_with(bin: &str, title: &str, text: &str, notify: impl FnOnce(NoDialog)) {
+    let error = match dialog_command(bin, info_args(title, text)).output() {
+        Ok(out) if dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) => return,
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
     };
-    if !shown {
-        notify(title, &no_dialog_notice(text));
-    }
+    notify(NoDialog { title: title.to_string(), body: no_dialog_notice(text), always: false, error });
 }
 
 #[cfg(test)]
@@ -211,18 +247,28 @@ mod tests {
         (path, marker, guards)
     }
 
-    /// Records every `(title, body)` a notify closure receives.
-    type Calls = std::cell::RefCell<Vec<(String, String)>>;
+    /// Records every report a notify closure receives.
+    type Calls = std::cell::RefCell<Vec<NoDialog>>;
 
-    fn record(calls: &Calls) -> impl FnOnce(&str, &str) + '_ {
-        |t, b| calls.borrow_mut().push((t.to_string(), b.to_string()))
+    fn record(calls: &Calls) -> impl FnOnce(NoDialog) + '_ {
+        |report| calls.borrow_mut().push(report)
+    }
+
+    /// The report `alert_choice_with` gives for title "T" and text "x".
+    fn choice_report() -> NoDialog {
+        NoDialog { title: "T".into(), body: no_dialog_notice("x"), always: true, error: None }
+    }
+
+    /// The report `alert_with` gives for title "T" and text "x".
+    fn alert_report(error: Option<String>) -> NoDialog {
+        NoDialog { title: "T".into(), body: no_dialog_notice("x"), always: false, error }
     }
 
     #[test]
     fn an_alert_choice_without_zenity_resolves_to_cancel_and_notifies() {
         let calls = Calls::default();
         assert_eq!(alert_choice_with("/nonexistent/zenity", "T", "x", &UPDATE, record(&calls)), 2);
-        assert_eq!(*calls.borrow(), [("T".to_string(), no_dialog_notice("x"))]);
+        assert_eq!(*calls.borrow(), [choice_report()]);
     }
 
     #[test]
@@ -232,7 +278,7 @@ mod tests {
         let calls = Calls::default();
         assert_eq!(alert_choice_with(path.to_str().unwrap(), "T", "x", &UPDATE, record(&calls)), 2);
         assert!(marker.exists(), "the dialog script must have run");
-        assert_eq!(*calls.borrow(), [("T".to_string(), no_dialog_notice("x"))]);
+        assert_eq!(*calls.borrow(), [choice_report()]);
     }
 
     #[test]
@@ -246,15 +292,55 @@ mod tests {
 
     #[test]
     fn an_alert_notifies_only_when_it_cannot_be_shown() {
-        let missing = std::cell::Cell::new(0usize);
-        alert_with("/nonexistent/zenity", "T", "x", |_, _| missing.set(missing.get() + 1));
-        assert_eq!(missing.get(), 1);
+        let missing = Calls::default();
+        alert_with("/nonexistent/zenity", "T", "x", record(&missing));
+        let missing = missing.into_inner();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        let error = missing[0].error.clone();
+        assert!(error.as_deref().is_some_and(|e| e.contains("No such file")), "{error:?}");
+        assert_eq!(missing, [alert_report(error)]);
+
+        let (path, marker, _guards) =
+            script_fixture("alert-info-nodisplay", "echo 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n");
+        let no_display = Calls::default();
+        alert_with(path.to_str().unwrap(), "T", "x", record(&no_display));
+        assert!(marker.exists(), "the dialog script must have run");
+        assert_eq!(*no_display.borrow(), [alert_report(None)]);
 
         let (path, marker, _guards) = script_fixture("alert-ok", "exit 0\n");
-        let shown = std::cell::Cell::new(0usize);
-        alert_with(path.to_str().unwrap(), "T", "x", |_, _| shown.set(shown.get() + 1));
+        let shown = Calls::default();
+        alert_with(path.to_str().unwrap(), "T", "x", record(&shown));
         assert!(marker.exists(), "the dialog script must have run");
-        assert_eq!(shown.get(), 0);
+        assert!(shown.borrow().is_empty(), "{:?}", shown.borrow());
+    }
+
+    #[test]
+    fn a_report_that_always_notifies_shows_every_time() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let shown = std::cell::RefCell::new(Vec::new());
+        for _ in 0..2 {
+            report_no_dialog_with(&seen, "Update Available", "b", true, |t, b| shown.borrow_mut().push(format!("{t}|{b}")));
+        }
+        assert_eq!(*shown.borrow(), ["Update Available|b", "Update Available|b"]);
+    }
+
+    #[test]
+    fn a_report_that_does_not_always_notify_shows_once_per_title() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let shown = std::cell::RefCell::new(Vec::new());
+        for title in ["History", "History", "Update Check Failed"] {
+            report_no_dialog_with(&seen, title, "b", false, |t, _| shown.borrow_mut().push(t.to_string()));
+        }
+        assert_eq!(*shown.borrow(), ["History", "Update Check Failed"]);
+    }
+
+    #[test]
+    fn the_stderr_report_names_a_spawn_error_escaped() {
+        let mut report = alert_report(None);
+        report.title = "T\x1b".into();
+        assert_eq!(stderr_report(&report), format!("litty: T\\u{{1b}}: {}", no_dialog_notice("x")));
+        report.error = Some("No such file\x07".into());
+        assert!(stderr_report(&report).ends_with(" (cannot start zenity: No such file\\u{7})"), "{}", stderr_report(&report));
     }
 
     #[test]
