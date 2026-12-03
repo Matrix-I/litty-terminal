@@ -16,9 +16,26 @@ pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
 /// not executable) or ran without showing its dialog, so a caller can tell
 /// that apart from a Cancel.
 fn run_choice(bin: &str, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
+    run_command(dialog_command(bin, zenity_args(title, text, buttons)), buttons)
+}
+
+/// A dialog command with stdout piped and every inherited `ZENITY_*` and
+/// `DIALOG_*` variable removed: zenity reads these for its exit codes, so an
+/// inherited `DIALOG_CANCEL=255` made a Cancel read as "no dialog".
+fn dialog_command(bin: &str, args: Vec<String>) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
-    cmd.args(zenity_args(title, text, buttons));
+    cmd.args(args);
     cmd.stdout(std::process::Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        let bytes = key.as_encoded_bytes();
+        if bytes.starts_with(b"ZENITY_") || bytes.starts_with(b"DIALOG_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+fn run_command(mut cmd: std::process::Command, buttons: &[&str]) -> Option<usize> {
     let out = cmd.output().ok()?;
     if !dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) {
         return None;
@@ -86,9 +103,7 @@ fn info_args(title: &str, text: &str) -> Vec<String> {
 }
 
 pub fn alert(title: &str, text: &str) {
-    let _ = std::process::Command::new(zenity_bin())
-        .args(info_args(title, text))
-        .status();
+    let _ = dialog_command(zenity_bin(), info_args(title, text)).status();
 }
 
 #[cfg(test)]
@@ -198,5 +213,54 @@ mod tests {
         assert!(marker.exists(), "the dialog script must have run");
         // The update dialog keeps resolving a failure to its last button.
         assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &UPDATE).unwrap_or(UPDATE.len() - 1), 2);
+    }
+
+    /// Child of `inherited_dialog_exit_code_variables_do_not_reach_zenity`:
+    /// runs with `DIALOG_CANCEL` and `ZENITY_CANCEL` set to 255.
+    #[test]
+    #[ignore = "run in a child process by inherited_dialog_exit_code_variables_do_not_reach_zenity"]
+    fn inherited_dialog_env_child() {
+        let Some(path) = std::env::var_os("LITTY_DIALOG_FIXTURE") else { return };
+        assert!(std::env::var_os("DIALOG_CANCEL").is_some(), "the variable must be inherited");
+        assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &["Paste", "Cancel"]), Some(1));
+    }
+
+    #[test]
+    fn inherited_dialog_exit_code_variables_do_not_reach_zenity() {
+        use std::os::unix::fs::PermissionsExt;
+        // Next to the test binary: a `noexec` /tmp cannot stop it running.
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let path = dir.join(format!("litty-dialog-inherited-env-{}", std::process::id()));
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let marker = dir.join(format!("litty-dialog-inherited-env-{}.ran", std::process::id()));
+        let _remove_marker = Remove(marker.clone());
+        // Exits like zenity's Cancel unless an inherited variable remaps it.
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n: > '{}'\nexit \"${{DIALOG_CANCEL:-${{ZENITY_CANCEL:-1}}}}\"\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _remove = Remove(path.clone());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::linux::dialog::tests::inherited_dialog_env_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LITTY_DIALOG_FIXTURE", &path)
+            .env("DIALOG_CANCEL", "255")
+            .env("ZENITY_CANCEL", "255")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child failed: {status}");
+        assert!(marker.exists(), "the dialog script must have run");
     }
 }
