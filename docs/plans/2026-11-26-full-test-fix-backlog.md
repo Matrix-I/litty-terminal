@@ -479,30 +479,30 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Xwayland, scale 2) `30 94` → `30 100`, window 1716x1072 centred at
   (678, 328) on 3072x1728; X11 :9 (scale 1) `30 100` unchanged; Wayland
   GNOME scale 2 `30 90` → `30 100`.
-- [ ] **Follow-up** (S4, M) — Wayland when the fractional scale arrives
+- [x] **Follow-up** (S4, M) — Wayland when the fractional scale arrives
   only after creation (`scale_factor()` 1.0 at creation): re-apply the
   config size on the first scale change; not reproduced on GNOME (scale
   known at creation there).
   Reproduced on headless sway, floating (2026-12-02): `window-width =
   100` gave 94 columns at scale 2 and 92 at 1.5, as sway reports the
-  scale after creation. Fixed on fix/wayland-late-scale-size, tick after
-  merge: a config-sized window keeps its size in cells across scale
-  changes until something else resizes it, and a floating window's
-  configure only suggests a size (xdg-shell: it binds when maximized,
-  fullscreen, tiled or resizing), so the request wins; 100 columns at
-  scales 1, 2 and 1.5, tiled sway and GNOME unchanged.
+  scale after creation. Fixed in #137 (b0f723b): a config-sized window
+  keeps its size in cells across scale changes until something else
+  resizes it, and a floating window's configure only suggests a size
+  (xdg-shell: it binds when maximized, fullscreen, tiled or resizing),
+  so the request wins; 100 columns at scales 1, 2 and 1.5, tiled sway
+  and GNOME unchanged.
 - [x] **Follow-up** (S4, L) — Wayland startup sends a SIGWINCH with an
   unchanged size (`stty size` printed twice, `30 100`, on GNOME Wayland
   scale 2; also on main `30 90` twice); harmless, found during the e2e
   of fix/x11-hidpi-columns.
   Closed 2026-12-02 (user decision): harmless, won't fix.
-- [ ] **Follow-up** (S4, M) — X11 after a runtime DPI change
+- [x] **Follow-up** (S4, M) — X11 after a runtime DPI change
   (`Xft.dpi`): `update_scale` keeps the logical size, so the column
   count may drift from the renderer's cell; not checked.
   Reproduced on Xvfb (2026-12-02): `Xft.dpi` 96 → 192 at runtime took a
-  100-column window to 94. Fixed on fix/wayland-late-scale-size, tick
-  after merge, by the same rule (the cached size now follows the X11
-  resize at once): 100 columns after the change.
+  100-column window to 94. Fixed in #137 (b0f723b) by the same rule
+  (the cached size now follows the X11 resize at once): 100 columns
+  after the change.
 - [ ] **Follow-up** (S4, L, unconfirmed) — X11 `Xft.dpi` change: the
   backend resizes to keep the logical size, then the app asks for the
   size in cells in the same pass; a late `ConfigureNotify` for the first
