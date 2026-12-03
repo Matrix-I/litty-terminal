@@ -270,15 +270,20 @@ unsafe fn child_setup_failure(fd: RawFd) -> ! {
     unsafe { child_setup_failure_code(fd, errno) }
 }
 
-/// Like `child_setup_failure`, but marks the errno as an exec failure by
-/// sending it negated (errno values are positive).
-unsafe fn child_exec_failure(fd: RawFd) -> ! {
+/// The calling thread's errno; only TLS access, so safe after fork.
+unsafe fn child_errno() -> i32 {
     #[cfg(target_os = "macos")]
     let errno = unsafe { *libc::__error() };
     #[cfg(target_os = "linux")]
     let errno = unsafe { *libc::__errno_location() };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let errno = libc::EIO;
+    errno
+}
+
+/// Like `child_setup_failure_code`, but marks `errno` as an exec failure by
+/// sending it negated (errno values are positive).
+unsafe fn child_exec_failure(fd: RawFd, errno: i32) -> ! {
     unsafe { child_setup_failure_code(fd, -errno) }
 }
 
@@ -420,9 +425,9 @@ const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The file `execvp` would run for `name` (`litty -e`): a name with a `/` is
 /// taken relative to `cwd`, a bare name is searched in `path_var`, where an
 /// empty entry means `cwd`. Only executable regular files count. Resolved in
-/// the parent because the child's `execve` does not search `PATH`. Unlike
-/// glibc `execvp`, a file without `#!` is not retried with `/bin/sh`:
-/// `Pty::spawn_exec` reports its ENOEXEC instead. Names are bytes, not text.
+/// the parent because the child's `execve` does not search `PATH`. As with
+/// glibc `execvp`, `Pty::spawn_exec` runs a file without `#!` (ENOEXEC) with
+/// `/bin/sh`. Names are bytes, not text.
 pub(crate) fn resolve_program(name: &OsStr, path_var: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
     let absolute = |path: &Path| if path.is_absolute() { Some(path.to_path_buf()) } else { cwd.map(|dir| dir.join(path)) };
     let runnable = |path: PathBuf| is_executable_path(&path).then_some(path);
@@ -542,7 +547,7 @@ impl Pty {
                 None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
                 None => StrictSetup::exec_status()?,
             };
-            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup)) {
+            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup), false) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
                         warn(rejected_shell_warning(bad, shell, env_exec_error.as_deref()));
@@ -575,8 +580,11 @@ impl Pty {
 
     /// `litty -e`: run `program` (resolved by `resolve_program`) with `argv`
     /// (argv[0] as typed) in `cwd` (`$HOME` only if it was removed after
-    /// `main` checked it), without shell integration. A failed exec is an error rather than a pane that closes
-    /// at once, and the pane counts as running while the program lives.
+    /// `main` checked it), without shell integration. Like glibc `execvp`, a
+    /// file the kernel rejects with ENOEXEC (no `#!`) runs as `/bin/sh program
+    /// argv[1..]`. A failed exec (the original ENOEXEC when `/bin/sh` fails
+    /// too) is an error rather than a pane that closes at once, and the pane
+    /// counts as running while the program lives.
     pub(crate) fn spawn_exec(
         program: &Path,
         argv: &[OsString],
@@ -586,7 +594,7 @@ impl Pty {
     ) -> io::Result<Pty> {
         let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         let setup = StrictSetup::exec_status()?;
-        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup))
+        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup), true)
             .map_err(|error| if is_exec_failure(&error) { io::Error::new(error.kind(), ProgramExecFailed(error)) } else { error })?;
         pty.runs_command = true;
         Ok(pty)
@@ -610,14 +618,17 @@ impl Pty {
         } else { None };
         let argv_override: Option<Vec<&OsStr>> = argv_override.map(|args| args.iter().map(OsStr::new).collect());
         Self::spawn_prepared_command(OsStr::new(shell), argv_override.as_deref(), extra_env, cols, rows, cell_w, cell_h,
-            cwd.map(Path::new), integration, setup)
+            cwd.map(Path::new), integration, setup, false)
     }
 
+    /// `sh_on_enoexec`: when `execve` fails with ENOEXEC, retry as
+    /// `/bin/sh shell argv[1..]` (glibc `execvp`); only `spawn_exec` sets it.
     #[allow(clippy::too_many_arguments)]
     fn spawn_prepared_command(
         shell: &OsStr, argv_override: Option<&[&OsStr]>, extra_env: &[(&str, &str)],
         cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&Path>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, setup: Option<StrictSetup>,
+        sh_on_enoexec: bool,
     ) -> io::Result<Pty> {
         let strict = setup.as_ref().is_some_and(|s| s.directory.is_some());
         let setup_write = setup.as_ref().map_or(-1, |s| s.write.as_raw_fd());
@@ -637,6 +648,13 @@ impl Pty {
         };
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
+        // The ENOEXEC retry: `sh`, the file, then the arguments after argv[0].
+        let sh_argv: Vec<*const libc::c_char> = if sh_on_enoexec {
+            [c"sh".as_ptr(), path.as_ptr()].into_iter()
+                .chain(args.iter().skip(1).map(|a| a.as_ptr()))
+                .chain(std::iter::once(std::ptr::null()))
+                .collect()
+        } else { Vec::new() };
         let injected_env = injection.map(|i| i.env).unwrap_or_default();
 
         let target_dir: Vec<u8> = cwd
@@ -832,7 +850,13 @@ impl Pty {
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 if setup_dir < 0 { libc::chdir(start_dir.as_ptr()); }
                 libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                if setup_write >= 0 { child_exec_failure(setup_write); }
+                // Read before any other call can change it.
+                let exec_errno = child_errno();
+                if sh_on_enoexec && exec_errno == libc::ENOEXEC {
+                    libc::execve(c"/bin/sh".as_ptr(), sh_argv.as_ptr(), envp.as_ptr());
+                }
+                // A failed `/bin/sh` retry still reports the file's own ENOEXEC.
+                if setup_write >= 0 { child_exec_failure(setup_write, exec_errno); }
                 libc::_exit(127);
             }
 
@@ -2094,7 +2118,7 @@ mod tests {
         let setup = StrictSetup::open(original.to_str().unwrap()).unwrap();
         std::fs::rename(&original, &renamed).unwrap();
         let pty = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
-            Some(&original), None, Some(setup)).unwrap();
+            Some(&original), None, Some(setup), false).unwrap();
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let (done, received) = mpsc::sync_channel(1);
         pty.spawn_reader(grid.clone(), || {}, move || { done.send(()).unwrap(); }).unwrap();
@@ -2108,7 +2132,7 @@ mod tests {
         let setup = StrictSetup::open(removed.to_str().unwrap()).unwrap();
         std::fs::remove_dir(&removed).unwrap();
         let result = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
-            Some(&removed), None, Some(setup));
+            Some(&removed), None, Some(setup), false);
         let rejected = result.is_err();
         drop(result);
         std::fs::remove_dir(&renamed).unwrap();
@@ -2337,19 +2361,46 @@ mod tests {
         pty.write(b"\n").ok();
     }
 
+    /// An executable `-e` file with `body`, next to the test binary. A child
+    /// writes it, so no write descriptor of this process can leak into a
+    /// parallel test's fork and make the exec fail with ETXTBSY.
+    fn exec_fixture(tag: &str, body: &str) -> (std::path::PathBuf, RemoveOnDrop) {
+        let path = std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-exec-{tag}-{}", std::process::id()));
+        let cleanup = RemoveOnDrop(path.clone());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", body])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing the fixture failed: {status}");
+        (path, cleanup)
+    }
+
+    /// The errno of a `ProgramExecFailed` from `spawn_exec`.
+    fn program_exec_errno(error: &io::Error) -> Option<i32> {
+        error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
+            .and_then(|e| e.0.get_ref()).and_then(|e| e.downcast_ref::<ExecFailed>())
+            .and_then(|e| e.0.raw_os_error())
+    }
+
     #[test]
-    fn an_exec_program_that_cannot_be_executed_is_an_error_not_a_pane() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = resolve_fixture("noexec");
-        // Passes the executable-file check but has no `#!`: execve fails with ENOEXEC.
-        let path = fixture.0.join("not-a-program");
-        std::fs::write(&path, "plain text\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn an_exec_file_without_a_shebang_runs_through_sh() {
+        let marker = ascii_marker("no-shebang");
+        let _marker_cleanup = RemoveOnDrop(marker.clone());
+        // No `#!`: execve fails with ENOEXEC and, like glibc `execvp`, `/bin/sh` runs it.
+        let (path, _cleanup) = exec_fixture("no-shebang", &format!("printf %s \"$1\" > '{}'\nprintf finished\n", marker.display()));
+        let argv = [path.clone().into_os_string(), OsString::from("hi")];
+        let pty = Pty::spawn_exec(&path, &argv, None, (80, 24), (8, 16)).expect("the file runs through /bin/sh");
+        assert!(pty_output_contains(&pty, b"finished"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"hi", "the arguments after argv[0] reach the script");
+    }
+
+    #[test]
+    fn an_exec_file_with_a_missing_interpreter_is_still_an_error() {
+        // ENOENT, not ENOEXEC: only a file without `#!` goes to `/bin/sh`.
+        let (path, _cleanup) = exec_fixture("missing-interp", "#!/nonexistent/interp\n");
         let error = Pty::spawn_exec(&path, &[path.clone().into_os_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
         assert!(is_program_exec_failure(&error), "{error:?}");
-        let errno = error.get_ref().and_then(|e| e.downcast_ref::<ProgramExecFailed>())
-            .and_then(|e| e.0.get_ref()).and_then(|e| e.downcast_ref::<ExecFailed>())
-            .and_then(|e| e.0.raw_os_error());
-        assert_eq!(errno, Some(libc::ENOEXEC));
+        assert_eq!(program_exec_errno(&error), Some(libc::ENOENT));
     }
 }

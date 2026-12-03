@@ -141,14 +141,31 @@ fn the_program_runs_in_the_launch_directory_and_litty_exits_after_it() {
 fn a_program_that_passes_the_check_but_cannot_exec_exits_126() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = sandbox("noexec");
-    // Executable, but no `#!` and no ELF header: execve fails with ENOEXEC.
+    // Executable, but its interpreter does not exist: execve fails with ENOENT.
     let program = sandbox.0.join("work/not-a-program");
-    std::fs::write(&program, "plain text\n").unwrap();
+    std::fs::write(&program, "#!/nonexistent/interp\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let out = run_gui(&sandbox, &["./not-a-program"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("litty: cannot run the -e program: Exec format error"), "{stderr}");
+    let expected = format!("litty: cannot run the -e program: {}", std::io::Error::from_raw_os_error(libc::ENOENT));
+    assert!(stderr.contains(&expected), "{stderr}");
     assert_eq!(out.status.code(), Some(126), "{stderr}");
+}
+
+#[test]
+#[ignore = "needs a display; CI runs it under Xvfb"]
+fn a_file_without_a_shebang_runs_through_sh() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = sandbox("no-shebang");
+    let work = sandbox.0.join("work");
+    // No `#!`: like `execvp`, litty runs it with `/bin/sh`.
+    let program = work.join("script");
+    std::fs::write(&program, "printf %s \"$1\" > written\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run_gui(&sandbox, &["./script", "hi"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(std::fs::read_to_string(work.join("written")).ok().as_deref(), Some("hi"), "{stderr}");
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
 }
 
 #[test]
