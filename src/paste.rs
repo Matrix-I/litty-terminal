@@ -132,7 +132,7 @@ pub(crate) fn paste_decision(confirm: bool, bracketed: bool, text: &str, ask: im
 /// Title of the notice shown once when a paste was cancelled for lack of a dialog.
 pub(crate) const NO_DIALOG_TITLE: &str = "Multi-line paste cancelled";
 /// Body of that notice.
-pub(crate) const NO_DIALOG_BODY: &str = "Litty found no confirmation dialog (zenity). Install zenity, or set `paste-confirm = false` in ~/.litty/config to paste without asking.";
+pub(crate) const NO_DIALOG_BODY: &str = "Litty could not show a confirmation dialog (zenity is missing or cannot open a window). Install zenity, or set `paste-confirm = false` in ~/.litty/config to paste without asking.";
 
 /// Set once the missing-dialog notice was shown in this process.
 pub(crate) static NO_DIALOG_NOTICE: AtomicBool = AtomicBool::new(false);

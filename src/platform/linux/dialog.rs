@@ -13,13 +13,30 @@ pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
 }
 
 /// `None` when the dialog tool cannot be started at all (not installed or
-/// not executable), so a caller can tell that apart from a Cancel.
+/// not executable) or ran without showing its dialog, so a caller can tell
+/// that apart from a Cancel.
 fn run_choice(bin: &str, title: &str, text: &str, buttons: &[&str]) -> Option<usize> {
     let mut cmd = std::process::Command::new(bin);
     cmd.args(zenity_args(title, text, buttons));
     cmd.stdout(std::process::Stdio::piped());
     let out = cmd.output().ok()?;
+    if !dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) {
+        return None;
+    }
     Some(choice_index(out.status.success(), &String::from_utf8_lossy(&out.stdout), buttons))
+}
+
+/// zenity exits 1 both for Cancel and when GTK cannot open a display; only
+/// GTK's message on stderr tells them apart ("cannot open display" in GTK 3,
+/// "Failed to open display" in GTK 4). Any other exit code means no answer was
+/// given. A signal counts as Cancel: the dialog may have been on screen.
+fn dialog_was_shown(status: std::process::ExitStatus, stderr: &str) -> bool {
+    match status.code() {
+        Some(0) => true,
+        Some(1) => !stderr.to_ascii_lowercase().contains("open display"),
+        None => true,
+        Some(_) => false,
+    }
 }
 
 fn zenity_bin() -> &'static str {
@@ -138,5 +155,53 @@ mod tests {
     fn unknown_stdout_does_not_pick_a_button() {
         assert_eq!(choice_index(false, "Cancel", &UPDATE), 2);
         assert_eq!(choice_index(false, "Update Now", &UPDATE), 2);
+    }
+
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn a_display_failure_is_not_a_cancel() {
+        let exit1 = std::process::ExitStatus::from_raw(1 << 8);
+        assert!(!dialog_was_shown(exit1, "(zenity:1): Gtk-WARNING **: 23:12:38.021: Failed to open display\n"));
+        assert!(!dialog_was_shown(exit1, "Gtk-WARNING **: cannot open display: :9\n"));
+        // GTK prints accessibility-bus noise even when the dialog was shown and cancelled.
+        assert!(dialog_was_shown(exit1, "Gtk-CRITICAL **: Unable to connect to the accessibility bus\n"));
+        assert!(dialog_was_shown(exit1, ""));
+        assert!(dialog_was_shown(std::process::ExitStatus::from_raw(0), ""));
+    }
+
+    #[test]
+    fn unexpected_exit_codes_are_not_answers_but_a_kill_is_a_cancel() {
+        assert!(!dialog_was_shown(std::process::ExitStatus::from_raw(255 << 8), ""));
+        // Killing the dialog (pkill, xkill) is a dismissal, not a missing dialog.
+        assert!(dialog_was_shown(std::process::ExitStatus::from_raw(libc::SIGKILL), ""));
+    }
+
+    #[test]
+    fn a_dialog_tool_that_fails_to_open_is_reported_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        // Next to the test binary: a `noexec` /tmp cannot stop it running.
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let path = dir.join(format!("litty-dialog-nodisplay-{}", std::process::id()));
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let marker = dir.join(format!("litty-dialog-nodisplay-{}.ran", std::process::id()));
+        let _remove_marker = Remove(marker.clone());
+        // The marker proves the script ran: an exec failure (e.g. ETXTBSY) must not pass the test.
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n: > '{}'\necho 'Gtk-WARNING **: Failed to open display' >&2\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _remove = Remove(path.clone());
+        assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &["Paste", "Cancel"]), None);
+        assert!(marker.exists(), "the dialog script must have run");
+        // The update dialog keeps resolving a failure to its last button.
+        assert_eq!(run_choice(path.to_str().unwrap(), "t", "x", &UPDATE).unwrap_or(UPDATE.len() - 1), 2);
     }
 }
