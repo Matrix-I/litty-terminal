@@ -281,32 +281,41 @@ mod tests {
     }
 
     #[test]
-    fn committed_text_keeps_one_clean_line() {
+    fn committed_text_keeps_only_its_first_line() {
         let mut s = search(&["ab one", "cd two"]);
         s.append_str("ab\ncd");
         assert_eq!(s.query, "ab");
-        s.query.clear();
+    }
+
+    #[test]
+    fn committed_text_drops_control_characters() {
+        let mut s = search(&["ab one", "cd two"]);
         s.append_str("a\x1bb");
         assert_eq!(s.query, "ab");
+    }
+
+    #[test]
+    fn a_typed_line_break_leaves_the_query_unchanged() {
+        let mut s = search(&["ab one", "cd two"]);
+        s.append_str("ab");
         s.append_char('\n');
         assert_eq!(s.query, "ab");
     }
 
     #[test]
     fn committed_text_resets_selection_and_refilters() {
-        let mut s = search(&["cmd 1", "cmd 2", "cmd 3"]);
+        let items = ["cmd 1", "cmd 2", "cmd 3", "zzz"];
+        let mut s = search(&items);
         s.selected = 2;
         s.scroll_offset = 1;
-        s.append_str("x");
+        s.append_str("cmd");
         assert_eq!((s.selected, s.scroll_offset), (0, 0));
-        let fresh = {
-            let mut f = search(&["cmd 1", "cmd 2", "cmd 3"]);
-            f.query = "x".into();
-            f.refilter();
-            f
-        };
-        let idx = |h: &HistorySearch| h.filtered.iter().map(|m| m.item_index).collect::<Vec<_>>();
-        assert_eq!(idx(&s), idx(&fresh));
+        let mut fresh = search(&items);
+        fresh.query = "cmd".into();
+        fresh.refilter();
+        let rows = |h: &HistorySearch| h.filtered.iter().map(|m| (m.item_index, m.score)).collect::<Vec<_>>();
+        assert_eq!(rows(&s).len(), 3);
+        assert_eq!(rows(&s), rows(&fresh));
     }
 
     #[test]
