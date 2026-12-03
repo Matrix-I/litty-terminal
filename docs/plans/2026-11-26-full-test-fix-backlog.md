@@ -240,6 +240,34 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   opening a shell that ignored the command. Add `-e` as a feature: run the
   command in the first pane (user decision 2026-12-02: keep exit 2 until
   then; mention it in the release notes).
+  Fixed on feat/exec-arg, tick after merge: `litty -e PROGRAM [ARGS...]`
+  runs the argv directly in the first pane; not found exits 127, found but
+  not executable by `execve` exits 126, `-e` alone exits 2.
+- [ ] **Follow-up** (S4, L) — macOS: an exiting `-e` program leaves the app
+  in the Dock with no window; quit instead when the `-e` window was the
+  last (macOS deferred). Found in the feat/exec-arg plan.
+- [ ] **Follow-up** (S4, L) — `+reuse -e PROGRAM`: `ActivationAction`
+  carries only a cwd; forwarding a program needs a message format change.
+  Found in the feat/exec-arg plan.
+- [ ] **Follow-up** (S4, L) — Litty exits 0 whatever the `-e` program's
+  status; propagate it (`waitpid` status is discarded in the reaper).
+  Found in the feat/exec-arg plan.
+- [ ] **Follow-up** (S4, L) — `std::env::args()` in `main` panics on a
+  non-UTF-8 argument (pre-existing); use `args_os` so `-e` can take any
+  file name. A non-UTF-8 launch directory makes `-e` run in `$HOME`
+  (`into_string().ok()`) and fail a relative name with 127. Found in the
+  feat/exec-arg plan.
+- [ ] **Follow-up** (S4, L) — desktop entry `X-TerminalArg*` keys (title,
+  directory, app id) for launchers that support them. Found in the
+  feat/exec-arg plan.
+- [ ] **Follow-up** (S4, L) — when the launch directory is gone, `-e`
+  runs its program in `$HOME` without a warning (the shell-pane fallback);
+  for a one-shot command such as `litty -e make clean` that silently
+  changes its target. Warn, or refuse with an error. Found in the
+  feat/exec-arg review.
+- [ ] **Follow-up** (S4, L) — glibc `execvp` (xterm, foot) re-runs a file
+  without `#!` through `/bin/sh`; `litty -e` exits 126 instead. Add the
+  fallback if launcher parity needs it. Found in the feat/exec-arg review.
 - [x] **Follow-up** (S4, L) — `+check-update`, `+update` (`src/update/mod.rs`)
   and the benchmark reports still print with `println!`/`print!` and panic
   on a closed pipe, like `+list-themes` did. Found in the

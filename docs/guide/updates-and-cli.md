@@ -8,6 +8,7 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
   - `litty +update` (or `--update`): Download and install the newest release directly in your terminal (use `--force` to reinstall current version).
   - `litty --version` (or `-V`, `+version`): Print the version and exit.
   - `litty --help` (or `-h`, `+help`): Print the list of commands and exit.
+  - `litty -e PROGRAM [ARGS...]`: Open a window whose first pane runs PROGRAM instead of your shell (see [Run a program](#run-a-program--e)).
   - Any other argument is an error: Litty prints `litty: unknown option '<arg>'` and exits with status 2 instead of opening a window.
 - **Install folder must be writable**: if Litty's install folder is not writable by you (for example a `.deb` / `.rpm` install in `/usr/bin`), `litty +update` and **Update Now** refuse before downloading (a system package install under `/usr` is pointed to its package manager; other folders are told to update manually), and `auto-update = download` only notifies. A binary under `/usr` outside `/usr/local` is refused the same way even when the folder is writable (for example `sudo litty +update`), so the updater never overwrites a file the package manager owns.
 - **Background checks** (at most once a day, at startup): `auto-update = check` notifies when a release is out; `auto-update = download` also downloads and verifies it, and the next **Check for Updates…** / `litty +update` installs that copy without downloading again. Nothing is installed without asking.
@@ -38,6 +39,30 @@ fallback shell also gets the corrected `SHELL` value. An unset or empty
 missing too, your login shell from the passwd database, then `/bin/sh`.
 History search and the `yo` assistant follow the shell that was started, not
 the unusable `$SHELL`.
+
+## Run a program (`-e`)
+
+`litty -e PROGRAM [ARGS...]` opens a window whose first pane runs PROGRAM
+with ARGS instead of your shell. Desktop launchers use it to open terminal
+apps (`Terminal=true` entries). Everything after `-e` is passed to PROGRAM as
+it is, without a shell: write `litty -e sh -c 'make; read'` for pipes,
+variables or several commands. A bare PROGRAM name is looked up in `PATH`; a
+name with a `/` is relative to the directory Litty was started in, where the
+program also runs. It gets no shell integration.
+
+When PROGRAM exits, its pane closes; once the window has no panes left it
+closes, and when it was the last window Litty exits (macOS keeps the app
+running). New tabs and splits start your shell. Closing the pane while the
+program runs asks first, as for a running program in a shell
+(`confirm-close-surface`).
+
+If PROGRAM cannot be found or is not executable, Litty prints
+`litty: cannot run '<PROGRAM>': not found, or not an executable file` and
+exits with status 127 without opening a window. A file that is executable but
+is no program (no `#!` line, another architecture) makes Litty print
+`litty: cannot run the -e program: <error>` and exit with status 126. `-e`
+with nothing after it exits with status 2. `-e` is only recognised as the
+first argument and always starts a new process (`+reuse` does not take it).
 
 ## Reuse an existing process
 
