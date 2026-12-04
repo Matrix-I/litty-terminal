@@ -4,6 +4,8 @@ use super::super::Instance;
 use super::{Cells, DirtyRows, Label, prefix, preview_lines, shows_placeholder};
 use std::fmt::Write;
 use crate::render::HistoryView;
+use crate::render::atlas::GlyphStyle;
+use crate::terminal::grid::char_width;
 
 /// Position and size of the popup `(x0, y0, width, height, visible_rows)` in a
 /// `cols × total_rows` window.
@@ -31,11 +33,13 @@ pub(in crate::render::renderer) fn geometry(cols: usize, total_rows: usize) -> O
     Some((x0, y0, popup_w, popup_h, visible_rows))
 }
 
-/// Query caret `(col, row)` in frame cells: after the query, which `build`
-/// cuts at `popup_w - 6` chars; `None` when it would sit on the border.
-pub(in crate::render::renderer) fn query_caret(geometry: (usize, usize, usize, usize, usize), query: &str) -> Option<(usize, usize)> {
+/// Query caret `(col, row)` in frame cells: after the query's shown tail, which
+/// yields room to `preedit_cells` of IME preedit; `None` when it would sit on
+/// the border.
+pub(in crate::render::renderer) fn query_caret(geometry: (usize, usize, usize, usize, usize), query: &str, preedit_cells: usize) -> Option<(usize, usize)> {
     let (x0, y0, popup_w, _, _) = geometry;
-    let col = x0 + 4 + query.chars().count().min(popup_w.saturating_sub(6));
+    let (_, _, caret) = super::query_layout(query, super::query_room(popup_w.saturating_sub(6), preedit_cells));
+    let col = x0 + 4 + caret;
     (col < x0 + popup_w - 1).then_some((col, y0 + 1))
 }
 
@@ -46,9 +50,10 @@ pub(in crate::render::renderer) fn build(
     geometry: (usize, usize, usize, usize, usize),
     total_rows: usize,
     search: &HistoryView<'_>,
-    composing: bool,
+    preedit_cells: usize,
     dirty: &mut DirtyRows,
 ) -> Option<((usize, usize), usize)> {
+    let composing = preedit_cells > 0;
     let cols = cells.cols;
     let (x0, y0, popup_w, popup_h, visible_rows) = geometry;
 
@@ -157,14 +162,25 @@ pub(in crate::render::renderer) fn build(
             }
         }
     } else {
-        let max_q = popup_w.saturating_sub(6);
-        let query = prefix(search.query, max_q);
-        for (i, ch) in query.chars().enumerate() {
-            let slot = cells.atlas.slot(queue, ch as u32) as u32;
-            cells.instances[r1 + x0 + 4 + i] = Instance { glyph: slot, fg: QUERY_FG, bg: POPUP_BG };
+        let room = super::query_room(popup_w.saturating_sub(6), preedit_cells);
+        let (start, ellipsis, _) = super::query_layout(search.query, room);
+        let mut col = x0 + 4;
+        if ellipsis {
+            let slot = cells.atlas.slot(queue, '…' as u32) as u32;
+            cells.instances[r1 + col] = Instance { glyph: slot, fg: DIM_FG, bg: POPUP_BG };
+            col += 1;
+        }
+        for ch in search.query[start..].chars() {
+            let width = char_width(ch).max(1);
+            let (left, right) = cells.atlas.glyph_slots(queue, ch as u32, width, GlyphStyle::default());
+            cells.instances[r1 + col] = Instance { glyph: left as u32, fg: QUERY_FG, bg: POPUP_BG };
+            if width == 2 {
+                cells.instances[r1 + col + 1] = Instance { glyph: right as u32, fg: QUERY_FG, bg: POPUP_BG };
+            }
+            col += width;
         }
     }
-    let caret = query_caret(geometry, search.query);
+    let caret = query_caret(geometry, search.query, preedit_cells);
     if let Some((col, _)) = caret {
         cells.instances[r1 + col] = Instance { glyph: s_cursor, fg: CURSOR_FG, bg: POPUP_BG };
     }
@@ -364,10 +380,19 @@ mod tests {
     fn query_caret_follows_the_query_and_stops_at_the_border() {
         let g = geometry(100, 40).unwrap();
         let (x0, y0, w, _, _) = g;
-        assert_eq!(query_caret(g, ""), Some((x0 + 4, y0 + 1)));
-        assert_eq!(query_caret(g, "ls"), Some((x0 + 6, y0 + 1)));
+        assert_eq!(query_caret(g, "", 0), Some((x0 + 4, y0 + 1)));
+        assert_eq!(query_caret(g, "ls", 0), Some((x0 + 6, y0 + 1)));
         // Long queries are cut at `w - 6` chars, as `build` draws them.
         let long = "a".repeat(w + 10);
-        assert_eq!(query_caret(g, &long), Some((x0 + 4 + (w - 6), y0 + 1)));
+        assert_eq!(query_caret(g, &long, 0), Some((x0 + 4 + (w - 6), y0 + 1)));
+    }
+
+    #[test]
+    fn query_caret_shows_the_tail_and_yields_to_the_preedit() {
+        let g = geometry(100, 40).unwrap();
+        let (x0, y0, w, _, _) = g;
+        let long = "a".repeat(w + 10);
+        assert_eq!(query_caret(g, &long, 6), Some((x0 + 4 + (w - 6 - 6), y0 + 1)));
+        assert_eq!(query_caret(g, "ls", 6), Some((x0 + 6, y0 + 1)));
     }
 }

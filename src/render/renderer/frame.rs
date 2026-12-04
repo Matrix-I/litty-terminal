@@ -435,20 +435,21 @@ impl Renderer {
                 ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
             }
 
-        // A composition replaces the placeholder of the bar it is drawn in: the
-        // history bar when it is open, else the find box (see `preedit_anchor`).
-        let composing = !preedit.is_empty();
+        // A composition replaces the placeholder of the bar it is drawn in and
+        // takes room from its query: the history bar when it is open, else the
+        // find box (see `preedit_anchor`).
+        let preedit_cells = ui::preedit::display_cells(preedit);
         let history_popup = history_search.and_then(|h| Some((h, self.history_popup_geometry(&h)?)));
 
         let find_caret = if search.is_open {
-            let composing = composing && history_popup.is_none();
-            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, composing, dirty)
+            let preedit_cells = if history_popup.is_none() { preedit_cells } else { 0 };
+            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, preedit_cells, dirty)
         } else {
             None
         };
 
         let history_caret = history_popup.and_then(|(search, popup)| {
-            ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, composing, dirty)
+            ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, preedit_cells, dirty)
         });
 
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open

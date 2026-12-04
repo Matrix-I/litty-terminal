@@ -4,6 +4,7 @@
 
 use super::{Instance, Renderer};
 use crate::render::atlas::Atlas;
+use crate::terminal::grid::char_width;
 
 pub(super) mod history_popup;
 pub(super) mod inspector;
@@ -50,6 +51,36 @@ pub(in crate::render::renderer) fn shows_placeholder(query_empty: bool, composin
     query_empty && !composing
 }
 
+/// How a query fits `room` cells: `(start byte of the shown tail, ellipsis
+/// shown, caret offset from box column 4)`. Keeps the tail visible and
+/// reserves a cell for the leading ellipsis when it does not fit.
+pub(in crate::render::renderer) fn query_layout(query: &str, room: usize) -> (usize, bool, usize) {
+    if query.is_empty() {
+        return (0, false, 0);
+    }
+    let total: usize = query.chars().map(|c| char_width(c).max(1)).sum();
+    let budget = if total > room { room.saturating_sub(1) } else { room };
+    let (mut start, mut shown) = (query.len(), 0);
+    for (offset, ch) in query.char_indices().rev() {
+        let width = char_width(ch).max(1);
+        if shown + width > budget { break; }
+        start = offset;
+        shown += width;
+    }
+    let ellipsis = start > 0;
+    (start, ellipsis, shown + ellipsis as usize)
+}
+
+/// Query cells a bar keeps while an IME preedit is composed after it, so the
+/// last typed word stays in view.
+const MIN_QUERY_CELLS: usize = 4;
+
+/// Cells for a bar's query when `preedit_cells` follow its caret: the preedit
+/// takes what it needs, the query keeps `MIN_QUERY_CELLS` (or all of `room`).
+pub(in crate::render::renderer) fn query_room(room: usize, preedit_cells: usize) -> usize {
+    room.saturating_sub(preedit_cells).max(room.min(MIN_QUERY_CELLS))
+}
+
 impl Renderer {
     /// Disjoint borrows of the fields every overlay writes through.
     pub(in crate::render::renderer) fn cells(&mut self, cols: usize) -> Cells<'_> {
@@ -64,7 +95,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{shows_placeholder, DirtyRows};
+    use super::{query_layout, shows_placeholder, DirtyRows};
 
     #[test]
     fn the_placeholder_shows_only_for_an_empty_query_without_composition() {
@@ -81,6 +112,25 @@ mod tests {
         d.mark(5, 7);
         d.mark(2, 3);
         assert_eq!(d, DirtyRows { lo: 2, hi: 7 });
+    }
+
+    #[test]
+    fn query_layout_shows_the_tail_and_places_the_caret() {
+        assert_eq!(query_layout("abc", 20), (0, false, 3));
+        let long = "a".repeat(30);
+        // 9 chars + the ellipsis fill the 10 cells.
+        assert_eq!(query_layout(&long, 10), (21, true, 10));
+        assert_eq!(query_layout("日本", 20), (0, false, 4));
+        assert_eq!(query_layout("", 20), (0, false, 0));
+    }
+
+    #[test]
+    fn query_room_yields_to_the_preedit_but_keeps_a_tail() {
+        use super::query_room;
+        assert_eq!(query_room(30, 0), 30);
+        assert_eq!(query_room(30, 6), 24);
+        assert_eq!(query_room(30, 40), 4, "keeps MIN_QUERY_CELLS of the query");
+        assert_eq!(query_room(3, 2), 3, "never more than the room");
     }
 }
 
@@ -102,14 +152,14 @@ fn warm_overlay_builders_do_not_allocate() {
     for _ in 0..3 {tab_bar::build(&mut cells,view);}
     assert_eq!(crate::test_alloc::allocations(||tab_bar::build(&mut cells,view)), 0);
     let mut search=SearchBar::new();search.query="needle".into();search.total=123;search.current=Some(0);
-    for _ in 0..3 {search_box::build(&mut cells,2,40,&search,false,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,false,&mut dirty); }), 0);
+    for _ in 0..3 {search_box::build(&mut cells,2,40,&search,0,&mut dirty);}
+    assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,0,&mut dirty); }), 0);
     let items:std::collections::VecDeque<String>=(0..9).map(|_|format!("echo {}", "x".repeat(200))).collect();
     let filtered:Vec<MatchResult>=(0..9).map(|i|MatchResult{item_index:i,score:0,match_indices:vec![0,1,2,3]}).collect();
     let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered};
     let geometry=history_popup::geometry(160,40).unwrap();
-    for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty); }), 0);
+    for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);}
+    assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty); }), 0);
     let wide = "é日本😀".repeat(40);
     for query in ["", wide.as_str(), "("] {
         search.query = query.into();
@@ -118,11 +168,11 @@ fn warm_overlay_builders_do_not_allocate() {
         search.current = Some(search.total - 1);
         history.query = query;
         for _ in 0..3 {
-            search_box::build(&mut cells,2,40,&search,false,&mut dirty);
-            history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty);
+            search_box::build(&mut cells,2,40,&search,0,&mut dirty);
+            history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);
         }
-        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,false,&mut dirty); }), 0);
-        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,0,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty); }), 0);
     }
     // Placeholders: hidden while an IME preedit is composed over them, shown otherwise.
     // Blank means the same glyph as the bar's blank cell right after its left border.
@@ -135,14 +185,20 @@ fn warm_overlay_builders_do_not_allocate() {
     history.query = "";
     let (sx, sy, _) = search_box::geometry(160, 2, 40).unwrap();
     let (hx, hy, ..) = geometry;
-    for composing in [false, true] {
-        search_box::build(&mut cells,2,40,&search,composing,&mut dirty);
+    for preedit_cells in [0, 2] {
+        let composing = preedit_cells > 0;
+        search_box::build(&mut cells,2,40,&search,preedit_cells,&mut dirty);
         assert_eq!(blank(cells.instances, sx, sy, 5, 14), composing, "find placeholder, composing {composing}");
-        history_popup::build(&mut cells,geometry,40,&history,composing,&mut dirty);
+        history_popup::build(&mut cells,geometry,40,&history,preedit_cells,&mut dirty);
         assert_eq!(blank(cells.instances, hx, hy, 5, 20), composing, "history placeholder, composing {composing}");
-        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,composing,&mut dirty); }), 0);
-        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,composing,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,preedit_cells,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,preedit_cells,&mut dirty); }), 0);
     }
+    history.query = wide.as_str();
+    let (col, _) = history_popup::query_caret(geometry, history.query, 0).unwrap();
+    history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);
+    let (_, right) = cells.atlas.glyph_slots(cells.queue, '😀' as u32, 2, crate::render::atlas::GlyphStyle::default());
+    assert_eq!(cells.instances[(hy + 1) * 160 + col - 1].glyph, right as u32, "history bar shows the query tail");
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty)), 0);

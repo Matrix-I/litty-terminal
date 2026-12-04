@@ -21,6 +21,11 @@ pub(in crate::render::renderer) fn colours(in_bar: bool) -> (u32, u32) {
     if in_bar { (BAR_PREEDIT_FG, BAR_PREEDIT_BG) } else { (0, BG_UNDERLINE) }
 }
 
+/// Cells `preedit` takes when drawn (zero-width marks take none).
+pub(in crate::render::renderer) fn display_cells(preedit: &str) -> usize {
+    preedit.chars().map(char_width).sum()
+}
+
 /// Draws `preedit` at `cursor` with colours `fg` / `bg`, stopping before column
 /// `limit`, and returns the cursor moved to the end of the composition.
 pub(in crate::render::renderer) fn build(
@@ -75,6 +80,14 @@ mod tests {
 
     fn cols(preedit: &str, start: usize, limit: usize) -> Vec<(char, usize, usize)> {
         placements(preedit, start, limit).collect()
+    }
+
+    #[test]
+    fn preedit_cells_count_display_width() {
+        assert_eq!(super::display_cells(""), 0);
+        assert_eq!(super::display_cells("việt"), 4);
+        assert_eq!(super::display_cells("日本"), 4);
+        assert_eq!(super::display_cells("e\u{0301}"), 1, "zero-width marks take no cell");
     }
 
     #[test]
