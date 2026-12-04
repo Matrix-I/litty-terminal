@@ -446,46 +446,87 @@ impl Grid {
     }
 
     pub(crate) fn search_text_reusing(&self, snapshot: SearchText) -> SearchText {
-        let first = if self.alt_active { self.lines_pushed } else { self.lines_pushed - self.history };
-        let last = self.lines_pushed + self.rows;
-        let SearchText { mut text, mut rows, mut columns } = snapshot;
-        text.clear();
-        rows.clear();
-        columns.clear();
-        rows.reserve(last - first);
-        for l in first..last {
-            let Some(cells) = self.line_cells(l) else { continue };
-            let row_start = text.len();
-            rows.push((row_start, l));
-            let mut skip_next = false;
-            let mut ascii_run = false;
-            let wrapped = self.line_wrapped(l);
-            let end = if wrapped { cells.len() } else {
-                cells.iter().rposition(|cell| !Self::is_blank(cell.codepoint)).map_or(0, |col| col + 1)
-            };
-            for (col, cell) in cells[..end].iter().enumerate() {
-                if std::mem::take(&mut skip_next) { continue; }
-                skip_next = is_wide_cp(cell.codepoint);
-                let width = if skip_next { 2 } else { 1 };
-                let ascii = cell.codepoint < 128 && width == 1;
-                if !ascii || !ascii_run {
-                    columns.push((text.len(), col, width | if ascii { crate::terminal::search::ASCII_RUN } else { 0 }));
+        let SearchText { mut text, mut rows, mut columns, history } = snapshot;
+        // Scrollback is first..pushed; the screen is pushed..pushed + rows.
+        let pushed = self.lines_pushed;
+        let first = if self.alt_active { pushed } else { pushed - self.history };
+        let kept = history.filter(|m| {
+            !self.alt_active && m.epoch == self.scrollback_epoch && m.first <= first && first <= m.end && m.end <= pushed
+        });
+        let from = match kept {
+            Some(m) => {
+                text.truncate(m.text_len);
+                rows.truncate(m.rows_len);
+                columns.truncate(m.columns_len);
+                // Lines first..m.end are already here; evicted ones leave from the front.
+                let dropped = first - m.first;
+                if dropped > 0 {
+                    let cut = rows.get(dropped).map_or(text.len(), |&(offset, _)| offset);
+                    text.drain(..cut);
+                    rows.drain(..dropped);
+                    rows.iter_mut().for_each(|r| r.0 -= cut);
+                    let gone = columns.partition_point(|&(offset, _, _)| offset < cut);
+                    columns.drain(..gone);
+                    columns.iter_mut().for_each(|c| c.0 -= cut);
                 }
-                ascii_run = ascii;
-                self.push_cell_text(cell, &mut text);
+                m.end
             }
-            if !self.line_wrapped(l) {
-                text.truncate(text.trim_end_matches(' ').len().max(row_start));
-                while columns.last().is_some_and(|&(offset, _, _)| offset >= text.len()) { columns.pop(); }
-                let col = columns.last().filter(|&&(offset, _, _)| offset >= row_start).map_or(0, |&(offset, col, width)| {
-                    if width & crate::terminal::search::ASCII_RUN != 0 { col + text.len() - offset }
-                    else { col + width }
-                });
-                columns.push((text.len(), col, 1));
-                text.push('\n');
+            None => {
+                text.clear();
+                rows.clear();
+                columns.clear();
+                first
             }
+        };
+        rows.reserve(pushed + self.rows - from);
+        for l in from..pushed {
+            self.push_search_line(l, &mut text, &mut rows, &mut columns);
         }
-        SearchText { text, rows, columns }
+        let history = (!self.alt_active).then_some(HistoryMark {
+            epoch: self.scrollback_epoch,
+            first,
+            end: pushed,
+            text_len: text.len(),
+            rows_len: rows.len(),
+            columns_len: columns.len(),
+        });
+        for l in pushed..pushed + self.rows {
+            self.push_search_line(l, &mut text, &mut rows, &mut columns);
+        }
+        SearchText { text, rows, columns, history }
+    }
+
+    fn push_search_line(&self, l: usize, text: &mut String, rows: &mut Vec<(usize, usize)>, columns: &mut Vec<(usize, usize, usize)>) {
+        let Some(cells) = self.line_cells(l) else { return };
+        let row_start = text.len();
+        rows.push((row_start, l));
+        let mut skip_next = false;
+        let mut ascii_run = false;
+        let wrapped = self.line_wrapped(l);
+        let end = if wrapped { cells.len() } else {
+            cells.iter().rposition(|cell| !Self::is_blank(cell.codepoint)).map_or(0, |col| col + 1)
+        };
+        for (col, cell) in cells[..end].iter().enumerate() {
+            if std::mem::take(&mut skip_next) { continue; }
+            skip_next = is_wide_cp(cell.codepoint);
+            let width = if skip_next { 2 } else { 1 };
+            let ascii = cell.codepoint < 128 && width == 1;
+            if !ascii || !ascii_run {
+                columns.push((text.len(), col, width | if ascii { crate::terminal::search::ASCII_RUN } else { 0 }));
+            }
+            ascii_run = ascii;
+            self.push_cell_text(cell, text);
+        }
+        if !self.line_wrapped(l) {
+            text.truncate(text.trim_end_matches(' ').len().max(row_start));
+            while columns.last().is_some_and(|&(offset, _, _)| offset >= text.len()) { columns.pop(); }
+            let col = columns.last().filter(|&&(offset, _, _)| offset >= row_start).map_or(0, |&(offset, col, width)| {
+                if width & crate::terminal::search::ASCII_RUN != 0 { col + text.len() - offset }
+                else { col + width }
+            });
+            columns.push((text.len(), col, 1));
+            text.push('\n');
+        }
     }
 
     /// Replace the search matches and focus the one closest to the bottom of the
@@ -599,7 +640,7 @@ impl Grid {
                 text.push('\n');
             }
         }
-        SearchText { text, rows, columns }
+        SearchText { text, rows, columns, ..SearchText::default() }
     }
 
 }

@@ -2689,6 +2689,76 @@ fn benchmark_search_snapshot_dense_vs_sparse() {
     }
 }
 
+#[test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+fn benchmark_find_keystroke_at_large_scrollback() {
+    use crate::terminal::regex_lite::Regex;
+    use crate::terminal::search::SearchText;
+    use std::time::{Duration, Instant};
+
+    fn best_of_3<T>(mut f: impl FnMut() -> T) -> Duration {
+        (0..3).map(|_| { let t = Instant::now(); std::hint::black_box(f()); t.elapsed() }).min().unwrap()
+    }
+    let retained = |t: &SearchText| t.text.capacity() + t.rows.capacity() * 16 + t.columns.capacity() * 24;
+    let cols = 160;
+    let lines = lines_for_bytes(SCROLLBACK_BYTES_DEFAULT, cols) + 100;
+    let mut grid = Grid::new(cols, 50);
+    let mut parser = vte::Parser::new();
+    let mut fill = |grid: &mut Grid, from: usize, to: usize| {
+        for i in from..to {
+            let line = format!("Log line {i:06} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL path=/usr/lib/x86_64-linux-gnu/libfoo.so.{}\r\n", i % 1000, i % 7);
+            parser.advance(grid, line.as_bytes());
+        }
+    };
+    fill(&mut grid, 0, lines);
+    eprintln!("scrollback lines: {lines}, limit {SCROLLBACK_BYTES_DEFAULT} B");
+    eprintln!("fresh search_text:                {:?}", best_of_3(|| grid.search_text()));
+    let mut snapshot = grid.search_text();
+    eprintln!("retained (ASCII):                 {} B", retained(&snapshot));
+    let mut idle = Duration::MAX;
+    for _ in 0..3 {
+        let t = Instant::now();
+        snapshot = grid.search_text_reusing(snapshot);
+        idle = idle.min(t.elapsed());
+    }
+    eprintln!("reuse, no new output:             {idle:?}");
+    let mut next = lines;
+    let mut ten = Duration::MAX;
+    for _ in 0..3 {
+        fill(&mut grid, next, next + 10);
+        next += 10;
+        let t = Instant::now();
+        snapshot = grid.search_text_reusing(snapshot);
+        ten = ten.min(t.elapsed());
+    }
+    eprintln!("reuse, 10 new lines:              {ten:?}");
+    for pattern in ["e", ".", "ERR_0042", "zzqx", "\\s"] {
+        let re = Regex::new(pattern).unwrap();
+        let path = if re.can_match_newline() { "full scan" } else { "bounded" };
+        eprintln!("find {pattern:<10} ({path}): {:?} -> {} matches", best_of_3(|| snapshot.find(&re)), snapshot.find(&re).len());
+    }
+
+    // Retention by content: full-width CJK (80 wide cells per row, no trailing
+    // blanks) and narrow non-ASCII (every one of the 160 cells), the worst case.
+    for (name, row) in [("full-width CJK", "日".repeat(80)), ("narrow non-ASCII", "ơ".repeat(160))] {
+        let mut other = Grid::new(cols, 50);
+        let line = format!("{row}\r\n");
+        for _ in 0..lines {
+            parser.advance(&mut other, line.as_bytes());
+        }
+        let snapshot = other.search_text();
+        let bytes = retained(&snapshot);
+        let mut bar = crate::terminal::search::SearchBar::new();
+        bar.keep_snapshot(snapshot);
+        eprintln!("retained ({name}): {bytes} B, kept by keep_snapshot: {}", bar.snapshot.is_some());
+    }
+    eprintln!("retained (ASCII) kept by keep_snapshot: {}", {
+        let mut bar = crate::terminal::search::SearchBar::new();
+        bar.keep_snapshot(grid.search_text());
+        bar.snapshot.is_some()
+    });
+}
+
 fn feed_fast(g: &mut Grid, bytes: &[u8]) {
     let mut parser = vte::Parser::new();
     let mut offset = 0;
@@ -2791,4 +2861,130 @@ fn soft_wrapped_links_are_found_whole_from_every_row() {
         Some(HyperlinkCandidate::ImplicitPath { token, .. }) => assert_eq!(token, "b/c"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn scrollback_epoch_moves_only_when_scrollback_is_rewritten() {
+    let mut g = Grid::new(10, 3);
+    let start = g.scrollback_epoch;
+    feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    assert_eq!(g.scrollback_epoch, start, "pushing lines keeps the epoch");
+
+    let mut last = g.scrollback_epoch;
+    let mut bumped = |g: &Grid, what: &str| {
+        assert_ne!(g.scrollback_epoch, last, "{what} must bump the epoch");
+        last = g.scrollback_epoch;
+    };
+    feed(&mut g, "\x1b[3J");
+    bumped(&g, "CSI 3 J");
+    feed_fast(&mut g, b"\x1b[3J");
+    bumped(&g, "CSI 3 J on the feed_bytes fast path");
+    feed(&mut g, "x\r\ny\r\nz\r\nw\r\n");
+    g.clear_history();
+    bumped(&g, "clear_history");
+    feed(&mut g, "\x1bc");
+    bumped(&g, "RIS");
+    g.resize(10, 5);
+    bumped(&g, "resize rows");
+    g.resize(7, 5);
+    bumped(&g, "resize cols");
+    feed(&mut g, "\x1b[?1049h");
+    bumped(&g, "alt enter");
+    feed(&mut g, "\x1b[?1049l");
+    bumped(&g, "alt leave");
+    let before = g.scrollback_epoch;
+    g.resize(7, 5);
+    assert_eq!(g.scrollback_epoch, before, "a no-op resize keeps the epoch");
+}
+
+#[test]
+fn incremental_search_text_matches_a_fresh_snapshot() {
+    let cols = 20;
+    let mut g = Grid::new(cols, 4);
+    let mut p = vte::Parser::new();
+    let evict = lines_for_bytes(SCROLLBACK_BYTES_DEFAULT, cols) + 30;
+    let fill: String = (0..evict).map(|i| format!("line {i}\r\n")).collect();
+    type Step = Box<dyn Fn(&mut Grid, &mut vte::Parser)>;
+    let steps: Vec<(&str, Step)> = vec![
+        ("plain", Box::new(|g, p| p.advance(g, b"alpha\r\nbeta  \r\n"))),
+        ("wrap", Box::new(|g, p| p.advance(g, "x".repeat(45).as_bytes()))),
+        ("graphemes", Box::new(|g, p| p.advance(g, "\r\nab ❤️e\u{301}日本 👨\u{200d}👩\u{200d}👧\r\n".as_bytes()))),
+        ("no change", Box::new(|_, _| {})),
+        ("screen edit", Box::new(|g, p| p.advance(g, b"\x1b[2;3Hzz"))),
+        ("evict", Box::new(move |g, p| p.advance(g, fill.as_bytes()))),
+        ("after evict", Box::new(|g, p| p.advance(g, format!("tail 1\r\n{}\r\ntail 2\r\n", "w".repeat(50)).as_bytes()))),
+        ("evict more", Box::new(|g, p| p.advance(g, b"e1\r\ne2\r\ne3\r\ne4\r\n"))),
+        ("cluster gc", Box::new(|g, p| { p.advance(g, "c1 👍🏽\r\nc2\r\nc3\r\nc4\r\nc5 🧑\u{200d}🚀\x1b[2K".as_bytes()); g.gc_clusters(); })),
+        ("ed3", Box::new(|g, p| p.advance(g, b"\x1b[3J"))),
+        ("refill", Box::new(|g, p| p.advance(g, b"r1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\n"))),
+        ("resize rows", Box::new(|g, _| g.resize(20, 6))),
+        ("resize cols", Box::new(|g, _| g.resize(9, 6))),
+        ("alt enter", Box::new(|g, p| p.advance(g, "\x1b[?1049halt 界\r\n".as_bytes()))),
+        ("alt leave", Box::new(|g, p| p.advance(g, b"\x1b[?1049l"))),
+        ("clear", Box::new(|g, _| g.clear_history())),
+        ("ris", Box::new(|g, p| p.advance(g, b"\x1bcafter reset\r\n"))),
+    ];
+    let mut snapshot = g.search_text();
+    for (label, step) in &steps {
+        step(&mut g, &mut p);
+        snapshot = g.search_text_reusing(snapshot);
+        let fresh = g.search_text();
+        assert_eq!(snapshot.text, fresh.text, "text after {label}");
+        assert_eq!(snapshot.rows, fresh.rows, "rows after {label}");
+        assert_eq!(snapshot.columns, fresh.columns, "columns after {label}");
+    }
+}
+
+#[test]
+fn search_snapshot_keeps_cached_scrollback_until_a_rewrite() {
+    let mut g = Grid::new(20, 3);
+    feed(&mut g, "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+    let mut snapshot = g.search_text();
+    assert!(snapshot.text.starts_with("one\n"));
+    // Same length, so offsets stay valid: only a rebuild can restore it.
+    snapshot.text.replace_range(0..3, "ONE");
+    let snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.text.starts_with("ONE\n"), "unchanged scrollback is not copied again");
+    // A rows-only shrink moves "four" into history without dropping "one",
+    // so only the epoch bump (not the dropped-prefix path) can force the rebuild.
+    g.resize(20, 2);
+    assert!(g.search_text().text.starts_with("one\n"), "precondition: line one still kept");
+    let snapshot = g.search_text_reusing(snapshot);
+    assert!(!snapshot.text.contains("ONE"), "a rewrite forces a rebuild");
+    assert_eq!(snapshot.text, g.search_text().text);
+}
+
+#[test]
+fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
+    let mut g = Grid::new(10, 3);
+    // A tiny per-grid ring (the pattern other eviction tests use), so the
+    // wrapped line is evicted one physical row at a time.
+    g.scrollback = 8;
+    g.cap = 11;
+    g.cells.truncate(g.cap * 10);
+    let mut p = vte::Parser::new();
+    // The wide char after nine ASCII cells does not fit the last column and wraps.
+    p.advance(&mut g, "abcdefghi日本語xyz👍🏽klmnopqrstuvw\r\n".as_bytes());
+    let mut n = 0;
+    while g.history < g.scrollback {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+    }
+    let mut snapshot = g.search_text();
+    assert!(snapshot.text.starts_with("abcdefghi "), "the wrapped line is the oldest history");
+    let mut steps = 0;
+    while snapshot.text.starts_with(|c: char| c != 's') {
+        let first = snapshot.history.expect("main screen keeps a mark").first;
+        p.advance(&mut g, format!("t{steps}\r\n").as_bytes());
+        snapshot = g.search_text_reusing(snapshot);
+        let mark = snapshot.history.expect("main screen keeps a mark");
+        assert_eq!(mark.first, first + 1, "step {steps} must take the drop path, not a rebuild");
+        let fresh = g.search_text();
+        assert_eq!(snapshot.text, fresh.text, "text at step {steps}");
+        assert_eq!(snapshot.rows, fresh.rows, "rows at step {steps}");
+        assert_eq!(snapshot.columns, fresh.columns, "columns at step {steps}");
+        steps += 1;
+        assert!(steps < 20, "the wrapped line never left");
+    }
+    assert!(steps >= 3, "rows were dropped from inside the wrapped line, got {steps}");
 }

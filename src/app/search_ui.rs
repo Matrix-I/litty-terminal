@@ -250,7 +250,7 @@ fn rerun_search(s: &mut State, live: bool) {
             let find_start = std::time::Instant::now();
             let matches = text.find(&re);
             let find = find_start.elapsed();
-            if text.reusable() { s.search.snapshot = Some(text); }
+            s.search.keep_snapshot(text);
             (matches, seq, copy, find)
         }
         None => (Vec::new(), pane.grid.lock().output_seq, std::time::Duration::ZERO, std::time::Duration::ZERO),

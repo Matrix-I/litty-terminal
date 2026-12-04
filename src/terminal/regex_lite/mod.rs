@@ -26,7 +26,7 @@ mod syntax;
 
 use std::ops::Range;
 
-use compile::Prog;
+use compile::{Inst, Prog};
 use exec::Scratch;
 pub use simd::find_literal_cs;
 use simd::LiteralFinder;
@@ -115,6 +115,19 @@ impl Regex {
             Engine::Nfa(prog) => prog.find_at(text, pos, scratch.get_or_insert_with(|| Scratch::new(prog)))?,
         };
         Some(Match { text, start, end })
+    }
+
+    /// Whether some match can contain `\n`; when not, every match lies within one line.
+    pub fn can_match_newline(&self) -> bool {
+        match &self.engine {
+            Engine::Literal(finder) => finder.needle().contains(&b'\n'),
+            Engine::Nfa(prog) => prog.insts.iter().any(|inst| match inst {
+                Inst::Byte { b, .. } => *b == b'\n',
+                Inst::Set { class, .. } => prog.classes[*class].matches_ascii(b'\n'),
+                Inst::Any { dot_all, .. } => *dot_all,
+                Inst::Char { .. } | Inst::Assert { .. } | Inst::Split { .. } | Inst::Jump { .. } | Inst::Match => false,
+            }),
+        }
     }
 
     /// Iterate over all non-overlapping matches in `text`.

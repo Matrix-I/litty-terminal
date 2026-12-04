@@ -59,6 +59,7 @@ impl Grid {
     }
 
     pub fn clear_history(&mut self) {
+        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
         self.image_epoch = self.image_epoch.wrapping_add(1);
         self.prompts.clear();
         self.graphics.prune(self.lines_pushed);

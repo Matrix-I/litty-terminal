@@ -9,6 +9,16 @@
 use crate::terminal::grid::Selection;
 use crate::terminal::regex_lite::Regex;
 
+/// Most bytes a find box retains in its snapshot while open. It bounds what a
+/// non-ASCII-heavy 100 MB scrollback would hold (~437 MB: every such cell adds
+/// a 24-byte `columns` entry), while ASCII up to 100 MB (~12 MB) and any
+/// content at the 10 MB default stay incremental. Larger snapshots are
+/// dropped and rebuilt on the next keystroke.
+const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Slack, in elements, below which spare capacity is not worth a realloc.
+const SPARE_CAPACITY_FLOOR: usize = 4096;
+
 /// Upper bound on highlighted matches (keeps memory bounded for `.` and friends).
 pub const MAX_MATCHES: usize = 10_000;
 
@@ -86,6 +96,17 @@ impl SearchBar {
         self.is_open = true;
     }
 
+    /// Keep the snapshot for the next run on this pane.
+    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`.
+    pub(crate) fn keep_snapshot(&mut self, mut text: SearchText) {
+        if text.retained_bytes() > MAX_RETAINED_BYTES {
+            self.snapshot = None;
+            return;
+        }
+        text.release_spare_capacity();
+        self.snapshot = Some(text);
+    }
+
     /// Close the box and drop the query, so the next open starts empty. The
     /// regex toggle is a mode, not part of the search, and survives.
     pub fn close(&mut self) {
@@ -141,6 +162,7 @@ impl SearchBar {
 
 /// Full grapheme text with byte-to-cell mappings from the actual grid.
 /// Wide placeholders are skipped; soft wraps join and hard lines use `\n`.
+/// Kept on the find bar while it stays open on one pane; closing it or switching panes drops it.
 #[derive(Default)]
 pub struct SearchText {
     pub text: String,
@@ -149,19 +171,52 @@ pub struct SearchText {
     /// Sparse `(byte offset, column, width)` mapping. The high width bit marks
     /// an ASCII run; other entries preserve one stored grapheme's width.
     pub columns: Vec<(usize, usize, usize)>,
+    pub(crate) history: Option<HistoryMark>,
+}
+
+/// The scrollback part of a snapshot: lines first..end (absolute) fill text[..text_len], rows[..rows_len], columns[..columns_len], built under scrollback_epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryMark {
+    pub(crate) epoch: u64,
+    pub(crate) first: usize,
+    pub(crate) end: usize,
+    pub(crate) text_len: usize,
+    pub(crate) rows_len: usize,
+    pub(crate) columns_len: usize,
 }
 
 impl SearchText {
-    /// Retain at most 4 MiB between keystrokes; closing or changing panes drops it.
-    pub(crate) fn reusable(&self) -> bool {
-        const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
-        self.text.capacity() + self.rows.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>() <= MAX_RETAINED_BYTES
+    /// Heap bytes the three buffers hold.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.rows.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+    }
+
+    /// Give back capacity left by an earlier, larger build (after a clear the
+    /// buffers keep their peak). Ordinary growth slack, at most 2x, stays so a
+    /// refresh does not reallocate.
+    fn release_spare_capacity(&mut self) {
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity() > 2 * v.len() + SPARE_CAPACITY_FLOOR {
+                v.shrink_to(v.len());
+            }
+        }
+        if self.text.capacity() > 2 * self.text.len() + SPARE_CAPACITY_FLOOR {
+            self.text.shrink_to(self.text.len());
+        }
+        trim(&mut self.rows);
+        trim(&mut self.columns);
     }
 
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
+        if re.can_match_newline() { self.find_full(re) } else { self.find_newest(re) }
+    }
+
+    /// `find` scanning the whole text, for patterns that can match `\n`.
+    fn find_full(&self, re: &Regex) -> Vec<Selection> {
         if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
             return Vec::new();
         }
@@ -175,6 +230,41 @@ impl SearchText {
             spans.push_back((m.start(), m.end()));
         }
         spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
+    }
+
+    /// `find_full` for a pattern that cannot match `\n`: scan line-aligned
+    /// chunks from the bottom and stop once `MAX_MATCHES` are held. Every chunk
+    /// starts at a line start, so its matches equal the full scan's there.
+    fn find_newest(&self, re: &Regex) -> Vec<Selection> {
+        const CHUNK: usize = 64 * 1024;
+        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
+            return Vec::new();
+        }
+        let bytes = self.text.as_bytes();
+        let mut end = self.text.len();
+        let mut chunks: Vec<std::collections::VecDeque<(usize, usize)>> = Vec::new();
+        let mut held = 0;
+        while end > 0 && held < MAX_MATCHES {
+            // Start just after the last `\n` at or before end - CHUNK (or at 0).
+            let floor = end.saturating_sub(CHUNK);
+            // A line longer than CHUNK finds no `\n` there and is taken whole.
+            let start = bytes[..floor].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            // Only the newest `room` matches of this chunk can survive; a ring
+            // keeps a very long line from holding every match, like `find_full`.
+            let room = MAX_MATCHES - held;
+            let mut spans = std::collections::VecDeque::new();
+            for m in re.find_iter(&self.text[start..end]).filter(|m| !m.is_empty()) {
+                if spans.len() == room {
+                    spans.pop_front();
+                }
+                spans.push_back((start + m.start(), start + m.end()));
+            }
+            held += spans.len();
+            chunks.push(spans);
+            end = start;
+        }
+        let spans: Vec<(usize, usize)> = chunks.into_iter().rev().flatten().collect();
+        spans.into_iter().map(|(s, e)| self.selection(s, e)).collect()
     }
 
     /// Inclusive `(line, col)` range of the non-empty match at bytes `start..end`.
@@ -301,6 +391,7 @@ mod tests {
             text: String::new(),
             rows: Vec::new(),
             columns: Vec::new(),
+            ..SearchText::default()
         };
         let re = Regex::new("foo").unwrap();
         let matches = empty_search_text.find(&re);
@@ -464,6 +555,91 @@ mod tests {
         assert!(matches.windows(2).all(|w| w[0].start.0 + 1 == w[1].start.0), "consecutive rows, oldest first");
         assert_eq!(matches.last().map(|m| m.start.0), Some(matches.first().unwrap().start.0 + MAX_MATCHES - 1));
     }
+
+    #[test]
+    fn bounded_find_reaches_the_cap_in_a_later_chunk() {
+        // Short lines only: ~4,700 `x` matches per 64 KiB chunk, over three
+        // chunks, so the cap is hit in the third chunk scanned.
+        let mut g = Grid::new(20, 5);
+        let mut text = String::new();
+        for i in 0..14_500 {
+            text.push_str(&format!("x{}{}\r\n", i % 10, "_".repeat(11)));
+        }
+        feed(&mut g, &text);
+        let snapshot = g.search_text();
+        assert!(snapshot.text.len() > 3 * 64 * 1024, "precondition: more than three chunks");
+        let re = Regex::new("x").unwrap();
+        let found = snapshot.find_newest(&re);
+        assert_eq!(found.len(), MAX_MATCHES);
+        assert_eq!(found, snapshot.find_full(&re));
+    }
+
+    #[test]
+    fn bounded_find_holds_at_most_the_cap_for_one_long_line() {
+        // One soft-wrapped logical line (no `\n`) longer than a 64 KiB chunk is
+        // scanned whole; the spans it holds must not grow with its match count.
+        let snapshot_of = |len: usize| {
+            let mut g = Grid::new(30, 5);
+            feed(&mut g, &"ab ".repeat(len / 3));
+            g.search_text()
+        };
+        let re = Regex::new(".").unwrap();
+        let (small, large) = (snapshot_of(90_000), snapshot_of(600_000));
+        assert!(small.text.split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+        let mut results = Vec::with_capacity(2);
+        let counts: Vec<usize> = [&small, &large]
+            .iter()
+            .map(|s| crate::test_alloc::allocations(|| results.push(s.find_newest(&re))))
+            .collect();
+        for (s, found) in [&small, &large].iter().zip(&results) {
+            assert_eq!(found.len(), MAX_MATCHES);
+            assert_eq!(found, &s.find_full(&re));
+        }
+        // Allocation count is all `test_alloc` offers: an uncapped span list
+        // regrows once per doubling, so 10x the matches costs extra allocations.
+        assert_eq!(counts[0], counts[1], "allocations must not grow with the match count past the cap");
+    }
+
+    #[test]
+    fn bounded_find_matches_the_full_scan() {
+        let mut g = Grid::new(30, 5);
+        let mut text = String::new();
+        for i in 0..9000 {
+            text.push_str(&format!("row {i} ab 日本 e\u{301} x{}\r\n", i % 7));
+        }
+        // One logical line longer than a 64 KiB chunk, soft-wrapped across rows.
+        text.push_str(&"q1 ".repeat(25_000));
+        text.push_str("\r\n");
+        for i in 0..50 {
+            text.push_str(&format!("Tail {i} AB\r\n"));
+        }
+        text.push_str(&"z".repeat(70)); // a soft-wrapped tail
+        feed(&mut g, &text);
+        let snapshot = g.search_text();
+        assert!(snapshot.text.split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+        let line_bound = [
+            ".", "\\w+", "^row", "x3$", "日本", "e\u{301}", "\\bab\\b", "x\\z", "zz", "absent", "\\d+",
+            // Can match empty: exercises the skip after an empty match at a chunk start.
+            "x*", "\\d*", "\\b", "q?1",
+        ];
+        for pattern in line_bound {
+            for case_insensitive in [false, true] {
+                let re = Regex::with_options(pattern, case_insensitive, true).unwrap();
+                assert!(!re.can_match_newline(), "precondition: {pattern:?} is line-bound");
+                assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "pattern={pattern:?} ci={case_insensitive}");
+            }
+        }
+        for literal in ["ab", "tail 4"] {
+            let re = Regex::with_options(literal, true, false).unwrap();
+            assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "literal={literal:?}");
+        }
+        let dense = Regex::new(".").unwrap();
+        assert_eq!(snapshot.find(&dense).len(), MAX_MATCHES);
+        for pattern in ["\\n", "[\\s\\S]{3}", "(?s)a.b"] {
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(snapshot.find(&re), snapshot.find_full(&re), "newline-capable {pattern:?} uses the full scan");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,13 +659,12 @@ fn ascii_snapshot_mapping_is_sparse() {
 
 #[cfg(test)]
 #[test]
-fn search_snapshot_reuse_is_bounded_and_close_releases_buffers() {
+fn search_snapshot_is_reused_and_close_releases_buffers() {
     let mut grid = crate::terminal::grid::Grid::new(80, 24);
     let mut parser = vte::Parser::new();
     parser.advance(&mut grid, b"hello \xe7\x95\x8c");
     let snapshot = grid.search_text();
     let expected = snapshot.text.clone();
-    assert!(snapshot.reusable());
     let mut reused = None;
     assert_eq!(crate::test_alloc::allocations(|| { reused = Some(grid.search_text_reusing(snapshot)); }), 0);
     assert_eq!(reused.as_ref().unwrap().text, expected);
@@ -497,6 +672,47 @@ fn search_snapshot_reuse_is_bounded_and_close_releases_buffers() {
     bar.snapshot = reused;
     bar.close();
     assert!(bar.snapshot.is_none());
-    let oversized = SearchText { text: String::with_capacity(4 * 1024 * 1024 + 1), ..SearchText::default() };
-    assert!(!oversized.reusable());
+    let snapshot = SearchText { text: String::with_capacity(4 * 1024 * 1024 + 1), ..SearchText::default() };
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(snapshot);
+    assert!(bar.snapshot.is_some(), "an open box keeps a snapshot under the retention cap");
+    bar.close();
+    assert!(bar.snapshot.is_none());
+}
+
+#[test]
+fn keep_snapshot_drops_one_over_the_retention_cap() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    let over = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
+    assert!(over.retained_bytes() > MAX_RETAINED_BYTES);
+    bar.keep_snapshot(over);
+    assert!(bar.snapshot.is_none(), "over the cap the next run rebuilds");
+    // Rows and columns count too, at their element sizes.
+    let columns = SearchText { columns: Vec::with_capacity(MAX_RETAINED_BYTES / 24 + 1), ..SearchText::default() };
+    bar.keep_snapshot(columns);
+    assert!(bar.snapshot.is_none(), "column entries count towards the cap");
+    let under = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES), ..SearchText::default() };
+    bar.keep_snapshot(under);
+    assert!(bar.snapshot.is_some(), "exactly at the cap is kept");
+}
+
+#[test]
+fn keep_snapshot_releases_capacity_left_by_a_larger_build() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    let mut text = String::with_capacity(8 * 1024 * 1024);
+    text.push_str("abc");
+    let snapshot = SearchText { text, rows: Vec::with_capacity(100_000), columns: Vec::with_capacity(100_000), ..SearchText::default() };
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().expect("kept");
+    assert_eq!(kept.text, "abc");
+    assert!(kept.retained_bytes() < 64 * 1024, "capacity shrunk, got {}", kept.retained_bytes());
+    // Ordinary growth slack (at most 2x) stays put: no realloc per keystroke.
+    let mut text = String::with_capacity(2000);
+    text.push_str(&"x".repeat(1100));
+    let capacity = text.capacity();
+    bar.keep_snapshot(SearchText { text, ..SearchText::default() });
+    assert_eq!(bar.snapshot.as_ref().unwrap().text.capacity(), capacity);
 }

@@ -122,6 +122,7 @@ impl Perform for Grid {
                         self.graphics.delete_lines(top..top + rows, self.alt_active);
                     }
                     3 => {
+                        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
                         self.history = 0;
                         self.display_offset = 0;
                         self.scroll_fraction = 0.0;

@@ -252,6 +252,7 @@ impl Grid {
     /// State every resize resets once the main screen is laid out at the new
     /// size, with the main cursor at `main_cursor`.
     fn finish_resize(&mut self, cols: usize, rows: usize, main_cursor: (usize, usize)) {
+        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
         let alt = if self.alt_active {
             let mut alt = bytemuck::zeroed_vec::<Cell>(cols * rows);
             let w = cols.min(self.cols);

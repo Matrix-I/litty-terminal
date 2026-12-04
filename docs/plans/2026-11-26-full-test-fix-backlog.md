@@ -935,7 +935,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `collect_overlays`, `src/app/window.rs:640`) is covered only by a manual
   Xvfb e2e; add those scenarios to an automated X11 smoke.
   Status: done on `fix/linux-bar-followups` (4354bad: Telex commit only; preedit pixels remain a follow-up below).
-- [ ] **Follow-up** (S4, H) — find's keystroke-triggered full scan still
+- [x] **Follow-up** (S4, H) — find's keystroke-triggered full scan still
   scales with `scrollback-limit` (~130 ms inferred at 100 MB); needs an
   incremental or bounded scan. Live refresh is now paced on copy + match
   time (fix/linux-bar-followups).
@@ -945,6 +945,50 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   (147 ms total). At the default 10 MB: copy 4.5 ms, `.` 16.7 ms total.
   Direction: keep the snapshot while find is open (rebuild on output,
   append new lines), then a newest-first bounded match.
+  Status: done on `perf/find-incremental-scan` (5b5971e, 324f928,
+  5a1fd70, 98106da, 3c9940e, 8904d51, 5f7ba32, 42c5aed, 74eb1a1, c0d2fef).
+  Release, i5-8365U, 160 columns, same probe as above
+  (`benchmark_find_keystroke_at_large_scrollback`, re-run after 5f7ba32):
+  | | before (47b1c35) | after |
+  | --- | --- | --- |
+  | 100 MB, keystroke copy | ~42 ms | 44 us (no new output), 0.72 ms (10 new lines); a fresh build is 56 ms, once |
+  | 100 MB, `.` | 147 ms total | 2.3 ms |
+  | 100 MB, `e` / `ERR_0042` / `zzqx` | 1-4 ms + copy | 1.4 / 1.1 / 0.7 ms |
+  | 10 MB, keystroke copy | 4.5 ms | 38 us (no new output), 77 us (10 new lines); fresh 4.9 ms |
+  | 10 MB, `.` | 16.7 ms total | 2.1 ms |
+  Retention while find is open is capped at 64 MiB (user decision): a
+  larger snapshot is dropped and the next keystroke rebuilds it, as before.
+  Retained bytes (kept at 10 MB, 100 MB):
+  | content | 10 MB | 100 MB |
+  | --- | --- | --- |
+  | ASCII | 1.5 MB, kept | 12.4 MB, kept |
+  | full-width CJK | 14.8 MB, kept | 219 MB, dropped |
+  | narrow non-ASCII (every cell) | 27.3 MB, kept | 420 MB, dropped |
+  Xvfb e2e (Linux, release, lavapipe, 100 MB, 119x32): `3456` over
+  `seq 1 400000` shows 117/117 = `grep -c` of the kept tail, Enter walks up
+  (115/117 after two), `12345` shows no matches (`grep -c` 0 in the kept
+  tail), regex `.` shows `1/10000+`. No WM, no Wayland, no macOS.
+- [ ] **Follow-up** (S4, M) — find: newline-capable patterns (`\s`, `\W`,
+  `\D`, `[^...]`, `(?s).`) still scan the whole scrollback on every
+  keystroke (`SearchText::find_full`). Measured `\s` (dense matches): 11.2 ms
+  at 100 MB, 2.1 ms at 10 MB; a sparse newline-capable pattern costs the
+  whole-text scan (not measured). Needs a chunked scan that carries a
+  match across a chunk boundary. Found in `perf/find-incremental-scan`.
+- [ ] **Follow-up** (S4, M) — find: with find open and scrollback full,
+  every live refresh drains and re-offsets the retained snapshot under the
+  grid lock (O(retained bytes)); keep a base offset and compact lazily.
+  Medium, not low: for non-ASCII scrollback near the 64 MiB cap each live
+  refresh memmoves up to ~64 MiB under the grid lock (ASCII, ~12 MB at
+  100 MB, is cheap). Found in `perf/find-incremental-scan`.
+- [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
+  `rows` past the 64 MiB cap (dropping the `rows` term from
+  `SearchText::retained_bytes` survives), and the shrink test checks the
+  2x factor and the 4096 floor only loosely (a boundary case, capacity
+  2*len+4097 shrinks and 2*len+4096 stays, would pin it). Found in the
+  `perf/find-incremental-scan` branch review.
+- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+  perf/find-incremental-scan: the find e2e (find over a full 100 MB
+  scrollback, Enter, regex `.` cap) was run on Linux only (macOS deferred).
 - [ ] **Follow-up** (S4, L) — (macOS) macOS pass for
   fix/linux-bar-followups: compile, clippy, `Cmd+V` into find and history
   bars.
