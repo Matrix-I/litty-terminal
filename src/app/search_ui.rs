@@ -159,7 +159,7 @@ fn rerun_search(s: &mut State, live: bool) {
     if s.search.pane_id != Some(pane.id) { s.search.snapshot = None; }
     s.search.pane_id = Some(pane.id);
     // Copy the text under the lock, match outside it.
-    let (matches, seq, copy) = match s.search.compile() {
+    let (matches, seq, copy, find) = match s.search.compile() {
         Some(re) => {
             let snapshot = s.search.snapshot.take();
             let (text, seq, copy) = {
@@ -169,11 +169,13 @@ fn rerun_search(s: &mut State, live: bool) {
                 let text = match snapshot { Some(snapshot) => grid.search_text_reusing(snapshot), None => grid.search_text() };
                 (text, grid.output_seq, copy_start.elapsed())
             };
+            let find_start = std::time::Instant::now();
             let matches = text.find(&re);
+            let find = find_start.elapsed();
             if text.reusable() { s.search.snapshot = Some(text); }
-            (matches, seq, copy)
+            (matches, seq, copy, find)
         }
-        None => (Vec::new(), pane.grid.lock().output_seq, std::time::Duration::ZERO),
+        None => (Vec::new(), pane.grid.lock().output_seq, std::time::Duration::ZERO, std::time::Duration::ZERO),
     };
     {
         let mut g = pane.grid.lock();
@@ -186,7 +188,7 @@ fn rerun_search(s: &mut State, live: bool) {
         }
         (s.search.current, s.search.total) = g.search_status();
     }
-    s.search.mark_refreshed(seq, std::time::Instant::now(), copy);
+    s.search.mark_refreshed(seq, std::time::Instant::now(), copy, find);
     s.renderer.invalidate();
     s.window.request_redraw();
 }
