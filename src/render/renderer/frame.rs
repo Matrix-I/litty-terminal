@@ -5,7 +5,7 @@ use super::pane_row::{build_pane_row, PaneRowCtx};
 use super::ui::{self, DirtyRows};
 use super::{scrollbar_thumb, RenderPane, Renderer, TabBarView, Uniforms, Viewport, MAX_SHIFTED_TABS};
 use crate::render::backend::{CommandEncoder, RenderPass, RenderPipelines, SurfaceFrame};
-use crate::terminal::grid::{Hyperlink, BG_UNDERLINE};
+use crate::terminal::grid::Hyperlink;
 use crate::render::HistoryView;
 use crate::terminal::search::SearchBar;
 use crate::render::PaneRect;
@@ -460,11 +460,7 @@ impl Renderer {
         let mut cursor = active_cur;
         if let Some(a) = anchor
             && !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit {
-                let (fg, bg) = if a.in_bar {
-                    (ui::preedit::BAR_PREEDIT_FG, ui::preedit::BAR_PREEDIT_BG)
-                } else {
-                    (0, BG_UNDERLINE)
-                };
+                let (fg, bg) = ui::preedit::colours(a.in_bar);
                 let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, fg, bg, dirty);
                 if !a.in_bar {
                     cursor = Some(end);
