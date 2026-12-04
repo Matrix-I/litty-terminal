@@ -4,6 +4,7 @@ use super::actions::run_action;
 use super::ai_bridge::handle_ai_requests;
 use super::search_ui::handle_history_search_key;
 use super::search_ui::handle_search_key;
+use super::search_ui::paste_into_history;
 use super::state::State;
 use super::terminal_io::write_pane_input;
 use super::terminal_io::write_pty;
@@ -37,9 +38,20 @@ pub(super) fn handle_key(
     }
     s.cursor_blink_epoch = std::time::Instant::now();
 
-    if s.history_search.is_open && handle_history_search_key(s, &ev.logical, m) {
-        consume_key(s, ev);
-        return;
+    if s.history_search.is_open {
+        // Paste follows the effective binding (user `keybind` first), so a
+        // rebound or unbound paste chord behaves here as in the shell.
+        let user = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m);
+        let builtin = keymap::resolve(keymap::PLATFORM, &ev.logical, m, false);
+        if keymap::effective_action(user, builtin) == Some(keymap::Action::Paste) {
+            paste_into_history(s);
+            consume_key(s, ev);
+            return;
+        }
+        if handle_history_search_key(s, &ev.logical, m) {
+            consume_key(s, ev);
+            return;
+        }
     }
 
     let alt_screen = s.tabs.get(s.active).and_then(|t| t.active_pane()).is_some_and(|p| p.grid.lock().alt_active);

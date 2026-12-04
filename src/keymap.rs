@@ -462,6 +462,16 @@ pub fn user_binding<'a>(keybinds: &'a [(Trigger, Binding)], unshifted: &Key, log
     keybinds.iter().rev().find(|(t, _)| trigger_matches(t, unshifted, logical, m)).map(|(_, b)| b)
 }
 
+/// The action a key runs: its last matching user `keybind` decides (`unbind`,
+/// `text:` and `ignore` run none), else the built-in table.
+pub fn effective_action(user: Option<&Binding>, builtin: Option<Action>) -> Option<Action> {
+    match user {
+        Some(Binding::Action(action)) => Some(*action),
+        Some(_) => None,
+        None => builtin,
+    }
+}
+
 /// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
 /// its own: none of them types anything, so none resets the view.
 pub fn is_modifier_key(key: &Key) -> bool {
@@ -1029,6 +1039,44 @@ mod tests {
     fn ch(c: &str) -> Key {
         Key::Character(c.to_string())
     }
+
+    fn effective(binds: &[(Trigger, Binding)], key: &Key, m: Mods) -> Option<Action> {
+        effective_action(user_binding(binds, key, key, m), resolve(Platform::Linux, key, m, false))
+    }
+
+    #[test]
+    fn builtin_paste_chords_are_effective_without_user_binds() {
+        assert_eq!(effective(&[], &ch("V"), CTRL_SHIFT), Some(Action::Paste));
+        assert_eq!(effective(&[], &Key::Named(NamedKey::Insert), Mods { shift: true, ..NONE }), Some(Action::Paste));
+        assert_eq!(effective_action(None, resolve(Platform::MacOs, &ch("v"), CMD, false)), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("v"), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &Key::Named(NamedKey::Insert), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("x"), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("R"), CTRL_SHIFT), Some(Action::Paste));
+    }
+
+    #[test]
+    fn a_user_paste_bind_is_effective() {
+        let binds = vec![(parse_trigger("ctrl+alt+p").unwrap(), parse_binding("paste_from_clipboard").unwrap())];
+        assert_eq!(effective(&binds, &ch("p"), Mods { ctrl: true, alt: true, ..NONE }), Some(Action::Paste));
+    }
+
+    #[test]
+    fn unbind_removes_the_builtin_paste() {
+        let binds = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Unbind)];
+        assert_eq!(effective(&binds, &ch("V"), CTRL_SHIFT), None);
+    }
+
+    #[test]
+    fn a_user_action_overrides_a_builtin_paste_chord() {
+        let binds = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Action(Action::NewTab))];
+        assert_eq!(effective(&binds, &ch("V"), CTRL_SHIFT), Some(Action::NewTab));
+        let text = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Text(b"x".to_vec()))];
+        assert_eq!(effective(&text, &ch("V"), CTRL_SHIFT), None);
+        let ignore = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Ignore)];
+        assert_eq!(effective(&ignore, &ch("V"), CTRL_SHIFT), None);
+    }
+
 
     fn mac(key: &Key, m: Mods) -> Option<Action> {
         resolve(Platform::MacOs, key, m, false)
