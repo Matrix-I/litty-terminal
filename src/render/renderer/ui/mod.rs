@@ -86,13 +86,13 @@ fn warm_overlay_builders_do_not_allocate() {
     assert_eq!(crate::test_alloc::allocations(||tab_bar::build(&mut cells,view)), 0);
     let mut search=SearchBar::new();search.query="needle".into();search.total=123;search.current=Some(0);
     for _ in 0..3 {search_box::build(&mut cells,2,40,&search,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||search_box::build(&mut cells,2,40,&search,&mut dirty)), 0);
+    assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,&mut dirty); }), 0);
     let items:std::collections::VecDeque<String>=(0..9).map(|_|format!("echo {}", "x".repeat(200))).collect();
     let filtered:Vec<MatchResult>=(0..9).map(|i|MatchResult{item_index:i,score:0,match_indices:vec![0,1,2,3]}).collect();
     let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered};
     let geometry=history_popup::geometry(160,40).unwrap();
     for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||history_popup::build(&mut cells,geometry,40,&history,&mut dirty)), 0);
+    assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,&mut dirty); }), 0);
     for query in ["", "é日本😀".repeat(40).as_str(), "("] {
         search.query = query.into();
         search.invalid = query == "(";
@@ -103,8 +103,8 @@ fn warm_overlay_builders_do_not_allocate() {
             search_box::build(&mut cells,2,40,&search,&mut dirty);
             history_popup::build(&mut cells,geometry,40,&history,&mut dirty);
         }
-        assert_eq!(crate::test_alloc::allocations(||search_box::build(&mut cells,2,40,&search,&mut dirty)), 0);
-        assert_eq!(crate::test_alloc::allocations(||history_popup::build(&mut cells,geometry,40,&history,&mut dirty)), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,&mut dirty); }), 0);
     }
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }

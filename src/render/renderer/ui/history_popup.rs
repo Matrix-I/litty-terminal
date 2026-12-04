@@ -30,13 +30,24 @@ pub(in crate::render::renderer) fn geometry(cols: usize, total_rows: usize) -> O
     };
     Some((x0, y0, popup_w, popup_h, visible_rows))
 }
+
+/// Query caret `(col, row)` in frame cells: after the query, which `build`
+/// cuts at `popup_w - 6` chars; `None` when it would sit on the border.
+pub(in crate::render::renderer) fn query_caret(geometry: (usize, usize, usize, usize, usize), query: &str) -> Option<(usize, usize)> {
+    let (x0, y0, popup_w, _, _) = geometry;
+    let col = x0 + 4 + query.chars().count().min(popup_w.saturating_sub(6));
+    (col < x0 + popup_w - 1).then_some((col, y0 + 1))
+}
+
+/// Draws the popup; returns its query caret `(col, row)` in frame cells and the
+/// exclusive column limit for an IME preedit there (the right border).
 pub(in crate::render::renderer) fn build(
     cells: &mut Cells,
     geometry: (usize, usize, usize, usize, usize),
     total_rows: usize,
     search: &HistoryView<'_>,
     dirty: &mut DirtyRows,
-) {
+) -> Option<((usize, usize), usize)> {
     let cols = cells.cols;
     let (x0, y0, popup_w, popup_h, visible_rows) = geometry;
 
@@ -144,19 +155,17 @@ pub(in crate::render::renderer) fn build(
                 cells.instances[r1 + x0 + 4 + i] = Instance { glyph: slot, fg: DIM_FG, bg: POPUP_BG };
             }
         }
-        cells.instances[r1 + x0 + 4] = Instance { glyph: s_cursor, fg: CURSOR_FG, bg: POPUP_BG };
     } else {
-
         let max_q = popup_w.saturating_sub(6);
         let query = prefix(search.query, max_q);
-        let display_q = query.chars().count();
         for (i, ch) in query.chars().enumerate() {
             let slot = cells.atlas.slot(queue, ch as u32) as u32;
             cells.instances[r1 + x0 + 4 + i] = Instance { glyph: slot, fg: QUERY_FG, bg: POPUP_BG };
         }
-        if x0 + 4 + display_q < x0 + popup_w - 1 {
-            cells.instances[r1 + x0 + 4 + display_q] = Instance { glyph: s_cursor, fg: CURSOR_FG, bg: POPUP_BG };
-        }
+    }
+    let caret = query_caret(geometry, search.query);
+    if let Some((col, _)) = caret {
+        cells.instances[r1 + col] = Instance { glyph: s_cursor, fg: CURSOR_FG, bg: POPUP_BG };
     }
 
     // 4. Row 2: Separator line
@@ -335,11 +344,12 @@ pub(in crate::render::renderer) fn build(
         }
         cells.instances[rf + start_c] = Instance { glyph: s_space, fg: FOOTER_FG, bg: POPUP_BG };
     }
+    caret.map(|c| (c, x0 + popup_w - 1))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::geometry;
+    use super::{geometry, query_caret};
 
     #[test]
     fn geometry_centers_and_sizes_popup() {
@@ -347,5 +357,16 @@ mod tests {
         assert_eq!(geometry(60, 12), Some((4, 1, 51, 10, 6)), "short window: no preview, nudged off row 0");
         assert_eq!(geometry(29, 40), None, "needs 30 columns");
         assert_eq!(geometry(100, 5), None, "needs 6 rows");
+    }
+
+    #[test]
+    fn query_caret_follows_the_query_and_stops_at_the_border() {
+        let g = geometry(100, 40).unwrap();
+        let (x0, y0, w, _, _) = g;
+        assert_eq!(query_caret(g, ""), Some((x0 + 4, y0 + 1)));
+        assert_eq!(query_caret(g, "ls"), Some((x0 + 6, y0 + 1)));
+        // Long queries are cut at `w - 6` chars, as `build` draws them.
+        let long = "a".repeat(w + 10);
+        assert_eq!(query_caret(g, &long), Some((x0 + 4 + (w - 6), y0 + 1)));
     }
 }

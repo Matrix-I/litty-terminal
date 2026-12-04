@@ -5,10 +5,35 @@ use super::pane_row::{build_pane_row, PaneRowCtx};
 use super::ui::{self, DirtyRows};
 use super::{scrollbar_thumb, RenderPane, Renderer, TabBarView, Uniforms, Viewport, MAX_SHIFTED_TABS};
 use crate::render::backend::{CommandEncoder, RenderPass, RenderPipelines, SurfaceFrame};
-use crate::terminal::grid::Hyperlink;
+use crate::terminal::grid::{Hyperlink, BG_UNDERLINE};
 use crate::render::HistoryView;
 use crate::terminal::search::SearchBar;
 use crate::render::PaneRect;
+
+/// Where the IME preedit goes: an open bar's query caret, else the shell cursor.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct PreeditAnchor {
+    /// Frame cell `(col, row)` the composition starts at.
+    at: (usize, usize),
+    /// Exclusive column bound for the composition.
+    limit: usize,
+    /// In the find box or history bar rather than the shell.
+    in_bar: bool,
+}
+
+/// History bar first (it draws over the find box), then the find box, then the
+/// shell cursor; each bar is `(caret, limit)`.
+fn preedit_anchor(
+    shell: Option<(usize, usize)>,
+    history: Option<((usize, usize), usize)>,
+    find: Option<((usize, usize), usize)>,
+    cols: usize,
+) -> Option<PreeditAnchor> {
+    history
+        .or(find)
+        .map(|(at, limit)| PreeditAnchor { at, limit, in_bar: true })
+        .or(shell.map(|at| PreeditAnchor { at, limit: cols, in_bar: false }))
+}
 
 /// Instance-buffer layout of one frame.
 #[derive(Clone, Copy)]
@@ -78,6 +103,8 @@ impl Renderer {
         inspector: Option<&[String]>,
     ) {
         let capture_start = self.frame_capture.as_ref().map(|_| std::time::Instant::now());
+        // Set again by `collect_overlays` once this frame draws an open bar.
+        self.ime_bar_anchor = None;
         if panes.is_empty() {
             return;
         }
@@ -391,7 +418,7 @@ impl Renderer {
             }
     }
 
-    /// Link preview, IME preedit, find box, history popup and inspector; returns the cursor to draw.
+    /// Link preview, find box, history popup, IME preedit and inspector; returns the cursor to draw.
     fn collect_overlays(
         &mut self,
         ctx: &FrameCtx,
@@ -408,21 +435,33 @@ impl Renderer {
                 ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
             }
 
-        // IME composition (e.g. Telex / Pinyin preedit): underlined text at the cursor,
-        // with the cursor moved to the end of the composition.
+        let find_caret = if search.is_open {
+            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, dirty)
+        } else {
+            None
+        };
+
+        let history_caret = match history_search {
+            Some(search) => self
+                .history_popup_geometry(&search)
+                .and_then(|popup| ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, dirty)),
+            None => None,
+        };
+
+        // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
+        // bar's query caret, else at the shell cursor, which then moves to its end.
+        let anchor = preedit_anchor(active_cur, history_caret, find_caret, cols);
+        self.ime_bar_anchor = anchor
+            .filter(|a| a.in_bar)
+            .and_then(|a| Some((a.at.0, a.at.1.checked_sub(top_rows)?)));
         let mut cursor = active_cur;
-        if let (false, Some((cx, cy))) = (preedit.is_empty(), active_cur)
-            && cols > 0 && cy < total_rows && cx < cols {
-                cursor = Some(ui::preedit::build(&mut self.cells(cols), preedit, (cx, cy), dirty));
-            }
-
-        if search.is_open {
-            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, dirty);
-        }
-
-        if let Some(search) = history_search
-            && let Some(popup) = self.history_popup_geometry(&search) {
-                ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, dirty);
+        if let Some(a) = anchor
+            && !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit {
+                let bg = if a.in_bar { ui::preedit::BAR_PREEDIT_BG } else { BG_UNDERLINE };
+                let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, bg, dirty);
+                if !a.in_bar {
+                    cursor = Some(end);
+                }
             }
 
         if let Some(lines) = inspector {
@@ -625,5 +664,29 @@ pub(super) fn output_alpha(
     }
     if corners {
         pass.draw_corners(&pipelines.corner, u);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preedit_anchor, PreeditAnchor};
+
+    #[test]
+    fn preedit_goes_to_the_shell_without_a_bar() {
+        assert_eq!(preedit_anchor(Some((1, 5)), None, None, 80),
+            Some(PreeditAnchor { at: (1, 5), limit: 80, in_bar: false }));
+        assert_eq!(preedit_anchor(None, None, None, 80), None);
+    }
+
+    #[test]
+    fn an_open_bar_takes_the_preedit_history_first() {
+        let find = Some(((40, 2), 70));
+        let history = Some(((10, 8), 60));
+        assert_eq!(preedit_anchor(Some((1, 5)), None, find, 80),
+            Some(PreeditAnchor { at: (40, 2), limit: 70, in_bar: true }));
+        assert_eq!(preedit_anchor(Some((1, 5)), history, find, 80),
+            Some(PreeditAnchor { at: (10, 8), limit: 60, in_bar: true }));
+        assert_eq!(preedit_anchor(None, None, find, 80),
+            Some(PreeditAnchor { at: (40, 2), limit: 70, in_bar: true }));
     }
 }
