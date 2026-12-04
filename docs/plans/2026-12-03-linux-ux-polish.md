@@ -142,7 +142,7 @@ Fallback only: Produces
 `pub fn find_iter_at<'r, 't>(&'r self, text: &'t str, pos: usize) -> Matches<'r, 't>`
 on `Regex`.
 
-- [ ] Add to `mod tests` in `src/terminal/search.rs`:
+- [x] Add to `mod tests` in `src/terminal/search.rs`:
 ```rust
     #[test]
     fn find_keeps_the_newest_matches_when_capped() {
@@ -174,9 +174,9 @@ on `Regex`.
 ```
   (Grid scrollback is 10,416 lines, so the second test checks order and
   contiguity, not absolute rows.)
-- [ ] Run `cargo test --bin litty find_keeps_the_newest` → FAIL: first
+- [x] Run `cargo test --bin litty find_keeps_the_newest` → FAIL: first
   start is `(0, 0)` (oldest kept).
-- [ ] Budget, old body first: add a temporary, uncommitted test
+- [x] Budget, old body first: add a temporary, uncommitted test
   `tmp_find_dense_timing` in `search.rs` that feeds a `Grid::new(160, 50)`
   10,500 lines of 160 `x` + `\r\n` (the scrollback keeps its default
   limit), then prints the best of 5 release-mode timings of
@@ -185,7 +185,7 @@ on `Regex`.
   with `r"ERR_\d{4}"`. Run
   `cargo test --release --bin litty tmp_find_dense_timing -- --nocapture`
   now (old body) and record the number.
-- [ ] Replace the body after the empty check in `find` (full scan):
+- [x] Replace the body after the empty check in `find` (full scan):
 ```rust
         // Keep the newest matches: output streams in at the bottom and Enter
         // walks up from there, so the oldest are the ones to drop.
@@ -202,9 +202,9 @@ on `Regex`.
   `fn selection(&self, start: usize, end: usize) -> Selection` (same body as
   the old `.map` closure), and the doc comment: "at most `MAX_MATCHES`
   non-empty matches, the newest, in top-to-bottom order".
-- [ ] Run the timing test on the new body. **Both ≤ 16 ms → skip the next
+- [x] Run the timing test on the new body. **Both ≤ 16 ms → skip the next — done: dense `.` old 1.19 ms / new 12.4–14.1 ms, sparse 0.12 / 0.10–0.12 ms (release, best of 5); fallback not taken.
   step.**
-- [ ] Only if > 16 ms — tail-window scan. Add to `regex_lite/mod.rs`:
+- [x] Only if > 16 ms — tail-window scan. Add to `regex_lite/mod.rs`: — skipped: budget met.
 ```rust
     /// `find_iter` starting at byte `pos` (a char boundary); assertions still
     /// see the text before `pos`.
@@ -268,10 +268,10 @@ on `Regex`.
   than `MAX_MATCHES` drops the one match that can straddle its start. Re-run
   the timing for both patterns; report all numbers; if either is still
   > 16 ms, stop and report to the orchestrator.
-- [ ] Delete `tmp_find_dense_timing`. Run `cargo test --bin litty search`
+- [x] Delete `tmp_find_dense_timing`. Run `cargo test --bin litty search`
   and `cargo test --bin litty regex` → PASS (incl.
   `ascii_snapshot_mapping_is_sparse` and the grid search tests).
-- [ ] Commit: `git add src/terminal/search.rs` (+ `src/terminal/regex_lite/mod.rs`
+- [x] Commit: `git add src/terminal/search.rs` (+ `src/terminal/regex_lite/mod.rs`
   if changed) + `git commit -m "fix(search): keep the newest matches when find hits the cap"`;
   body: live output stopped being counted and highlighted; the timing
   numbers.
@@ -284,7 +284,7 @@ Interfaces: Produces, in `search_ui.rs`:
 `fn is_paste_chord(platform: keymap::Platform, key: &Key, m: keymap::Mods) -> bool`
 (private) and `pub(super) fn paste_into_history(s: &mut State)`.
 
-- [ ] Add at the end of `src/app/search_ui.rs`:
+- [x] Add at the end of `src/app/search_ui.rs`:
 ```rust
 #[cfg(test)]
 mod tests {
@@ -319,9 +319,9 @@ mod tests {
   (`Mods` is `{ctrl, alt, shift, sup}` with `Default`,
   `src/platform/input.rs:8`; check the `crate::input` re-export path used
   at the top of `search_ui.rs` and use the same.)
-- [ ] Add `fn is_paste_chord(..) -> bool { false }` and run
+- [x] Add `fn is_paste_chord(..) -> bool { false }` and run
   `cargo test --bin litty paste_chord` → the two positive tests FAIL.
-- [ ] Implement:
+- [x] Implement:
 ```rust
 /// Whether `key` is a built-in Paste chord (`Ctrl+Shift+V`, `Shift+Insert`,
 /// `Cmd+V`): the history bar fills its query instead of losing the key.
@@ -347,13 +347,13 @@ pub(super) fn paste_into_history(s: &mut State) {
         return true;
     }
 ```
-- [ ] In `src/app/actions.rs`, before `A::Paste if s.search.is_open`, add
+- [x] In `src/app/actions.rs`, before `A::Paste if s.search.is_open`, add
   `A::Paste if s.history_search.is_open => paste_into_history(s),` (import
   it from `super::search_ui`), so the menu item and user `paste` bindings
   agree with the chord.
-- [ ] Run `cargo test --bin litty paste_chord` and `cargo test --bin litty app::`
+- [x] Run `cargo test --bin litty paste_chord` and `cargo test --bin litty app::`
   → PASS.
-- [ ] Commit: `git add src/app/search_ui.rs src/app/actions.rs` +
+- [x] Commit: `git add src/app/search_ui.rs src/app/actions.rs` + — deviated: review fix 89a7392 adds a tested `paste_target` helper (checkpoint 1).
   `git commit -m "fix(app): paste into the history query while it is open"`;
   body: the Ctrl arm and the fallback arm swallowed `Ctrl+Shift+V` and
   `Shift+Insert`; macOS `Cmd+V` now also fills the query instead of the
@@ -391,7 +391,7 @@ Interfaces: Produces
 - `Renderer::ime_bar_anchor(&self) -> Option<(usize, usize)>` — last
   frame's bar caret as `(col, grid row)`.
 
-- [ ] Tests first. In `search_box.rs` `mod tests` (import `query_layout`):
+- [x] Tests first. In `search_box.rs` `mod tests` (import `query_layout`):
 ```rust
     #[test]
     fn query_layout_shows_the_tail_and_places_the_caret() {
@@ -445,10 +445,10 @@ mod tests {
     }
 }
 ```
-- [ ] Add stubs (`query_layout` → `(0, false, 0)`, `query_caret` → `None`,
+- [x] Add stubs (`query_layout` → `(0, false, 0)`, `query_caret` → `None`,
   `preedit_anchor` → `None`) and run
   `cargo test --bin litty -- query_layout query_caret preedit_` → FAIL.
-- [ ] Implement:
+- [x] Implement:
   - `query_layout`: the loop at `search_box.rs:111-125` moved out —
     `total` = sum of `char_width(c).max(1)`; `budget = if total > room
     { room.saturating_sub(1) } else { room }`; walk `char_indices().rev()`
@@ -487,21 +487,31 @@ mod tests {
     `collect_overlays`; getter `pub fn ime_bar_anchor(&self) -> Option<(usize, usize)>`.
   - `src/app/window.rs:634-645`: `let ime_cell = s.renderer.ime_bar_anchor().map(|(col, row)| (row, col)).or(cursor_cell);`
     and use `ime_cell` in place of `cursor_cell` for the area.
-- [ ] Update the ignored GPU test (`ui/mod.rs:74-110`) for the new
+- [x] Update the ignored GPU test (`ui/mod.rs:74-110`) for the new
   `build` returns/arguments; `cargo test --no-run` must compile it.
-- [ ] Run `cargo test --bin litty` → PASS.
-- [ ] Commit: `git add` the files above +
+- [x] Run `cargo test --bin litty` → PASS.
+- [x] Commit: `git add` the files above + — deviated: review fix 7b8907e adds `fg` (`BAR_PREEDIT_FG`) and a pure `placements` helper with tests (checkpoint 1).
   `git commit -m "fix(render): draw the ime preedit in the open find or history bar"`.
 
 ### Task 4: Verification & Docs
 Type: docs + verification.
 
-- [ ] Run, outside the sandbox, and quote results: `cargo check`,
+Open from checkpoint 1 (task review of tasks 1–3, approved round 2; Minor):
+add to the backlog follow-ups — (1) find's full scan scales with a large
+configured `scrollback-limit` (dense `.` ≈130 ms at 100 MB, inferred; live
+refresh pacing ignores find time); (2) `is_paste_chord` uses the built-in
+table, so a user who rebinds `Ctrl+Shift+V` still pastes in the history
+bar; (3) no test pins the bar-vs-shell preedit colour choice
+(`frame.rs:151-155`); (4) `0xF2F2_F780` duplicated in `QUERY_FG` ×2 and
+`BAR_PREEDIT_FG`. E2E (b) must also exercise menu/`keybind` Paste only if
+reachable; `paste_target` unit tests cover the routing.
+
+- [x] Run, outside the sandbox, and quote results: `cargo check`, — done on 2a489af: check, check --target x86_64-unknown-linux-gnu, clippy -D warnings, git diff --check clean; cargo test 1110 + 24 passed, 0 failed; warm_overlay_builders_do_not_allocate --ignored 1 passed (GPU adapter present). macOS not run.
   `cargo check --target x86_64-unknown-linux-gnu`, `cargo test`,
   `cargo clippy --all-targets -- -D warnings`, `git diff --check`, and
   `cargo test -- --ignored warm_overlay_builders_do_not_allocate` (needs a
   GPU adapter; report if none).
-- [ ] E2E under Xvfb (`Xvfb :99`) + X11 backend, driven by a scratch
+- [x] E2E under Xvfb (`Xvfb :99`) + X11 backend, driven by a scratch — done (scratch report outside the repo): (a) PASS `10000/10000+`, bottom rows highlighted (needed `scrollback-limit` raised: the default 10 MB keeps ~7.1k of 12k lines); (b) PASS Ctrl+Shift+V and Shift+Insert fill the query, shell untouched; (c) PASS on 2a489af after a fix: the first run showed the bar placeholder under the preedit → fix commit 2a489af (deviation); Unikey drew no candidate window, so `window.rs` candidate area unverified. Setup deviations: lavapipe `VK_ICD_FILENAMES`, X input focus set by hand (no WM), Escape under XIM+Unikey closes the bar instead of cancelling the preedit (pre-existing, not changed here).
   Python script (outside the repo) that copies the XTEST setup of
   `scripts/linux/x11_smoke.py:34-61` (no `xdotool` here) and adds separate
   `down(keysym)` / `up(keysym)` calls (`XTestFakeKeyEvent(display, code, 1|0, 0)`
@@ -521,7 +531,7 @@ Type: docs + verification.
       preedit appears inside the find box after `❯`, not at the shell
       prompt; repeat in the history bar. If ibus cannot attach under Xvfb,
       report (c) as not verified with the error.
-- [ ] Backlog `docs/plans/2026-11-26-full-test-fix-backlog.md`: on the
+- [x] Backlog `docs/plans/2026-11-26-full-test-fix-backlog.md`: on the
   three items add `Fixed on fix/linux-ux-polish, tick after merge: <one
   line>`; on the zenity `alert` `.output()` item add `Not reproduced
   (2026-12-03, this host): under Xvfb, `strace -f -e trace=execve,clone,clone3,exit_group
@@ -538,12 +548,12 @@ Type: docs + verification.
   swallows `Shift+Insert` (`src/app/search_ui.rs` `handle_search_key`)"
   (S4, L); "a user `keybind` mapping another chord to `paste` is swallowed
   while the history bar is open" (S4, L).
-- [ ] Docs: `docs/guide/shortcuts.md:43` history row: "paste (`Cmd+V` /
+- [x] Docs: `docs/guide/shortcuts.md:43` history row: "paste (`Cmd+V` /
   `Ctrl+Shift+V` / `Shift+Insert`) fills the query"; `docs/guide/features.md:13`
   find bullet: highlight is capped at the newest 10,000 matches.
-- [ ] Final gate (global CLAUDE.md "Before reporting done"), then
+- [x] Final gate (global CLAUDE.md "Before reporting done"), then — code-review-strict: general reviewer only (gate not high-risk), 2 rounds, Approved; round 1 Important ×2 (call-site wiring without a unit test) accepted with e2e (b)/(c) as evidence + backlog follow-up; Minors fixed or in the backlog.
   `code-review-strict`.
-- [ ] Commit: `git add docs/plans/2026-11-26-full-test-fix-backlog.md docs/guide/shortcuts.md docs/guide/features.md docs/plans/2026-12-03-linux-ux-polish.md`
+- [x] Commit: `git add docs/plans/2026-11-26-full-test-fix-backlog.md docs/guide/shortcuts.md docs/guide/features.md docs/plans/2026-12-03-linux-ux-polish.md`
   + `git commit -m "docs: record the linux ux polish fixes"`.
-- [ ] CI note for the PR body: CI runs `cargo test` (new unit tests run);
+- [x] CI note for the PR body: CI runs `cargo test` (new unit tests run);
   the e2e checks ran locally only — quote their findings.

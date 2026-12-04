@@ -638,6 +638,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `--find` followed by `--find` sets no query.
 - [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
+  Fixed on fix/linux-ux-polish, tick after merge: the preedit is drawn at
+  the open find or history bar's query caret and the candidate window
+  follows it (shared `Ime::Preedit` path). Verified on X11 under Xvfb
+  with ibus + Unikey: the preedit `tiêng` is drawn in the find box and in
+  the history query, in the light bar colour, and nothing reaches the
+  shell; the first run showed the bar placeholder under the preedit,
+  fixed by 2a489af (placeholder hidden while composing, re-run PASS).
+  Unikey drew no candidate window, so the candidate position is
+  unverified; Wayland was not run; macOS `set_ime_cursor_area` is a
+  no-op, see the macOS follow-up below.
 - [ ] **Follow-up** (S4, L) — the activation socket fails with "invalid
   input parameter" when `XDG_RUNTIME_DIR` is a long path; investigate
   whether it is a path-length limit.
@@ -653,6 +663,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [ ] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
   (`MAX_MATCHES`), so a long live stream stops counting and highlighting
   new output; keep the newest when the cap is hit (pre-existing).
+  Fixed on fix/linux-ux-polish, tick after merge: find keeps the newest
+  10,000 matches when the cap is hit.
 - [ ] **Follow-up** (S4, L) — zsh titles an ignorespace command with its
   leading space.
   Parked until a user reports it (user decision 2026-12-03).
@@ -747,6 +759,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `handle_history_search_key` (`src/app/search_ui.rs`), while on macOS
   `A::Paste` reaches the pane. Found in the
   `fix/linux-dialog-shell-polish` review.
+  Fixed on fix/linux-ux-polish, tick after merge: a clipboard paste
+  (`Cmd+V` / `Ctrl+Shift+V` / `Super+V` / `Shift+Insert`) fills the history query.
 - [x] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
   the `wl-paste` fallback ran past the 450 ms paste deadline
@@ -850,6 +864,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the event loop after OK. Check with `strace -f` on a session without a
   bus; if real, read only until zenity exits. Found in the
   `fix/linux-dialog-shell-polish` review.
+  Not reproduced (2026-12-03, this host): under Xvfb, `strace -f -e
+  trace=execve,clone,clone3,exit_group zenity --info --text hi --timeout=2
+  2>&1 | cat` (`env -i` with and without `DBUS_SESSION_BUS_ADDRESS`)
+  reached EOF on the pipe 2.3 s after start with a session bus and 2.9 s
+  without one, no child outliving zenity (GLib's dbus-launch autolaunch
+  fails: dbus-x11 not installed). No session bus + dbus-x11 is untested.
+  Parked until a user reports it (user decision 2026-12-03).
 - [ ] **Follow-up** (S4, L) — no-dialog stderr lines keep the body's
   newlines, so a multi-line alert (curl error, release tag) prints extra
   lines that can look like separate `litty:` lines; indent continuation
@@ -868,6 +889,42 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   their own (their helpers do); the xdg-open smoke's `$BROWSER` now lives
   under `target/`, which `xdg-open` splits on spaces and `:`.
   Parked until a user reports it (user decision 2026-12-03).
+- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+  `fix/linux-ux-polish`: compile and clippy; `Cmd+V` into the history
+  query untested; `set_ime_cursor_area` is a no-op on macOS
+  (`src/platform/macos/native/window.rs:586`), so the candidate window does
+  not follow the bars.
+- [ ] **Follow-up** (S4, L) — the find box swallows `Shift+Insert`
+  (`src/app/search_ui.rs` `handle_search_key`); the history bar pastes it.
+- [ ] **Follow-up** (S4, L) — a user `keybind` mapping another chord to
+  `paste` is swallowed while the history bar is open.
+- [ ] **Follow-up** (S4, L) — find's full scan scales with a large
+  configured `scrollback-limit` (dense `.` takes about 130 ms at 100 MB,
+  inferred, not measured end to end); live refresh pacing ignores find
+  time. Even at the default scrollback, dense `.` takes 12.4–14.1 ms
+  (release, i5-8365U) against the 16 ms budget, so little headroom.
+- [ ] **Follow-up** (S4, L) — `is_paste_chord` uses the built-in key
+  table, so a user who rebinds `Ctrl+Shift+V` still pastes in the history
+  bar.
+- [ ] **Follow-up** (S4, L) — no test pins the bar-vs-shell preedit colour
+  choice (`src/render/renderer/frame.rs` `collect_overlays`, the `(fg, bg)` choice).
+- [ ] **Follow-up** (S4, L) — the colour `0xF2F2_F780` is duplicated in
+  `QUERY_FG` (twice) and `BAR_PREEDIT_FG`; share one constant.
+- [ ] **Follow-up** (S4, L) — the bar query layouts reserve no room for
+  the preedit: with a full query only 1–2 preedit cells show
+  (`src/render/renderer/ui/search_box.rs:119,141`;
+  `src/render/renderer/ui/history_popup.rs`, which also shows the head of
+  a long query, not the tail).
+- [ ] **Follow-up** (S4, L) — if `acquire_frame` fails while a bar is
+  open, `ime_bar_anchor` is `None` and the IME area jumps to the shell
+  cursor for that frame (`src/render/renderer/frame.rs:107,135`).
+- [ ] **Follow-up** (S4, L) — the `warm_overlay_builders_do_not_allocate`
+  GPU test, including its preedit and placeholder asserts, is not in CI's
+  Xvfb/lavapipe list (`.github/workflows/ci.yml:114-133`).
+- [ ] **Follow-up** (S4, L) — the history-paste and bar-preedit call-site
+  wiring (`src/app/search_ui.rs:33-36`, `src/render/renderer/frame.rs`
+  `collect_overlays`, `src/app/window.rs:640`) is covered only by a manual
+  Xvfb e2e; add those scenarios to an automated X11 smoke.
 
 ## 8. Performance — `perf/<topic>`
 
