@@ -2826,3 +2826,60 @@ fn scrollback_epoch_moves_only_when_scrollback_is_rewritten() {
     g.resize(7, 5);
     assert_eq!(g.scrollback_epoch, before, "a no-op resize keeps the epoch");
 }
+
+#[test]
+fn incremental_search_text_matches_a_fresh_snapshot() {
+    let cols = 20;
+    let mut g = Grid::new(cols, 4);
+    let mut p = vte::Parser::new();
+    let evict = lines_for_bytes(SCROLLBACK_BYTES_DEFAULT, cols) + 30;
+    let fill: String = (0..evict).map(|i| format!("line {i}\r\n")).collect();
+    type Step = Box<dyn Fn(&mut Grid, &mut vte::Parser)>;
+    let steps: Vec<(&str, Step)> = vec![
+        ("plain", Box::new(|g, p| p.advance(g, b"alpha\r\nbeta  \r\n"))),
+        ("wrap", Box::new(|g, p| p.advance(g, "x".repeat(45).as_bytes()))),
+        ("graphemes", Box::new(|g, p| p.advance(g, "\r\nab ❤️e\u{301}日本 👨\u{200d}👩\u{200d}👧\r\n".as_bytes()))),
+        ("no change", Box::new(|_, _| {})),
+        ("screen edit", Box::new(|g, p| p.advance(g, b"\x1b[2;3Hzz"))),
+        ("evict", Box::new(move |g, p| p.advance(g, fill.as_bytes()))),
+        ("after evict", Box::new(|g, p| p.advance(g, format!("tail 1\r\n{}\r\ntail 2\r\n", "w".repeat(50)).as_bytes()))),
+        ("evict a wrapped line", Box::new(|g, p| p.advance(g, b"e1\r\ne2\r\ne3\r\ne4\r\n"))),
+        ("cluster gc", Box::new(|g, p| { p.advance(g, "c1 👍🏽\r\nc2\r\nc3\r\nc4\r\nc5 🧑\u{200d}🚀\x1b[2K".as_bytes()); g.gc_clusters(); })),
+        ("ed3", Box::new(|g, p| p.advance(g, b"\x1b[3J"))),
+        ("refill", Box::new(|g, p| p.advance(g, b"r1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\n"))),
+        ("resize rows", Box::new(|g, _| g.resize(20, 6))),
+        ("resize cols", Box::new(|g, _| g.resize(9, 6))),
+        ("alt enter", Box::new(|g, p| p.advance(g, "\x1b[?1049halt 界\r\n".as_bytes()))),
+        ("alt leave", Box::new(|g, p| p.advance(g, b"\x1b[?1049l"))),
+        ("clear", Box::new(|g, _| g.clear_history())),
+        ("ris", Box::new(|g, p| p.advance(g, b"\x1bcafter reset\r\n"))),
+    ];
+    let mut snapshot = g.search_text();
+    for (label, step) in &steps {
+        step(&mut g, &mut p);
+        snapshot = g.search_text_reusing(snapshot);
+        let fresh = g.search_text();
+        assert_eq!(snapshot.text, fresh.text, "text after {label}");
+        assert_eq!(snapshot.rows, fresh.rows, "rows after {label}");
+        assert_eq!(snapshot.columns, fresh.columns, "columns after {label}");
+    }
+}
+
+#[test]
+fn search_snapshot_keeps_cached_scrollback_until_a_rewrite() {
+    let mut g = Grid::new(20, 3);
+    feed(&mut g, "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+    let mut snapshot = g.search_text();
+    assert!(snapshot.text.starts_with("one\n"));
+    // Same length, so offsets stay valid: only a rebuild can restore it.
+    snapshot.text.replace_range(0..3, "ONE");
+    let snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.text.starts_with("ONE\n"), "unchanged scrollback is not copied again");
+    // A rows-only shrink moves "four" into history without dropping "one",
+    // so only the epoch bump (not the dropped-prefix path) can force the rebuild.
+    g.resize(20, 2);
+    assert!(g.search_text().text.starts_with("one\n"), "precondition: line one still kept");
+    let snapshot = g.search_text_reusing(snapshot);
+    assert!(!snapshot.text.contains("ONE"), "a rewrite forces a rebuild");
+    assert_eq!(snapshot.text, g.search_text().text);
+}

@@ -51,7 +51,7 @@ pub use cell::*;
 pub use prompt::*;
 pub use selection::*;
 
-use crate::terminal::search::SearchText;
+use crate::terminal::search::{HistoryMark, SearchText};
 
 
 

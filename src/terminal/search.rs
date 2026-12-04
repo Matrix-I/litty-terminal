@@ -149,6 +149,18 @@ pub struct SearchText {
     /// Sparse `(byte offset, column, width)` mapping. The high width bit marks
     /// an ASCII run; other entries preserve one stored grapheme's width.
     pub columns: Vec<(usize, usize, usize)>,
+    pub(crate) history: Option<HistoryMark>,
+}
+
+/// The scrollback part of a snapshot: lines first..end (absolute) fill text[..text_len], rows[..rows_len], columns[..columns_len], built under scrollback_epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryMark {
+    pub(crate) epoch: u64,
+    pub(crate) first: usize,
+    pub(crate) end: usize,
+    pub(crate) text_len: usize,
+    pub(crate) rows_len: usize,
+    pub(crate) columns_len: usize,
 }
 
 impl SearchText {
@@ -301,6 +313,7 @@ mod tests {
             text: String::new(),
             rows: Vec::new(),
             columns: Vec::new(),
+            ..SearchText::default()
         };
         let re = Regex::new("foo").unwrap();
         let matches = empty_search_text.find(&re);
