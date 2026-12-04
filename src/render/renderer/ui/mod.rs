@@ -112,6 +112,18 @@ fn warm_overlay_builders_do_not_allocate() {
     let link = crate::terminal::grid::Hyperlink { url: "https://example.com/".to_string() + &"a/very/long/path/".repeat(12), row: 0, start_col: 0, end_col: 10, is_path: false };
     for _ in 0..3 { link_preview::build(&mut cells, 40, &link, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| link_preview::build(&mut cells, 40, &link, &mut dirty)), 0);
+    // Preedit: drawn with the given colours, never at or past `limit` (`日` would straddle it).
+    const SENTINEL: Instance = Instance { glyph: 7, fg: 0x1111_1180, bg: 0x2222_2280 };
+    let row = 30 * 160;
+    cells.instances[row..row + 160].fill(SENTINEL);
+    let (fg, bg) = (preedit::BAR_PREEDIT_FG, preedit::BAR_PREEDIT_BG);
+    assert_eq!(preedit::build(&mut cells, "abc日d", (10, 30), 14, fg, bg, &mut dirty), (13, 30));
+    for (col, cell) in cells.instances[row..row + 160].iter().enumerate() {
+        let drawn = (10..13).contains(&col);
+        let expected = if drawn { (fg, bg) } else { (SENTINEL.fg, SENTINEL.bg) };
+        assert_eq!((cell.fg, cell.bg), expected, "col {col}");
+        assert_eq!(cell.glyph == SENTINEL.glyph, !drawn, "col {col}");
+    }
 }
 
 /// Bounded decimal counters and static labels used by overlay builders.

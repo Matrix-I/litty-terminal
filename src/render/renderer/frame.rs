@@ -457,8 +457,12 @@ impl Renderer {
         let mut cursor = active_cur;
         if let Some(a) = anchor
             && !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit {
-                let bg = if a.in_bar { ui::preedit::BAR_PREEDIT_BG } else { BG_UNDERLINE };
-                let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, bg, dirty);
+                let (fg, bg) = if a.in_bar {
+                    (ui::preedit::BAR_PREEDIT_FG, ui::preedit::BAR_PREEDIT_BG)
+                } else {
+                    (0, BG_UNDERLINE)
+                };
+                let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, fg, bg, dirty);
                 if !a.in_bar {
                     cursor = Some(end);
                 }
