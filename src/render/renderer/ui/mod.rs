@@ -201,6 +201,17 @@ fn warm_overlay_builders_do_not_allocate() {
     history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);
     let (x, _) = cells.atlas.glyph_slots(cells.queue, 'x' as u32, 1, crate::render::atlas::GlyphStyle::default());
     assert_eq!(cells.instances[(hy + 1) * 160 + col - 1].glyph, x as u32, "history bar shows the query tail");
+    // A preedit takes room from the query: the bars draw less of it.
+    search.query = "a".repeat(80);
+    let ((col0, _), _) = search_box::build(&mut cells,2,40,&search,0,&mut dirty).unwrap();
+    let ((col6, _), _) = search_box::build(&mut cells,2,40,&search,6,&mut dirty).unwrap();
+    assert!(col6 < col0, "find box caret moves left for the preedit");
+    assert_eq!(col6, col0 - 6, "find box query yields the preedit's cells");
+    let (col, _) = history_popup::query_caret(geometry, history.query, 6).unwrap();
+    history_popup::build(&mut cells,geometry,40,&history,6,&mut dirty);
+    let hrow = (hy + 1) * 160;
+    assert_eq!(cells.instances[hrow + col - 1].glyph, x as u32, "history bar keeps the tail while composing");
+    assert_eq!(cells.instances[hrow + col + 1].glyph, cells.instances[hrow + hx + 1].glyph, "history query stops before the preedit");
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty)), 0);

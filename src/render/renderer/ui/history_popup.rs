@@ -382,7 +382,7 @@ mod tests {
         let (x0, y0, w, _, _) = g;
         assert_eq!(query_caret(g, "", 0), Some((x0 + 4, y0 + 1)));
         assert_eq!(query_caret(g, "ls", 0), Some((x0 + 6, y0 + 1)));
-        // Long queries are cut at `w - 6` chars, as `build` draws them.
+        // Long queries show `…` plus their tail in `w - 6` cells; the caret sits after it.
         let long = "a".repeat(w + 10);
         assert_eq!(query_caret(g, &long, 0), Some((x0 + 4 + (w - 6), y0 + 1)));
     }
