@@ -2689,6 +2689,64 @@ fn benchmark_search_snapshot_dense_vs_sparse() {
     }
 }
 
+#[test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+fn benchmark_find_keystroke_at_large_scrollback() {
+    use crate::terminal::regex_lite::Regex;
+    use crate::terminal::search::SearchText;
+    use std::time::{Duration, Instant};
+
+    fn best_of_3<T>(mut f: impl FnMut() -> T) -> Duration {
+        (0..3).map(|_| { let t = Instant::now(); std::hint::black_box(f()); t.elapsed() }).min().unwrap()
+    }
+    let retained = |t: &SearchText| t.text.capacity() + t.rows.capacity() * 16 + t.columns.capacity() * 24;
+    let cols = 160;
+    let lines = lines_for_bytes(SCROLLBACK_BYTES_DEFAULT, cols) + 100;
+    let mut grid = Grid::new(cols, 50);
+    let mut parser = vte::Parser::new();
+    let mut fill = |grid: &mut Grid, from: usize, to: usize| {
+        for i in from..to {
+            let line = format!("Log line {i:06} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL path=/usr/lib/x86_64-linux-gnu/libfoo.so.{}\r\n", i % 1000, i % 7);
+            parser.advance(grid, line.as_bytes());
+        }
+    };
+    fill(&mut grid, 0, lines);
+    eprintln!("scrollback lines: {lines}, limit {SCROLLBACK_BYTES_DEFAULT} B");
+    eprintln!("fresh search_text:                {:?}", best_of_3(|| grid.search_text()));
+    let mut snapshot = grid.search_text();
+    eprintln!("retained (ASCII):                 {} B", retained(&snapshot));
+    let mut idle = Duration::MAX;
+    for _ in 0..3 {
+        let t = Instant::now();
+        snapshot = grid.search_text_reusing(snapshot);
+        idle = idle.min(t.elapsed());
+    }
+    eprintln!("reuse, no new output:             {idle:?}");
+    let mut next = lines;
+    let mut ten = Duration::MAX;
+    for _ in 0..3 {
+        fill(&mut grid, next, next + 10);
+        next += 10;
+        let t = Instant::now();
+        snapshot = grid.search_text_reusing(snapshot);
+        ten = ten.min(t.elapsed());
+    }
+    eprintln!("reuse, 10 new lines:              {ten:?}");
+    for pattern in ["e", ".", "ERR_0042", "zzqx", "\\s"] {
+        let re = Regex::new(pattern).unwrap();
+        let path = if re.can_match_newline() { "full scan" } else { "bounded" };
+        eprintln!("find {pattern:<10} ({path}): {:?} -> {} matches", best_of_3(|| snapshot.find(&re)), snapshot.find(&re).len());
+    }
+
+    // Worst case for retention: every row is full-width CJK (80 wide cells, no trailing blanks).
+    let mut cjk = Grid::new(cols, 50);
+    let wide = format!("{}\r\n", "日".repeat(80));
+    for _ in 0..lines {
+        parser.advance(&mut cjk, wide.as_bytes());
+    }
+    eprintln!("retained (full-width CJK):        {} B", retained(&cjk.search_text()));
+}
+
 fn feed_fast(g: &mut Grid, bytes: &[u8]) {
     let mut parser = vte::Parser::new();
     let mut offset = 0;
