@@ -373,3 +373,16 @@ fn required_literal_short_circuits_scans_without_it() {
     assert_eq!(found("[^z]*z", false, true, "abz cz"), ["abz", " cz"]);
     assert_eq!(found(r"\w+@example", false, true, "mail me@example x@example"), ["me@example", "x@example"]);
 }
+
+#[test]
+fn newline_capability_is_exact() {
+    let yes = |p: &str| Regex::new(p).unwrap().can_match_newline();
+    for p in ["\\n", "[\\s\\S]", "\\s", "\\W", "\\D", "[^z]", "(?s).", "a|\\n", "[\\n]"] {
+        assert!(yes(p), "{p:?} can match a newline");
+    }
+    for p in [".", "abc", "\\w+", "\\S", "[a-z]", "^x$", "\\bfoo\\b", "x\\z", "日本"] {
+        assert!(!yes(p), "{p:?} cannot match a newline");
+    }
+    assert!(Regex::with_options("a\nb", false, false).unwrap().can_match_newline());
+    assert!(!Regex::with_options("A.B", true, false).unwrap().can_match_newline());
+}

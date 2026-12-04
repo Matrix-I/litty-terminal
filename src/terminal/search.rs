@@ -173,6 +173,11 @@ impl SearchText {
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
+        if re.can_match_newline() { self.find_full(re) } else { self.find_newest(re) }
+    }
+
+    /// `find` scanning the whole text, for patterns that can match `\n`.
+    fn find_full(&self, re: &Regex) -> Vec<Selection> {
         if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
             return Vec::new();
         }
@@ -186,6 +191,38 @@ impl SearchText {
             spans.push_back((m.start(), m.end()));
         }
         spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
+    }
+
+    /// `find_full` for a pattern that cannot match `\n`: scan line-aligned
+    /// chunks from the bottom and stop once `MAX_MATCHES` are held. Every chunk
+    /// starts at a line start, so its matches equal the full scan's there.
+    fn find_newest(&self, re: &Regex) -> Vec<Selection> {
+        const CHUNK: usize = 64 * 1024;
+        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
+            return Vec::new();
+        }
+        let bytes = self.text.as_bytes();
+        let mut end = self.text.len();
+        let mut chunks: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut held = 0;
+        while end > 0 && held < MAX_MATCHES {
+            // Start just after the last `\n` at or before end - CHUNK (or at 0).
+            let floor = end.saturating_sub(CHUNK);
+            // A line longer than CHUNK finds no `\n` there and is taken whole.
+            let start = bytes[..floor].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let spans: Vec<(usize, usize)> = re
+                .find_iter(&self.text[start..end])
+                .filter(|m| !m.is_empty())
+                .map(|m| (start + m.start(), start + m.end()))
+                .collect();
+            held += spans.len();
+            chunks.push(spans);
+            end = start;
+        }
+        let mut spans: Vec<(usize, usize)> = chunks.into_iter().rev().flatten().collect();
+        let skip = spans.len().saturating_sub(MAX_MATCHES);
+        spans.drain(..skip);
+        spans.into_iter().map(|(s, e)| self.selection(s, e)).collect()
     }
 
     /// Inclusive `(line, col)` range of the non-empty match at bytes `start..end`.
@@ -475,6 +512,47 @@ mod tests {
         assert_eq!(matches.len(), MAX_MATCHES);
         assert!(matches.windows(2).all(|w| w[0].start.0 + 1 == w[1].start.0), "consecutive rows, oldest first");
         assert_eq!(matches.last().map(|m| m.start.0), Some(matches.first().unwrap().start.0 + MAX_MATCHES - 1));
+    }
+
+    #[test]
+    fn bounded_find_matches_the_full_scan() {
+        let mut g = Grid::new(30, 5);
+        let mut text = String::new();
+        for i in 0..9000 {
+            text.push_str(&format!("row {i} ab 日本 e\u{301} x{}\r\n", i % 7));
+        }
+        // One logical line longer than a 64 KiB chunk, soft-wrapped across rows.
+        text.push_str(&"q1 ".repeat(25_000));
+        text.push_str("\r\n");
+        for i in 0..50 {
+            text.push_str(&format!("Tail {i} AB\r\n"));
+        }
+        text.push_str(&"z".repeat(70)); // a soft-wrapped tail
+        feed(&mut g, &text);
+        let snapshot = g.search_text();
+        assert!(snapshot.text.split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+        let line_bound = [
+            ".", "\\w+", "^row", "x3$", "日本", "e\u{301}", "\\bab\\b", "x\\z", "zz", "absent", "\\d+",
+            // Can match empty: exercises the skip after an empty match at a chunk start.
+            "x*", "\\d*", "\\b", "q?1",
+        ];
+        for pattern in line_bound {
+            for case_insensitive in [false, true] {
+                let re = Regex::with_options(pattern, case_insensitive, true).unwrap();
+                assert!(!re.can_match_newline(), "precondition: {pattern:?} is line-bound");
+                assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "pattern={pattern:?} ci={case_insensitive}");
+            }
+        }
+        for literal in ["ab", "tail 4"] {
+            let re = Regex::with_options(literal, true, false).unwrap();
+            assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "literal={literal:?}");
+        }
+        let dense = Regex::new(".").unwrap();
+        assert_eq!(snapshot.find(&dense).len(), MAX_MATCHES);
+        for pattern in ["\\n", "[\\s\\S]{3}", "(?s)a.b"] {
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(snapshot.find(&re), snapshot.find_full(&re), "newline-capable {pattern:?} uses the full scan");
+        }
     }
 }
 
