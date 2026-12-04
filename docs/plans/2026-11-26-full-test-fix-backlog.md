@@ -925,6 +925,19 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   wiring (`src/app/search_ui.rs:33-36`, `src/render/renderer/frame.rs`
   `collect_overlays`, `src/app/window.rs:640`) is covered only by a manual
   Xvfb e2e; add those scenarios to an automated X11 smoke.
+- [ ] **Follow-up** (S4, H) — find's keystroke-triggered full scan still
+  scales with `scrollback-limit` (~130 ms inferred at 100 MB); needs an
+  incremental or bounded scan. Live refresh is now paced on copy + match
+  time (fix/linux-bar-followups).
+- [ ] **Follow-up** (S4, L) — (macOS) macOS pass for
+  fix/linux-bar-followups: compile, clippy, `Cmd+V` into find and history
+  bars.
+- [ ] **Follow-up** (S4, L) — history bar and find box: chords the bar
+  consumes (`search_ui.rs` Ctrl arms, `_ => return true`) never reach
+  non-paste user keybinds.
+- [ ] **Follow-up** (S4, L) — bar preedit pixels and the
+  `window.rs:640` IME-area wiring have no automated e2e (the X11 smoke
+  checks the Telex commit only).
 
 ## 8. Performance — `perf/<topic>`
 
