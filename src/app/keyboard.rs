@@ -57,10 +57,17 @@ pub(super) fn handle_key(
     let alt_screen = s.tabs.get(s.active).and_then(|t| t.active_pane()).is_some_and(|p| p.grid.lock().alt_active);
     if s.search.is_open {
         // Keys belong to the search box; shortcuts it does not consume still work,
-        // but nothing reaches the shell.
+        // but nothing reaches the shell. Paste and fall-through keys follow the
+        // effective binding (user `keybind` first).
         consume_key(s, ev);
+        let user = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m);
+        let action = keymap::effective_action(user, keymap::resolve(keymap::PLATFORM, &ev.logical, m, alt_screen));
+        if action == Some(keymap::Action::Paste) {
+            run_action(s, keymap::Action::Paste, waker);
+            return;
+        }
         if !handle_search_key(s, &ev.logical, m)
-            && let Some(action) = keymap::resolve(keymap::PLATFORM, &ev.logical, m, alt_screen) {
+            && let Some(action) = action {
                 run_action(s, action, waker);
             }
         return;

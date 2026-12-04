@@ -71,8 +71,9 @@ pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mod
     true
 }
 
-/// Keys while the find box is open. Returns `false` for keys it does not consume
-/// (e.g. `Cmd+V`, `Ctrl+Shift+V`, `Cmd+1`), which go through shortcut handling.
+/// Keys while the find box is open; paste chords are handled by the caller.
+/// Returns `false` for keys it does not consume (e.g. `Cmd+1`), which go through
+/// shortcut handling.
 pub(super) fn handle_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bool {
     let plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.sup;
     match key {

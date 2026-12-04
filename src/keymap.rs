@@ -1040,6 +1040,14 @@ mod tests {
         Key::Character(c.to_string())
     }
 
+    #[test]
+    fn find_box_fall_through_uses_the_user_binding() {
+        let binds = vec![(parse_trigger("ctrl+shift+f").unwrap(), Binding::Action(Action::Paste))];
+        let m = CTRL_SHIFT;
+        assert_eq!(effective_action(user_binding(&binds, &ch("f"), &ch("F"), m), resolve(Platform::Linux, &ch("F"), m, false)), Some(Action::Paste));
+        assert_eq!(effective_action(None, resolve(Platform::Linux, &Key::Named(NamedKey::Insert), Mods { shift: true, ..NONE }, false)), Some(Action::Paste));
+    }
+
     fn effective(binds: &[(Trigger, Binding)], key: &Key, m: Mods) -> Option<Action> {
         effective_action(user_binding(binds, key, key, m), resolve(Platform::Linux, key, m, false))
     }
