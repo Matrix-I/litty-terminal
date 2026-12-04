@@ -252,7 +252,7 @@ impl SearchText {
             // Only the newest `room` matches of this chunk can survive; a ring
             // keeps a very long line from holding every match, like `find_full`.
             let room = MAX_MATCHES - held;
-            let mut spans = std::collections::VecDeque::with_capacity(room.min(1024));
+            let mut spans = std::collections::VecDeque::new();
             for m in re.find_iter(&self.text[start..end]).filter(|m| !m.is_empty()) {
                 if spans.len() == room {
                     spans.pop_front();
@@ -554,6 +554,24 @@ mod tests {
         assert_eq!(matches.len(), MAX_MATCHES);
         assert!(matches.windows(2).all(|w| w[0].start.0 + 1 == w[1].start.0), "consecutive rows, oldest first");
         assert_eq!(matches.last().map(|m| m.start.0), Some(matches.first().unwrap().start.0 + MAX_MATCHES - 1));
+    }
+
+    #[test]
+    fn bounded_find_reaches_the_cap_in_a_later_chunk() {
+        // Short lines only: ~4,700 `x` matches per 64 KiB chunk, over three
+        // chunks, so the cap is hit in the third chunk scanned.
+        let mut g = Grid::new(20, 5);
+        let mut text = String::new();
+        for i in 0..14_500 {
+            text.push_str(&format!("x{}{}\r\n", i % 10, "_".repeat(11)));
+        }
+        feed(&mut g, &text);
+        let snapshot = g.search_text();
+        assert!(snapshot.text.len() > 3 * 64 * 1024, "precondition: more than three chunks");
+        let re = Regex::new("x").unwrap();
+        let found = snapshot.find_newest(&re);
+        assert_eq!(found.len(), MAX_MATCHES);
+        assert_eq!(found, snapshot.find_full(&re));
     }
 
     #[test]
