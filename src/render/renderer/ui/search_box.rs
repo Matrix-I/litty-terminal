@@ -1,7 +1,7 @@
 //! Find box (`Cmd+F` / `Ctrl+Shift+F`) in the top-right corner, below the tab bar.
 
 use super::super::Instance;
-use super::{Cells, DirtyRows, Label};
+use super::{shows_placeholder, Cells, DirtyRows, Label};
 use std::fmt::Write;
 use crate::render::atlas::GlyphStyle;
 use crate::terminal::grid::char_width;
@@ -40,6 +40,7 @@ pub(in crate::render::renderer) fn build(
     top_rows: usize,
     total_rows: usize,
     search: &SearchBar,
+    composing: bool,
     dirty: &mut DirtyRows,
 ) -> Option<((usize, usize), usize)> {
     let cols = cells.cols;
@@ -118,7 +119,7 @@ pub(in crate::render::renderer) fn build(
     let room = status_x.saturating_sub(6);
     let query = search.query.as_str();
     let (start, ellipsis, caret) = query_layout(query, room);
-    if query.is_empty() {
+    if shows_placeholder(query.is_empty(), composing) {
         let placeholder = if search.regex { "Search (regex)" } else { "Search (literal)" };
         for (i, ch) in placeholder.chars().take(room).enumerate() {
             put(1, 5 + i, ch, DIM_FG);

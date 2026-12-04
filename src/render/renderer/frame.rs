@@ -435,18 +435,21 @@ impl Renderer {
                 ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
             }
 
+        // A composition replaces the placeholder of the bar it is drawn in: the
+        // history bar when it is open, else the find box (see `preedit_anchor`).
+        let composing = !preedit.is_empty();
+        let history_popup = history_search.and_then(|h| Some((h, self.history_popup_geometry(&h)?)));
+
         let find_caret = if search.is_open {
-            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, dirty)
+            let composing = composing && history_popup.is_none();
+            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, composing, dirty)
         } else {
             None
         };
 
-        let history_caret = match history_search {
-            Some(search) => self
-                .history_popup_geometry(&search)
-                .and_then(|popup| ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, dirty)),
-            None => None,
-        };
+        let history_caret = history_popup.and_then(|(search, popup)| {
+            ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, composing, dirty)
+        });
 
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
         // bar's query caret, else at the shell cursor, which then moves to its end.

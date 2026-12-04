@@ -1,7 +1,7 @@
 //! History search popup (`Ctrl+R`): query, fzf-style matches, preview, key hints.
 
 use super::super::Instance;
-use super::{Cells, DirtyRows, Label, prefix, preview_lines};
+use super::{Cells, DirtyRows, Label, prefix, preview_lines, shows_placeholder};
 use std::fmt::Write;
 use crate::render::HistoryView;
 
@@ -46,6 +46,7 @@ pub(in crate::render::renderer) fn build(
     geometry: (usize, usize, usize, usize, usize),
     total_rows: usize,
     search: &HistoryView<'_>,
+    composing: bool,
     dirty: &mut DirtyRows,
 ) -> Option<((usize, usize), usize)> {
     let cols = cells.cols;
@@ -147,7 +148,7 @@ pub(in crate::render::renderer) fn build(
     cells.instances[r1 + x0 + 2] = Instance { glyph: s_prompt, fg: PROMPT_FG, bg: POPUP_BG };
 
     let s_cursor = cells.atlas.slot(queue, 0x258C) as u32; // ▋ left half block cursor
-    if search.query.is_empty() {
+    if shows_placeholder(search.query.is_empty(), composing) {
         let placeholder = "FZF syntax: 'exact  ^prefix  suffix$  !exclude  fuzzy...";
         for (i, ch) in placeholder.chars().enumerate() {
             if x0 + 4 + i < x0 + popup_w - 1 {
