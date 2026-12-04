@@ -2792,3 +2792,37 @@ fn soft_wrapped_links_are_found_whole_from_every_row() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn scrollback_epoch_moves_only_when_scrollback_is_rewritten() {
+    let mut g = Grid::new(10, 3);
+    let start = g.scrollback_epoch;
+    feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    assert_eq!(g.scrollback_epoch, start, "pushing lines keeps the epoch");
+
+    let mut last = g.scrollback_epoch;
+    let mut bumped = |g: &Grid, what: &str| {
+        assert_ne!(g.scrollback_epoch, last, "{what} must bump the epoch");
+        last = g.scrollback_epoch;
+    };
+    feed(&mut g, "\x1b[3J");
+    bumped(&g, "CSI 3 J");
+    feed_fast(&mut g, b"\x1b[3J");
+    bumped(&g, "CSI 3 J on the feed_bytes fast path");
+    feed(&mut g, "x\r\ny\r\nz\r\nw\r\n");
+    g.clear_history();
+    bumped(&g, "clear_history");
+    feed(&mut g, "\x1bc");
+    bumped(&g, "RIS");
+    g.resize(10, 5);
+    bumped(&g, "resize rows");
+    g.resize(7, 5);
+    bumped(&g, "resize cols");
+    feed(&mut g, "\x1b[?1049h");
+    bumped(&g, "alt enter");
+    feed(&mut g, "\x1b[?1049l");
+    bumped(&g, "alt leave");
+    let before = g.scrollback_epoch;
+    g.resize(7, 5);
+    assert_eq!(g.scrollback_epoch, before, "a no-op resize keeps the epoch");
+}

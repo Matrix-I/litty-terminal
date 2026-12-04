@@ -158,6 +158,8 @@ pub struct Grid {
     search_current: Option<usize>,
     /// Bumped by every byte batch fed from the PTY; the find box re-runs when it changes.
     pub output_seq: u64,
+    /// Bumped whenever scrollback lines are rewritten, renumbered or dropped in place (ED 3, clear, resize, alt switch); pushes and evictions keep it.
+    pub(crate) scrollback_epoch: u64,
 
     /// Per visible row dirty flags (up to 512 rows on stack), plus a "everything changed" shortcut.
     pub dirty: BitSet512,
@@ -220,6 +222,7 @@ impl Grid {
             history: 0,
             display_offset: 0,
             output_seq: 0,
+            scrollback_epoch: 0,
             scroll_fraction: 0.0,
             viewport_dirty: false,
             alt: Vec::new(),
@@ -658,6 +661,7 @@ impl Grid {
                         self.graphics.delete_lines(top..top + rows, self.alt_active);
                     }
                     3 => {
+                        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
                         self.history = 0;
                         self.display_offset = 0;
                         self.scroll_fraction = 0.0;
@@ -986,6 +990,7 @@ impl Grid {
         if on == self.alt_active {
             return;
         }
+        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
         if on {
             if save_cursor {
                 self.saved_main = self.cur;
