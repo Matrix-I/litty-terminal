@@ -636,9 +636,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   takes `--find` as the query.
   Fixed in #125 (438b82e): size and `--find QUERY` in any order; a
   `--find` followed by `--find` sets no query.
-- [ ] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
+- [x] **Follow-up** (S4, M) — Wayland IME preedit is drawn at the shell
   cursor, not in the find box.
-  Fixed on fix/linux-ux-polish, tick after merge: the preedit is drawn at
+  Fixed in #150 (fd1b487): the preedit is drawn at
   the open find or history bar's query caret and the candidate window
   follows it (shared `Ime::Preedit` path). Verified on X11 under Xvfb
   with ibus + Unikey: the preedit `tiêng` is drawn in the find box and in
@@ -660,10 +660,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   4.0–4.3 the running command is never titled (pre-existing; fix: skip
   `_litty_*` commands in `_litty_debug`).
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
+- [x] **Follow-up** (S4, M) — find keeps the oldest 10,000 matches
   (`MAX_MATCHES`), so a long live stream stops counting and highlighting
   new output; keep the newest when the cap is hit (pre-existing).
-  Fixed on fix/linux-ux-polish, tick after merge: find keeps the newest
+  Fixed in #150 (fd1b487): find keeps the newest
   10,000 matches when the cap is hit.
 - [ ] **Follow-up** (S4, L) — zsh titles an ignorespace command with its
   leading space.
@@ -754,12 +754,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the `fix/ime-commit-paste` review.
   Fixed in #145 (83d084d): `A::Paste`
   goes through `paste_text`.
-- [ ] **Follow-up** (S4, L) — a clipboard paste while the history bar is
+- [x] **Follow-up** (S4, L) — a clipboard paste while the history bar is
   open does nothing on Linux: `Ctrl+Shift+V` is swallowed by
   `handle_history_search_key` (`src/app/search_ui.rs`), while on macOS
   `A::Paste` reaches the pane. Found in the
   `fix/linux-dialog-shell-polish` review.
-  Fixed on fix/linux-ux-polish, tick after merge: a clipboard paste
+  Fixed in #150 (fd1b487): a clipboard paste
   (`Cmd+V` / `Ctrl+Shift+V` / `Super+V` / `Shift+Insert`) fills the history query.
 - [x] **Follow-up** (S4, L, unconfirmed) — X11 backend with a reachable
   Wayland socket (`wayland-0` in `XDG_RUNTIME_DIR`, no `WAYLAND_DISPLAY`):
