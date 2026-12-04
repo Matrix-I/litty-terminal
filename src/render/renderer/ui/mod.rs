@@ -41,6 +41,12 @@ impl DirtyRows {
     }
 }
 
+/// Whether a bar draws its query placeholder: only for an empty query with no
+/// IME composition, which is drawn at the query caret over the placeholder.
+pub(in crate::render::renderer) fn shows_placeholder(query_empty: bool, composing: bool) -> bool {
+    query_empty && !composing
+}
+
 impl Renderer {
     /// Disjoint borrows of the fields every overlay writes through.
     pub(in crate::render::renderer) fn cells(&mut self, cols: usize) -> Cells<'_> {
@@ -55,7 +61,15 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::DirtyRows;
+    use super::{shows_placeholder, DirtyRows};
+
+    #[test]
+    fn the_placeholder_shows_only_for_an_empty_query_without_composition() {
+        assert!(shows_placeholder(true, false));
+        assert!(!shows_placeholder(true, true), "the preedit takes its place");
+        assert!(!shows_placeholder(false, false));
+        assert!(!shows_placeholder(false, true));
+    }
 
     #[test]
     fn dirty_rows_mark_widens_range() {
@@ -85,26 +99,46 @@ fn warm_overlay_builders_do_not_allocate() {
     for _ in 0..3 {tab_bar::build(&mut cells,view);}
     assert_eq!(crate::test_alloc::allocations(||tab_bar::build(&mut cells,view)), 0);
     let mut search=SearchBar::new();search.query="needle".into();search.total=123;search.current=Some(0);
-    for _ in 0..3 {search_box::build(&mut cells,2,40,&search,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||search_box::build(&mut cells,2,40,&search,&mut dirty)), 0);
+    for _ in 0..3 {search_box::build(&mut cells,2,40,&search,false,&mut dirty);}
+    assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,false,&mut dirty); }), 0);
     let items:std::collections::VecDeque<String>=(0..9).map(|_|format!("echo {}", "x".repeat(200))).collect();
     let filtered:Vec<MatchResult>=(0..9).map(|i|MatchResult{item_index:i,score:0,match_indices:vec![0,1,2,3]}).collect();
     let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered};
     let geometry=history_popup::geometry(160,40).unwrap();
-    for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,&mut dirty);}
-    assert_eq!(crate::test_alloc::allocations(||history_popup::build(&mut cells,geometry,40,&history,&mut dirty)), 0);
-    for query in ["", "é日本😀".repeat(40).as_str(), "("] {
+    for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty);}
+    assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty); }), 0);
+    let wide = "é日本😀".repeat(40);
+    for query in ["", wide.as_str(), "("] {
         search.query = query.into();
         search.invalid = query == "(";
         search.total = crate::terminal::search::MAX_MATCHES;
         search.current = Some(search.total - 1);
         history.query = query;
         for _ in 0..3 {
-            search_box::build(&mut cells,2,40,&search,&mut dirty);
-            history_popup::build(&mut cells,geometry,40,&history,&mut dirty);
+            search_box::build(&mut cells,2,40,&search,false,&mut dirty);
+            history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty);
         }
-        assert_eq!(crate::test_alloc::allocations(||search_box::build(&mut cells,2,40,&search,&mut dirty)), 0);
-        assert_eq!(crate::test_alloc::allocations(||history_popup::build(&mut cells,geometry,40,&history,&mut dirty)), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,false,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,false,&mut dirty); }), 0);
+    }
+    // Placeholders: hidden while an IME preedit is composed over them, shown otherwise.
+    // Blank means the same glyph as the bar's blank cell right after its left border.
+    fn blank(instances: &[Instance], x0: usize, y0: usize, from: usize, len: usize) -> bool {
+        let row = (y0 + 1) * 160 + x0;
+        (from..from + len).all(|c| instances[row + c].glyph == instances[row + 1].glyph)
+    }
+    search.query.clear();
+    search.invalid = false;
+    history.query = "";
+    let (sx, sy, _) = search_box::geometry(160, 2, 40).unwrap();
+    let (hx, hy, ..) = geometry;
+    for composing in [false, true] {
+        search_box::build(&mut cells,2,40,&search,composing,&mut dirty);
+        assert_eq!(blank(cells.instances, sx, sy, 5, 14), composing, "find placeholder, composing {composing}");
+        history_popup::build(&mut cells,geometry,40,&history,composing,&mut dirty);
+        assert_eq!(blank(cells.instances, hx, hy, 5, 20), composing, "history placeholder, composing {composing}");
+        assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,composing,&mut dirty); }), 0);
+        assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,composing,&mut dirty); }), 0);
     }
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }
@@ -112,6 +146,18 @@ fn warm_overlay_builders_do_not_allocate() {
     let link = crate::terminal::grid::Hyperlink { url: "https://example.com/".to_string() + &"a/very/long/path/".repeat(12), row: 0, start_col: 0, end_col: 10, is_path: false };
     for _ in 0..3 { link_preview::build(&mut cells, 40, &link, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| link_preview::build(&mut cells, 40, &link, &mut dirty)), 0);
+    // Preedit: drawn with the given colours, never at or past `limit` (`日` would straddle it).
+    const SENTINEL: Instance = Instance { glyph: 7, fg: 0x1111_1180, bg: 0x2222_2280 };
+    let row = 30 * 160;
+    cells.instances[row..row + 160].fill(SENTINEL);
+    let (fg, bg) = (preedit::BAR_PREEDIT_FG, preedit::BAR_PREEDIT_BG);
+    assert_eq!(preedit::build(&mut cells, "abc日d", (10, 30), 14, fg, bg, &mut dirty), (13, 30));
+    for (col, cell) in cells.instances[row..row + 160].iter().enumerate() {
+        let drawn = (10..13).contains(&col);
+        let expected = if drawn { (fg, bg) } else { (SENTINEL.fg, SENTINEL.bg) };
+        assert_eq!((cell.fg, cell.bg), expected, "col {col}");
+        assert_eq!(cell.glyph == SENTINEL.glyph, !drawn, "col {col}");
+    }
 }
 
 /// Bounded decimal counters and static labels used by overlay builders.

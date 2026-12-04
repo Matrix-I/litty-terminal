@@ -163,6 +163,9 @@ pub struct Renderer {
     last_hovered_link: Option<(u64, Hyperlink)>,
     /// IME composition text drawn at the cursor on the last frame.
     last_preedit: String,
+    /// Open bar's query caret `(col, grid row)` on the last frame, where the
+    /// IME candidate window goes; `None` without an open bar.
+    ime_bar_anchor: Option<(usize, usize)>,
     /// `cursor-color` (`0xRRGGBB00 | 1`, 0 = built-in), used when no OSC 12 is set.
     config_cursor_color: u32,
     /// `selection-background` / `selection-foreground` as instance colors.
@@ -286,6 +289,7 @@ impl Renderer {
             last_cursor_visible: true,
             last_hovered_link: None,
             last_preedit: String::new(),
+            ime_bar_anchor: None,
             last_defaults: (0, 0),
             last_active_pane: 0,
             last_progress: None,
@@ -595,6 +599,12 @@ impl Renderer {
         self.atlas.set_px(&self.device, &self.queue, px);
         self.scale_factor = scale_factor;
         self.update_pad();
+    }
+
+    /// Last frame's open bar query caret as `(col, grid row)`, for the IME
+    /// candidate window; `None` when no bar was drawn.
+    pub fn ime_bar_anchor(&self) -> Option<(usize, usize)> {
+        self.ime_bar_anchor
     }
 
     /// Position and size of the history search popup `(x0, y0, width, height, visible_rows)`.

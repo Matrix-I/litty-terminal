@@ -631,12 +631,14 @@ pub(super) fn render_active(s: &mut State) {
         s.window.request_redraw();
     }
 
-    // Keep the IME candidate window next to the text cursor.
+    // Keep the IME candidate window next to the text cursor, or the open bar's
+    // query caret, where the commit goes.
     let cursor_cell = render_panes.iter().find(|p| p.is_active).and_then(|p| {
         let (cx, cy) = p.grid.lock().cursor_pos()?;
         Some((p.rect.row + cy, p.rect.col + cx))
     });
-    if let Some((row, col)) = cursor_cell {
+    let ime_cell = s.renderer.ime_bar_anchor().map(|(col, row)| (row, col)).or(cursor_cell);
+    if let Some((row, col)) = ime_cell {
         let (x, y) = s.renderer.cell_origin_px(row, col, bands);
         let (cw, ch) = s.renderer.cell_size();
         if s.ime.cursor_area_changed([x, y, cw as f64, ch as f64]) {

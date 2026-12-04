@@ -1,39 +1,100 @@
-//! IME composition (Telex, Pinyin, ...) drawn underlined at the cursor.
+//! IME composition (Telex, Pinyin, ...) drawn underlined at the cursor or an
+//! open bar's query caret.
 
 use super::super::Instance;
 use super::{Cells, DirtyRows};
 use crate::render::atlas::GlyphStyle;
 use crate::terminal::grid::{char_width, BG_UNDERLINE};
 
-/// Draws `preedit` at `cursor` and returns the cursor moved to the end of the composition.
+/// Preedit background in the find box and history bar: their slate colour with
+/// a single underline in the low bits (`BG_UNDERLINE_MASK`), which it leaves 0.
+pub(in crate::render::renderer) const BAR_PREEDIT_BG: u32 = 0x1819_2490 | BG_UNDERLINE;
+
+/// Preedit text and underline colour in the find box and history bar: their
+/// query colour, readable on the fixed slate background whatever the theme's
+/// foreground (`0`, used in the shell) is.
+pub(in crate::render::renderer) const BAR_PREEDIT_FG: u32 = 0xF2F2_F780;
+
+/// Draws `preedit` at `cursor` with colours `fg` / `bg`, stopping before column
+/// `limit`, and returns the cursor moved to the end of the composition.
 pub(in crate::render::renderer) fn build(
     cells: &mut Cells,
     preedit: &str,
     cursor: (usize, usize),
+    limit: usize,
+    fg: u32,
+    bg: u32,
     dirty: &mut DirtyRows,
 ) -> (usize, usize) {
     let cols = cells.cols;
     let (cx, cy) = cursor;
     let row_start = cy * cols;
-    let mut col = cx;
-    for ch in preedit.chars() {
-        let w = char_width(ch);
-        if w == 0 {
-            continue;
-        }
-        if col + w > cols {
-            break;
-        }
+    let mut end = cx;
+    for (ch, col, w) in placements(preedit, cx, limit) {
         let (left, right) = cells.atlas.glyph_slots(cells.queue, ch as u32, w, GlyphStyle::default());
         let idx = row_start + col;
         if idx < cells.instances.len() {
-            cells.instances[idx] = Instance { glyph: left as u32, fg: 0, bg: BG_UNDERLINE };
+            cells.instances[idx] = Instance { glyph: left as u32, fg, bg };
         }
         if w == 2 && idx + 1 < cells.instances.len() {
-            cells.instances[idx + 1] = Instance { glyph: right as u32, fg: 0, bg: BG_UNDERLINE };
+            cells.instances[idx + 1] = Instance { glyph: right as u32, fg, bg };
         }
-        col += w;
+        end = col + w;
     }
     dirty.mark(cy, cy);
-    (col.min(cols.saturating_sub(1)), cy)
+    (end.min(cols.saturating_sub(1)), cy)
+}
+
+/// Cells of `preedit` drawn from column `start`: `(char, col, width)` per char,
+/// skipping zero-width chars and stopping before the first char that would
+/// cross the exclusive column `limit`.
+fn placements(preedit: &str, start: usize, limit: usize) -> impl Iterator<Item = (char, usize, usize)> + '_ {
+    preedit
+        .chars()
+        .map(|ch| (ch, char_width(ch)))
+        .filter(|&(_, w)| w > 0)
+        .scan(start, move |col, (ch, w)| {
+            if *col + w > limit {
+                return None;
+            }
+            let at = *col;
+            *col += w;
+            Some((ch, at, w))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placements;
+
+    fn cols(preedit: &str, start: usize, limit: usize) -> Vec<(char, usize, usize)> {
+        placements(preedit, start, limit).collect()
+    }
+
+    #[test]
+    fn a_preedit_that_exactly_fits_is_drawn_whole() {
+        assert_eq!(cols("abc", 5, 8), [('a', 5, 1), ('b', 6, 1), ('c', 7, 1)]);
+        assert_eq!(cols("日", 6, 8), [('日', 6, 2)]);
+    }
+
+    #[test]
+    fn a_preedit_is_cut_at_the_limit() {
+        assert_eq!(cols("abcdef", 5, 8), [('a', 5, 1), ('b', 6, 1), ('c', 7, 1)]);
+    }
+
+    #[test]
+    fn a_wide_char_that_would_straddle_the_limit_is_not_drawn() {
+        assert_eq!(cols("ab日c", 5, 8), [('a', 5, 1), ('b', 6, 1)]);
+    }
+
+    #[test]
+    fn nothing_is_drawn_for_an_empty_preedit_or_a_start_at_the_limit() {
+        assert_eq!(cols("", 5, 8), []);
+        assert_eq!(cols("abc", 8, 8), []);
+    }
+
+    #[test]
+    fn zero_width_chars_take_no_cell() {
+        assert_eq!(cols("a\u{301}b", 0, 8), [('a', 0, 1), ('b', 1, 1)]);
+    }
 }

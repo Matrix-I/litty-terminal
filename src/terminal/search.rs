@@ -157,22 +157,30 @@ impl SearchText {
             + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>() <= MAX_RETAINED_BYTES
     }
 
-    /// All non-empty matches of `re`, as inclusive `(line, col)` ranges in
-    /// top-to-bottom order.
+    /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
+    /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
         if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
             return Vec::new();
         }
-        re.find_iter(&self.text)
-            .filter(|m| !m.is_empty())
-            .take(MAX_MATCHES)
-            .map(|m| {
-                let (line, col, _) = self.cell_at(m.start());
-                let start = (line, col);
-                let (line, col, width) = self.cell_at(m.end() - 1);
-                Selection { start, end: (line, col + width - 1) }
-            })
-            .collect()
+        // Keep the newest matches: output streams in at the bottom and Enter
+        // walks up from there, so the oldest are the ones to drop.
+        let mut spans = std::collections::VecDeque::with_capacity(MAX_MATCHES.min(1024));
+        for m in re.find_iter(&self.text).filter(|m| !m.is_empty()) {
+            if spans.len() == MAX_MATCHES {
+                spans.pop_front();
+            }
+            spans.push_back((m.start(), m.end()));
+        }
+        spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
+    }
+
+    /// Inclusive `(line, col)` range of the non-empty match at bytes `start..end`.
+    fn selection(&self, start: usize, end: usize) -> Selection {
+        let (line, col, _) = self.cell_at(start);
+        let start = (line, col);
+        let (line, col, width) = self.cell_at(end - 1);
+        Selection { start, end: (line, col + width - 1) }
     }
 
     /// Cell `(line, col)` of the char starting at byte `offset`.
@@ -414,6 +422,34 @@ mod tests {
         assert_ne!(after_batch, before);
         g.feed_byte(&mut p, b'!');
         assert_ne!(g.output_seq, after_batch);
+    }
+
+    #[test]
+    fn find_keeps_the_newest_matches_when_capped() {
+        // 150 rows of 80 `x` = 12,000 matches; the newest 10,000 start at row 25.
+        let mut g = Grid::new(80, 24);
+        for _ in 0..150 {
+            feed(&mut g, &format!("{}\r\n", "x".repeat(80)));
+        }
+        let snapshot = g.search_text();
+        let matches = snapshot.find(&Regex::new("x").unwrap());
+        assert_eq!(matches.len(), MAX_MATCHES);
+        assert_eq!(matches.first().map(|m| m.start), Some((25, 0)));
+        assert_eq!(matches.last().map(|m| m.end), Some((149, 79)));
+    }
+
+    #[test]
+    fn capped_find_keeps_line_anchors_and_order() {
+        // 12,000 one-cell lines "a"; `^a` must still match every line start.
+        let mut g = Grid::new(80, 24);
+        for _ in 0..12_000 {
+            feed(&mut g, "a\r\n");
+        }
+        let snapshot = g.search_text();
+        let matches = snapshot.find(&Regex::new("^a").unwrap());
+        assert_eq!(matches.len(), MAX_MATCHES);
+        assert!(matches.windows(2).all(|w| w[0].start.0 + 1 == w[1].start.0), "consecutive rows, oldest first");
+        assert_eq!(matches.last().map(|m| m.start.0), Some(matches.first().unwrap().start.0 + MAX_MATCHES - 1));
     }
 }
 
