@@ -489,11 +489,16 @@ pub fn find_box_key(platform: Platform, keybinds: &[(Trigger, Binding)], unshift
     }
 }
 
-/// Whether a key pastes into the open history bar (effective binding is Paste;
+/// The action a key runs while the history bar is open (user `keybind` first,
 /// built-ins without alt screen).
-pub fn history_bar_pastes(platform: Platform, keybinds: &[(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> bool {
+pub fn history_bar_action(platform: Platform, keybinds: &[(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> Option<Action> {
     let user = user_binding(keybinds, unshifted, logical, m);
-    effective_action(user, resolve(platform, logical, m, false)) == Some(Action::Paste)
+    effective_action(user, resolve(platform, logical, m, false))
+}
+
+/// Whether a key pastes into the open history bar (effective binding is Paste).
+pub fn history_bar_pastes(platform: Platform, keybinds: &[(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> bool {
+    history_bar_action(platform, keybinds, unshifted, logical, m) == Some(Action::Paste)
 }
 
 /// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
@@ -1108,6 +1113,15 @@ mod tests {
         assert!(hist(&bind("ctrl+alt+p", "paste_from_clipboard"), "p", "p", Mods { ctrl: true, alt: true, ..NONE }));
         assert!(!hist(&bind("ctrl+shift+v", "unbind"), "v", "V", CTRL_SHIFT));
         assert!(!hist(&[], "v", "v", CTRL));
+    }
+
+    #[test]
+    fn history_bar_action_follows_the_effective_binding() {
+        let act = |binds: &[(Trigger, Binding)], u: &str, l: &str, m: Mods| history_bar_action(Platform::Linux, binds, &ch(u), &ch(l), m);
+        assert_eq!(act(&bind("ctrl+e", "new_tab"), "e", "e", CTRL), Some(Action::NewTab));
+        assert_eq!(act(&[], "2", "2", CTRL), Some(Action::SelectTab(1)));
+        assert_eq!(act(&bind("ctrl+2", "unbind"), "2", "2", CTRL), None);
+        assert_eq!(act(&bind("ctrl+e", "text:x"), "e", "e", CTRL), None);
     }
 
     fn effective(binds: &[(Trigger, Binding)], key: &Key, m: Mods) -> Option<Action> {

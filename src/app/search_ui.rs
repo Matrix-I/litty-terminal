@@ -20,104 +20,182 @@ pub(super) fn paste_into_history(s: &mut State) {
     }
 }
 
-/// Keys while the history search popup is open (paste is handled by the caller).
-/// Returns `false` for keys the popup does not consume (e.g. `Cmd+1`, `Alt+X`),
-/// which then go through normal shortcut handling.
-pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bool {
-    let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
-    let hs = &mut s.history_search;
+/// What the history bar does with a key (pure decision; see `handle_history_search_key`).
+#[derive(Debug, PartialEq)]
+enum HistoryCmd {
+    Close,
+    /// Enter runs the selected command, Tab leaves it for editing.
+    Accept { run: bool },
+    Delete,
+    Next,
+    Prev,
+    PageDown,
+    PageUp,
+    First,
+    Last,
+    Backspace,
+    ToggleSort,
+    ClearQuery,
+    /// Text for the query (`HistorySearch::type_key`).
+    Type,
+    /// The bar has no use for the key: only its effective shortcut runs, and
+    /// nothing reaches the shell.
+    Shortcut,
+    /// Not the bar's key (e.g. `Alt+X`, `Cmd+X`): normal key handling.
+    Pass,
+}
+
+/// Outcome of a key while the history bar is open.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HistoryKey {
+    /// The bar handled the key.
+    Consumed,
+    /// Run only the key's effective shortcut, never send it to the shell.
+    Shortcut,
+    /// Normal key handling.
+    Pass,
+}
+
+fn history_bar_command(key: &Key, m: keymap::Mods) -> HistoryCmd {
+    // Named keys with Ctrl/Alt/Super held are shortcuts (e.g. Ctrl+Tab), not bar keys.
+    let bare = !m.ctrl && !m.alt && !m.sup;
     match key {
-        Key::Named(NamedKey::Escape) => hs.close(),
-        Key::Named(k @ (NamedKey::Enter | NamedKey::Tab)) => {
-            let cmd = hs.selected_command().map(str::to_string);
-            hs.close();
-            if let (Some(cmd), Some(tab)) = (cmd, s.tabs.get(s.active)) {
-                // Enter runs it, Tab leaves it for editing.
-                if let Some(pane) = tab.active_pane() {
-                    let bracketed = pane.grid.lock().modes.bracketed_paste;
-                    write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, *k == NamedKey::Enter, bracketed));
-                }
-            }
-        }
-        Key::Named(NamedKey::Delete) => {
-            hs.delete_selected();
-        }
-        Key::Named(NamedKey::ArrowDown) => hs.select_next(visible_rows),
-        Key::Named(NamedKey::ArrowUp) => hs.select_prev(),
-        Key::Named(NamedKey::PageDown) => hs.page_down(visible_rows),
-        Key::Named(NamedKey::PageUp) => hs.page_up(visible_rows),
-        Key::Named(NamedKey::Home) => hs.select_first(),
-        Key::Named(NamedKey::End) => hs.select_last(visible_rows),
-        Key::Named(NamedKey::Backspace) => hs.backspace(),
+        Key::Named(NamedKey::Escape) => HistoryCmd::Close,
+        Key::Named(NamedKey::Enter) if bare => HistoryCmd::Accept { run: true },
+        Key::Named(NamedKey::Tab) if bare => HistoryCmd::Accept { run: false },
+        Key::Named(NamedKey::Delete) if bare => HistoryCmd::Delete,
+        Key::Named(NamedKey::ArrowDown) if bare => HistoryCmd::Next,
+        Key::Named(NamedKey::ArrowUp) if bare => HistoryCmd::Prev,
+        Key::Named(NamedKey::PageDown) if bare => HistoryCmd::PageDown,
+        Key::Named(NamedKey::PageUp) if bare => HistoryCmd::PageUp,
+        Key::Named(NamedKey::Home) if bare => HistoryCmd::First,
+        Key::Named(NamedKey::End) if bare => HistoryCmd::Last,
+        Key::Named(NamedKey::Backspace) => HistoryCmd::Backspace,
         Key::Character(ch) if m.ctrl => match ch.as_str() {
             // fzf bindings: Ctrl+R toggles relevance/recency sorting, Ctrl+D deletes.
-            "r" => hs.toggle_sort(),
-            "d" => {
-                hs.delete_selected();
-            }
-            "n" | "j" => hs.select_next(visible_rows),
-            "p" | "k" => hs.select_prev(),
-            "c" | "g" => hs.close(),
-            "u" | "w" => hs.clear_query(),
-            _ => return true,
+            "r" | "R" => HistoryCmd::ToggleSort,
+            "d" => HistoryCmd::Delete,
+            "n" | "j" => HistoryCmd::Next,
+            "p" | "k" => HistoryCmd::Prev,
+            "c" | "g" => HistoryCmd::Close,
+            "u" | "w" => HistoryCmd::ClearQuery,
+            // No Ctrl chord reaches the shell; unmapped ones run their shortcut.
+            _ => HistoryCmd::Shortcut,
         },
-        Key::Character(ch) if m.alt && ch.eq_ignore_ascii_case("s") => hs.toggle_sort(),
-        _ if hs.type_key(key, m) => {}
-        Key::Character(_) => return false,
-        _ => return true,
+        Key::Character(ch) if m.alt && ch.eq_ignore_ascii_case("s") => HistoryCmd::ToggleSort,
+        Key::Character(_) | Key::Named(NamedKey::Space) if !m.ctrl && !m.sup && !m.alt => HistoryCmd::Type,
+        Key::Character(_) => HistoryCmd::Pass,
+        _ => HistoryCmd::Shortcut,
+    }
+}
+
+/// Keys while the history search popup is open (paste is handled by the caller).
+/// `Pass` for keys the popup does not use (e.g. `Cmd+1`, `Alt+X`), which then go
+/// through normal handling.
+pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> HistoryKey {
+    let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
+    let hs = &mut s.history_search;
+    match history_bar_command(key, m) {
+        HistoryCmd::Close => hs.close(),
+        HistoryCmd::Accept { run } => {
+            let cmd = hs.selected_command().map(str::to_string);
+            hs.close();
+            if let (Some(cmd), Some(tab)) = (cmd, s.tabs.get(s.active))
+                && let Some(pane) = tab.active_pane() {
+                    let bracketed = pane.grid.lock().modes.bracketed_paste;
+                    write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, run, bracketed));
+                }
+        }
+        HistoryCmd::Delete => {
+            hs.delete_selected();
+        }
+        HistoryCmd::Next => hs.select_next(visible_rows),
+        HistoryCmd::Prev => hs.select_prev(),
+        HistoryCmd::PageDown => hs.page_down(visible_rows),
+        HistoryCmd::PageUp => hs.page_up(visible_rows),
+        HistoryCmd::First => hs.select_first(),
+        HistoryCmd::Last => hs.select_last(visible_rows),
+        HistoryCmd::Backspace => hs.backspace(),
+        HistoryCmd::ToggleSort => hs.toggle_sort(),
+        HistoryCmd::ClearQuery => hs.clear_query(),
+        HistoryCmd::Type => {
+            hs.type_key(key, m);
+        }
+        HistoryCmd::Pass => return HistoryKey::Pass,
+        HistoryCmd::Shortcut => return HistoryKey::Shortcut,
     }
     s.renderer.invalidate();
     s.window.request_redraw();
-    true
+    HistoryKey::Consumed
+}
+
+/// What the find box does with a key (pure decision; see `handle_search_key`).
+#[derive(Debug, PartialEq)]
+enum FindCmd<'a> {
+    Close,
+    Step { up: bool },
+    ClearQuery,
+    Backspace,
+    Append(&'a str),
+    ToggleRegex,
+}
+
+/// `None`: the box does not consume the key, so only its effective shortcut
+/// runs (nothing reaches the shell).
+fn find_box_command(key: &Key, m: keymap::Mods) -> Option<FindCmd<'_>> {
+    let bare = !m.ctrl && !m.alt && !m.sup;
+    let plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.sup;
+    Some(match key {
+        Key::Named(NamedKey::Escape) => FindCmd::Close,
+        // Enter searches upwards (older output), Shift+Enter downwards.
+        Key::Named(NamedKey::Enter) if bare => FindCmd::Step { up: !m.shift },
+        Key::Named(NamedKey::ArrowUp) if bare => FindCmd::Step { up: true },
+        Key::Named(NamedKey::ArrowDown) if bare => FindCmd::Step { up: false },
+        Key::Named(NamedKey::Backspace) if m.ctrl || m.alt || m.sup => FindCmd::ClearQuery,
+        Key::Named(NamedKey::Backspace) => FindCmd::Backspace,
+        Key::Named(NamedKey::Space) if !m.ctrl && !m.sup => FindCmd::Append(" "),
+        // Cmd+G / Cmd+Shift+G (Super on Linux): find next / previous.
+        Key::Character(ch) if m.sup && !m.ctrl && !m.alt && ch.eq_ignore_ascii_case("g") => FindCmd::Step { up: !m.shift },
+        Key::Character(ch) if plain_ctrl || (m.alt && !m.ctrl && !m.sup && ch.eq_ignore_ascii_case("r")) => {
+            match ch.to_lowercase().as_str() {
+                "r" => FindCmd::ToggleRegex,
+                "u" | "w" => FindCmd::ClearQuery,
+                "c" | "g" => FindCmd::Close,
+                "p" => FindCmd::Step { up: true },
+                "n" => FindCmd::Step { up: false },
+                _ => return None,
+            }
+        }
+        Key::Character(ch) if !m.sup && !m.ctrl => FindCmd::Append(ch),
+        Key::Character(_) => return None,
+        _ => return None,
+    })
 }
 
 /// Keys while the find box is open; paste chords are handled by the caller.
 /// Returns `false` for keys it does not consume (e.g. `Cmd+1`), which go through
 /// shortcut handling.
 pub(super) fn handle_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bool {
-    let plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.sup;
-    match key {
-        Key::Named(NamedKey::Escape) => close_search(s),
-        // Enter searches upwards (older output), Shift+Enter downwards.
-        Key::Named(NamedKey::Enter) => search_step(s, !m.shift),
-        Key::Named(NamedKey::ArrowUp) => search_step(s, true),
-        Key::Named(NamedKey::ArrowDown) => search_step(s, false),
-        Key::Named(NamedKey::Backspace) => {
-            if m.ctrl || m.alt || m.sup {
-                s.search.clear_query();
-            } else {
-                s.search.backspace();
-            }
+    let Some(cmd) = find_box_command(key, m) else { return false };
+    match cmd {
+        FindCmd::Close => close_search(s),
+        FindCmd::Step { up } => search_step(s, up),
+        FindCmd::ClearQuery => {
+            s.search.clear_query();
             refresh_search(s);
         }
-        Key::Named(NamedKey::Space) if !m.ctrl && !m.sup => {
-            s.search.append_char(' ');
+        FindCmd::Backspace => {
+            s.search.backspace();
             refresh_search(s);
         }
-        // Cmd+G / Cmd+Shift+G (Super on Linux): find next / previous.
-        Key::Character(ch) if m.sup && !m.ctrl && !m.alt && ch.eq_ignore_ascii_case("g") => search_step(s, !m.shift),
-        Key::Character(ch) if plain_ctrl || (m.alt && !m.ctrl && !m.sup && ch.eq_ignore_ascii_case("r")) => {
-            match ch.to_lowercase().as_str() {
-                "r" => {
-                    s.search.toggle_regex();
-                    refresh_search(s);
-                }
-                "u" | "w" => {
-                    s.search.clear_query();
-                    refresh_search(s);
-                }
-                "c" | "g" => close_search(s),
-                "p" => search_step(s, true),
-                "n" => search_step(s, false),
-                _ => {}
-            }
-        }
-        Key::Character(ch) if !m.sup && !m.ctrl => {
-            ch.chars().for_each(|c| s.search.append_char(c));
+        FindCmd::Append(text) => {
+            text.chars().for_each(|c| s.search.append_char(c));
             refresh_search(s);
         }
-        Key::Character(_) => return false,
-        _ => {}
+        FindCmd::ToggleRegex => {
+            s.search.toggle_regex();
+            refresh_search(s);
+        }
     }
     true
 }
@@ -209,4 +287,82 @@ pub(super) fn close_search(s: &mut State) {
     s.search.close();
     s.renderer.invalidate();
     s.window.request_redraw();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: keymap::Mods = keymap::Mods { ctrl: false, alt: false, shift: false, sup: false };
+    const CTRL: keymap::Mods = keymap::Mods { ctrl: true, ..NONE };
+    const CTRL_SHIFT: keymap::Mods = keymap::Mods { ctrl: true, shift: true, ..NONE };
+    const ALT: keymap::Mods = keymap::Mods { alt: true, ..NONE };
+    const SHIFT: keymap::Mods = keymap::Mods { shift: true, ..NONE };
+
+    fn ch(c: &str) -> Key {
+        Key::Character(c.to_string())
+    }
+
+    fn named(k: NamedKey) -> Key {
+        Key::Named(k)
+    }
+
+    #[test]
+    fn find_box_leaves_unmapped_ctrl_chords_to_shortcuts() {
+        assert_eq!(find_box_command(&ch("2"), CTRL), None);
+        assert_eq!(find_box_command(&ch("="), CTRL), None);
+        assert_eq!(find_box_command(&named(NamedKey::Tab), CTRL), None);
+        for k in [NamedKey::Enter, NamedKey::ArrowUp, NamedKey::ArrowDown] {
+            assert_eq!(find_box_command(&named(k), CTRL_SHIFT), None);
+        }
+    }
+
+    #[test]
+    fn find_box_keeps_its_own_keys() {
+        assert_eq!(find_box_command(&ch("r"), CTRL), Some(FindCmd::ToggleRegex));
+        assert_eq!(find_box_command(&ch("u"), CTRL), Some(FindCmd::ClearQuery));
+        assert_eq!(find_box_command(&ch("a"), NONE), Some(FindCmd::Append("a")));
+        assert_eq!(find_box_command(&ch("r"), ALT), Some(FindCmd::ToggleRegex));
+        assert_eq!(find_box_command(&named(NamedKey::Space), NONE), Some(FindCmd::Append(" ")));
+        assert_eq!(find_box_command(&named(NamedKey::Enter), NONE), Some(FindCmd::Step { up: true }));
+        assert_eq!(find_box_command(&named(NamedKey::Escape), NONE), Some(FindCmd::Close));
+        assert_eq!(find_box_command(&named(NamedKey::Enter), SHIFT), Some(FindCmd::Step { up: false }));
+    }
+
+    #[test]
+    fn history_bar_leaves_unmapped_chords_to_shortcuts() {
+        assert_eq!(history_bar_command(&ch("2"), CTRL), HistoryCmd::Shortcut);
+        assert_eq!(history_bar_command(&ch("T"), CTRL_SHIFT), HistoryCmd::Shortcut);
+        assert_eq!(history_bar_command(&named(NamedKey::F5), NONE), HistoryCmd::Shortcut);
+        assert_eq!(history_bar_command(&named(NamedKey::Enter), CTRL_SHIFT), HistoryCmd::Shortcut);
+        assert_eq!(history_bar_command(&named(NamedKey::Tab), CTRL), HistoryCmd::Shortcut);
+        assert_eq!(history_bar_command(&named(NamedKey::Tab), CTRL_SHIFT), HistoryCmd::Shortcut);
+        for k in [NamedKey::PageUp, NamedKey::PageDown] {
+            assert_eq!(history_bar_command(&named(k), CTRL), HistoryCmd::Shortcut);
+        }
+        for k in [NamedKey::ArrowUp, NamedKey::ArrowDown] {
+            assert_eq!(history_bar_command(&named(k), CTRL_SHIFT), HistoryCmd::Shortcut);
+        }
+        assert_eq!(history_bar_command(&ch("W"), CTRL_SHIFT), HistoryCmd::Shortcut);
+    }
+
+    #[test]
+    fn history_bar_keeps_its_own_keys() {
+        assert_eq!(history_bar_command(&ch("r"), CTRL), HistoryCmd::ToggleSort);
+        assert_eq!(history_bar_command(&ch("n"), CTRL), HistoryCmd::Next);
+        assert_eq!(history_bar_command(&named(NamedKey::Escape), NONE), HistoryCmd::Close);
+        assert_eq!(history_bar_command(&named(NamedKey::Enter), NONE), HistoryCmd::Accept { run: true });
+        assert_eq!(history_bar_command(&named(NamedKey::Tab), NONE), HistoryCmd::Accept { run: false });
+        assert_eq!(history_bar_command(&ch("a"), NONE), HistoryCmd::Type);
+        assert_eq!(history_bar_command(&ch("x"), ALT), HistoryCmd::Pass);
+        assert_eq!(history_bar_command(&ch("s"), ALT), HistoryCmd::ToggleSort);
+        assert_eq!(history_bar_command(&named(NamedKey::Enter), SHIFT), HistoryCmd::Accept { run: true });
+        assert_eq!(history_bar_command(&named(NamedKey::Tab), SHIFT), HistoryCmd::Accept { run: false });
+        assert_eq!(history_bar_command(&named(NamedKey::Backspace), CTRL), HistoryCmd::Backspace);
+    }
+
+    #[test]
+    fn history_bar_ctrl_shift_r_toggles_sort() {
+        assert_eq!(history_bar_command(&ch("R"), CTRL_SHIFT), HistoryCmd::ToggleSort);
+    }
 }
