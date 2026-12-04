@@ -2738,13 +2738,25 @@ fn benchmark_find_keystroke_at_large_scrollback() {
         eprintln!("find {pattern:<10} ({path}): {:?} -> {} matches", best_of_3(|| snapshot.find(&re)), snapshot.find(&re).len());
     }
 
-    // Worst case for retention: every row is full-width CJK (80 wide cells, no trailing blanks).
-    let mut cjk = Grid::new(cols, 50);
-    let wide = format!("{}\r\n", "日".repeat(80));
-    for _ in 0..lines {
-        parser.advance(&mut cjk, wide.as_bytes());
+    // Retention by content: full-width CJK (80 wide cells per row, no trailing
+    // blanks) and narrow non-ASCII (every one of the 160 cells), the worst case.
+    for (name, row) in [("full-width CJK", "日".repeat(80)), ("narrow non-ASCII", "ơ".repeat(160))] {
+        let mut other = Grid::new(cols, 50);
+        let line = format!("{row}\r\n");
+        for _ in 0..lines {
+            parser.advance(&mut other, line.as_bytes());
+        }
+        let snapshot = other.search_text();
+        let bytes = retained(&snapshot);
+        let mut bar = crate::terminal::search::SearchBar::new();
+        bar.keep_snapshot(snapshot);
+        eprintln!("retained ({name}): {bytes} B, kept by keep_snapshot: {}", bar.snapshot.is_some());
     }
-    eprintln!("retained (full-width CJK):        {} B", retained(&cjk.search_text()));
+    eprintln!("retained (ASCII) kept by keep_snapshot: {}", {
+        let mut bar = crate::terminal::search::SearchBar::new();
+        bar.keep_snapshot(grid.search_text());
+        bar.snapshot.is_some()
+    });
 }
 
 fn feed_fast(g: &mut Grid, bytes: &[u8]) {
