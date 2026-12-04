@@ -86,6 +86,11 @@ impl SearchBar {
         self.is_open = true;
     }
 
+    /// Keep the snapshot for the next run on this pane.
+    pub(crate) fn keep_snapshot(&mut self, text: SearchText) {
+        self.snapshot = Some(text);
+    }
+
     /// Close the box and drop the query, so the next open starts empty. The
     /// regex toggle is a mode, not part of the search, and survives.
     pub fn close(&mut self) {
@@ -141,6 +146,7 @@ impl SearchBar {
 
 /// Full grapheme text with byte-to-cell mappings from the actual grid.
 /// Wide placeholders are skipped; soft wraps join and hard lines use `\n`.
+/// Kept on the find bar while it stays open on one pane; closing it or switching panes drops it.
 #[derive(Default)]
 pub struct SearchText {
     pub text: String,
@@ -164,13 +170,6 @@ pub(crate) struct HistoryMark {
 }
 
 impl SearchText {
-    /// Retain at most 4 MiB between keystrokes; closing or changing panes drops it.
-    pub(crate) fn reusable(&self) -> bool {
-        const MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
-        self.text.capacity() + self.rows.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>() <= MAX_RETAINED_BYTES
-    }
-
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
@@ -496,13 +495,12 @@ fn ascii_snapshot_mapping_is_sparse() {
 
 #[cfg(test)]
 #[test]
-fn search_snapshot_reuse_is_bounded_and_close_releases_buffers() {
+fn search_snapshot_is_reused_and_close_releases_buffers() {
     let mut grid = crate::terminal::grid::Grid::new(80, 24);
     let mut parser = vte::Parser::new();
     parser.advance(&mut grid, b"hello \xe7\x95\x8c");
     let snapshot = grid.search_text();
     let expected = snapshot.text.clone();
-    assert!(snapshot.reusable());
     let mut reused = None;
     assert_eq!(crate::test_alloc::allocations(|| { reused = Some(grid.search_text_reusing(snapshot)); }), 0);
     assert_eq!(reused.as_ref().unwrap().text, expected);
@@ -510,6 +508,11 @@ fn search_snapshot_reuse_is_bounded_and_close_releases_buffers() {
     bar.snapshot = reused;
     bar.close();
     assert!(bar.snapshot.is_none());
-    let oversized = SearchText { text: String::with_capacity(4 * 1024 * 1024 + 1), ..SearchText::default() };
-    assert!(!oversized.reusable());
+    let snapshot = SearchText { text: String::with_capacity(4 * 1024 * 1024 + 1), ..SearchText::default() };
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(snapshot);
+    assert!(bar.snapshot.is_some(), "an open box keeps a snapshot of any size");
+    bar.close();
+    assert!(bar.snapshot.is_none());
 }
