@@ -2,7 +2,7 @@
 
 use super::actions::run_action;
 use super::ai_bridge::handle_ai_requests;
-use super::search_ui::handle_history_search_key;
+use super::search_ui::{HistoryKey, handle_history_search_key};
 use super::search_ui::handle_search_key;
 use super::search_ui::paste_into_history;
 use super::state::State;
@@ -46,9 +46,19 @@ pub(super) fn handle_key(
             consume_key(s, ev);
             return;
         }
-        if handle_history_search_key(s, &ev.logical, m) {
-            consume_key(s, ev);
-            return;
+        match handle_history_search_key(s, &ev.logical, m) {
+            HistoryKey::Consumed => {
+                consume_key(s, ev);
+                return;
+            }
+            HistoryKey::Shortcut => {
+                if let Some(action) = keymap::history_bar_action(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m) {
+                    run_action(s, action, waker);
+                }
+                consume_key(s, ev);
+                return;
+            }
+            HistoryKey::Pass => {}
         }
     }
 

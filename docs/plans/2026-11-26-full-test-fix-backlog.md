@@ -939,12 +939,32 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   scales with `scrollback-limit` (~130 ms inferred at 100 MB); needs an
   incremental or bounded scan. Live refresh is now paced on copy + match
   time (fix/linux-bar-followups).
+  Measured 2026-12-04 (release, i5-8365U, 47b1c35): at 100 MB the copy
+  under the grid lock costs ~42 ms on every keystroke (also blocking the
+  PTY reader); match adds 1–4 ms for ordinary queries and 105 ms for `.`
+  (147 ms total). At the default 10 MB: copy 4.5 ms, `.` 16.7 ms total.
+  Direction: keep the snapshot while find is open (rebuild on output,
+  append new lines), then a newest-first bounded match.
 - [ ] **Follow-up** (S4, L) — (macOS) macOS pass for
   fix/linux-bar-followups: compile, clippy, `Cmd+V` into find and history
   bars.
 - [ ] **Follow-up** (S4, L) — history bar and find box: chords the bar
   consumes (`search_ui.rs` Ctrl arms, `_ => return true`) never reach
   non-paste user keybinds.
+  Status: done on `fix/bar-unhandled-chords` (949401d): chords a bar does
+  not use run their effective binding and stay out of the shell; bar keys
+  need no Ctrl/Alt/Super. Verified on Xvfb (Ctrl+2, Ctrl+=, Ctrl+1, a
+  user `ctrl+e=new_tab` with no `^E` leak).
+- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+  fix/bar-unhandled-chords: Cmd+Up/Down in the history bar now run
+  `Navigate` (switch split) instead of moving the selection; Alt+Up/Down/
+  Home/End in the history bar now do nothing on both platforms.
+- [ ] **Follow-up** (S4, L) — history bar: an unbound Alt+<char> falls
+  through to the shell as ESC+char while the bar is open
+  (`keyboard.rs` `HistoryKey::Pass`; pre-existing).
+- [ ] **Follow-up** (S4, L) — `search_ui.rs` `HistoryCmd::Type` repeats
+  `HistorySearch::type_key`'s condition and ignores its result; share one
+  predicate.
 - [ ] **Follow-up** (S4, L) — bar preedit pixels and the
   `window.rs:640` IME-area wiring have no automated e2e (the X11 smoke
   checks the Telex commit only).
