@@ -980,6 +980,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Medium, not low: for non-ASCII scrollback near the 64 MiB cap each live
   refresh memmoves up to ~64 MiB under the grid lock (ASCII, ~12 MB at
   100 MB, is cheap). Found in `perf/find-incremental-scan`.
+- [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
+  `rows` past the 64 MiB cap (dropping the `rows` term from
+  `SearchText::retained_bytes` survives), and the shrink test checks the
+  2x factor and the 4096 floor only loosely (a boundary case, capacity
+  2*len+4097 shrinks and 2*len+4096 stays, would pin it). Found in the
+  `perf/find-incremental-scan` branch review.
 - [ ] **Follow-up** (S4, L, macOS) — macOS pass for
   perf/find-incremental-scan: the find e2e (find over a full 100 MB
   scrollback, Enter, regex `.` cap) was run on Linux only (macOS deferred).
