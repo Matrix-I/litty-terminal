@@ -29,6 +29,26 @@ use crate::paste::{
 use crate::platform::clipboard::{copy_to_clipboard, paste_from_clipboard};
 use crate::split::{Direction, SplitDirection};
 
+/// Where the Paste action puts the clipboard.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PasteTarget {
+    History,
+    Find,
+    Pane,
+}
+
+/// Open bars take the paste, the history bar first (it draws on top), like
+/// IME commits (`commit_target`); otherwise it goes to the active pane.
+fn paste_target(history_open: bool, find_open: bool) -> PasteTarget {
+    if history_open {
+        PasteTarget::History
+    } else if find_open {
+        PasteTarget::Find
+    } else {
+        PasteTarget::Pane
+    }
+}
+
 /// What a menu action does on macOS once the last window has closed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum WindowlessAction {
@@ -163,18 +183,20 @@ pub(super) fn run_tab_action(
                 copy_to_clipboard(&text);
             }
         }
-        A::Paste if s.history_search.is_open => paste_into_history(s),
-        A::Paste if s.search.is_open => {
-            if let Some(text) = paste_from_clipboard() {
-                s.search.append_str(&text);
-                refresh_search(s);
+        A::Paste => match paste_target(s.history_search.is_open, s.search.is_open) {
+            PasteTarget::History => paste_into_history(s),
+            PasteTarget::Find => {
+                if let Some(text) = paste_from_clipboard() {
+                    s.search.append_str(&text);
+                    refresh_search(s);
+                }
             }
-        }
-        A::Paste => {
-            if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty()) {
-                return paste_text(s, &text);
+            PasteTarget::Pane => {
+                if let Some(text) = paste_from_clipboard().filter(|t| !t.is_empty()) {
+                    return paste_text(s, &text);
+                }
             }
-        }
+        },
         // A single in-window tab: move between native macOS tabs, if any.
         A::PrevTab if tabs < 2 => return platform::select_native_tab(&s.window, -1, None),
         A::NextTab if tabs < 2 => return platform::select_native_tab(&s.window, 1, None),
@@ -263,6 +285,14 @@ mod tests {
         assert_eq!(windowless_action(A::Quit), WindowlessAction::Quit);
         assert_eq!(windowless_action(A::OpenConfig), WindowlessAction::OpenConfig);
         assert_eq!(windowless_action(A::CheckUpdate), WindowlessAction::CheckUpdate);
+    }
+
+    #[test]
+    fn paste_goes_to_an_open_bar_history_first() {
+        assert_eq!(paste_target(true, false), PasteTarget::History);
+        assert_eq!(paste_target(true, true), PasteTarget::History);
+        assert_eq!(paste_target(false, true), PasteTarget::Find);
+        assert_eq!(paste_target(false, false), PasteTarget::Pane);
     }
 
     #[test]
