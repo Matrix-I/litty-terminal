@@ -203,25 +203,28 @@ impl SearchText {
         }
         let bytes = self.text.as_bytes();
         let mut end = self.text.len();
-        let mut chunks: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut chunks: Vec<std::collections::VecDeque<(usize, usize)>> = Vec::new();
         let mut held = 0;
         while end > 0 && held < MAX_MATCHES {
             // Start just after the last `\n` at or before end - CHUNK (or at 0).
             let floor = end.saturating_sub(CHUNK);
             // A line longer than CHUNK finds no `\n` there and is taken whole.
             let start = bytes[..floor].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-            let spans: Vec<(usize, usize)> = re
-                .find_iter(&self.text[start..end])
-                .filter(|m| !m.is_empty())
-                .map(|m| (start + m.start(), start + m.end()))
-                .collect();
+            // Only the newest `room` matches of this chunk can survive; a ring
+            // keeps a very long line from holding every match, like `find_full`.
+            let room = MAX_MATCHES - held;
+            let mut spans = std::collections::VecDeque::with_capacity(room.min(1024));
+            for m in re.find_iter(&self.text[start..end]).filter(|m| !m.is_empty()) {
+                if spans.len() == room {
+                    spans.pop_front();
+                }
+                spans.push_back((start + m.start(), start + m.end()));
+            }
             held += spans.len();
             chunks.push(spans);
             end = start;
         }
-        let mut spans: Vec<(usize, usize)> = chunks.into_iter().rev().flatten().collect();
-        let skip = spans.len().saturating_sub(MAX_MATCHES);
-        spans.drain(..skip);
+        let spans: Vec<(usize, usize)> = chunks.into_iter().rev().flatten().collect();
         spans.into_iter().map(|(s, e)| self.selection(s, e)).collect()
     }
 
@@ -512,6 +515,32 @@ mod tests {
         assert_eq!(matches.len(), MAX_MATCHES);
         assert!(matches.windows(2).all(|w| w[0].start.0 + 1 == w[1].start.0), "consecutive rows, oldest first");
         assert_eq!(matches.last().map(|m| m.start.0), Some(matches.first().unwrap().start.0 + MAX_MATCHES - 1));
+    }
+
+    #[test]
+    fn bounded_find_holds_at_most_the_cap_for_one_long_line() {
+        // One soft-wrapped logical line (no `\n`) longer than a 64 KiB chunk is
+        // scanned whole; the spans it holds must not grow with its match count.
+        let snapshot_of = |len: usize| {
+            let mut g = Grid::new(30, 5);
+            feed(&mut g, &"ab ".repeat(len / 3));
+            g.search_text()
+        };
+        let re = Regex::new(".").unwrap();
+        let (small, large) = (snapshot_of(90_000), snapshot_of(600_000));
+        assert!(small.text.split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+        let mut results = Vec::with_capacity(2);
+        let counts: Vec<usize> = [&small, &large]
+            .iter()
+            .map(|s| crate::test_alloc::allocations(|| results.push(s.find_newest(&re))))
+            .collect();
+        for (s, found) in [&small, &large].iter().zip(&results) {
+            assert_eq!(found.len(), MAX_MATCHES);
+            assert_eq!(found, &s.find_full(&re));
+        }
+        // Allocation count is all `test_alloc` offers: an uncapped span list
+        // regrows once per doubling, so 10x the matches costs extra allocations.
+        assert_eq!(counts[0], counts[1], "allocations must not grow with the match count past the cap");
     }
 
     #[test]
