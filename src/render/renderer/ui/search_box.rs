@@ -13,26 +13,6 @@ pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_
     (w >= 24 && total_rows >= top_rows + 4).then(|| (cols - w - 1, top_rows, w))
 }
 
-/// How a query fits `room` cells: `(start byte of the shown tail, ellipsis
-/// shown, caret offset from box column 4)`. Keeps the tail visible and
-/// reserves a cell for the leading ellipsis when it does not fit.
-pub(in crate::render::renderer) fn query_layout(query: &str, room: usize) -> (usize, bool, usize) {
-    if query.is_empty() {
-        return (0, false, 0);
-    }
-    let total: usize = query.chars().map(|c| char_width(c).max(1)).sum();
-    let budget = if total > room { room.saturating_sub(1) } else { room };
-    let (mut start, mut shown) = (query.len(), 0);
-    for (offset, ch) in query.char_indices().rev() {
-        let width = char_width(ch).max(1);
-        if shown + width > budget { break; }
-        start = offset;
-        shown += width;
-    }
-    let ellipsis = start > 0;
-    (start, ellipsis, shown + ellipsis as usize)
-}
-
 /// Draws the box; returns its query caret `(col, row)` in frame cells and the
 /// exclusive column limit for an IME preedit there (the counter's column).
 pub(in crate::render::renderer) fn build(
@@ -40,16 +20,17 @@ pub(in crate::render::renderer) fn build(
     top_rows: usize,
     total_rows: usize,
     search: &SearchBar,
-    composing: bool,
+    preedit_cells: usize,
     dirty: &mut DirtyRows,
 ) -> Option<((usize, usize), usize)> {
+    let composing = preedit_cells > 0;
     let cols = cells.cols;
     let (x0, y0, w) = geometry(cols, top_rows, total_rows)?;
     const BOX_BG: u32 = 0x1819_2490;
     const BORDER_FG: u32 = 0x585B_7080;
     const TITLE_FG: u32 = 0x89DC_EB80;
     const PROMPT_FG: u32 = 0xA6E3_A180;
-    const QUERY_FG: u32 = 0xF2F2_F780;
+    const QUERY_FG: u32 = super::BAR_QUERY_FG;
     const DIM_FG: u32 = 0x6C70_8680;
     const CURSOR_FG: u32 = 0xCBA6_F780;
     const COUNT_FG: u32 = 0xA6AD_C880;
@@ -116,9 +97,9 @@ pub(in crate::render::renderer) fn build(
 
     // Query, showing its tail when it does not fit, followed by the cursor.
     put(1, 2, '❯', PROMPT_FG);
-    let room = status_x.saturating_sub(6);
+    let room = super::query_room(status_x.saturating_sub(6), preedit_cells);
     let query = search.query.as_str();
-    let (start, ellipsis, caret) = query_layout(query, room);
+    let (start, ellipsis, caret) = super::query_layout(query, room);
     if shows_placeholder(query.is_empty(), composing) {
         let placeholder = if search.regex { "Search (regex)" } else { "Search (literal)" };
         for (i, ch) in placeholder.chars().take(room).enumerate() {
@@ -143,22 +124,12 @@ pub(in crate::render::renderer) fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::{geometry, query_layout};
+    use super::geometry;
 
     #[test]
     fn geometry_needs_room_for_the_box() {
         assert_eq!(geometry(80, 1, 30), Some((33, 1, 46)));
         assert_eq!(geometry(25, 1, 30), None, "narrower than 24 columns");
         assert_eq!(geometry(80, 1, 4), None, "box needs 3 rows below the tab bar");
-    }
-
-    #[test]
-    fn query_layout_shows_the_tail_and_places_the_caret() {
-        assert_eq!(query_layout("abc", 20), (0, false, 3));
-        let long = "a".repeat(30);
-        // 9 chars + the ellipsis fill the 10 cells.
-        assert_eq!(query_layout(&long, 10), (21, true, 10));
-        assert_eq!(query_layout("日本", 20), (0, false, 4));
-        assert_eq!(query_layout("", 20), (0, false, 0));
     }
 }

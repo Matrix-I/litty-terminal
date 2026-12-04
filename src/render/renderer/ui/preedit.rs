@@ -13,7 +13,18 @@ pub(in crate::render::renderer) const BAR_PREEDIT_BG: u32 = 0x1819_2490 | BG_UND
 /// Preedit text and underline colour in the find box and history bar: their
 /// query colour, readable on the fixed slate background whatever the theme's
 /// foreground (`0`, used in the shell) is.
-pub(in crate::render::renderer) const BAR_PREEDIT_FG: u32 = 0xF2F2_F780;
+pub(in crate::render::renderer) const BAR_PREEDIT_FG: u32 = super::BAR_QUERY_FG;
+
+/// Preedit `(fg, bg)`: the bar colours inside the find box or history bar,
+/// the theme foreground (`0`) with an underline at the shell cursor.
+pub(in crate::render::renderer) fn colours(in_bar: bool) -> (u32, u32) {
+    if in_bar { (BAR_PREEDIT_FG, BAR_PREEDIT_BG) } else { (0, BG_UNDERLINE) }
+}
+
+/// Cells `preedit` takes when drawn (zero-width marks take none).
+pub(in crate::render::renderer) fn display_cells(preedit: &str) -> usize {
+    preedit.chars().map(char_width).sum()
+}
 
 /// Draws `preedit` at `cursor` with colours `fg` / `bg`, stopping before column
 /// `limit`, and returns the cursor moved to the end of the composition.
@@ -69,6 +80,22 @@ mod tests {
 
     fn cols(preedit: &str, start: usize, limit: usize) -> Vec<(char, usize, usize)> {
         placements(preedit, start, limit).collect()
+    }
+
+    #[test]
+    fn preedit_cells_count_display_width() {
+        assert_eq!(super::display_cells(""), 0);
+        assert_eq!(super::display_cells("việt"), 4);
+        assert_eq!(super::display_cells("日本"), 4);
+        assert_eq!(super::display_cells("e\u{0301}"), 1, "zero-width marks take no cell");
+    }
+
+    #[test]
+    fn preedit_colours_differ_for_bars_and_the_shell() {
+        use super::{colours, BAR_PREEDIT_BG, BAR_PREEDIT_FG};
+        use crate::terminal::grid::BG_UNDERLINE;
+        assert_eq!(colours(true), (BAR_PREEDIT_FG, BAR_PREEDIT_BG));
+        assert_eq!(colours(false), (0, BG_UNDERLINE));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::pane_row::{build_pane_row, PaneRowCtx};
 use super::ui::{self, DirtyRows};
 use super::{scrollbar_thumb, RenderPane, Renderer, TabBarView, Uniforms, Viewport, MAX_SHIFTED_TABS};
 use crate::render::backend::{CommandEncoder, RenderPass, RenderPipelines, SurfaceFrame};
-use crate::terminal::grid::{Hyperlink, BG_UNDERLINE};
+use crate::terminal::grid::Hyperlink;
 use crate::render::HistoryView;
 use crate::terminal::search::SearchBar;
 use crate::render::PaneRect;
@@ -19,6 +19,13 @@ struct PreeditAnchor {
     limit: usize,
     /// In the find box or history bar rather than the shell.
     in_bar: bool,
+}
+
+/// The IME bar anchor at the start of a frame: the last drawn one while a bar
+/// is open, so a frame that cannot draw (no swapchain image) leaves the IME
+/// area on the bar instead of the shell cursor; `collect_overlays` replaces it.
+fn bar_anchor_at_frame_start(prev: Option<(usize, usize)>, bar_open: bool) -> Option<(usize, usize)> {
+    prev.filter(|_| bar_open)
 }
 
 /// History bar first (it draws over the find box), then the find box, then the
@@ -103,14 +110,14 @@ impl Renderer {
         inspector: Option<&[String]>,
     ) {
         let capture_start = self.frame_capture.as_ref().map(|_| std::time::Instant::now());
+        let is_search_open = history_search.is_some_and(|h| h.is_open) || search.is_open;
         // Set again by `collect_overlays` once this frame draws an open bar.
-        self.ime_bar_anchor = None;
+        self.ime_bar_anchor = bar_anchor_at_frame_start(self.ime_bar_anchor, is_search_open && !panes.is_empty());
         if panes.is_empty() {
             return;
         }
         self.note_overlay_inputs(inspector.is_some(), preedit, hovered_link);
         // Overlays are redrawn every frame on top of the cells.
-        let is_search_open = history_search.is_some_and(|h| h.is_open) || search.is_open;
         // Cell-based overlays stay fixed while open; snap once when opening them.
         if is_search_open || inspector.is_some() {
             snap_fractional_scroll(panes);
@@ -435,20 +442,21 @@ impl Renderer {
                 ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
             }
 
-        // A composition replaces the placeholder of the bar it is drawn in: the
-        // history bar when it is open, else the find box (see `preedit_anchor`).
-        let composing = !preedit.is_empty();
+        // A composition replaces the placeholder of the bar it is drawn in and
+        // takes room from its query: the history bar when it is open, else the
+        // find box (see `preedit_anchor`).
+        let preedit_cells = ui::preedit::display_cells(preedit);
         let history_popup = history_search.and_then(|h| Some((h, self.history_popup_geometry(&h)?)));
 
         let find_caret = if search.is_open {
-            let composing = composing && history_popup.is_none();
-            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, composing, dirty)
+            let preedit_cells = if history_popup.is_none() { preedit_cells } else { 0 };
+            ui::search_box::build(&mut self.cells(cols), top_rows, total_rows, search, preedit_cells, dirty)
         } else {
             None
         };
 
         let history_caret = history_popup.and_then(|(search, popup)| {
-            ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, composing, dirty)
+            ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, preedit_cells, dirty)
         });
 
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
@@ -460,11 +468,7 @@ impl Renderer {
         let mut cursor = active_cur;
         if let Some(a) = anchor
             && !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit {
-                let (fg, bg) = if a.in_bar {
-                    (ui::preedit::BAR_PREEDIT_FG, ui::preedit::BAR_PREEDIT_BG)
-                } else {
-                    (0, BG_UNDERLINE)
-                };
+                let (fg, bg) = ui::preedit::colours(a.in_bar);
                 let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, fg, bg, dirty);
                 if !a.in_bar {
                     cursor = Some(end);
@@ -676,6 +680,14 @@ pub(super) fn output_alpha(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_bar_anchor_survives_a_frame_start_only_while_a_bar_is_open() {
+        use super::bar_anchor_at_frame_start;
+        assert_eq!(bar_anchor_at_frame_start(Some((5, 0)), true), Some((5, 0)));
+        assert_eq!(bar_anchor_at_frame_start(Some((5, 0)), false), None);
+        assert_eq!(bar_anchor_at_frame_start(None, true), None);
+    }
+
     use super::{preedit_anchor, PreeditAnchor};
 
     #[test]

@@ -11,12 +11,6 @@ use crate::input::{Key, NamedKey};
 use crate::paste::history_insert_payload;
 use crate::platform::clipboard::paste_from_clipboard;
 
-/// Whether `key` is a built-in Paste chord (`Ctrl+Shift+V`, `Shift+Insert`,
-/// `Cmd+V`): the history bar fills its query instead of losing the key.
-fn is_paste_chord(platform: keymap::Platform, key: &Key, m: keymap::Mods) -> bool {
-    keymap::resolve(platform, key, m, false) == Some(keymap::Action::Paste)
-}
-
 /// Paste the clipboard's first line into the history query.
 pub(super) fn paste_into_history(s: &mut State) {
     if let Some(text) = paste_from_clipboard() {
@@ -26,14 +20,10 @@ pub(super) fn paste_into_history(s: &mut State) {
     }
 }
 
-/// Keys while the history search popup is open. Paste chords fill the query.
+/// Keys while the history search popup is open (paste is handled by the caller).
 /// Returns `false` for keys the popup does not consume (e.g. `Cmd+1`, `Alt+X`),
 /// which then go through normal shortcut handling.
 pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bool {
-    if is_paste_chord(keymap::PLATFORM, key, m) {
-        paste_into_history(s);
-        return true;
-    }
     let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
     let hs = &mut s.history_search;
     match key {
@@ -81,8 +71,9 @@ pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mod
     true
 }
 
-/// Keys while the find box is open. Returns `false` for keys it does not consume
-/// (e.g. `Cmd+V`, `Ctrl+Shift+V`, `Cmd+1`), which go through shortcut handling.
+/// Keys while the find box is open; paste chords are handled by the caller.
+/// Returns `false` for keys it does not consume (e.g. `Cmd+1`), which go through
+/// shortcut handling.
 pub(super) fn handle_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> bool {
     let plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.sup;
     match key {
@@ -168,7 +159,7 @@ fn rerun_search(s: &mut State, live: bool) {
     if s.search.pane_id != Some(pane.id) { s.search.snapshot = None; }
     s.search.pane_id = Some(pane.id);
     // Copy the text under the lock, match outside it.
-    let (matches, seq, copy) = match s.search.compile() {
+    let (matches, seq, copy, find) = match s.search.compile() {
         Some(re) => {
             let snapshot = s.search.snapshot.take();
             let (text, seq, copy) = {
@@ -178,11 +169,13 @@ fn rerun_search(s: &mut State, live: bool) {
                 let text = match snapshot { Some(snapshot) => grid.search_text_reusing(snapshot), None => grid.search_text() };
                 (text, grid.output_seq, copy_start.elapsed())
             };
+            let find_start = std::time::Instant::now();
             let matches = text.find(&re);
+            let find = find_start.elapsed();
             if text.reusable() { s.search.snapshot = Some(text); }
-            (matches, seq, copy)
+            (matches, seq, copy, find)
         }
-        None => (Vec::new(), pane.grid.lock().output_seq, std::time::Duration::ZERO),
+        None => (Vec::new(), pane.grid.lock().output_seq, std::time::Duration::ZERO, std::time::Duration::ZERO),
     };
     {
         let mut g = pane.grid.lock();
@@ -195,7 +188,7 @@ fn rerun_search(s: &mut State, live: bool) {
         }
         (s.search.current, s.search.total) = g.search_status();
     }
-    s.search.mark_refreshed(seq, std::time::Instant::now(), copy);
+    s.search.mark_refreshed(seq, std::time::Instant::now(), copy, find);
     s.renderer.invalidate();
     s.window.request_redraw();
 }
@@ -216,34 +209,4 @@ pub(super) fn close_search(s: &mut State) {
     s.search.close();
     s.renderer.invalidate();
     s.window.request_redraw();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_paste_chord;
-    use crate::input::{Key, NamedKey};
-    use crate::keymap::{Mods, Platform};
-
-    fn mods(ctrl: bool, shift: bool, sup: bool) -> Mods {
-        Mods { ctrl, shift, sup, ..Mods::default() }
-    }
-
-    #[test]
-    fn linux_paste_chords_are_recognised() {
-        assert!(is_paste_chord(Platform::Linux, &Key::Character("V".into()), mods(true, true, false)));
-        assert!(is_paste_chord(Platform::Linux, &Key::Named(NamedKey::Insert), mods(false, true, false)));
-    }
-
-    #[test]
-    fn the_macos_paste_chord_is_recognised() {
-        assert!(is_paste_chord(Platform::MacOs, &Key::Character("v".into()), mods(false, false, true)));
-    }
-
-    #[test]
-    fn other_chords_are_not_paste() {
-        assert!(!is_paste_chord(Platform::Linux, &Key::Character("v".into()), mods(true, false, false)));
-        assert!(!is_paste_chord(Platform::Linux, &Key::Character("x".into()), mods(true, false, false)));
-        assert!(!is_paste_chord(Platform::Linux, &Key::Character("R".into()), mods(true, true, false)));
-        assert!(!is_paste_chord(Platform::Linux, &Key::Named(NamedKey::Insert), mods(true, false, false)));
-    }
 }

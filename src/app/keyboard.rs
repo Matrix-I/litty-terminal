@@ -4,6 +4,7 @@ use super::actions::run_action;
 use super::ai_bridge::handle_ai_requests;
 use super::search_ui::handle_history_search_key;
 use super::search_ui::handle_search_key;
+use super::search_ui::paste_into_history;
 use super::state::State;
 use super::terminal_io::write_pane_input;
 use super::terminal_io::write_pty;
@@ -37,31 +38,41 @@ pub(super) fn handle_key(
     }
     s.cursor_blink_epoch = std::time::Instant::now();
 
-    if s.history_search.is_open && handle_history_search_key(s, &ev.logical, m) {
-        consume_key(s, ev);
-        return;
+    if s.history_search.is_open {
+        // A key pastes here exactly when its effective binding is paste (user
+        // `keybind` first).
+        if keymap::history_bar_pastes(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m) {
+            paste_into_history(s);
+            consume_key(s, ev);
+            return;
+        }
+        if handle_history_search_key(s, &ev.logical, m) {
+            consume_key(s, ev);
+            return;
+        }
     }
 
     let alt_screen = s.tabs.get(s.active).and_then(|t| t.active_pane()).is_some_and(|p| p.grid.lock().alt_active);
     if s.search.is_open {
         // Keys belong to the search box; shortcuts it does not consume still work,
-        // but nothing reaches the shell.
+        // but nothing reaches the shell. Paste and fall-through keys follow the
+        // effective binding (user `keybind` first).
         consume_key(s, ev);
-        if !handle_search_key(s, &ev.logical, m)
-            && let Some(action) = keymap::resolve(keymap::PLATFORM, &ev.logical, m, alt_screen) {
-                run_action(s, action, waker);
+        match keymap::find_box_key(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m, alt_screen) {
+            keymap::FindBoxKey::Paste => {
+                run_action(s, keymap::Action::Paste, waker);
             }
+            keymap::FindBoxKey::Box(action) => {
+                if !handle_search_key(s, &ev.logical, m)
+                    && let Some(action) = action {
+                        run_action(s, action, waker);
+                    }
+            }
+        }
         return;
     }
     // User `keybind` entries come first; the last matching one wins.
-    let unshifted_key = &ev.unshifted;
-    let user_binding = s
-        .config
-        .keybinds
-        .iter()
-        .rev()
-        .find(|(t, _)| keymap::trigger_matches(t, unshifted_key, &ev.logical, m))
-        .map(|(_, b)| b.clone());
+    let user_binding = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m).cloned();
     let builtin = match user_binding {
         Some(keymap::Binding::Action(action)) => {
             run_action(s, action, waker);

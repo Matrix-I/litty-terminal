@@ -19,8 +19,9 @@ pub(crate) const ASCII_RUN: usize = 1usize << (usize::BITS - 1);
 /// the scrollback under the grid lock.
 pub const LIVE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// A live refresh waits at least this many times the last scrollback copy, so
-/// the copy holds the grid lock at most ~10% of the time while output streams.
+/// A live refresh waits at least this many times the last refresh's cost (the
+/// scrollback copy under the grid lock plus matching it on the main thread), so
+/// refreshes take at most ~10% of the time while output streams.
 pub const LIVE_REFRESH_COST_FACTOR: u32 = 10;
 
 /// What the open find box should do about the pane's output.
@@ -38,18 +39,19 @@ impl SearchBar {
         if !self.is_open || output_seq == self.seen_output {
             return LiveRefresh::Idle;
         }
-        let wait = LIVE_REFRESH_INTERVAL.max(self.last_copy.saturating_mul(LIVE_REFRESH_COST_FACTOR));
+        let wait = LIVE_REFRESH_INTERVAL.max(self.last_cost.saturating_mul(LIVE_REFRESH_COST_FACTOR));
         match self.refreshed_at.map(|t| t + wait) {
             Some(due) if now < due => LiveRefresh::At(due),
             _ => LiveRefresh::Now,
         }
     }
 
-    /// `copy`: how long the grid lock was held to copy the scrollback.
-    pub fn mark_refreshed(&mut self, output_seq: u64, now: std::time::Instant, copy: std::time::Duration) {
+    /// `copy`: how long the grid lock was held to copy the scrollback; `find`:
+    /// how long matching the copy took. Both delay the next live refresh.
+    pub fn mark_refreshed(&mut self, output_seq: u64, now: std::time::Instant, copy: std::time::Duration, find: std::time::Duration) {
         self.seen_output = output_seq;
         self.refreshed_at = Some(now);
-        self.last_copy = copy;
+        self.last_cost = copy.saturating_add(find);
     }
 }
 
@@ -72,12 +74,12 @@ pub struct SearchBar {
     /// When the query last ran, for the live refresh throttle.
     refreshed_at: Option<std::time::Instant>,
     /// Grid lock time of the last scrollback copy, for the live refresh backoff.
-    last_copy: std::time::Duration,
+    last_cost: std::time::Duration,
 }
 
 impl SearchBar {
     pub fn new() -> Self {
-        SearchBar { is_open: false, query: String::new(), regex: true, invalid: false, pane_id: None, current: None, total: 0, snapshot: None, seen_output: u64::MAX, refreshed_at: None, last_copy: std::time::Duration::ZERO }
+        SearchBar { is_open: false, query: String::new(), regex: true, invalid: false, pane_id: None, current: None, total: 0, snapshot: None, seen_output: u64::MAX, refreshed_at: None, last_cost: std::time::Duration::ZERO }
     }
 
     pub fn open(&mut self) {
@@ -97,7 +99,7 @@ impl SearchBar {
         // A reopened box counts as not searched yet.
         self.refreshed_at = None;
         self.seen_output = u64::MAX;
-        self.last_copy = std::time::Duration::ZERO;
+        self.last_cost = std::time::Duration::ZERO;
     }
 
     pub fn append_char(&mut self, c: char) {
@@ -327,7 +329,7 @@ mod tests {
         let mut bar = SearchBar::new();
         assert_eq!(bar.live_refresh(1, t0), LiveRefresh::Idle, "closed box");
         bar.open();
-        bar.mark_refreshed(1, t0, std::time::Duration::ZERO);
+        bar.mark_refreshed(1, t0, std::time::Duration::ZERO, std::time::Duration::ZERO);
         assert_eq!(bar.live_refresh(1, t0 + LIVE_REFRESH_INTERVAL * 5), LiveRefresh::Idle, "no new output");
         assert_eq!(bar.live_refresh(2, t0 + LIVE_REFRESH_INTERVAL / 2), LiveRefresh::At(t0 + LIVE_REFRESH_INTERVAL));
         assert_eq!(bar.live_refresh(2, t0 + LIVE_REFRESH_INTERVAL), LiveRefresh::Now);
@@ -373,7 +375,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut bar = SearchBar::new();
         bar.open();
-        bar.mark_refreshed(1, t0, std::time::Duration::from_millis(1));
+        bar.mark_refreshed(1, t0, std::time::Duration::from_millis(1), std::time::Duration::ZERO);
         assert_eq!(bar.live_refresh(2, t0 + std::time::Duration::from_millis(10)), LiveRefresh::At(t0 + LIVE_REFRESH_INTERVAL));
         assert_eq!(bar.live_refresh(2, t0 + LIVE_REFRESH_INTERVAL), LiveRefresh::Now);
     }
@@ -384,8 +386,19 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let mut bar = SearchBar::new();
         bar.open();
-        bar.mark_refreshed(1, t0, ms(50));
+        bar.mark_refreshed(1, t0, ms(50), std::time::Duration::ZERO);
         assert_eq!(bar.live_refresh(2, t0 + ms(200)), LiveRefresh::At(t0 + ms(500)));
+        assert_eq!(bar.live_refresh(2, t0 + ms(499)), LiveRefresh::At(t0 + ms(500)));
+        assert_eq!(bar.live_refresh(2, t0 + ms(500)), LiveRefresh::Now);
+    }
+
+    #[test]
+    fn live_refresh_waits_for_the_match_time_too() {
+        let ms = std::time::Duration::from_millis;
+        let t0 = std::time::Instant::now();
+        let mut bar = SearchBar::new();
+        bar.open();
+        bar.mark_refreshed(1, t0, ms(1), ms(49));
         assert_eq!(bar.live_refresh(2, t0 + ms(499)), LiveRefresh::At(t0 + ms(500)));
         assert_eq!(bar.live_refresh(2, t0 + ms(500)), LiveRefresh::Now);
     }
@@ -396,12 +409,12 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let mut bar = SearchBar::new();
         bar.open();
-        bar.mark_refreshed(1, t0, ms(50));
+        bar.mark_refreshed(1, t0, ms(50), std::time::Duration::ZERO);
         let t1 = t0 + ms(500);
-        bar.mark_refreshed(2, t1, ms(1));
+        bar.mark_refreshed(2, t1, ms(1), std::time::Duration::ZERO);
         assert_eq!(bar.live_refresh(3, t1 + ms(10)), LiveRefresh::At(t1 + LIVE_REFRESH_INTERVAL), "fast copy shortens the wait");
         let t2 = t1 + ms(200);
-        bar.mark_refreshed(3, t2, ms(50));
+        bar.mark_refreshed(3, t2, ms(50), std::time::Duration::ZERO);
         assert_eq!(bar.live_refresh(4, t2 + ms(10)), LiveRefresh::At(t2 + ms(500)), "slow copy lengthens it");
     }
 

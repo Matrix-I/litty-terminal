@@ -62,6 +62,19 @@ class Keyboard:
         self.x.XCloseDisplay(self.display)
 
 
+PROBE_SHELL = '''#!/usr/bin/python3
+import json,os,tty
+fd=os.open(os.environ['LITTY_PROBE_EVENTS'],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+tty.setraw(0)
+os.write(fd,(json.dumps({'ready':os.getpid()})+'\\n').encode())
+os.write(1,b'\\x1b[2J\\x1b[H\\x1b[?1000h\\x1b[?1006h\\x1b[16t\\x1b[>9u\\x1b[6n')
+while True:
+    data=os.read(0,4096)
+    if not data: break
+    os.write(fd,(json.dumps({'pid':os.getpid(),'hex':data.hex()})+'\\n').encode())
+'''
+
+
 def main():
     binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/litty').resolve())
     processes = []
@@ -72,24 +85,17 @@ def main():
         (home / '.litty').mkdir(parents=True)
         (home / '.litty/config').write_text(
             'auto-update = off\nshell-integration = none\nconfirm-close-surface = false\n'
-            'window-padding-x = 8\nwindow-padding-y = 8\ntitle = Litty Linux probe\n')
+            'window-padding-x = 8\nwindow-padding-y = 8\ntitle = Litty Linux probe\n'
+            'keybind = ctrl+alt+p=paste_from_clipboard\n')
+        history = home / 'history'
+        history.write_text('echo old-marker-litty\necho recent-entry\n')
         runtime = root / 'runtime'
         runtime.mkdir(mode=0o700)
         events = root / 'keys.jsonl'
         shell = root / 'probe-shell'
-        shell.write_text('''#!/usr/bin/python3
-import json,os,tty
-fd=os.open(os.environ['LITTY_PROBE_EVENTS'],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
-tty.setraw(0)
-os.write(fd,(json.dumps({'ready':os.getpid()})+'\\n').encode())
-os.write(1,b'\\x1b[2J\\x1b[H\\x1b[?1000h\\x1b[?1006h\\x1b[16t\\x1b[>9u\\x1b[6n')
-while True:
-    data=os.read(0,4096)
-    if not data: break
-    os.write(fd,(json.dumps({'pid':os.getpid(),'hex':data.hex()})+'\\n').encode())
-''')
+        shell.write_text(PROBE_SHELL)
         shell.chmod(0o700)
-        env = dict(os.environ, HOME=str(home), SHELL=str(shell),
+        env = dict(os.environ, HOME=str(home), SHELL=str(shell), HISTFILE=str(history),
                    LITTY_PROBE_EVENTS=str(events), XDG_RUNTIME_DIR=str(runtime), WINIT_UNIX_BACKEND='x11')
         env.pop('WAYLAND_DISPLAY', None)
         log = (root / 'litty.log').open('w+')
@@ -170,6 +176,104 @@ while True:
             keypad = press('KP_Home')
             assert mods(keypad, 57423) & 128 == 0, keypad
             print('PASS X11 synthetic Caps/Num Lock Kitty modifiers', flush=True)
+
+            # History bar paste through a user keybind: the pasted query
+            # selects the older entry, so Enter runs it, not the newest one.
+            clip = subprocess.Popen(['xclip', '-quiet', '-selection', 'clipboard'],
+                                    stdin=subprocess.PIPE, stdout=log, stderr=log, env=env)
+            processes.append(clip)
+            clip.stdin.write(b'old-marker')
+            clip.stdin.close()
+            time.sleep(.3)
+            start = len(records())
+            run('xdotool', 'key', '--delay', '150', 'ctrl+r', 'ctrl+alt+p', 'Return')
+            wait_for(lambda: since(start), lambda d: b'echo old-marker-litty\r' in d,
+                     'history bar pasted the user-bound clipboard')
+            print('PASS X11 history bar pastes through a user keybind', flush=True)
+        except Exception:
+            log.flush()
+            print(log.name + ':\n' + pathlib.Path(log.name).read_text(), file=sys.stderr)
+            print('key records:', records(), file=sys.stderr)
+            raise
+        finally:
+            for process in reversed(processes):
+                process.terminate()
+            for process in reversed(processes):
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            log.close()
+            keyboard.close()
+    ime_history_smoke(binary)
+
+
+def ime_history_smoke(binary):
+    """IBus Unikey (Telex) commits into the open history bar, not the shell."""
+    processes = []
+    keyboard = Keyboard()
+    with tempfile.TemporaryDirectory(prefix='litty-x11-ime-') as temporary:
+        root = pathlib.Path(temporary)
+        home = root / 'home'
+        (home / '.litty').mkdir(parents=True)
+        (home / '.litty/config').write_text(
+            'auto-update = off\nshell-integration = none\nconfirm-close-surface = false\n')
+        history = home / 'history'
+        history.write_text('echo việt-marker\necho recent-entry\n')
+        runtime = root / 'runtime'
+        runtime.mkdir(mode=0o700)
+        events = root / 'keys.jsonl'
+        shell = root / 'probe-shell'
+        shell.write_text(PROBE_SHELL)
+        shell.chmod(0o700)
+        env = dict(os.environ, HOME=str(home), SHELL=str(shell), HISTFILE=str(history),
+                   LITTY_PROBE_EVENTS=str(events), XDG_RUNTIME_DIR=str(runtime),
+                   WINIT_UNIX_BACKEND='x11', XMODIFIERS='@im=ibus', GTK_IM_MODULE='ibus',
+                   LC_ALL='C.UTF-8')
+        env.pop('WAYLAND_DISPLAY', None)
+        log = (root / 'litty.log').open('w+')
+
+        def records():
+            if not events.exists():
+                return []
+            return [json.loads(line) for line in events.read_text().splitlines()]
+
+        def since(start):
+            return b''.join(bytes.fromhex(x['hex']) for x in records()[start:] if 'hex' in x)
+
+        try:
+            processes.append(subprocess.Popen(['ibus-daemon', '-rx'], stdout=log, stderr=log, env=env))
+            processes.append(subprocess.Popen(['openbox'], stdout=log, stderr=log, env=env))
+            # `ibus engine NAME` exits 1 when its setxkbmap step fails under
+            # Xvfb even though the engine is set, so read the active engine back.
+            def unikey_active():
+                run('ibus', 'engine', 'Unikey', check=False, env=env)
+                return run('ibus', 'engine', check=False, env=env).stdout.strip()
+            wait_for(unikey_active, lambda name: name == 'Unikey', 'ibus Unikey engine', seconds=10)
+            app = subprocess.Popen([binary], stdout=log, stderr=log, env=env)
+            processes.append(app)
+            wait_for(records, lambda r: any('ready' in x for x in r), 'IME run shell start')
+            window = wait_for(lambda: run('xdotool', 'search', '--onlyvisible', '--pid', str(app.pid),
+                                          check=False).stdout.split(),
+                              lambda v: len(v) == 1, 'IME run window')[0]
+            run('xdotool', 'windowactivate', '--sync', window)
+            # The window's input context only picks up the engine selected
+            # after it exists, so select it again now that it is focused.
+            wait_for(unikey_active, lambda name: name == 'Unikey', 'ibus Unikey engine', seconds=10)
+            time.sleep(1)
+            start = len(records())
+            run('xdotool', 'key', 'ctrl+r')
+            time.sleep(1)
+            # Raw XTEST keys so IBus sees real key events; space commits the
+            # Telex syllable, then Enter runs the entry the query selects.
+            for key in ['v', 'i', 'e', 'e', 't', 'j', 'space']:
+                keyboard.press(key)
+            time.sleep(.5)
+            keyboard.press('Return')
+            wait_for(lambda: since(start), lambda d: 'echo việt-marker\r'.encode() in d,
+                     'Telex commit filled the history query')
+            print('PASS X11 IME commit goes to the history bar', flush=True)
         except Exception:
             log.flush()
             print(log.name + ':\n' + pathlib.Path(log.name).read_text(), file=sys.stderr)

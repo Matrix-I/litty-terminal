@@ -457,6 +457,45 @@ pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> 
     }
 }
 
+/// The last user `keybind` entry matching the key, if any.
+pub fn user_binding<'a>(keybinds: &'a [(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> Option<&'a Binding> {
+    keybinds.iter().rev().find(|(t, _)| trigger_matches(t, unshifted, logical, m)).map(|(_, b)| b)
+}
+
+/// The action a key runs: its last matching user `keybind` decides (`unbind`,
+/// `text:` and `ignore` run none), else the built-in table.
+pub fn effective_action(user: Option<&Binding>, builtin: Option<Action>) -> Option<Action> {
+    match user {
+        Some(Binding::Action(action)) => Some(*action),
+        Some(_) => None,
+        None => builtin,
+    }
+}
+
+/// What a key does while the find box is open.
+#[derive(Debug, PartialEq)]
+pub enum FindBoxKey {
+    /// The effective binding is Paste: paste into the query before the box sees the key.
+    Paste,
+    /// Let the box handle the key; if it does not, run this action (user `keybind` first).
+    Box(Option<Action>),
+}
+
+pub fn find_box_key(platform: Platform, keybinds: &[(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods, alt_screen: bool) -> FindBoxKey {
+    let user = user_binding(keybinds, unshifted, logical, m);
+    match effective_action(user, resolve(platform, logical, m, alt_screen)) {
+        Some(Action::Paste) => FindBoxKey::Paste,
+        action => FindBoxKey::Box(action),
+    }
+}
+
+/// Whether a key pastes into the open history bar (effective binding is Paste;
+/// built-ins without alt screen).
+pub fn history_bar_pastes(platform: Platform, keybinds: &[(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> bool {
+    let user = user_binding(keybinds, unshifted, logical, m);
+    effective_action(user, resolve(platform, logical, m, false)) == Some(Action::Paste)
+}
+
 /// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
 /// its own: none of them types anything, so none resets the view.
 pub fn is_modifier_key(key: &Key) -> bool {
@@ -1010,8 +1049,102 @@ mod tests {
     const CTRL_ALT: Mods = Mods { ctrl: true, alt: true, ..NONE };
     const ALT: Mods = Mods { alt: true, ..NONE };
 
+    #[test]
+    fn user_binding_takes_the_last_matching_entry() {
+        let binds = vec![
+            (parse_trigger("ctrl+v").unwrap(), Binding::Action(Action::Paste)),
+            (parse_trigger("ctrl+v").unwrap(), Binding::Ignore),
+        ];
+        assert_eq!(user_binding(&binds, &ch("v"), &ch("v"), CTRL), Some(&Binding::Ignore));
+        assert_eq!(user_binding(&binds, &ch("x"), &ch("x"), CTRL), None);
+        assert_eq!(user_binding(&[], &ch("v"), &ch("v"), CTRL), None);
+    }
+
     fn ch(c: &str) -> Key {
         Key::Character(c.to_string())
+    }
+
+    fn bind(trigger: &str, action: &str) -> Vec<(Trigger, Binding)> {
+        vec![(parse_trigger(trigger).unwrap(), parse_binding(action).unwrap())]
+    }
+
+    fn find_key(binds: &[(Trigger, Binding)], unshifted: &str, logical: &str, m: Mods) -> FindBoxKey {
+        find_box_key(Platform::Linux, binds, &ch(unshifted), &ch(logical), m, false)
+    }
+
+    #[test]
+    fn find_box_pastes_on_shift_insert() {
+        let insert = Key::Named(NamedKey::Insert);
+        let m = Mods { shift: true, ..NONE };
+        assert_eq!(find_box_key(Platform::Linux, &[], &insert, &insert, m, false), FindBoxKey::Paste);
+    }
+
+    #[test]
+    fn find_box_pastes_on_a_user_paste_bind() {
+        let binds = bind("ctrl+shift+f", "paste_from_clipboard");
+        assert_eq!(find_key(&binds, "f", "F", CTRL_SHIFT), FindBoxKey::Paste);
+    }
+
+    #[test]
+    fn find_box_unbind_removes_the_builtin_fall_through() {
+        assert_eq!(find_key(&[], "w", "W", CTRL_SHIFT), FindBoxKey::Box(Some(Action::CloseTab)));
+        assert_eq!(find_key(&bind("ctrl+shift+w", "unbind"), "w", "W", CTRL_SHIFT), FindBoxKey::Box(None));
+    }
+
+    #[test]
+    fn find_box_fall_through_runs_the_user_action() {
+        assert_eq!(find_key(&bind("ctrl+shift+w", "new_tab"), "w", "W", CTRL_SHIFT), FindBoxKey::Box(Some(Action::NewTab)));
+    }
+
+    #[test]
+    fn find_box_plain_text_falls_through_to_nothing() {
+        assert_eq!(find_key(&[], "a", "a", NONE), FindBoxKey::Box(None));
+    }
+
+    #[test]
+    fn history_bar_pastes_follows_the_effective_binding() {
+        let hist = |binds: &[(Trigger, Binding)], u: &str, l: &str, m: Mods| history_bar_pastes(Platform::Linux, binds, &ch(u), &ch(l), m);
+        assert!(hist(&[], "v", "V", CTRL_SHIFT));
+        assert!(hist(&bind("ctrl+alt+p", "paste_from_clipboard"), "p", "p", Mods { ctrl: true, alt: true, ..NONE }));
+        assert!(!hist(&bind("ctrl+shift+v", "unbind"), "v", "V", CTRL_SHIFT));
+        assert!(!hist(&[], "v", "v", CTRL));
+    }
+
+    fn effective(binds: &[(Trigger, Binding)], key: &Key, m: Mods) -> Option<Action> {
+        effective_action(user_binding(binds, key, key, m), resolve(Platform::Linux, key, m, false))
+    }
+
+    #[test]
+    fn builtin_paste_chords_are_effective_without_user_binds() {
+        assert_eq!(effective(&[], &ch("V"), CTRL_SHIFT), Some(Action::Paste));
+        assert_eq!(effective(&[], &Key::Named(NamedKey::Insert), Mods { shift: true, ..NONE }), Some(Action::Paste));
+        assert_eq!(effective_action(None, resolve(Platform::MacOs, &ch("v"), CMD, false)), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("v"), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &Key::Named(NamedKey::Insert), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("x"), CTRL), Some(Action::Paste));
+        assert_ne!(effective(&[], &ch("R"), CTRL_SHIFT), Some(Action::Paste));
+    }
+
+    #[test]
+    fn a_user_paste_bind_is_effective() {
+        let binds = vec![(parse_trigger("ctrl+alt+p").unwrap(), parse_binding("paste_from_clipboard").unwrap())];
+        assert_eq!(effective(&binds, &ch("p"), Mods { ctrl: true, alt: true, ..NONE }), Some(Action::Paste));
+    }
+
+    #[test]
+    fn unbind_removes_the_builtin_paste() {
+        let binds = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Unbind)];
+        assert_eq!(effective(&binds, &ch("V"), CTRL_SHIFT), None);
+    }
+
+    #[test]
+    fn a_user_action_overrides_a_builtin_paste_chord() {
+        let binds = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Action(Action::NewTab))];
+        assert_eq!(effective(&binds, &ch("V"), CTRL_SHIFT), Some(Action::NewTab));
+        let text = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Text(b"x".to_vec()))];
+        assert_eq!(effective(&text, &ch("V"), CTRL_SHIFT), None);
+        let ignore = vec![(parse_trigger("ctrl+shift+v").unwrap(), Binding::Ignore)];
+        assert_eq!(effective(&ignore, &ch("V"), CTRL_SHIFT), None);
     }
 
     fn mac(key: &Key, m: Mods) -> Option<Action> {

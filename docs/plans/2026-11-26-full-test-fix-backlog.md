@@ -894,37 +894,61 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   query untested; `set_ime_cursor_area` is a no-op on macOS
   (`src/platform/macos/native/window.rs:586`), so the candidate window does
   not follow the bars.
-- [ ] **Follow-up** (S4, L) — the find box swallows `Shift+Insert`
+- [x] **Follow-up** (S4, L) — the find box swallows `Shift+Insert`
   (`src/app/search_ui.rs` `handle_search_key`); the history bar pastes it.
-- [ ] **Follow-up** (S4, L) — a user `keybind` mapping another chord to
+  Status: done on `fix/linux-bar-followups` (843ad20, 036c8fb).
+- [x] **Follow-up** (S4, L) — a user `keybind` mapping another chord to
   `paste` is swallowed while the history bar is open.
-- [ ] **Follow-up** (S4, L) — find's full scan scales with a large
+  Status: done on `fix/linux-bar-followups` (7e68a88, 036c8fb).
+- [x] **Follow-up** (S4, L) — find's full scan scales with a large
   configured `scrollback-limit` (dense `.` takes about 130 ms at 100 MB,
   inferred, not measured end to end); live refresh pacing ignores find
   time. Even at the default scrollback, dense `.` takes 12.4–14.1 ms
   (release, i5-8365U) against the 16 ms budget, so little headroom.
-- [ ] **Follow-up** (S4, L) — `is_paste_chord` uses the built-in key
+  Status: done on `fix/linux-bar-followups` (714e42e: live refresh paced on copy + match time); the remaining scan scaling is recorded as a new follow-up below.
+- [x] **Follow-up** (S4, L) — `is_paste_chord` uses the built-in key
   table, so a user who rebinds `Ctrl+Shift+V` still pastes in the history
   bar.
-- [ ] **Follow-up** (S4, L) — no test pins the bar-vs-shell preedit colour
+  Status: done on `fix/linux-bar-followups` (7e68a88).
+- [x] **Follow-up** (S4, L) — no test pins the bar-vs-shell preedit colour
   choice (`src/render/renderer/frame.rs` `collect_overlays`, the `(fg, bg)` choice).
-- [ ] **Follow-up** (S4, L) — the colour `0xF2F2_F780` is duplicated in
+  Status: done on `fix/linux-bar-followups` (5285f8b).
+- [x] **Follow-up** (S4, L) — the colour `0xF2F2_F780` is duplicated in
   `QUERY_FG` (twice) and `BAR_PREEDIT_FG`; share one constant.
-- [ ] **Follow-up** (S4, L) — the bar query layouts reserve no room for
+  Status: done on `fix/linux-bar-followups` (580d3bd).
+- [x] **Follow-up** (S4, L) — the bar query layouts reserve no room for
   the preedit: with a full query only 1–2 preedit cells show
   (`src/render/renderer/ui/search_box.rs:119,141`;
   `src/render/renderer/ui/history_popup.rs`, which also shows the head of
   a long query, not the tail).
-- [ ] **Follow-up** (S4, L) — if `acquire_frame` fails while a bar is
+  Status: done on `fix/linux-bar-followups` (a993c8b, cb5d133, 451358e).
+- [x] **Follow-up** (S4, L) — if `acquire_frame` fails while a bar is
   open, `ime_bar_anchor` is `None` and the IME area jumps to the shell
   cursor for that frame (`src/render/renderer/frame.rs:107,135`).
-- [ ] **Follow-up** (S4, L) — the `warm_overlay_builders_do_not_allocate`
+  Status: done on `fix/linux-bar-followups` (5d81230).
+- [x] **Follow-up** (S4, L) — the `warm_overlay_builders_do_not_allocate`
   GPU test, including its preedit and placeholder asserts, is not in CI's
   Xvfb/lavapipe list (`.github/workflows/ci.yml:114-133`).
-- [ ] **Follow-up** (S4, L) — the history-paste and bar-preedit call-site
+  Status: done on `fix/linux-bar-followups` (1587f66).
+- [x] **Follow-up** (S4, L) — the history-paste and bar-preedit call-site
   wiring (`src/app/search_ui.rs:33-36`, `src/render/renderer/frame.rs`
   `collect_overlays`, `src/app/window.rs:640`) is covered only by a manual
   Xvfb e2e; add those scenarios to an automated X11 smoke.
+  Status: done on `fix/linux-bar-followups` (4354bad: Telex commit only; preedit pixels remain a follow-up below).
+- [ ] **Follow-up** (S4, H) — find's keystroke-triggered full scan still
+  scales with `scrollback-limit` (~130 ms inferred at 100 MB); needs an
+  incremental or bounded scan. Live refresh is now paced on copy + match
+  time (fix/linux-bar-followups).
+- [ ] **Follow-up** (S4, L) — (macOS) macOS pass for
+  fix/linux-bar-followups: compile, clippy, `Cmd+V` into find and history
+  bars.
+- [ ] **Follow-up** (S4, L) — history bar and find box: chords the bar
+  consumes (`search_ui.rs` Ctrl arms, `_ => return true`) never reach
+  non-paste user keybinds.
+- [ ] **Follow-up** (S4, L) — bar preedit pixels and the
+  `window.rs:640` IME-area wiring have no automated e2e (the X11 smoke
+  checks the Telex commit only).
+- [ ] **Follow-up** (S4, L) — `render::renderer::tests::rounded_corners_fade_a_premultiplied_frame` fails inside the Linux test container (lavapipe) on origin/main too, while it passes on the host; `scripts/linux/run.sh` stops there, so the Wayland smokes do not run in the container. Found 2026-12-04 on fix/linux-bar-followups.
 
 ## 8. Performance — `perf/<topic>`
 
