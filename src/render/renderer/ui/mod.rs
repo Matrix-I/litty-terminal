@@ -194,11 +194,13 @@ fn warm_overlay_builders_do_not_allocate() {
         assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,preedit_cells,&mut dirty); }), 0);
         assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,preedit_cells,&mut dirty); }), 0);
     }
-    history.query = wide.as_str();
+    // A distinct last char: the repeating `wide` would also match a head cut.
+    let tail_query = format!("{wide}x");
+    history.query = tail_query.as_str();
     let (col, _) = history_popup::query_caret(geometry, history.query, 0).unwrap();
     history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);
-    let (_, right) = cells.atlas.glyph_slots(cells.queue, '😀' as u32, 2, crate::render::atlas::GlyphStyle::default());
-    assert_eq!(cells.instances[(hy + 1) * 160 + col - 1].glyph, right as u32, "history bar shows the query tail");
+    let (x, _) = cells.atlas.glyph_slots(cells.queue, 'x' as u32, 1, crate::render::atlas::GlyphStyle::default());
+    assert_eq!(cells.instances[(hy + 1) * 160 + col - 1].glyph, x as u32, "history bar shows the query tail");
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty)), 0);
