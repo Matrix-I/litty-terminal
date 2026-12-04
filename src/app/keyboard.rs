@@ -39,11 +39,9 @@ pub(super) fn handle_key(
     s.cursor_blink_epoch = std::time::Instant::now();
 
     if s.history_search.is_open {
-        // Paste follows the effective binding (user `keybind` first), so a
-        // rebound or unbound paste chord behaves here as in the shell.
-        let user = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m);
-        let builtin = keymap::resolve(keymap::PLATFORM, &ev.logical, m, false);
-        if keymap::effective_action(user, builtin) == Some(keymap::Action::Paste) {
+        // A key pastes here exactly when its effective binding is paste (user
+        // `keybind` first).
+        if keymap::history_bar_pastes(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m) {
             paste_into_history(s);
             consume_key(s, ev);
             return;
@@ -60,16 +58,17 @@ pub(super) fn handle_key(
         // but nothing reaches the shell. Paste and fall-through keys follow the
         // effective binding (user `keybind` first).
         consume_key(s, ev);
-        let user = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m);
-        let action = keymap::effective_action(user, keymap::resolve(keymap::PLATFORM, &ev.logical, m, alt_screen));
-        if action == Some(keymap::Action::Paste) {
-            run_action(s, keymap::Action::Paste, waker);
-            return;
-        }
-        if !handle_search_key(s, &ev.logical, m)
-            && let Some(action) = action {
-                run_action(s, action, waker);
+        match keymap::find_box_key(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m, alt_screen) {
+            keymap::FindBoxKey::Paste => {
+                run_action(s, keymap::Action::Paste, waker);
             }
+            keymap::FindBoxKey::Box(action) => {
+                if !handle_search_key(s, &ev.logical, m)
+                    && let Some(action) = action {
+                        run_action(s, action, waker);
+                    }
+            }
+        }
         return;
     }
     // User `keybind` entries come first; the last matching one wins.
