@@ -9,6 +9,16 @@
 use crate::terminal::grid::Selection;
 use crate::terminal::regex_lite::Regex;
 
+/// Most bytes a find box retains in its snapshot while open. It bounds what a
+/// non-ASCII-heavy 100 MB scrollback would hold (~437 MB: every such cell adds
+/// a 24-byte `columns` entry), while ASCII up to 100 MB (~12 MB) and any
+/// content at the 10 MB default stay incremental. Larger snapshots are
+/// dropped and rebuilt on the next keystroke.
+const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Slack, in elements, below which spare capacity is not worth a realloc.
+const SPARE_CAPACITY_FLOOR: usize = 4096;
+
 /// Upper bound on highlighted matches (keeps memory bounded for `.` and friends).
 pub const MAX_MATCHES: usize = 10_000;
 
@@ -87,7 +97,13 @@ impl SearchBar {
     }
 
     /// Keep the snapshot for the next run on this pane.
-    pub(crate) fn keep_snapshot(&mut self, text: SearchText) {
+    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`.
+    pub(crate) fn keep_snapshot(&mut self, mut text: SearchText) {
+        if text.retained_bytes() > MAX_RETAINED_BYTES {
+            self.snapshot = None;
+            return;
+        }
+        text.release_spare_capacity();
         self.snapshot = Some(text);
     }
 
@@ -170,6 +186,29 @@ pub(crate) struct HistoryMark {
 }
 
 impl SearchText {
+    /// Heap bytes the three buffers hold.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.text.capacity()
+            + self.rows.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+    }
+
+    /// Give back capacity left by an earlier, larger build (after a clear the
+    /// buffers keep their peak). Ordinary growth slack, at most 2x, stays so a
+    /// refresh does not reallocate.
+    fn release_spare_capacity(&mut self) {
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity() > 2 * v.len() + SPARE_CAPACITY_FLOOR {
+                v.shrink_to(v.len());
+            }
+        }
+        if self.text.capacity() > 2 * self.text.len() + SPARE_CAPACITY_FLOOR {
+            self.text.shrink_to(self.text.len());
+        }
+        trim(&mut self.rows);
+        trim(&mut self.columns);
+    }
+
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
@@ -619,7 +658,43 @@ fn search_snapshot_is_reused_and_close_releases_buffers() {
     let mut bar = SearchBar::new();
     bar.open();
     bar.keep_snapshot(snapshot);
-    assert!(bar.snapshot.is_some(), "an open box keeps a snapshot of any size");
+    assert!(bar.snapshot.is_some(), "an open box keeps a snapshot under the retention cap");
     bar.close();
     assert!(bar.snapshot.is_none());
+}
+
+#[test]
+fn keep_snapshot_drops_one_over_the_retention_cap() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    let over = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
+    assert!(over.retained_bytes() > MAX_RETAINED_BYTES);
+    bar.keep_snapshot(over);
+    assert!(bar.snapshot.is_none(), "over the cap the next run rebuilds");
+    // Rows and columns count too, at their element sizes.
+    let columns = SearchText { columns: Vec::with_capacity(MAX_RETAINED_BYTES / 24 + 1), ..SearchText::default() };
+    bar.keep_snapshot(columns);
+    assert!(bar.snapshot.is_none(), "column entries count towards the cap");
+    let under = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES), ..SearchText::default() };
+    bar.keep_snapshot(under);
+    assert!(bar.snapshot.is_some(), "exactly at the cap is kept");
+}
+
+#[test]
+fn keep_snapshot_releases_capacity_left_by_a_larger_build() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    let mut text = String::with_capacity(8 * 1024 * 1024);
+    text.push_str("abc");
+    let snapshot = SearchText { text, rows: Vec::with_capacity(100_000), columns: Vec::with_capacity(100_000), ..SearchText::default() };
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().expect("kept");
+    assert_eq!(kept.text, "abc");
+    assert!(kept.retained_bytes() < 64 * 1024, "capacity shrunk, got {}", kept.retained_bytes());
+    // Ordinary growth slack (at most 2x) stays put: no realloc per keystroke.
+    let mut text = String::with_capacity(2000);
+    text.push_str(&"x".repeat(1100));
+    let capacity = text.capacity();
+    bar.keep_snapshot(SearchText { text, ..SearchText::default() });
+    assert_eq!(bar.snapshot.as_ref().unwrap().text.capacity(), capacity);
 }
