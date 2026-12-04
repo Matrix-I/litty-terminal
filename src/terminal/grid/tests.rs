@@ -2843,7 +2843,7 @@ fn incremental_search_text_matches_a_fresh_snapshot() {
         ("screen edit", Box::new(|g, p| p.advance(g, b"\x1b[2;3Hzz"))),
         ("evict", Box::new(move |g, p| p.advance(g, fill.as_bytes()))),
         ("after evict", Box::new(|g, p| p.advance(g, format!("tail 1\r\n{}\r\ntail 2\r\n", "w".repeat(50)).as_bytes()))),
-        ("evict a wrapped line", Box::new(|g, p| p.advance(g, b"e1\r\ne2\r\ne3\r\ne4\r\n"))),
+        ("evict more", Box::new(|g, p| p.advance(g, b"e1\r\ne2\r\ne3\r\ne4\r\n"))),
         ("cluster gc", Box::new(|g, p| { p.advance(g, "c1 👍🏽\r\nc2\r\nc3\r\nc4\r\nc5 🧑\u{200d}🚀\x1b[2K".as_bytes()); g.gc_clusters(); })),
         ("ed3", Box::new(|g, p| p.advance(g, b"\x1b[3J"))),
         ("refill", Box::new(|g, p| p.advance(g, b"r1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\n"))),
@@ -2882,4 +2882,39 @@ fn search_snapshot_keeps_cached_scrollback_until_a_rewrite() {
     let snapshot = g.search_text_reusing(snapshot);
     assert!(!snapshot.text.contains("ONE"), "a rewrite forces a rebuild");
     assert_eq!(snapshot.text, g.search_text().text);
+}
+
+#[test]
+fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
+    let mut g = Grid::new(10, 3);
+    // A tiny per-grid ring (the pattern other eviction tests use), so the
+    // wrapped line is evicted one physical row at a time.
+    g.scrollback = 8;
+    g.cap = 11;
+    g.cells.truncate(g.cap * 10);
+    let mut p = vte::Parser::new();
+    // The wide char after nine ASCII cells does not fit the last column and wraps.
+    p.advance(&mut g, "abcdefghi日本語xyz👍🏽klmnopqrstuvw\r\n".as_bytes());
+    let mut n = 0;
+    while g.history < g.scrollback {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+    }
+    let mut snapshot = g.search_text();
+    assert!(snapshot.text.starts_with("abcdefghi "), "the wrapped line is the oldest history");
+    let mut steps = 0;
+    while snapshot.text.starts_with(|c: char| c != 's') {
+        let first = snapshot.history.expect("main screen keeps a mark").first;
+        p.advance(&mut g, format!("t{steps}\r\n").as_bytes());
+        snapshot = g.search_text_reusing(snapshot);
+        let mark = snapshot.history.expect("main screen keeps a mark");
+        assert_eq!(mark.first, first + 1, "step {steps} must take the drop path, not a rebuild");
+        let fresh = g.search_text();
+        assert_eq!(snapshot.text, fresh.text, "text at step {steps}");
+        assert_eq!(snapshot.rows, fresh.rows, "rows at step {steps}");
+        assert_eq!(snapshot.columns, fresh.columns, "columns at step {steps}");
+        steps += 1;
+        assert!(steps < 20, "the wrapped line never left");
+    }
+    assert!(steps >= 3, "rows were dropped from inside the wrapped line, got {steps}");
 }
