@@ -13,6 +13,9 @@ pub(super) mod scrollbar;
 pub(super) mod search_box;
 pub(super) mod tab_bar;
 
+/// Query text in the find box and history bar, and their IME preedit.
+pub(in crate::render::renderer) const BAR_QUERY_FG: u32 = 0xF2F2_F780;
+
 /// The window's cell instances and the glyph atlas they index.
 pub(in crate::render::renderer) struct Cells<'a> {
     pub(in crate::render::renderer) atlas: &'a mut Atlas,

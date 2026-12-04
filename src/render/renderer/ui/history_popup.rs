@@ -58,7 +58,7 @@ pub(in crate::render::renderer) fn build(
     const BADGE_FG: u32 = 0xA6AD_C880;       // Lavender counter
     const SORT_FG: u32 = 0xCBA6_F780;        // Purple sort mode badge
     const PROMPT_FG: u32 = 0xA6E3_A180;      // Green prompt ❯
-    const QUERY_FG: u32 = 0xF2F2_F780;       // Crisp white query text
+    const QUERY_FG: u32 = super::BAR_QUERY_FG;       // Crisp white query text
     const DIM_FG: u32 = 0x6C70_8680;         // Dim placeholder
     const CURSOR_FG: u32 = 0xCBA6_F780;      // Lavender block cursor
     const SEL_BG: u32 = 0x3134_4C90;         // Selection highlight background with bit 7 set

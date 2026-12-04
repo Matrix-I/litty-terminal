@@ -49,7 +49,7 @@ pub(in crate::render::renderer) fn build(
     const BORDER_FG: u32 = 0x585B_7080;
     const TITLE_FG: u32 = 0x89DC_EB80;
     const PROMPT_FG: u32 = 0xA6E3_A180;
-    const QUERY_FG: u32 = 0xF2F2_F780;
+    const QUERY_FG: u32 = super::BAR_QUERY_FG;
     const DIM_FG: u32 = 0x6C70_8680;
     const CURSOR_FG: u32 = 0xCBA6_F780;
     const COUNT_FG: u32 = 0xA6AD_C880;

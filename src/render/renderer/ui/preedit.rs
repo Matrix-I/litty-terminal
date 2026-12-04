@@ -13,7 +13,7 @@ pub(in crate::render::renderer) const BAR_PREEDIT_BG: u32 = 0x1819_2490 | BG_UND
 /// Preedit text and underline colour in the find box and history bar: their
 /// query colour, readable on the fixed slate background whatever the theme's
 /// foreground (`0`, used in the shell) is.
-pub(in crate::render::renderer) const BAR_PREEDIT_FG: u32 = 0xF2F2_F780;
+pub(in crate::render::renderer) const BAR_PREEDIT_FG: u32 = super::BAR_QUERY_FG;
 
 /// Preedit `(fg, bg)`: the bar colours inside the find box or history bar,
 /// the theme foreground (`0`) with an underline at the shell cursor.
