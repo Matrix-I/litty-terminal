@@ -30,7 +30,7 @@ when Shift is held for it (Ctrl+Shift+`=` on a US layout).
 | `scroll_page_up` / `scroll_page_down` | Scroll the viewport up / down by one page |
 | `previous_tab` / `next_tab` / `last_tab` | Cycle between tabs |
 | `goto_tab:1` .. `goto_tab:9` | Switch directly to tab 1 through 9 |
-| `copy_to_clipboard` / `paste_from_clipboard` | Copy selection / Paste clipboard (bracketed-paste safe) |
+| `copy_to_clipboard` / `paste_from_clipboard` | Copy selection / Paste clipboard (bracketed-paste safe); also pastes into the find box and history bar |
 | `select_all` | Select all scrollback buffer text |
 | `clear_screen` | Clear scrollback history and redraw prompt at top |
 | `start_search` / `search` | Open regex Find in Terminal overlay |
