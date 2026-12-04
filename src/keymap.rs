@@ -457,6 +457,11 @@ pub fn trigger_matches(t: &Trigger, unshifted: &Key, logical: &Key, m: Mods) -> 
     }
 }
 
+/// The last user `keybind` entry matching the key, if any.
+pub fn user_binding<'a>(keybinds: &'a [(Trigger, Binding)], unshifted: &Key, logical: &Key, m: Mods) -> Option<&'a Binding> {
+    keybinds.iter().rev().find(|(t, _)| trigger_matches(t, unshifted, logical, m)).map(|(_, b)| b)
+}
+
 /// Shift, Ctrl, Alt/Option, AltGr, Cmd/Super, Hyper or Caps Lock pressed on
 /// its own: none of them types anything, so none resets the view.
 pub fn is_modifier_key(key: &Key) -> bool {
@@ -1009,6 +1014,17 @@ mod tests {
     const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, ..NONE };
     const CTRL_ALT: Mods = Mods { ctrl: true, alt: true, ..NONE };
     const ALT: Mods = Mods { alt: true, ..NONE };
+
+    #[test]
+    fn user_binding_takes_the_last_matching_entry() {
+        let binds = vec![
+            (parse_trigger("ctrl+v").unwrap(), Binding::Action(Action::Paste)),
+            (parse_trigger("ctrl+v").unwrap(), Binding::Ignore),
+        ];
+        assert_eq!(user_binding(&binds, &ch("v"), &ch("v"), CTRL), Some(&Binding::Ignore));
+        assert_eq!(user_binding(&binds, &ch("x"), &ch("x"), CTRL), None);
+        assert_eq!(user_binding(&[], &ch("v"), &ch("v"), CTRL), None);
+    }
 
     fn ch(c: &str) -> Key {
         Key::Character(c.to_string())

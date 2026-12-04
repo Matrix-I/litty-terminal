@@ -54,14 +54,7 @@ pub(super) fn handle_key(
         return;
     }
     // User `keybind` entries come first; the last matching one wins.
-    let unshifted_key = &ev.unshifted;
-    let user_binding = s
-        .config
-        .keybinds
-        .iter()
-        .rev()
-        .find(|(t, _)| keymap::trigger_matches(t, unshifted_key, &ev.logical, m))
-        .map(|(_, b)| b.clone());
+    let user_binding = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m).cloned();
     let builtin = match user_binding {
         Some(keymap::Binding::Action(action)) => {
             run_action(s, action, waker);
