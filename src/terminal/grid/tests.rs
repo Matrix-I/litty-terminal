@@ -2766,7 +2766,7 @@ fn benchmark_find_keystroke_at_large_scrollback() {
 #[test]
 #[ignore = "measurement: run alone with --release --ignored --nocapture"]
 fn benchmark_find_reuse_after_eviction() {
-    use crate::terminal::search::SearchBar;
+    use crate::terminal::search::{DeadPrefix, SearchBar};
     use std::time::{Duration, Instant};
 
     let cols = 160;
@@ -2794,27 +2794,41 @@ fn benchmark_find_reuse_after_eviction() {
             bar.keep_snapshot(grid.search_text());
             let (mut copy_sum, mut copy_max) = (Duration::ZERO, Duration::ZERO);
             let (mut keep_sum, mut keep_max) = (Duration::ZERO, Duration::ZERO);
+            let (mut compact_max, mut compactions) = (Duration::ZERO, 0u32);
             let mut kept_all = true;
             let refreshes = 200u32;
-            for _ in 0..refreshes {
+            // Past the 200 measured refreshes, keep going until one compaction
+            // has run (bounded), so its cost shows up.
+            let bound = 20_000u32;
+            let mut done = 0u32;
+            while done < refreshes || (kept_all && compactions == 0 && done < bound) {
+                done += 1;
                 fill(&mut grid, 10);
                 let snap = bar.snapshot.take();
                 let t = Instant::now();
                 let text = match snap { Some(s) => grid.search_text_reusing(s), None => grid.search_text() };
                 let copy = t.elapsed();
+                let was_dead = text.dead != DeadPrefix::default();
                 let t = Instant::now();
                 bar.keep_snapshot(text);
                 let keep = t.elapsed();
                 kept_all &= bar.snapshot.is_some();
+                let compacted = was_dead && bar.snapshot.as_ref().is_some_and(|t| t.dead == DeadPrefix::default());
+                if compacted {
+                    compactions += 1;
+                    compact_max = compact_max.max(keep);
+                } else {
+                    keep_sum += keep;
+                    keep_max = keep_max.max(keep);
+                }
                 copy_sum += copy;
                 copy_max = copy_max.max(copy);
-                keep_sum += keep;
-                keep_max = keep_max.max(keep);
             }
+            let refreshes = done;
             let retained = bar.snapshot.as_ref().map_or(0, |t| t.retained_bytes());
             eprintln!(
-                "limit {limit} {name}: kept {} | lock-held copy mean {:?} max {:?} | keep_snapshot mean {:?} max {:?} | retained {retained} B",
-                if kept_all { "yes" } else { "no" }, copy_sum / refreshes, copy_max, keep_sum / refreshes, keep_max,
+                "limit {limit} {name}: kept {} | lock-held copy mean {:?} max {:?} | keep_snapshot (non-compacting) mean {:?} max {:?} | compacting refreshes {compactions}, max {:?} | refreshes {refreshes} | retained {retained} B",
+                if kept_all { "yes" } else { "no" }, copy_sum / refreshes, copy_max, keep_sum / (refreshes - compactions).max(1), keep_max, compact_max,
             );
             crate::terminal::grid::storage::set_scrollback_limit(None);
         }
