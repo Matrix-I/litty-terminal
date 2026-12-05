@@ -974,12 +974,34 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   at 100 MB, 2.1 ms at 10 MB; a sparse newline-capable pattern costs the
   whole-text scan (not measured). Needs a chunked scan that carries a
   match across a chunk boundary. Found in `perf/find-incremental-scan`.
-- [ ] **Follow-up** (S4, M) — find: with find open and scrollback full,
+- [x] **Follow-up** (S4, M) — find: with find open and scrollback full,
   every live refresh drains and re-offsets the retained snapshot under the
   grid lock (O(retained bytes)); keep a base offset and compact lazily.
   Medium, not low: for non-ASCII scrollback near the 64 MiB cap each live
   refresh memmoves up to ~64 MiB under the grid lock (ASCII, ~12 MB at
   100 MB, is cheap). Found in `perf/find-incremental-scan`.
+  Status: done on `refactor/find-lazy-compaction` (2207b73 probe, 8fd90a0
+  dead prefix, 007a3e1 lazy compaction in `keep_snapshot`). Evicted lines
+  stay as a dead prefix (`SearchText::dead`) that `find` skips; it is
+  removed in `keep_snapshot`, outside the lock, once it reaches half the
+  live text. `benchmark_find_reuse_after_eviction` (200 refreshes of 10
+  new lines, scrollback full; before -> after):
+
+  | limit, content | kept | lock-held copy mean / max | `keep_snapshot` mean / max | retained |
+  |---|---|---|---|---|
+  | 10 MB ASCII | yes -> yes | 88 us / 163 us -> 58 us / 101 us | 24 ns / 124 ns -> 108 ns / 185 ns | 1.5 MB -> 1.6 MB |
+  | 10 MB narrow non-ASCII | yes -> yes | 2.96 ms / 4.95 ms -> 93 us / 225 us | 117 ns / 525 ns -> 71 ns / 200 ns | 27.3 MB -> 54.7 MB |
+  | 100 MB ASCII | yes -> yes | 686 us / 2.01 ms -> 60 us / 99 us | 55 ns / 438 ns -> 95 ns / 213 ns | 12.4 MB -> 13.2 MB |
+  | 100 MB narrow non-ASCII | no -> no | 127 ms / 150 ms -> 138 ms / 161 ms | 9.4 ms / 15.4 ms -> 10.6 ms / 15.2 ms | over the cap, rebuilt per refresh as before |
+
+  `benchmark_find_keystroke_at_large_scrollback` (10 MB, best of 3): reuse,
+  no new output 49.9 us -> 41.7 us; reuse, 10 new lines 80.2 us -> 50.0 us.
+  The 200-refresh probe never reaches the half threshold, so no
+  compaction spike shows in `keep_snapshot` max. Cost: the dead prefix
+  holds up to the live size again, so retained bytes can reach ~2x
+  (narrow non-ASCII at 10 MB: 27 -> 55 MB, still under the 64 MiB cap);
+  a snapshot near the cap now drops to rebuild sooner. Follow-up if that
+  matters: count the live size only, or compact earlier.
 - [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the
