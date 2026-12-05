@@ -981,37 +981,38 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   refresh memmoves up to ~64 MiB under the grid lock (ASCII, ~12 MB at
   100 MB, is cheap). Found in `perf/find-incremental-scan`.
   Status: done on `refactor/find-lazy-compaction` (2207b73 probe, 8fd90a0
-  dead prefix, 007a3e1 lazy compaction in `keep_snapshot`). Evicted lines
-  stay as a dead prefix (`SearchText::dead`) that `find` skips; it is
-  removed in `keep_snapshot`, outside the lock, once it reaches half the
-  live text. `benchmark_find_reuse_after_eviction` (200 refreshes of 10
-  new lines, scrollback full; before -> after):
+  dead prefix, 007a3e1 lazy compaction, 2a09d5b compaction probe, 078db02
+  headroom and compact before the cap check). Evicted lines stay as a dead
+  prefix (`SearchText::dead`) that `find` skips. `keep_snapshot`, outside
+  the lock, compacts it once it reaches half the live text, when a buffer
+  has less spare capacity than dead entries, or when the capacity is over
+  the cap; then it trims, applies the 64 MiB cap and reserves 1.5x
+  headroom (skipped if that would pass the cap), so a refresh under the
+  lock does not grow a buffer in steady state.
+  `benchmark_find_reuse_after_eviction` (10 new lines per refresh,
+  scrollback full, run until one compaction; baseline f682b07 -> after;
+  copy = lock-held copy; the 20 MB rows were run once locally with a
+  temporary limit, not committed; the 20 MB baseline is the review
+  repro, 2000 refreshes kept at 54.7 MB):
 
-  | limit, content | kept | lock-held copy mean / max | `keep_snapshot` mean / max | retained |
-  |---|---|---|---|---|
-  | 10 MB ASCII | yes -> yes | 88 us / 163 us -> 58 us / 101 us | 24 ns / 124 ns -> 108 ns / 185 ns | 1.5 MB -> 1.6 MB |
-  | 10 MB narrow non-ASCII | yes -> yes | 2.96 ms / 4.95 ms -> 93 us / 225 us | 117 ns / 525 ns -> 71 ns / 200 ns | 27.3 MB -> 54.7 MB |
-  | 100 MB ASCII | yes -> yes | 686 us / 2.01 ms -> 60 us / 99 us | 55 ns / 438 ns -> 95 ns / 213 ns | 12.4 MB -> 13.2 MB |
-  | 100 MB narrow non-ASCII | no -> no | 127 ms / 150 ms -> 138 ms / 161 ms | 9.4 ms / 15.4 ms -> 10.6 ms / 15.2 ms | over the cap, rebuilt per refresh as before |
+  | limit, content | kept | copy mean / max | `keep_snapshot` non-compacting mean / max | compacting | retained |
+  |---|---|---|---|---|---|
+  | 10 MB ASCII | yes -> yes | 88 us / 163 us -> 49 us / 101 us | 24 ns / 124 ns -> 13.6 us / 168 us | 70 us | 1.5 MB -> 1.7 MB |
+  | 10 MB narrow non-ASCII | yes -> yes | 2.96 ms / 4.95 ms -> 84 us / 165 us | 117 ns / 525 ns -> 3.3 us / 512 us | 5.1 ms | 27.3 MB -> 33.2 MB |
+  | 20 MB narrow non-ASCII | yes -> yes | n/a -> 84 us / 169 us | n/a -> 1.8 us / 453 us | 9.0 ms | 54.7 MB -> 67.1 MB (under the 64 MiB cap) |
+  | 100 MB ASCII | yes -> yes | 686 us / 2.01 ms -> 47 us / 98 us | 55 ns / 438 ns -> 4.4 us / 4.5 ms | 1.8 ms | 12.4 MB -> 14.2 MB |
+  | 100 MB narrow non-ASCII | no -> no | 127 ms / 150 ms -> 130 ms / 165 ms | 9.4 ms / 15.4 ms -> 10.8 ms / 15.0 ms | n/a | over the cap, rebuilt per refresh as before |
 
+  The non-compacting `keep_snapshot` max is the headroom reserve
+  (reallocation outside the lock, a few times per run); the copy under
+  the lock no longer shows multi-ms outliers in any kept case.
   `benchmark_find_keystroke_at_large_scrollback` (10 MB, best of 3): reuse,
   no new output 49.9 us -> 41.7 us; reuse, 10 new lines 80.2 us -> 50.0 us.
-  The probe keeps refreshing until one compaction has run (263 refreshes
-  at 10 MB, 2607 at 100 MB ASCII). Compacting `keep_snapshot` (outside
-  the lock, once per that many refreshes; the other refreshes stay at
-  70-90 ns mean): 10 MB ASCII 72 us, 10 MB narrow non-ASCII 5.2 ms,
-  100 MB ASCII 1.8 ms. The prefix is compacted once it reaches half the
-  live text. Retained size changed: narrow non-ASCII at 10 MB went from
-  27.3 MB to 54.7 MB (still under the 64 MiB cap, so kept); cause is Vec
-  growth slack once a buffer grows past its capacity with a dead prefix
-  in front. A snapshot near the cap is therefore dropped sooner (see the
-  next item).
-- [ ] **Follow-up** (S4, L) — find: retained snapshot capacity can double
+- [x] **Follow-up** (S4, L) — find: retained snapshot capacity can double
   with a dead prefix (Vec growth); a near-cap snapshot is dropped sooner.
-  The growth is also a one-off reallocation under the grid lock: the
-  100 MB ASCII probe shows a 3.2-3.3 ms lock-held max once, against a
-  ~60 us mean. Compacting before the buffer outgrows its capacity would
-  avoid both. Found in `refactor/find-lazy-compaction`.
+  Also a one-off 3 ms reallocation under the lock at 100 MB ASCII.
+  Status: fixed on `refactor/find-lazy-compaction` (078db02): compaction
+  before the cap check plus headroom reserved outside the lock.
 - [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the
