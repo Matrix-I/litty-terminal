@@ -172,6 +172,21 @@ pub struct SearchText {
     /// an ASCII run; other entries preserve one stored grapheme's width.
     pub columns: Vec<(usize, usize, usize)>,
     pub(crate) history: Option<HistoryMark>,
+    /// Evicted lines still at the front of the buffers: skipped by every reader
+    /// and removed later outside the grid lock, so a refresh never shifts them.
+    pub(crate) dead: DeadPrefix,
+}
+
+/// The live part of a snapshot: text, rows, columns.
+#[cfg(test)]
+pub(crate) type LiveView = (String, Vec<(usize, usize)>, Vec<(usize, usize, usize)>);
+
+/// How much of the front of each buffer belongs to evicted lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeadPrefix {
+    pub(crate) text: usize,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
 }
 
 /// The scrollback part of a snapshot: lines first..end (absolute) fill text[..text_len], rows[..rows_len], columns[..columns_len], built under scrollback_epoch.
@@ -193,6 +208,17 @@ impl SearchText {
             + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
     }
 
+    /// The live part with offsets rebased to it, as a fresh build would hold it.
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> LiveView {
+        let cut = self.dead.text;
+        (
+            self.text[cut..].to_string(),
+            self.rows[self.dead.rows..].iter().map(|&(offset, line)| (offset - cut, line)).collect(),
+            self.columns[self.dead.columns..].iter().map(|&(offset, col, width)| (offset - cut, col, width)).collect(),
+        )
+    }
+
     /// Give back capacity left by an earlier, larger build (after a clear the
     /// buffers keep their peak). Ordinary growth slack, at most 2x, stays so a
     /// refresh does not reallocate.
@@ -212,22 +238,22 @@ impl SearchText {
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
+        if self.dead.rows >= self.rows.len() || self.dead.columns >= self.columns.len() || self.dead.text >= self.text.len() {
+            return Vec::new();
+        }
         if re.can_match_newline() { self.find_full(re) } else { self.find_newest(re) }
     }
 
     /// `find` scanning the whole text, for patterns that can match `\n`.
     fn find_full(&self, re: &Regex) -> Vec<Selection> {
-        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
-            return Vec::new();
-        }
         // Keep the newest matches: output streams in at the bottom and Enter
         // walks up from there, so the oldest are the ones to drop.
         let mut spans = std::collections::VecDeque::with_capacity(MAX_MATCHES.min(1024));
-        for m in re.find_iter(&self.text).filter(|m| !m.is_empty()) {
+        for m in re.find_iter(&self.text[self.dead.text..]).filter(|m| !m.is_empty()) {
             if spans.len() == MAX_MATCHES {
                 spans.pop_front();
             }
-            spans.push_back((m.start(), m.end()));
+            spans.push_back((self.dead.text + m.start(), self.dead.text + m.end()));
         }
         spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
     }
@@ -237,18 +263,16 @@ impl SearchText {
     /// starts at a line start, so its matches equal the full scan's there.
     fn find_newest(&self, re: &Regex) -> Vec<Selection> {
         const CHUNK: usize = 64 * 1024;
-        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
-            return Vec::new();
-        }
         let bytes = self.text.as_bytes();
+        let base = self.dead.text;
         let mut end = self.text.len();
         let mut chunks: Vec<std::collections::VecDeque<(usize, usize)>> = Vec::new();
         let mut held = 0;
-        while end > 0 && held < MAX_MATCHES {
-            // Start just after the last `\n` at or before end - CHUNK (or at 0).
-            let floor = end.saturating_sub(CHUNK);
+        while end > base && held < MAX_MATCHES {
+            // Start just after the last `\n` at or before end - CHUNK (or at the live start).
+            let floor = end.saturating_sub(CHUNK).max(base);
             // A line longer than CHUNK finds no `\n` there and is taken whole.
-            let start = bytes[..floor].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let start = bytes[base..floor].iter().rposition(|&b| b == b'\n').map_or(base, |i| base + i + 1);
             // Only the newest `room` matches of this chunk can survive; a ring
             // keeps a very long line from holding every match, like `find_full`.
             let room = MAX_MATCHES - held;
@@ -277,12 +301,14 @@ impl SearchText {
 
     /// Cell `(line, col)` of the char starting at byte `offset`.
     fn cell_at(&self, offset: usize) -> (usize, usize, usize) {
-        let row = self.rows.partition_point(|&(start, _)| start <= offset).saturating_sub(1);
-        let cell = self.columns.partition_point(|&(start, _, _)| start <= offset).saturating_sub(1);
-        let (_, col, width) = self.columns[cell];
+        let rows = &self.rows[self.dead.rows..];
+        let columns = &self.columns[self.dead.columns..];
+        let row = rows.partition_point(|&(start, _)| start <= offset).saturating_sub(1);
+        let cell = columns.partition_point(|&(start, _, _)| start <= offset).saturating_sub(1);
+        let (start, col, width) = columns[cell];
         let linear = width & ASCII_RUN != 0;
-        let col = if linear { col + offset - self.columns[cell].0 } else { col };
-        (self.rows[row].1, col, width & !ASCII_RUN)
+        let col = if linear { col + offset - start } else { col };
+        (rows[row].1, col, width & !ASCII_RUN)
     }
 
 }

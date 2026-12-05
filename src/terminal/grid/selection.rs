@@ -446,7 +446,7 @@ impl Grid {
     }
 
     pub(crate) fn search_text_reusing(&self, snapshot: SearchText) -> SearchText {
-        let SearchText { mut text, mut rows, mut columns, history } = snapshot;
+        let SearchText { mut text, mut rows, mut columns, history, mut dead } = snapshot;
         // Scrollback is first..pushed; the screen is pushed..pushed + rows.
         let pushed = self.lines_pushed;
         let first = if self.alt_active { pushed } else { pushed - self.history };
@@ -459,15 +459,12 @@ impl Grid {
                 rows.truncate(m.rows_len);
                 columns.truncate(m.columns_len);
                 // Lines first..m.end are already here; evicted ones leave from the front.
+                // They stay as a dead prefix: shifting the buffers here would run under the grid lock.
                 let dropped = first - m.first;
                 if dropped > 0 {
-                    let cut = rows.get(dropped).map_or(text.len(), |&(offset, _)| offset);
-                    text.drain(..cut);
-                    rows.drain(..dropped);
-                    rows.iter_mut().for_each(|r| r.0 -= cut);
-                    let gone = columns.partition_point(|&(offset, _, _)| offset < cut);
-                    columns.drain(..gone);
-                    columns.iter_mut().for_each(|c| c.0 -= cut);
+                    let row = dead.rows + dropped;
+                    let cut = rows.get(row).map_or(text.len(), |&(offset, _)| offset);
+                    dead = DeadPrefix { text: cut, rows: row.min(rows.len()), columns: columns.partition_point(|&(offset, _, _)| offset < cut) };
                 }
                 m.end
             }
@@ -475,6 +472,7 @@ impl Grid {
                 text.clear();
                 rows.clear();
                 columns.clear();
+                dead = DeadPrefix::default();
                 first
             }
         };
@@ -493,7 +491,7 @@ impl Grid {
         for l in pushed..pushed + self.rows {
             self.push_search_line(l, &mut text, &mut rows, &mut columns);
         }
-        SearchText { text, rows, columns, history }
+        SearchText { text, rows, columns, history, dead }
     }
 
     fn push_search_line(&self, l: usize, text: &mut String, rows: &mut Vec<(usize, usize)>, columns: &mut Vec<(usize, usize, usize)>) {
