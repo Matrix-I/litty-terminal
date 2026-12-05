@@ -2759,6 +2759,67 @@ fn benchmark_find_keystroke_at_large_scrollback() {
     });
 }
 
+/// Find's live refresh once the scrollback is full and evicting: the snapshot
+/// is reused and lines drop off its front. The scrollback limit is
+/// process-global, so run it alone by name.
+#[test]
+#[ignore = "measurement: run alone with --release --ignored --nocapture"]
+fn benchmark_find_reuse_after_eviction() {
+    use crate::terminal::search::SearchBar;
+    use std::time::{Duration, Instant};
+
+    let cols = 160;
+    for limit in [10_000_000usize, 100_000_000] {
+        for (name, ascii) in [("ascii", true), ("narrow non-ASCII", false)] {
+            crate::terminal::grid::storage::set_scrollback_limit(Some(limit));
+            let lines = lines_for_bytes(limit, cols) + 100;
+            let mut grid = Grid::new(cols, 50);
+            let mut parser = vte::Parser::new();
+            let mut next = 0usize;
+            let mut fill = |grid: &mut Grid, count: usize| {
+                for _ in 0..count {
+                    let line = if ascii {
+                        format!("Log line {next:08} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL path=/usr/lib/x86_64-linux-gnu/libfoo.so.{}\r\n", next % 1000, next % 7)
+                    } else {
+                        format!("{}\r\n", "ơ".repeat(160))
+                    };
+                    next += 1;
+                    parser.advance(grid, line.as_bytes());
+                }
+            };
+            fill(&mut grid, lines);
+            let mut bar = SearchBar::new();
+            bar.open();
+            bar.keep_snapshot(grid.search_text());
+            let (mut copy_sum, mut copy_max) = (Duration::ZERO, Duration::ZERO);
+            let (mut keep_sum, mut keep_max) = (Duration::ZERO, Duration::ZERO);
+            let mut kept_all = true;
+            let refreshes = 200u32;
+            for _ in 0..refreshes {
+                fill(&mut grid, 10);
+                let snap = bar.snapshot.take();
+                let t = Instant::now();
+                let text = match snap { Some(s) => grid.search_text_reusing(s), None => grid.search_text() };
+                let copy = t.elapsed();
+                let t = Instant::now();
+                bar.keep_snapshot(text);
+                let keep = t.elapsed();
+                kept_all &= bar.snapshot.is_some();
+                copy_sum += copy;
+                copy_max = copy_max.max(copy);
+                keep_sum += keep;
+                keep_max = keep_max.max(keep);
+            }
+            let retained = bar.snapshot.as_ref().map_or(0, |t| t.retained_bytes());
+            eprintln!(
+                "limit {limit} {name}: kept {} | lock-held copy mean {:?} max {:?} | keep_snapshot mean {:?} max {:?} | retained {retained} B",
+                if kept_all { "yes" } else { "no" }, copy_sum / refreshes, copy_max, keep_sum / refreshes, keep_max,
+            );
+            crate::terminal::grid::storage::set_scrollback_limit(None);
+        }
+    }
+}
+
 fn feed_fast(g: &mut Grid, bytes: &[u8]) {
     let mut parser = vte::Parser::new();
     let mut offset = 0;
