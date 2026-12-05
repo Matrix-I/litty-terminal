@@ -1013,6 +1013,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Also a one-off 3 ms reallocation under the lock at 100 MB ASCII.
   Status: fixed on `refactor/find-lazy-compaction` (078db02): compaction
   before the cap check plus headroom reserved outside the lock.
+- [ ] **Follow-up** (S4, L) — find: `reserve_headroom` sizes its target
+  from the buffer length including the dead prefix, so with a dead prefix
+  nearly every `keep_snapshot` reallocates (outside the grid lock) and
+  capacity creeps to ~2.25x live before `release_spare_capacity` shrinks
+  it again (review repro: 3000/3000 keeps allocated at ~84 KB live).
+  Fix: target `len + live / 2`; test: count allocations in
+  `keep_snapshot` across evictions. Found in the
+  `refactor/find-lazy-compaction` review.
 - [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the

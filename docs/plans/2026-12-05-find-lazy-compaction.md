@@ -127,3 +127,7 @@ Type: docs · Test level: measurement plus full suite
 - [x] End-to-end: no visible behavior change; the oracle and find-equality tests are the evidence. A GUI e2e is not run (gap: stated in the PR), since matches and focus are unchanged by construction and covered by unit tests.
 - [x] Docs: in `docs/plans/2026-11-26-full-test-fix-backlog.md` mark the lazy-compaction follow-up (`:977`) `[x]` with `Status: done on refactor/find-lazy-compaction (<shas>)` and the numbers. README: none (no user-visible change). CI (`.github/workflows/ci.yml` runs `cargo test`) covers the new non-ignored tests; the probe is ignored and quoted in the PR.
 - [x] (deviated: the plan file is committed by the orchestrator) `git add docs/plans/2026-11-26-full-test-fix-backlog.md docs/plans/2026-12-05-find-lazy-compaction.md` and commit `docs(backlog): record lazy find snapshot compaction`.
+
+## Execution notes
+- Review round 1 (opus): F1 Important (cap checked before compaction; Vec growth under the lock dropped a 20 MB narrow non-ASCII snapshot that main kept) fixed in 078db02 by compacting before the cap check, compacting when a buffer's spare < its dead part, and reserving headroom outside the lock; F2 Minor (no dead-prefix multi-chunk find test) fixed.
+- Review round 2: Approved. Minor left open as a backlog follow-up (headroom target includes the dead prefix).
