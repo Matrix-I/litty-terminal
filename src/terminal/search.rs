@@ -97,13 +97,18 @@ impl SearchBar {
     }
 
     /// Keep the snapshot for the next run on this pane.
-    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`.
+    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`. Runs outside the
+    /// grid lock, so it also compacts the dead prefix once it reaches half the
+    /// live text: the shift is amortized over the refreshes that built it.
     pub(crate) fn keep_snapshot(&mut self, mut text: SearchText) {
         if text.retained_bytes() > MAX_RETAINED_BYTES {
             self.snapshot = None;
             return;
         }
         text.release_spare_capacity();
+        if text.should_compact() {
+            text.compact();
+        }
         self.snapshot = Some(text);
     }
 
@@ -206,6 +211,31 @@ impl SearchText {
         self.text.capacity()
             + self.rows.capacity() * std::mem::size_of::<(usize, usize)>()
             + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+    }
+
+    /// The dead prefix is at least as large as the live text, so removing it
+    /// moves no more bytes than the refreshes since the last compaction wrote.
+    fn should_compact(&self) -> bool {
+        self.dead.text > 0 && self.dead.text * 2 >= self.text.len() - self.dead.text
+    }
+
+    /// Remove the dead prefix and rebase the offsets, keeping the buffers.
+    fn compact(&mut self) {
+        let dead = self.dead;
+        if dead == DeadPrefix::default() {
+            return;
+        }
+        self.text.drain(..dead.text);
+        self.rows.drain(..dead.rows);
+        self.rows.iter_mut().for_each(|r| r.0 -= dead.text);
+        self.columns.drain(..dead.columns);
+        self.columns.iter_mut().for_each(|c| c.0 -= dead.text);
+        if let Some(m) = &mut self.history {
+            m.text_len -= dead.text;
+            m.rows_len -= dead.rows;
+            m.columns_len -= dead.columns;
+        }
+        self.dead = DeadPrefix::default();
     }
 
     /// The live part with offsets rebased to it, as a fresh build would hold it.
@@ -741,4 +771,90 @@ fn keep_snapshot_releases_capacity_left_by_a_larger_build() {
     let capacity = text.capacity();
     bar.keep_snapshot(SearchText { text, ..SearchText::default() });
     assert_eq!(bar.snapshot.as_ref().unwrap().text.capacity(), capacity);
+}
+
+/// A grid whose eight-row scrollback ring is full, and the count of lines fed.
+#[cfg(test)]
+fn evicting_grid() -> (crate::terminal::grid::Grid, vte::Parser, usize) {
+    let mut g = crate::terminal::grid::Grid::with_small_scrollback(10, 3, 8);
+    let mut p = vte::Parser::new();
+    let mut n = 0;
+    while g.history_rows() < 8 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+    }
+    (g, p, n)
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_once_the_dead_prefix_reaches_half() {
+    let (mut g, mut p, mut n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let mut snapshot = bar.snapshot.take().unwrap();
+    let (mut lazy, mut compacted) = (0, 0);
+    for _ in 0..12 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        snapshot = g.search_text_reusing(snapshot);
+        let due = snapshot.should_compact();
+        bar.keep_snapshot(snapshot);
+        snapshot = bar.snapshot.take().unwrap();
+        let live = snapshot.text.len() - snapshot.dead.text;
+        if due {
+            assert_eq!(snapshot.dead, DeadPrefix::default(), "compacted when the prefix reached half");
+            compacted += 1;
+        } else {
+            assert!(snapshot.dead.text > 0 && snapshot.dead.text * 2 < live, "left lazy below half: {:?} of {live}", snapshot.dead);
+            lazy += 1;
+        }
+        let fresh = g.search_text();
+        assert_eq!(snapshot.live(), fresh.live());
+        for pattern in ["s", "^s1"] {
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(snapshot.find(&re), fresh.find(&re), "{pattern}");
+        }
+    }
+    assert!(lazy > 0 && compacted > 0, "lazy {lazy}, compacted {compacted}");
+}
+
+#[cfg(test)]
+#[test]
+fn compacted_snapshot_keeps_reusing() {
+    let (mut g, mut p, mut n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let mut snapshot = bar.snapshot.take().unwrap();
+    while snapshot.dead.text == 0 || !snapshot.should_compact() {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        snapshot = g.search_text_reusing(snapshot);
+        assert!(n < 100, "never became due");
+    }
+    bar.keep_snapshot(snapshot);
+    let snapshot = bar.snapshot.take().unwrap();
+    assert_eq!(snapshot.dead, DeadPrefix::default());
+    let first = snapshot.history.unwrap().first;
+    p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+    let snapshot = g.search_text_reusing(snapshot);
+    assert_eq!(snapshot.history.unwrap().first, first + 1, "takes the drop path, not a rebuild");
+    assert!(snapshot.dead.text > 0);
+    assert_eq!(snapshot.live(), g.search_text().live());
+}
+
+#[cfg(test)]
+#[test]
+fn compaction_does_not_allocate() {
+    let (mut g, mut p, n) = evicting_grid();
+    let mut snapshot = g.search_text();
+    p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+    snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.dead.text > 0);
+    let expected = snapshot.live();
+    assert_eq!(crate::test_alloc::allocations(|| snapshot.compact()), 0);
+    assert_eq!(snapshot.dead, DeadPrefix::default());
+    assert_eq!(snapshot.live(), expected);
 }

@@ -612,6 +612,20 @@ impl Grid {
 
 #[cfg(test)]
 impl Grid {
+    /// A grid whose scrollback ring holds `scrollback` rows, so a test evicts them in a few lines.
+    pub(crate) fn with_small_scrollback(cols: usize, rows: usize, scrollback: usize) -> Grid {
+        let mut g = Grid::new(cols, rows);
+        g.scrollback = scrollback;
+        g.cap = scrollback + rows;
+        g.cells.truncate(g.cap * cols);
+        g
+    }
+
+    /// Lines in the scrollback right now.
+    pub(crate) fn history_rows(&self) -> usize {
+        self.history
+    }
+
     pub(super) fn dense_search_text(&self) -> SearchText {
         let first = if self.alt_active { self.lines_pushed } else { self.lines_pushed - self.history };
         let last = self.lines_pushed + self.rows;
