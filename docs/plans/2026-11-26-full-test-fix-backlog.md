@@ -996,12 +996,18 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 
   `benchmark_find_keystroke_at_large_scrollback` (10 MB, best of 3): reuse,
   no new output 49.9 us -> 41.7 us; reuse, 10 new lines 80.2 us -> 50.0 us.
-  The 200-refresh probe never reaches the half threshold, so no
-  compaction spike shows in `keep_snapshot` max. Cost: the dead prefix
-  holds up to the live size again, so retained bytes can reach ~2x
-  (narrow non-ASCII at 10 MB: 27 -> 55 MB, still under the 64 MiB cap);
-  a snapshot near the cap now drops to rebuild sooner. Follow-up if that
-  matters: count the live size only, or compact earlier.
+  The probe keeps refreshing until one compaction has run (263 refreshes
+  at 10 MB, 2607 at 100 MB ASCII). Compacting `keep_snapshot` (outside
+  the lock, once per that many refreshes; the other refreshes stay at
+  70-90 ns mean): 10 MB ASCII 72 us, 10 MB narrow non-ASCII 5.2 ms,
+  100 MB ASCII 1.8 ms. The prefix is compacted once it reaches half the
+  live text. Retained size changed: narrow non-ASCII at 10 MB went from
+  27.3 MB to 54.7 MB (still under the 64 MiB cap, so kept); cause is Vec
+  growth slack once a buffer grows past its capacity with a dead prefix
+  in front. A snapshot near the cap is therefore dropped sooner (see the
+  next item).
+- [ ] **Follow-up** (S4, L) — find: retained snapshot capacity can double
+  with a dead prefix (Vec growth); a near-cap snapshot is dropped sooner.
 - [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the
