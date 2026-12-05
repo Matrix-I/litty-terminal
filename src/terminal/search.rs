@@ -98,17 +98,19 @@ impl SearchBar {
 
     /// Keep the snapshot for the next run on this pane.
     /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`. Runs outside the
-    /// grid lock, so it also compacts the dead prefix once it reaches half the
-    /// live text: the shift is amortized over the refreshes that built it.
+    /// grid lock, so it also compacts the dead prefix (see `should_compact`)
+    /// and leaves headroom, so the next refresh under the lock need not grow
+    /// a buffer.
     pub(crate) fn keep_snapshot(&mut self, mut text: SearchText) {
+        if text.should_compact() {
+            text.compact();
+        }
+        text.release_spare_capacity();
         if text.retained_bytes() > MAX_RETAINED_BYTES {
             self.snapshot = None;
             return;
         }
-        text.release_spare_capacity();
-        if text.should_compact() {
-            text.compact();
-        }
+        text.reserve_headroom();
         self.snapshot = Some(text);
     }
 
@@ -213,10 +215,42 @@ impl SearchText {
             + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
     }
 
-    /// The dead prefix is at least as large as the live text, so removing it
-    /// moves no more bytes than the refreshes since the last compaction wrote.
+    /// Whether to remove the dead prefix now, outside the grid lock. Yes once
+    /// it reaches half the live text (the shift is amortized over the
+    /// refreshes that built it), once any buffer has less spare capacity than
+    /// it has dead entries (the next refresh would grow that buffer under the
+    /// lock, as the dead prefix is not reusable space), or when the capacity
+    /// held, dead prefix included, is over the retention cap.
     fn should_compact(&self) -> bool {
-        self.dead.text > 0 && self.dead.text * 2 >= self.text.len() - self.dead.text
+        let dead = self.dead;
+        if dead == DeadPrefix::default() {
+            return false;
+        }
+        dead.text * 2 >= self.text.len() - dead.text
+            || self.text.capacity() - self.text.len() < dead.text
+            || self.rows.capacity() - self.rows.len() < dead.rows
+            || self.columns.capacity() - self.columns.len() < dead.columns
+            || self.retained_bytes() > MAX_RETAINED_BYTES
+    }
+
+    /// Grow each buffer to 1.5x its length, unless the three together would
+    /// then exceed the retention cap. The dead prefix stays below that reserve,
+    /// so steady-state refreshes do not reallocate under the grid lock.
+    fn reserve_headroom(&mut self) {
+        fn target(len: usize, capacity: usize) -> usize {
+            capacity.max(len + len / 2)
+        }
+        let row = std::mem::size_of::<(usize, usize)>();
+        let column = std::mem::size_of::<(usize, usize, usize)>();
+        let total = target(self.text.len(), self.text.capacity())
+            + target(self.rows.len(), self.rows.capacity()) * row
+            + target(self.columns.len(), self.columns.capacity()) * column;
+        if total > MAX_RETAINED_BYTES {
+            return;
+        }
+        self.text.reserve_exact(target(self.text.len(), self.text.capacity()) - self.text.len());
+        self.rows.reserve_exact(target(self.rows.len(), self.rows.capacity()) - self.rows.len());
+        self.columns.reserve_exact(target(self.columns.len(), self.columns.capacity()) - self.columns.len());
     }
 
     /// Remove the dead prefix and rebase the offsets, keeping the buffers.
@@ -741,15 +775,16 @@ fn search_snapshot_is_reused_and_close_releases_buffers() {
 fn keep_snapshot_drops_one_over_the_retention_cap() {
     let mut bar = SearchBar::new();
     bar.open();
-    let over = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
+    // Filled, not just reserved: spare capacity is released before the cap check.
+    let over = SearchText { text: "x".repeat(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
     assert!(over.retained_bytes() > MAX_RETAINED_BYTES);
     bar.keep_snapshot(over);
     assert!(bar.snapshot.is_none(), "over the cap the next run rebuilds");
     // Rows and columns count too, at their element sizes.
-    let columns = SearchText { columns: Vec::with_capacity(MAX_RETAINED_BYTES / 24 + 1), ..SearchText::default() };
+    let columns = SearchText { columns: vec![(0, 0, 0); MAX_RETAINED_BYTES / 24 + 1], ..SearchText::default() };
     bar.keep_snapshot(columns);
     assert!(bar.snapshot.is_none(), "column entries count towards the cap");
-    let under = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES), ..SearchText::default() };
+    let under = SearchText { text: "x".repeat(MAX_RETAINED_BYTES), ..SearchText::default() };
     bar.keep_snapshot(under);
     assert!(bar.snapshot.is_some(), "exactly at the cap is kept");
 }
@@ -857,4 +892,127 @@ fn compaction_does_not_allocate() {
     assert_eq!(crate::test_alloc::allocations(|| snapshot.compact()), 0);
     assert_eq!(snapshot.dead, DeadPrefix::default());
     assert_eq!(snapshot.live(), expected);
+}
+
+/// Grid, parser and line counter for a full eight-row ring, with a snapshot
+/// that has already been through `keep_snapshot` once.
+#[cfg(test)]
+fn kept_snapshot_on_evicting_grid() -> (crate::terminal::grid::Grid, vte::Parser, usize, SearchBar, SearchText) {
+    let (g, p, n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let snapshot = bar.snapshot.take().unwrap();
+    (g, p, n, bar, snapshot)
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_instead_of_dropping_over_the_cap() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    // Over the cap through capacity (dead prefix plus slack), with the dead prefix
+    // below half the live text and spare room left, so only the cap rule compacts.
+    let dead_text = 10 * 1024 * 1024;
+    let mut text = String::with_capacity(MAX_RETAINED_BYTES + 1);
+    text.push_str(&"x".repeat(dead_text + 30 * 1024 * 1024));
+    let (mut rows, mut columns) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    rows.extend([(0, 0), (dead_text, 1)]);
+    columns.extend([(0, 0, 1), (dead_text, 0, 1)]);
+    let snapshot = SearchText {
+        text,
+        rows,
+        columns,
+        dead: DeadPrefix { text: dead_text, rows: 1, columns: 1 },
+        ..SearchText::default()
+    };
+    assert!(snapshot.retained_bytes() > MAX_RETAINED_BYTES);
+    let expected = snapshot.live();
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().expect("compacting brings it under the cap, so it is kept");
+    assert_eq!(kept.dead, DeadPrefix::default());
+    assert_eq!(kept.live(), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_when_a_buffer_runs_out_of_spare() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    // Dead is below half the live text, but the text has no spare room for it.
+    let mut text = String::with_capacity(1000);
+    text.push_str(&"d".repeat(100));
+    text.push_str(&"l".repeat(900));
+    assert_eq!(text.capacity(), 1000);
+    let (mut rows, mut columns) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    rows.extend([(0, 0), (100, 1)]);
+    columns.extend([(0, 0, 1), (100, 0, 1)]);
+    let snapshot = SearchText {
+        text,
+        rows,
+        columns,
+        dead: DeadPrefix { text: 100, rows: 1, columns: 1 },
+        ..SearchText::default()
+    };
+    assert!(snapshot.dead.text * 2 < snapshot.text.len() - snapshot.dead.text, "precondition: below half");
+    let expected = snapshot.live();
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().unwrap();
+    assert_eq!(kept.dead, DeadPrefix::default(), "spare (0) is below the dead bytes (100)");
+    assert_eq!(kept.live(), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn kept_snapshot_reuses_without_allocating_after_eviction() {
+    let (mut g, mut p, mut n, mut bar, mut snapshot) = kept_snapshot_on_evicting_grid();
+    let mut compactions = 0;
+    for _ in 0..40 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        let mut reused = None;
+        assert_eq!(
+            crate::test_alloc::allocations(|| reused = Some(g.search_text_reusing(std::mem::take(&mut snapshot)))),
+            0,
+            "refresh {n} must not grow a buffer under the lock",
+        );
+        let reused = reused.unwrap();
+        let was_dead = reused.dead != DeadPrefix::default();
+        bar.keep_snapshot(reused);
+        snapshot = bar.snapshot.take().unwrap();
+        compactions += usize::from(was_dead && snapshot.dead == DeadPrefix::default());
+        assert_eq!(snapshot.live(), g.search_text().live());
+    }
+    assert!(compactions > 0, "the run covers compaction too");
+}
+
+#[cfg(test)]
+#[test]
+fn find_on_a_snapshot_with_a_dead_prefix_matches_a_fresh_build() {
+    let mut g = crate::terminal::grid::Grid::new(30, 5);
+    let mut p = vte::Parser::new();
+    fn feed_rows(g: &mut crate::terminal::grid::Grid, p: &mut vte::Parser, from: usize, to: usize) {
+        let mut text = String::new();
+        for i in from..to {
+            text.push_str(&format!("row {i} ab 日本 e\u{301} x{}\r\n", i % 7));
+        }
+        p.advance(g, text.as_bytes());
+    }
+    // Enough rows to fill the default scrollback, so later rows evict the oldest.
+    feed_rows(&mut g, &mut p, 0, 60_000);
+    // One logical line longer than a 64 KiB chunk, soft-wrapped across rows.
+    p.advance(&mut g, format!("{}\r\n", "q1 ".repeat(25_000)).as_bytes());
+    let mut snapshot = g.search_text();
+    // Evict some of the oldest lines incrementally, so the snapshot carries a dead prefix.
+    feed_rows(&mut g, &mut p, 60_000, 60_300);
+    snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.dead.text > 0, "precondition: lazy path ran");
+    let fresh = g.search_text();
+    assert!(snapshot.text.len() - snapshot.dead.text > 64 * 1024, "precondition: more than a chunk");
+    assert!(snapshot.text[snapshot.dead.text..].split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+    assert_eq!(snapshot.live(), fresh.live());
+    for pattern in [".", "\\w+", "^row", "x3$", "日本", "q1", "absent", "\\s", "\\n", "[\\s\\S]{3}"] {
+        let re = Regex::new(pattern).unwrap();
+        assert_eq!(snapshot.find(&re), fresh.find(&re), "pattern={pattern:?}");
+    }
 }
