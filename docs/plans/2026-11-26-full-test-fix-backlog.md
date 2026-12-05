@@ -1008,6 +1008,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   next item).
 - [ ] **Follow-up** (S4, L) — find: retained snapshot capacity can double
   with a dead prefix (Vec growth); a near-cap snapshot is dropped sooner.
+  The growth is also a one-off reallocation under the grid lock: the
+  100 MB ASCII probe shows a 3.2-3.3 ms lock-held max once, against a
+  ~60 us mean. Compacting before the buffer outgrows its capacity would
+  avoid both. Found in `refactor/find-lazy-compaction`.
 - [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the
