@@ -97,13 +97,20 @@ impl SearchBar {
     }
 
     /// Keep the snapshot for the next run on this pane.
-    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`.
+    /// Dropped instead when it exceeds `MAX_RETAINED_BYTES`. Runs outside the
+    /// grid lock, so it also compacts the dead prefix (see `should_compact`)
+    /// and leaves headroom, so the next refresh under the lock need not grow
+    /// a buffer.
     pub(crate) fn keep_snapshot(&mut self, mut text: SearchText) {
+        if text.should_compact() {
+            text.compact();
+        }
+        text.release_spare_capacity();
         if text.retained_bytes() > MAX_RETAINED_BYTES {
             self.snapshot = None;
             return;
         }
-        text.release_spare_capacity();
+        text.reserve_headroom();
         self.snapshot = Some(text);
     }
 
@@ -172,6 +179,21 @@ pub struct SearchText {
     /// an ASCII run; other entries preserve one stored grapheme's width.
     pub columns: Vec<(usize, usize, usize)>,
     pub(crate) history: Option<HistoryMark>,
+    /// Evicted lines still at the front of the buffers: skipped by every reader
+    /// and removed later outside the grid lock, so a refresh never shifts them.
+    pub(crate) dead: DeadPrefix,
+}
+
+/// The live part of a snapshot: text, rows, columns.
+#[cfg(test)]
+pub(crate) type LiveView = (String, Vec<(usize, usize)>, Vec<(usize, usize, usize)>);
+
+/// How much of the front of each buffer belongs to evicted lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeadPrefix {
+    pub(crate) text: usize,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
 }
 
 /// The scrollback part of a snapshot: lines first..end (absolute) fill text[..text_len], rows[..rows_len], columns[..columns_len], built under scrollback_epoch.
@@ -193,6 +215,74 @@ impl SearchText {
             + self.columns.capacity() * std::mem::size_of::<(usize, usize, usize)>()
     }
 
+    /// Whether to remove the dead prefix now, outside the grid lock. Yes once
+    /// it reaches half the live text (the shift is amortized over the
+    /// refreshes that built it), once any buffer has less spare capacity than
+    /// it has dead entries (the next refresh would grow that buffer under the
+    /// lock, as the dead prefix is not reusable space), or when the capacity
+    /// held, dead prefix included, is over the retention cap.
+    fn should_compact(&self) -> bool {
+        let dead = self.dead;
+        if dead == DeadPrefix::default() {
+            return false;
+        }
+        dead.text * 2 >= self.text.len() - dead.text
+            || self.text.capacity() - self.text.len() < dead.text
+            || self.rows.capacity() - self.rows.len() < dead.rows
+            || self.columns.capacity() - self.columns.len() < dead.columns
+            || self.retained_bytes() > MAX_RETAINED_BYTES
+    }
+
+    /// Grow each buffer to 1.5x its length, unless the three together would
+    /// then exceed the retention cap. The dead prefix stays below that reserve,
+    /// so steady-state refreshes do not reallocate under the grid lock.
+    fn reserve_headroom(&mut self) {
+        fn target(len: usize, capacity: usize) -> usize {
+            capacity.max(len + len / 2)
+        }
+        let row = std::mem::size_of::<(usize, usize)>();
+        let column = std::mem::size_of::<(usize, usize, usize)>();
+        let total = target(self.text.len(), self.text.capacity())
+            + target(self.rows.len(), self.rows.capacity()) * row
+            + target(self.columns.len(), self.columns.capacity()) * column;
+        if total > MAX_RETAINED_BYTES {
+            return;
+        }
+        self.text.reserve_exact(target(self.text.len(), self.text.capacity()) - self.text.len());
+        self.rows.reserve_exact(target(self.rows.len(), self.rows.capacity()) - self.rows.len());
+        self.columns.reserve_exact(target(self.columns.len(), self.columns.capacity()) - self.columns.len());
+    }
+
+    /// Remove the dead prefix and rebase the offsets, keeping the buffers.
+    fn compact(&mut self) {
+        let dead = self.dead;
+        if dead == DeadPrefix::default() {
+            return;
+        }
+        self.text.drain(..dead.text);
+        self.rows.drain(..dead.rows);
+        self.rows.iter_mut().for_each(|r| r.0 -= dead.text);
+        self.columns.drain(..dead.columns);
+        self.columns.iter_mut().for_each(|c| c.0 -= dead.text);
+        if let Some(m) = &mut self.history {
+            m.text_len -= dead.text;
+            m.rows_len -= dead.rows;
+            m.columns_len -= dead.columns;
+        }
+        self.dead = DeadPrefix::default();
+    }
+
+    /// The live part with offsets rebased to it, as a fresh build would hold it.
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> LiveView {
+        let cut = self.dead.text;
+        (
+            self.text[cut..].to_string(),
+            self.rows[self.dead.rows..].iter().map(|&(offset, line)| (offset - cut, line)).collect(),
+            self.columns[self.dead.columns..].iter().map(|&(offset, col, width)| (offset - cut, col, width)).collect(),
+        )
+    }
+
     /// Give back capacity left by an earlier, larger build (after a clear the
     /// buffers keep their peak). Ordinary growth slack, at most 2x, stays so a
     /// refresh does not reallocate.
@@ -212,22 +302,22 @@ impl SearchText {
     /// At most `MAX_MATCHES` non-empty matches of `re`, the newest, as
     /// inclusive `(line, col)` ranges in top-to-bottom order.
     pub fn find(&self, re: &Regex) -> Vec<Selection> {
+        if self.dead.rows >= self.rows.len() || self.dead.columns >= self.columns.len() || self.dead.text >= self.text.len() {
+            return Vec::new();
+        }
         if re.can_match_newline() { self.find_full(re) } else { self.find_newest(re) }
     }
 
     /// `find` scanning the whole text, for patterns that can match `\n`.
     fn find_full(&self, re: &Regex) -> Vec<Selection> {
-        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
-            return Vec::new();
-        }
         // Keep the newest matches: output streams in at the bottom and Enter
         // walks up from there, so the oldest are the ones to drop.
         let mut spans = std::collections::VecDeque::with_capacity(MAX_MATCHES.min(1024));
-        for m in re.find_iter(&self.text).filter(|m| !m.is_empty()) {
+        for m in re.find_iter(&self.text[self.dead.text..]).filter(|m| !m.is_empty()) {
             if spans.len() == MAX_MATCHES {
                 spans.pop_front();
             }
-            spans.push_back((m.start(), m.end()));
+            spans.push_back((self.dead.text + m.start(), self.dead.text + m.end()));
         }
         spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
     }
@@ -237,18 +327,16 @@ impl SearchText {
     /// starts at a line start, so its matches equal the full scan's there.
     fn find_newest(&self, re: &Regex) -> Vec<Selection> {
         const CHUNK: usize = 64 * 1024;
-        if self.rows.is_empty() || self.columns.is_empty() || self.text.is_empty() {
-            return Vec::new();
-        }
         let bytes = self.text.as_bytes();
+        let base = self.dead.text;
         let mut end = self.text.len();
         let mut chunks: Vec<std::collections::VecDeque<(usize, usize)>> = Vec::new();
         let mut held = 0;
-        while end > 0 && held < MAX_MATCHES {
-            // Start just after the last `\n` at or before end - CHUNK (or at 0).
-            let floor = end.saturating_sub(CHUNK);
+        while end > base && held < MAX_MATCHES {
+            // Start just after the last `\n` at or before end - CHUNK (or at the live start).
+            let floor = end.saturating_sub(CHUNK).max(base);
             // A line longer than CHUNK finds no `\n` there and is taken whole.
-            let start = bytes[..floor].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let start = bytes[base..floor].iter().rposition(|&b| b == b'\n').map_or(base, |i| base + i + 1);
             // Only the newest `room` matches of this chunk can survive; a ring
             // keeps a very long line from holding every match, like `find_full`.
             let room = MAX_MATCHES - held;
@@ -277,12 +365,14 @@ impl SearchText {
 
     /// Cell `(line, col)` of the char starting at byte `offset`.
     fn cell_at(&self, offset: usize) -> (usize, usize, usize) {
-        let row = self.rows.partition_point(|&(start, _)| start <= offset).saturating_sub(1);
-        let cell = self.columns.partition_point(|&(start, _, _)| start <= offset).saturating_sub(1);
-        let (_, col, width) = self.columns[cell];
+        let rows = &self.rows[self.dead.rows..];
+        let columns = &self.columns[self.dead.columns..];
+        let row = rows.partition_point(|&(start, _)| start <= offset).saturating_sub(1);
+        let cell = columns.partition_point(|&(start, _, _)| start <= offset).saturating_sub(1);
+        let (start, col, width) = columns[cell];
         let linear = width & ASCII_RUN != 0;
-        let col = if linear { col + offset - self.columns[cell].0 } else { col };
-        (self.rows[row].1, col, width & !ASCII_RUN)
+        let col = if linear { col + offset - start } else { col };
+        (rows[row].1, col, width & !ASCII_RUN)
     }
 
 }
@@ -685,15 +775,16 @@ fn search_snapshot_is_reused_and_close_releases_buffers() {
 fn keep_snapshot_drops_one_over_the_retention_cap() {
     let mut bar = SearchBar::new();
     bar.open();
-    let over = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
+    // Filled, not just reserved: spare capacity is released before the cap check.
+    let over = SearchText { text: "x".repeat(MAX_RETAINED_BYTES + 1), ..SearchText::default() };
     assert!(over.retained_bytes() > MAX_RETAINED_BYTES);
     bar.keep_snapshot(over);
     assert!(bar.snapshot.is_none(), "over the cap the next run rebuilds");
     // Rows and columns count too, at their element sizes.
-    let columns = SearchText { columns: Vec::with_capacity(MAX_RETAINED_BYTES / 24 + 1), ..SearchText::default() };
+    let columns = SearchText { columns: vec![(0, 0, 0); MAX_RETAINED_BYTES / 24 + 1], ..SearchText::default() };
     bar.keep_snapshot(columns);
     assert!(bar.snapshot.is_none(), "column entries count towards the cap");
-    let under = SearchText { text: String::with_capacity(MAX_RETAINED_BYTES), ..SearchText::default() };
+    let under = SearchText { text: "x".repeat(MAX_RETAINED_BYTES), ..SearchText::default() };
     bar.keep_snapshot(under);
     assert!(bar.snapshot.is_some(), "exactly at the cap is kept");
 }
@@ -715,4 +806,213 @@ fn keep_snapshot_releases_capacity_left_by_a_larger_build() {
     let capacity = text.capacity();
     bar.keep_snapshot(SearchText { text, ..SearchText::default() });
     assert_eq!(bar.snapshot.as_ref().unwrap().text.capacity(), capacity);
+}
+
+/// A grid whose eight-row scrollback ring is full, and the count of lines fed.
+#[cfg(test)]
+fn evicting_grid() -> (crate::terminal::grid::Grid, vte::Parser, usize) {
+    let mut g = crate::terminal::grid::Grid::with_small_scrollback(10, 3, 8);
+    let mut p = vte::Parser::new();
+    let mut n = 0;
+    while g.history_rows() < 8 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+    }
+    (g, p, n)
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_once_the_dead_prefix_reaches_half() {
+    let (mut g, mut p, mut n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let mut snapshot = bar.snapshot.take().unwrap();
+    let (mut lazy, mut compacted) = (0, 0);
+    for _ in 0..12 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        snapshot = g.search_text_reusing(snapshot);
+        let due = snapshot.should_compact();
+        bar.keep_snapshot(snapshot);
+        snapshot = bar.snapshot.take().unwrap();
+        let live = snapshot.text.len() - snapshot.dead.text;
+        if due {
+            assert_eq!(snapshot.dead, DeadPrefix::default(), "compacted when the prefix reached half");
+            compacted += 1;
+        } else {
+            assert!(snapshot.dead.text > 0 && snapshot.dead.text * 2 < live, "left lazy below half: {:?} of {live}", snapshot.dead);
+            lazy += 1;
+        }
+        let fresh = g.search_text();
+        assert_eq!(snapshot.live(), fresh.live());
+        for pattern in ["s", "^s1"] {
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(snapshot.find(&re), fresh.find(&re), "{pattern}");
+        }
+    }
+    assert!(lazy > 0 && compacted > 0, "lazy {lazy}, compacted {compacted}");
+}
+
+#[cfg(test)]
+#[test]
+fn compacted_snapshot_keeps_reusing() {
+    let (mut g, mut p, mut n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let mut snapshot = bar.snapshot.take().unwrap();
+    while snapshot.dead.text == 0 || !snapshot.should_compact() {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        snapshot = g.search_text_reusing(snapshot);
+        assert!(n < 100, "never became due");
+    }
+    bar.keep_snapshot(snapshot);
+    let snapshot = bar.snapshot.take().unwrap();
+    assert_eq!(snapshot.dead, DeadPrefix::default());
+    let first = snapshot.history.unwrap().first;
+    p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+    let snapshot = g.search_text_reusing(snapshot);
+    assert_eq!(snapshot.history.unwrap().first, first + 1, "takes the drop path, not a rebuild");
+    assert!(snapshot.dead.text > 0);
+    assert_eq!(snapshot.live(), g.search_text().live());
+}
+
+#[cfg(test)]
+#[test]
+fn compaction_does_not_allocate() {
+    let (mut g, mut p, n) = evicting_grid();
+    let mut snapshot = g.search_text();
+    p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+    snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.dead.text > 0);
+    let expected = snapshot.live();
+    assert_eq!(crate::test_alloc::allocations(|| snapshot.compact()), 0);
+    assert_eq!(snapshot.dead, DeadPrefix::default());
+    assert_eq!(snapshot.live(), expected);
+}
+
+/// Grid, parser and line counter for a full eight-row ring, with a snapshot
+/// that has already been through `keep_snapshot` once.
+#[cfg(test)]
+fn kept_snapshot_on_evicting_grid() -> (crate::terminal::grid::Grid, vte::Parser, usize, SearchBar, SearchText) {
+    let (g, p, n) = evicting_grid();
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    let snapshot = bar.snapshot.take().unwrap();
+    (g, p, n, bar, snapshot)
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_instead_of_dropping_over_the_cap() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    // Over the cap through capacity (dead prefix plus slack), with the dead prefix
+    // below half the live text and spare room left, so only the cap rule compacts.
+    let dead_text = 10 * 1024 * 1024;
+    let mut text = String::with_capacity(MAX_RETAINED_BYTES + 1);
+    text.push_str(&"x".repeat(dead_text + 30 * 1024 * 1024));
+    let (mut rows, mut columns) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    rows.extend([(0, 0), (dead_text, 1)]);
+    columns.extend([(0, 0, 1), (dead_text, 0, 1)]);
+    let snapshot = SearchText {
+        text,
+        rows,
+        columns,
+        dead: DeadPrefix { text: dead_text, rows: 1, columns: 1 },
+        ..SearchText::default()
+    };
+    assert!(snapshot.retained_bytes() > MAX_RETAINED_BYTES);
+    let expected = snapshot.live();
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().expect("compacting brings it under the cap, so it is kept");
+    assert_eq!(kept.dead, DeadPrefix::default());
+    assert_eq!(kept.live(), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn keep_snapshot_compacts_when_a_buffer_runs_out_of_spare() {
+    let mut bar = SearchBar::new();
+    bar.open();
+    // Dead is below half the live text, but the text has no spare room for it.
+    let mut text = String::with_capacity(1000);
+    text.push_str(&"d".repeat(100));
+    text.push_str(&"l".repeat(900));
+    assert_eq!(text.capacity(), 1000);
+    let (mut rows, mut columns) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    rows.extend([(0, 0), (100, 1)]);
+    columns.extend([(0, 0, 1), (100, 0, 1)]);
+    let snapshot = SearchText {
+        text,
+        rows,
+        columns,
+        dead: DeadPrefix { text: 100, rows: 1, columns: 1 },
+        ..SearchText::default()
+    };
+    assert!(snapshot.dead.text * 2 < snapshot.text.len() - snapshot.dead.text, "precondition: below half");
+    let expected = snapshot.live();
+    bar.keep_snapshot(snapshot);
+    let kept = bar.snapshot.as_ref().unwrap();
+    assert_eq!(kept.dead, DeadPrefix::default(), "spare (0) is below the dead bytes (100)");
+    assert_eq!(kept.live(), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn kept_snapshot_reuses_without_allocating_after_eviction() {
+    let (mut g, mut p, mut n, mut bar, mut snapshot) = kept_snapshot_on_evicting_grid();
+    let mut compactions = 0;
+    for _ in 0..40 {
+        p.advance(&mut g, format!("s{n}\r\n").as_bytes());
+        n += 1;
+        let mut reused = None;
+        assert_eq!(
+            crate::test_alloc::allocations(|| reused = Some(g.search_text_reusing(std::mem::take(&mut snapshot)))),
+            0,
+            "refresh {n} must not grow a buffer under the lock",
+        );
+        let reused = reused.unwrap();
+        let was_dead = reused.dead != DeadPrefix::default();
+        bar.keep_snapshot(reused);
+        snapshot = bar.snapshot.take().unwrap();
+        compactions += usize::from(was_dead && snapshot.dead == DeadPrefix::default());
+        assert_eq!(snapshot.live(), g.search_text().live());
+    }
+    assert!(compactions > 0, "the run covers compaction too");
+}
+
+#[cfg(test)]
+#[test]
+fn find_on_a_snapshot_with_a_dead_prefix_matches_a_fresh_build() {
+    let mut g = crate::terminal::grid::Grid::new(30, 5);
+    let mut p = vte::Parser::new();
+    fn feed_rows(g: &mut crate::terminal::grid::Grid, p: &mut vte::Parser, from: usize, to: usize) {
+        let mut text = String::new();
+        for i in from..to {
+            text.push_str(&format!("row {i} ab 日本 e\u{301} x{}\r\n", i % 7));
+        }
+        p.advance(g, text.as_bytes());
+    }
+    // Enough rows to fill the default scrollback, so later rows evict the oldest.
+    feed_rows(&mut g, &mut p, 0, 60_000);
+    // One logical line longer than a 64 KiB chunk, soft-wrapped across rows.
+    p.advance(&mut g, format!("{}\r\n", "q1 ".repeat(25_000)).as_bytes());
+    let mut snapshot = g.search_text();
+    // Evict some of the oldest lines incrementally, so the snapshot carries a dead prefix.
+    feed_rows(&mut g, &mut p, 60_000, 60_300);
+    snapshot = g.search_text_reusing(snapshot);
+    assert!(snapshot.dead.text > 0, "precondition: lazy path ran");
+    let fresh = g.search_text();
+    assert!(snapshot.text.len() - snapshot.dead.text > 64 * 1024, "precondition: more than a chunk");
+    assert!(snapshot.text[snapshot.dead.text..].split('\n').any(|l| l.len() > 64 * 1024), "precondition: a line over one chunk");
+    assert_eq!(snapshot.live(), fresh.live());
+    for pattern in [".", "\\w+", "^row", "x3$", "日本", "q1", "absent", "\\s", "\\n", "[\\s\\S]{3}"] {
+        let re = Regex::new(pattern).unwrap();
+        assert_eq!(snapshot.find(&re), fresh.find(&re), "pattern={pattern:?}");
+    }
 }

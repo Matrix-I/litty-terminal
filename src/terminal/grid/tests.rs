@@ -6,6 +6,7 @@ use super::colors::{default_bg, default_fg, palette, parse_x11_color, palette_wi
 use super::control::cut_at_char;
 use super::links::osc8_target;
 use super::clusters::APPEND_MEMO;
+use crate::terminal::search::DeadPrefix;
 use super::storage::{MAX_SCROLLBACK, SCROLLBACK_BYTES_DEFAULT, lines_for_bytes};
 
 /// A width whose default scrollback (416 lines) is small enough to fill in a test.
@@ -2759,6 +2760,81 @@ fn benchmark_find_keystroke_at_large_scrollback() {
     });
 }
 
+/// Find's live refresh once the scrollback is full and evicting: the snapshot
+/// is reused and lines drop off its front. The scrollback limit is
+/// process-global, so run it alone by name.
+#[test]
+#[ignore = "measurement: run alone with --release --ignored --nocapture"]
+fn benchmark_find_reuse_after_eviction() {
+    use crate::terminal::search::{DeadPrefix, SearchBar};
+    use std::time::{Duration, Instant};
+
+    let cols = 160;
+    for limit in [10_000_000usize, 100_000_000] {
+        for (name, ascii) in [("ascii", true), ("narrow non-ASCII", false)] {
+            crate::terminal::grid::storage::set_scrollback_limit(Some(limit));
+            let lines = lines_for_bytes(limit, cols) + 100;
+            let mut grid = Grid::new(cols, 50);
+            let mut parser = vte::Parser::new();
+            let mut next = 0usize;
+            let mut fill = |grid: &mut Grid, count: usize| {
+                for _ in 0..count {
+                    let line = if ascii {
+                        format!("Log line {next:08} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL path=/usr/lib/x86_64-linux-gnu/libfoo.so.{}\r\n", next % 1000, next % 7)
+                    } else {
+                        format!("{}\r\n", "ơ".repeat(160))
+                    };
+                    next += 1;
+                    parser.advance(grid, line.as_bytes());
+                }
+            };
+            fill(&mut grid, lines);
+            let mut bar = SearchBar::new();
+            bar.open();
+            bar.keep_snapshot(grid.search_text());
+            let (mut copy_sum, mut copy_max) = (Duration::ZERO, Duration::ZERO);
+            let (mut keep_sum, mut keep_max) = (Duration::ZERO, Duration::ZERO);
+            let (mut compact_max, mut compactions) = (Duration::ZERO, 0u32);
+            let mut kept_all = true;
+            let refreshes = 200u32;
+            // Past the 200 measured refreshes, keep going until one compaction
+            // has run (bounded), so its cost shows up.
+            let bound = 20_000u32;
+            let mut done = 0u32;
+            while done < refreshes || (kept_all && compactions == 0 && done < bound) {
+                done += 1;
+                fill(&mut grid, 10);
+                let snap = bar.snapshot.take();
+                let t = Instant::now();
+                let text = match snap { Some(s) => grid.search_text_reusing(s), None => grid.search_text() };
+                let copy = t.elapsed();
+                let was_dead = text.dead != DeadPrefix::default();
+                let t = Instant::now();
+                bar.keep_snapshot(text);
+                let keep = t.elapsed();
+                kept_all &= bar.snapshot.is_some();
+                let compacted = was_dead && bar.snapshot.as_ref().is_some_and(|t| t.dead == DeadPrefix::default());
+                if compacted {
+                    compactions += 1;
+                    compact_max = compact_max.max(keep);
+                } else {
+                    keep_sum += keep;
+                    keep_max = keep_max.max(keep);
+                }
+                copy_sum += copy;
+                copy_max = copy_max.max(copy);
+            }
+            let refreshes = done;
+            let retained = bar.snapshot.as_ref().map_or(0, |t| t.retained_bytes());
+            eprintln!(
+                "limit {limit} {name}: kept {} | lock-held copy mean {:?} max {:?} | keep_snapshot (non-compacting) mean {:?} max {:?} | compacting refreshes {compactions}, max {:?} | refreshes {refreshes} | retained {retained} B",
+                if kept_all { "yes" } else { "no" }, copy_sum / refreshes, copy_max, keep_sum / (refreshes - compactions).max(1), keep_max, compact_max,
+            );
+            crate::terminal::grid::storage::set_scrollback_limit(None);
+        }
+    }
+}
+
 fn feed_fast(g: &mut Grid, bytes: &[u8]) {
     let mut parser = vte::Parser::new();
     let mut offset = 0;
@@ -2925,13 +3001,36 @@ fn incremental_search_text_matches_a_fresh_snapshot() {
         ("ris", Box::new(|g, p| p.advance(g, b"\x1bcafter reset\r\n"))),
     ];
     let mut snapshot = g.search_text();
+    let mut after_evict = None;
     for (label, step) in &steps {
         step(&mut g, &mut p);
         snapshot = g.search_text_reusing(snapshot);
+        match *label {
+            // "evict" itself overruns the whole retained scrollback, so it rebuilds.
+            "evict" => assert_eq!(snapshot.dead, DeadPrefix::default(), "a rebuild leaves no dead prefix"),
+            "after evict" => {
+                assert!(snapshot.dead.text > 0, "eviction takes the lazy path");
+                after_evict = Some(snapshot.dead.rows);
+            }
+            "evict more" => assert!(snapshot.dead.rows > after_evict.unwrap(), "more lines left by advancing the prefix"),
+            _ => {}
+        }
         let fresh = g.search_text();
-        assert_eq!(snapshot.text, fresh.text, "text after {label}");
-        assert_eq!(snapshot.rows, fresh.rows, "rows after {label}");
-        assert_eq!(snapshot.columns, fresh.columns, "columns after {label}");
+        assert_eq!(snapshot.live(), fresh.live(), "live view after {label}");
+        assert_eq!(live_history(&snapshot), live_history(&fresh), "history after {label}");
+        assert_find_equal(&snapshot, &fresh, label);
+    }
+}
+
+/// The history mark with its buffer lengths rebased to the live part.
+fn live_history(t: &crate::terminal::search::SearchText) -> Option<(u64, usize, usize, usize, usize, usize)> {
+    t.history.map(|m| (m.epoch, m.first, m.end, m.text_len - t.dead.text, m.rows_len - t.dead.rows, m.columns_len - t.dead.columns))
+}
+
+fn assert_find_equal(snapshot: &crate::terminal::search::SearchText, fresh: &crate::terminal::search::SearchText, label: &str) {
+    for pattern in ["^line", "e", ".", "\\s", "日", "w+$"] {
+        let re = crate::terminal::regex_lite::Regex::new(pattern).unwrap();
+        assert_eq!(snapshot.find(&re), fresh.find(&re), "{pattern} after {label}");
     }
 }
 
@@ -2944,14 +3043,14 @@ fn search_snapshot_keeps_cached_scrollback_until_a_rewrite() {
     // Same length, so offsets stay valid: only a rebuild can restore it.
     snapshot.text.replace_range(0..3, "ONE");
     let snapshot = g.search_text_reusing(snapshot);
-    assert!(snapshot.text.starts_with("ONE\n"), "unchanged scrollback is not copied again");
+    assert!(snapshot.live().0.starts_with("ONE\n"), "unchanged scrollback is not copied again");
     // A rows-only shrink moves "four" into history without dropping "one",
     // so only the epoch bump (not the dropped-prefix path) can force the rebuild.
     g.resize(20, 2);
     assert!(g.search_text().text.starts_with("one\n"), "precondition: line one still kept");
     let snapshot = g.search_text_reusing(snapshot);
     assert!(!snapshot.text.contains("ONE"), "a rewrite forces a rebuild");
-    assert_eq!(snapshot.text, g.search_text().text);
+    assert_eq!(snapshot.live().0, g.search_text().live().0);
 }
 
 #[test]
@@ -2971,18 +3070,19 @@ fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
         n += 1;
     }
     let mut snapshot = g.search_text();
-    assert!(snapshot.text.starts_with("abcdefghi "), "the wrapped line is the oldest history");
+    assert!(snapshot.live().0.starts_with("abcdefghi "), "the wrapped line is the oldest history");
     let mut steps = 0;
-    while snapshot.text.starts_with(|c: char| c != 's') {
+    while snapshot.live().0.starts_with(|c: char| c != 's') {
         let first = snapshot.history.expect("main screen keeps a mark").first;
         p.advance(&mut g, format!("t{steps}\r\n").as_bytes());
         snapshot = g.search_text_reusing(snapshot);
         let mark = snapshot.history.expect("main screen keeps a mark");
         assert_eq!(mark.first, first + 1, "step {steps} must take the drop path, not a rebuild");
         let fresh = g.search_text();
-        assert_eq!(snapshot.text, fresh.text, "text at step {steps}");
-        assert_eq!(snapshot.rows, fresh.rows, "rows at step {steps}");
-        assert_eq!(snapshot.columns, fresh.columns, "columns at step {steps}");
+        assert_eq!(snapshot.live(), fresh.live(), "live view at step {steps}");
+        assert_eq!(live_history(&snapshot), live_history(&fresh), "history at step {steps}");
+        assert_find_equal(&snapshot, &fresh, &format!("step {steps}"));
+        assert_eq!(snapshot.dead.rows, steps + 1, "one more row is dead per step");
         steps += 1;
         assert!(steps < 20, "the wrapped line never left");
     }
