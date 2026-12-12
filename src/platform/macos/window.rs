@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::platform::gui::Window;
 
-use crate::platform::{ColorSpace, WindowLook};
+use crate::platform::{ColorSpace, WindowBorderStyle, WindowLook};
 
 use super::objc::*;
 
@@ -55,9 +55,30 @@ pub fn apply_window_config(window: &Window, look: &WindowLook) {
             remove_visual_effect_view(ns_window);
         }
 
+        apply_border(ns_window, look);
+
         install_header_double_click_hook(ns_window);
     }
 }
+
+/// Draw (or clear) the window border on the content view's backing layer.
+unsafe fn apply_border(ns_window: Id, look: &WindowLook) { unsafe {
+    let Some(content) = send_id(ns_window, c"contentView") else { return };
+    msg_send!(content, c"setWantsLayer:", true => bool);
+    let Some(layer) = send_id(content, c"layer") else { return };
+    let width = match look.border_style {
+        WindowBorderStyle::Visible => look.border_thickness as f64,
+        WindowBorderStyle::None => 0.0,
+    };
+    msg_send!(layer, c"setBorderWidth:", width => f64);
+    if width > 0.0 && let Some(cls) = class(c"NSColor") {
+        let color = msg_send!(cls, c"separatorColor"; -> Id);
+        if !color.is_null() {
+            let cg = msg_send!(color, c"CGColor"; -> Id);
+            msg_send!(layer, c"setBorderColor:", cg => Id);
+        }
+    }
+}}
 
 /// Remove any saved zoom frame associated with `window` when the window closes.
 pub fn cleanup_window(window: &Window) {

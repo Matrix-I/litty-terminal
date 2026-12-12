@@ -19,6 +19,8 @@ Litty reads its configuration from:
 | | `background-opacity` | Float `0.0` .. `1.0` | `1.0` | Window transparency (0 = transparent, 1 = opaque) |
 | | `background-blur` | `true`, `false`, or uint `0`..`255` | `0` (off) | macOS vibrancy blur radius behind transparent windows (`true` = 20 pt). Alias: `background-blur-radius` |
 | | `window-colorspace` | `srgb`, `display-p3` | `srgb` | Surface rendering color space (macOS) |
+| | `window-border-style` | `none`, `visible` | `none` | Border around the window (macOS only; no-op on Linux) |
+| | `window-border-thickness` | uint `0`..`255` | `0` | Border thickness in points; shown only with `window-border-style = visible` (macOS only) |
 | | `window-padding-x` | Float (points) or `left,right` | `4.0` | Horizontal padding between window edge and terminal grid |
 | | `window-padding-y` | Float (points) or `top,bottom` | `4.0` | Vertical padding between window edge and terminal grid |
 | | `window-padding-balance` | `true`, `false` | `false` | Spread leftover window margin pixels evenly around the grid |
