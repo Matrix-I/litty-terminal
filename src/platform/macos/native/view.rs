@@ -1,6 +1,8 @@
 //! Native NSView subclass (`LittyView`) implementing `NSTextInputClient`
 //! for full Vietnamese Telex/VNI and CJK IME support.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -36,21 +38,38 @@ thread_local! {
     static KEY_DOWN: RefCell<KeyDownState> = RefCell::new(KeyDownState::default());
 }
 
+/// The id of the window `view` belongs to, stored in its `tag` by `NativeWindow::create`.
+///
+/// # Safety
+/// `view` is a live `LittyView`.
 unsafe fn view_window_id(view: Id) -> WindowId {
+    // SAFETY: view is a live LittyView per this fn's contract; its tag method returns NSInteger (q), read as usize of the same size.
     unsafe { WindowId::from_raw(msg_send!(view, c"tag"; -> usize) as u64) }
 }
 
+/// Length (UTF-16 units) of `view`'s marked text; 0 when none.
+///
+/// # Safety
+/// `view` is a live Objective-C object.
 unsafe fn marked_len(view: Id) -> usize {
+    // SAFETY: view is live per this fn's contract; the key is a static's address, valid for the whole program; the stored value is a plain integer (see set_marked_len), never dereferenced.
     unsafe { objc_getAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void) as usize }
 }
 
+/// # Safety
+/// `view` is a live Objective-C object.
 unsafe fn set_marked_len(view: Id, len: usize) {
+    // SAFETY: view is live per this fn's contract; the key is a static's address; ASSIGN stores the integer without retaining it, so it is never treated as an object.
     // OBJC_ASSOCIATION_ASSIGN (0): the value is a plain integer, not an object.
     unsafe { objc_setAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void, len as Id, 0) }
 }
 
 /// The text of an `NSString` or `NSAttributedString` passed by the input method.
+///
+/// # Safety
+/// `string` is nil, or a live `NSString` or `NSAttributedString`.
 unsafe fn input_text(string: Id) -> Option<String> {
+    // SAFETY: nil returns early; respondsToSelector:'s BOOL is read as bool, assuming it returns exactly YES or NO (on x86_64 BOOL is a signed char); a live NSAttributedString answers string with an NSString, and an NSString is passed as is to ns_string_to_string.
     unsafe {
         if string.is_null() {
             return None;
@@ -63,7 +82,12 @@ unsafe fn input_text(string: Id) -> Option<String> {
     }
 }
 
+/// Length of `string` in UTF-16 units; 0 for nil.
+///
+/// # Safety
+/// `string` is nil, or a live `NSString` or `NSAttributedString` (both answer `length`).
 unsafe fn utf16_len(string: Id) -> usize {
+    // SAFETY: nil returns early; length returns NSUInteger on both classes.
     unsafe {
         if string.is_null() {
             return 0;
@@ -127,6 +151,7 @@ pub fn ensure_litty_view_class() {
         return;
     }
 
+    // SAFETY: the CLASS_REGISTERED swap lets only the first call allocate and register LittyView (the runtime functions are themselves thread-safe); cls is checked non-null; each method's type encoding matches its extern "C" fn signature (tag's q is read as usize of the same size; NSRange, NSPoint and NSRect are #[repr(C)] like their encodings); a nil NSTextInputClient protocol is checked.
     unsafe {
         let superclass = class(c"NSView").expect("NSView class exists");
         let cls = objc_allocateClassPair(superclass, c"LittyView".as_ptr(), 0);
@@ -159,6 +184,7 @@ pub fn ensure_litty_view_class() {
         // keyDown: runs the key through the input method (Telex, VNI, CJK, dead keys)
         // first; only a key it does not use reaches the terminal as `WindowEvent::Key`.
         extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
+            // SAFETY: AppKit sends keyDown: on the main thread to a live LittyView with a live key-down NSEvent, meeting the contracts of view_window_id, marked_len and convert_key_event; the NSArray from arrayWithObject: is autoreleased (+0) and only passed on; a nil characters string gives None.
             unsafe {
                 let id = view_window_id(this);
                 let flags = msg_send!(event, c"modifierFlags"; -> usize);
@@ -194,6 +220,7 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"keyDown:"), key_down as *const (), c"v@:@".as_ptr() as *const _);
 
         extern "C" fn key_up(this: Id, _cmd: Id, event: Id) {
+            // SAFETY: AppKit sends keyUp: on the main thread to a live LittyView with a live key-up NSEvent, meeting view_window_id's and convert_key_event's contracts.
             unsafe {
                 emit_event(view_window_id(this), WindowEvent::Key(convert_key_event(event, false)));
             }
@@ -227,6 +254,7 @@ pub fn ensure_litty_view_class() {
 
         // tag and setTag:
         extern "C" fn view_tag(this: Id, _cmd: Id) -> usize {
+            // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_getAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void) as usize
             }
@@ -234,6 +262,7 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"tag"), view_tag as *const (), c"q@:".as_ptr() as *const _);
 
         extern "C" fn view_set_tag(this: Id, _cmd: Id, tag: usize) {
+            // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_setAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void, tag as Id, 0);
             }
@@ -244,12 +273,14 @@ pub fn ensure_litty_view_class() {
 
         // - (BOOL)hasMarkedText
         extern "C" fn has_marked_text(this: Id, _cmd: Id) -> bool {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             unsafe { marked_len(this) > 0 }
         }
         class_addMethod(cls, sel(c"hasMarkedText"), has_marked_text as *const (), c"B@:".as_ptr() as *const _);
 
         // - (NSRange)markedRange
         extern "C" fn marked_range(this: Id, _cmd: Id) -> NSRange {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
                 length => NSRange { location: 0, length },
@@ -259,6 +290,7 @@ pub fn ensure_litty_view_class() {
 
         // - (NSRange)selectedRange: the caret sits at the end of the marked text.
         extern "C" fn selected_range(this: Id, _cmd: Id) -> NSRange {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
                 length => NSRange { location: length, length: 0 },
@@ -268,6 +300,7 @@ pub fn ensure_litty_view_class() {
 
         // - (void)setMarkedText:(id)string selectedRange:(NSRange)selRange replacementRange:(NSRange)replacementRange
         extern "C" fn set_marked_text(this: Id, _cmd: Id, string: Id, _sel_range: NSRange, _replacement_range: NSRange) {
+            // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's and utf16_len's contracts.
             unsafe {
                 let text = input_text(string).unwrap_or_default();
                 set_marked_len(this, if text.is_empty() { 0 } else { utf16_len(string) });
@@ -278,6 +311,7 @@ pub fn ensure_litty_view_class() {
 
         // - (void)unmarkText
         extern "C" fn unmark_text(this: Id, _cmd: Id) {
+            // SAFETY: sent on the main thread to a live LittyView, meeting marked_len's, set_marked_len's and view_window_id's contracts.
             unsafe {
                 if marked_len(this) > 0 {
                     set_marked_len(this, 0);
@@ -289,6 +323,7 @@ pub fn ensure_litty_view_class() {
 
         // - (void)insertText:(id)string replacementRange:(NSRange)replacementRange
         extern "C" fn insert_text(this: Id, _cmd: Id, string: Id, _replacement_range: NSRange) {
+            // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's contract.
             unsafe {
                 let composing = marked_len(this) > 0;
                 set_marked_len(this, 0);
@@ -314,6 +349,7 @@ pub fn ensure_litty_view_class() {
 
         // - (NSArray *)validAttributesForMarkedText
         extern "C" fn valid_attributes(_this: Id, _cmd: Id) -> Id {
+            // SAFETY: NSArray's array takes no arguments and returns an autoreleased (+0) empty array, which this method's convention requires.
             unsafe {
                 let arr_cls = class(c"NSArray").unwrap();
                 msg_send!(arr_cls, c"array"; -> Id)
@@ -335,6 +371,7 @@ pub fn ensure_litty_view_class() {
 
         // - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange
         extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
+            // SAFETY: this is a live LittyView; a nil window is checked; frame returns an NSRect, which msg_send! routes through objc_msgSend_stret on x86_64.
             unsafe {
                 let win = msg_send!(this, c"window"; -> Id);
                 if !win.is_null() {
