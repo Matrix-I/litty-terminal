@@ -5,14 +5,13 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{Ime, WindowEvent, WindowId};
 use super::events::{convert_key_event, key_down_outcome, KeyDownOutcome, MODIFIER_COMMAND};
 
-static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static CLASS_REGISTERED: Once = Once::new();
 static TAG_KEY: u8 = 0;
 /// Length (UTF-16 units) of the view's marked text; 0 when nothing is being composed.
 static MARKED_LEN_KEY: u8 = 0;
@@ -147,11 +146,12 @@ pub(super) fn emit_event(id: WindowId, event: WindowEvent) {
 
 /// Register `LittyView` subclass of `NSView` conforming to `NSTextInputClient`.
 pub fn ensure_litty_view_class() {
-    if CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    CLASS_REGISTERED.call_once(register_litty_view_class);
+}
 
-    // SAFETY: the CLASS_REGISTERED swap lets only the first call allocate and register LittyView (the runtime functions are themselves thread-safe); cls is checked non-null; each method's type encoding matches its extern "C" fn signature (tag's q is read as usize of the same size; NSRange, NSPoint and NSRect are #[repr(C)] like their encodings); a nil NSTextInputClient protocol is checked.
+/// Only called through `CLASS_REGISTERED`, which runs it once.
+fn register_litty_view_class() {
+    // SAFETY: CLASS_REGISTERED's Once runs this fn once and blocks every other caller until it returns, so only one call allocates and registers LittyView and none uses it before objc_registerClassPair (the runtime functions are themselves thread-safe); cls is checked non-null; each method's type encoding matches its extern "C" fn signature (tag's q is read as usize of the same size; NSRange, NSPoint and NSRect are #[repr(C)] like their encodings); a nil NSTextInputClient protocol is checked.
     unsafe {
         let superclass = class(c"NSView").expect("NSView class exists");
         let cls = objc_allocateClassPair(superclass, c"LittyView".as_ptr(), 0);
@@ -398,6 +398,22 @@ pub fn ensure_litty_view_class() {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn concurrent_callers_all_see_litty_view_registered() {
+        // A caller that returns before registration finishes would hand out a class
+        // objc_getClass cannot find yet.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    ensure_litty_view_class();
+                    assert!(class(c"LittyView").is_some(), "LittyView used before it was registered");
+                });
+            }
+        });
+    }
 
     type Seen = Arc<Mutex<Vec<(WindowId, WindowEvent)>>>;
 

@@ -2,8 +2,8 @@
 //! Native AppKit window & view types for macOS (replaces winit on macOS).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{
@@ -12,7 +12,7 @@ use crate::platform::gui::{
 };
 use super::view::ensure_litty_view_class;
 
-static DELEGATE_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static DELEGATE_CLASS_REGISTERED: Once = Once::new();
 static mut SHARED_DELEGATE: Id = std::ptr::null_mut();
 
 /// What a window reports when it becomes or stops being the key window. Losing
@@ -45,10 +45,12 @@ fn held_modifiers() -> crate::platform::input::Mods {
 }
 
 pub fn ensure_window_delegate_class() {
-    if DELEGATE_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    // SAFETY: every caller of this fn and every reader of SHARED_DELEGATE runs on one thread: the main thread in production (`create` runs in the event loop), and in the unit-test binary only `the_window_delegate_reports_occlusion_changes` calls it. Because callers are serialized, the write to SHARED_DELEGATE below completes before any reader can see the flag set; the swap alone would not ensure that. Each method's type encoding matches its extern "C" fn signature.
+    DELEGATE_CLASS_REGISTERED.call_once(register_window_delegate_class);
+}
+
+/// Only called through `DELEGATE_CLASS_REGISTERED`, which runs it once.
+fn register_window_delegate_class() {
+    // SAFETY: DELEGATE_CLASS_REGISTERED's Once runs this fn once and blocks every other caller until it returns, so only one call allocates and registers LittyWindowDelegate and writes SHARED_DELEGATE, and that write happens before any call_once returns; every reader of SHARED_DELEGATE calls ensure_window_delegate_class first. Each method's type encoding matches its extern "C" fn signature.
     unsafe {
         let superclass = class(c"NSObject").expect("NSObject class exists");
         let cls = objc_allocateClassPair(superclass, c"LittyWindowDelegate".as_ptr(), 0);
@@ -357,7 +359,7 @@ impl NativeWindow {
 
         let id = allocate_window_id();
 
-        // SAFETY: main thread (window creation runs in the event loop); ns_window is checked non-nil and owned by OwnedId; SHARED_DELEGATE is read on the same thread that wrote it in ensure_window_delegate_class (called just above), so the read cannot race the write; other objects are created inside this block, and a message to a nil one (e.g. an unchecked initWithFrame: result) is a no-op.
+        // SAFETY: main thread (window creation runs in the event loop); ns_window is checked non-nil and owned by OwnedId; SHARED_DELEGATE is written only inside ensure_window_delegate_class's Once (called just above), whose call_once orders that write before this read; other objects are created inside this block, and a message to a nil one (e.g. an unchecked initWithFrame: result) is a no-op.
         unsafe {
             let width = spec.inner_size.width;
             let height = spec.inner_size.height;
@@ -751,6 +753,22 @@ pub fn allocate_window_id() -> WindowId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_callers_all_see_the_window_delegate_registered() {
+        // A caller that returns before registration finishes would hand out a class
+        // objc_getClass cannot find yet.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    ensure_window_delegate_class();
+                    assert!(class(c"LittyWindowDelegate").is_some(), "LittyWindowDelegate used before it was registered");
+                });
+            }
+        });
+    }
 
     #[test]
     fn the_window_delegate_reports_occlusion_changes() {
