@@ -36,7 +36,7 @@ impl CursorStyle {
     }
 }
 
-pub(crate) use crate::platform::ColorSpace;
+pub(crate) use crate::platform::{ColorSpace, WindowBorderStyle};
 
 impl From<&Config> for crate::platform::WindowLook {
     fn from(cfg: &Config) -> Self {
@@ -45,6 +45,8 @@ impl From<&Config> for crate::platform::WindowLook {
             background: cfg.background,
             background_opacity: cfg.background_opacity,
             background_blur: cfg.background_blur,
+            border_thickness: cfg.window_border_thickness,
+            border_style: cfg.window_border_style,
         }
     }
 }
@@ -168,6 +170,10 @@ pub struct Config {
     pub auto_update: AutoUpdateMode,
     /// Channel for auto updates (`stable`, `tip`).
     pub auto_update_channel: AutoUpdateChannel,
+    /// Window border thickness in points (macOS only).
+    pub window_border_thickness: u32,
+    /// Window border style (macOS only).
+    pub window_border_style: WindowBorderStyle,
 }
 
 pub const DEFAULT_FONT_PT: f32 = 14.0;
@@ -202,6 +208,8 @@ impl Default for Config {
             window_padding_x: 4.0,
             window_padding_y: 4.0,
             window_padding_balance: false,
+            window_border_thickness: 0,
+            window_border_style: WindowBorderStyle::None,
             keybinds: Vec::new(),
             cursor_color: None,
             selection_background: None,
@@ -591,6 +599,16 @@ impl Config {
             }
             "window-padding-balance" => {
                 self.window_padding_balance = if empty { d.window_padding_balance } else { parse_bool(value)? }
+            }
+            "window-border-thickness" => {
+                self.window_border_thickness = if empty { d.window_border_thickness } else { parse_uint(value)?.min(255) }
+            }
+            "window-border-style" => {
+                self.window_border_style = match value {
+                    "" | "none" => WindowBorderStyle::None,
+                    "visible" => WindowBorderStyle::Visible,
+                    v => return Err(format!("expected `none` or `visible`, got `{v}`")),
+                }
             }
             "auto-update" => {
                 self.auto_update = if empty {
@@ -1020,6 +1038,11 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 
 # Color space of the window: `srgb` or `display-p3` (macOS only).
 # window-colorspace = srgb
+
+# Border around the window (macOS only): `none` or `visible`, drawn with
+# the thickness in points (0..255) below. Both must be set to show it.
+# window-border-style = none
+# window-border-thickness = 0
 
 # ---------------------------------------------------------------------------
 # Mouse
@@ -1479,5 +1502,20 @@ copy-on-select = clipboard
         assert_eq!(look.background, 0x1020_3000);
         assert_eq!(look.background_opacity, 0.5);
         assert_eq!(look.background_blur, 20);
+    }
+
+    #[test]
+    fn window_border_keys_parse_and_reach_the_look() {
+        let (c, errs) = Config::parse("window-border-style = visible\nwindow-border-thickness = 2\n");
+        assert!(errs.is_empty(), "{errs:?}");
+        let look = crate::platform::WindowLook::from(&c);
+        assert_eq!((look.border_style, look.border_thickness), (WindowBorderStyle::Visible, 2));
+
+        let (d, errs) = Config::parse("window-border-style = visible\nwindow-border-style =\nwindow-border-thickness = 999\n");
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!((d.window_border_style, d.window_border_thickness), (WindowBorderStyle::None, 255));
+
+        let (_, errs) = Config::parse("window-border-style = dashed\n");
+        assert_eq!(errs.len(), 1);
     }
 }

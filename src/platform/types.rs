@@ -18,6 +18,19 @@ pub struct WindowLook {
     pub background: u32,
     pub background_opacity: f32,
     pub background_blur: u32,
+    /// Window border thickness in points (macOS only).
+    pub border_thickness: u32,
+    /// Window border style (macOS only).
+    pub border_style: WindowBorderStyle,
+}
+
+/// Window border style options for macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBorderStyle {
+    /// No border (default).
+    None,
+    /// A visible border around the window.
+    Visible,
 }
 
 /// An entry of the macOS menu bar that Litty handles itself. The menu item's
