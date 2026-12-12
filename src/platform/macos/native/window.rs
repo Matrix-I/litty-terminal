@@ -659,8 +659,7 @@ fn centered_origin(visible: NSRect, w: f64, h: f64) -> NSPoint {
 }
 
 pub fn allocate_window_id() -> WindowId {
-    let val = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
-    unsafe { std::mem::transmute(val) }
+    WindowId::from_raw(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -800,5 +799,13 @@ mod tests {
         let inner = top_left_on_screen(content, 1117.0, 2.0);
         assert_eq!(inner.x, outer.x);
         assert_eq!(inner.y - outer.y, 56, "28 pt at scale 2");
+    }
+
+    #[test]
+    fn window_ids_are_allocated_in_increasing_order() {
+        let first = allocate_window_id().raw();
+        let second = allocate_window_id().raw();
+        assert!(first >= 1, "ids start at 1, got {first}");
+        assert!(second > first, "{second} follows {first}");
     }
 }
