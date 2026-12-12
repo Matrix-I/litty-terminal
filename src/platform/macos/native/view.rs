@@ -158,32 +158,42 @@ fn register_litty_view_class() {
         assert!(!cls.is_null(), "failed to allocate LittyView class");
 
         // acceptsFirstResponder -> YES
-        extern "C" fn accepts_first_responder(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn accepts_first_responder(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"acceptsFirstResponder"), accepts_first_responder as *const (), c"B@:".as_ptr() as *const _);
 
         // wantsUpdateLayer -> YES
-        extern "C" fn wants_update_layer(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn wants_update_layer(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"wantsUpdateLayer"), wants_update_layer as *const (), c"B@:".as_ptr() as *const _);
 
         // isFlipped -> YES
-        extern "C" fn is_flipped(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn is_flipped(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"isFlipped"), is_flipped as *const (), c"B@:".as_ptr() as *const _);
 
         // acceptsFirstMouse: -> YES (click-through on inactive window)
-        extern "C" fn accepts_first_mouse(_this: Id, _cmd: Id, _event: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn accepts_first_mouse(_this: Id, _cmd: Id, _event: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"acceptsFirstMouse:"), accepts_first_mouse as *const (), c"B@:@".as_ptr() as *const _);
 
         // keyDown: runs the key through the input method (Telex, VNI, CJK, dead keys)
         // first; only a key it does not use reaches the terminal as `WindowEvent::Key`.
-        extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
             // SAFETY: AppKit sends keyDown: on the main thread to a live LittyView with a live key-down NSEvent, meeting the contracts of view_window_id, marked_len and convert_key_event; the NSArray from arrayWithObject: is autoreleased (+0) and only passed on; a nil characters string gives None.
             unsafe {
                 let id = view_window_id(this);
@@ -219,7 +229,9 @@ fn register_litty_view_class() {
         }
         class_addMethod(cls, sel(c"keyDown:"), key_down as *const (), c"v@:@".as_ptr() as *const _);
 
-        extern "C" fn key_up(this: Id, _cmd: Id, event: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn key_up(this: Id, _cmd: Id, event: Id) {
             // SAFETY: AppKit sends keyUp: on the main thread to a live LittyView with a live key-up NSEvent, meeting view_window_id's and convert_key_event's contracts.
             unsafe {
                 emit_event(view_window_id(this), WindowEvent::Key(convert_key_event(event, false)));
@@ -229,13 +241,17 @@ fn register_litty_view_class() {
 
         // - (void)doCommandBySelector:(SEL)selector: the key is an editing command, not
         // text. Implemented so NSResponder does not NSBeep() for unhandled commands.
-        extern "C" fn do_command_by_selector(_this: Id, _cmd: Id, _selector: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn do_command_by_selector(_this: Id, _cmd: Id, _selector: Id) {
             KEY_DOWN.with(|k| k.borrow_mut().command = true);
         }
         class_addMethod(cls, sel(c"doCommandBySelector:"), do_command_by_selector as *const (), c"v@::".as_ptr() as *const _);
 
         // Mouse responder stubs so AppKit delivers drags and clicks without beeping
-        extern "C" fn mouse_event_stub(_this: Id, _cmd: Id, _event: Id) {}
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn mouse_event_stub(_this: Id, _cmd: Id, _event: Id) {}
         for sel_name in &[
             c"mouseDown:",
             c"mouseUp:",
@@ -253,7 +269,9 @@ fn register_litty_view_class() {
         }
 
         // tag and setTag:
-        extern "C" fn view_tag(this: Id, _cmd: Id) -> usize {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn view_tag(this: Id, _cmd: Id) -> usize {
             // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_getAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void) as usize
@@ -261,7 +279,9 @@ fn register_litty_view_class() {
         }
         class_addMethod(cls, sel(c"tag"), view_tag as *const (), c"q@:".as_ptr() as *const _);
 
-        extern "C" fn view_set_tag(this: Id, _cmd: Id, tag: usize) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn view_set_tag(this: Id, _cmd: Id, tag: usize) {
             // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_setAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void, tag as Id, 0);
@@ -272,14 +292,18 @@ fn register_litty_view_class() {
         // ---------------- NSTextInputClient protocol ----------------
 
         // - (BOOL)hasMarkedText
-        extern "C" fn has_marked_text(this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn has_marked_text(this: Id, _cmd: Id) -> bool {
             // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             unsafe { marked_len(this) > 0 }
         }
         class_addMethod(cls, sel(c"hasMarkedText"), has_marked_text as *const (), c"B@:".as_ptr() as *const _);
 
         // - (NSRange)markedRange
-        extern "C" fn marked_range(this: Id, _cmd: Id) -> NSRange {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn marked_range(this: Id, _cmd: Id) -> NSRange {
             // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
@@ -289,7 +313,9 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"markedRange"), marked_range as *const (), c"{_NSRange=QQ}@:".as_ptr() as *const _);
 
         // - (NSRange)selectedRange: the caret sits at the end of the marked text.
-        extern "C" fn selected_range(this: Id, _cmd: Id) -> NSRange {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn selected_range(this: Id, _cmd: Id) -> NSRange {
             // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
@@ -299,7 +325,9 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"selectedRange"), selected_range as *const (), c"{_NSRange=QQ}@:".as_ptr() as *const _);
 
         // - (void)setMarkedText:(id)string selectedRange:(NSRange)selRange replacementRange:(NSRange)replacementRange
-        extern "C" fn set_marked_text(this: Id, _cmd: Id, string: Id, _sel_range: NSRange, _replacement_range: NSRange) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn set_marked_text(this: Id, _cmd: Id, string: Id, _sel_range: NSRange, _replacement_range: NSRange) {
             // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's and utf16_len's contracts.
             unsafe {
                 let text = input_text(string).unwrap_or_default();
@@ -310,7 +338,9 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"setMarkedText:selectedRange:replacementRange:"), set_marked_text as *const (), c"v@:@{_NSRange=QQ}{_NSRange=QQ}".as_ptr() as *const _);
 
         // - (void)unmarkText
-        extern "C" fn unmark_text(this: Id, _cmd: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn unmark_text(this: Id, _cmd: Id) {
             // SAFETY: sent on the main thread to a live LittyView, meeting marked_len's, set_marked_len's and view_window_id's contracts.
             unsafe {
                 if marked_len(this) > 0 {
@@ -322,7 +352,9 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"unmarkText"), unmark_text as *const (), c"v@:".as_ptr() as *const _);
 
         // - (void)insertText:(id)string replacementRange:(NSRange)replacementRange
-        extern "C" fn insert_text(this: Id, _cmd: Id, string: Id, _replacement_range: NSRange) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn insert_text(this: Id, _cmd: Id, string: Id, _replacement_range: NSRange) {
             // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's contract.
             unsafe {
                 let composing = marked_len(this) > 0;
@@ -348,7 +380,9 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"insertText:replacementRange:"), insert_text as *const (), c"v@:@{_NSRange=QQ}".as_ptr() as *const _);
 
         // - (NSArray *)validAttributesForMarkedText
-        extern "C" fn valid_attributes(_this: Id, _cmd: Id) -> Id {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn valid_attributes(_this: Id, _cmd: Id) -> Id {
             // SAFETY: NSArray's array takes no arguments and returns an autoreleased (+0) empty array, which this method's convention requires.
             unsafe {
                 let arr_cls = class(c"NSArray").unwrap();
@@ -358,19 +392,25 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"validAttributesForMarkedText"), valid_attributes as *const (), c"@@:".as_ptr() as *const _);
 
         // - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange
-        extern "C" fn attributed_substring(_this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> Id {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn attributed_substring(_this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> Id {
             std::ptr::null_mut()
         }
         class_addMethod(cls, sel(c"attributedSubstringForProposedRange:actualRange:"), attributed_substring as *const (), c"@@:{_NSRange=QQ}^v".as_ptr() as *const _);
 
         // - (NSUInteger)characterIndexForPoint:(NSPoint)point
-        extern "C" fn character_index_for_point(_this: Id, _cmd: Id, _point: NSPoint) -> usize {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn character_index_for_point(_this: Id, _cmd: Id, _point: NSPoint) -> usize {
             NS_NOT_FOUND
         }
         class_addMethod(cls, sel(c"characterIndexForPoint:"), character_index_for_point as *const (), c"Q@:{CGPoint=dd}".as_ptr() as *const _);
 
         // - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange
-        extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
             // SAFETY: this is a live LittyView; a nil window is checked; frame returns an NSRect, which msg_send! routes through objc_msgSend_stret on x86_64.
             unsafe {
                 let win = msg_send!(this, c"window"; -> Id);
