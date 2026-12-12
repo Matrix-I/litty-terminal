@@ -61,18 +61,58 @@ pub fn apply_window_config(window: &Window, look: &WindowLook) {
     }
 }
 
-/// Draw (or clear) the window border on the content view's backing layer.
+/// Corner radius (points) of the border overlay, matched to the window shape.
+const BORDER_CORNER_RADIUS: f64 = 12.0;
+
+/// Border overlay layer per NSWindow (address of the window -> address of the
+/// layer), so reloads update it in place instead of stacking layers.
+static BORDER_LAYERS: parking_lot::Mutex<Option<std::collections::HashMap<usize, usize>>> =
+    parking_lot::Mutex::new(None);
+
+/// Draw (or clear) the window border as an overlay layer on the window's frame
+/// view, so it follows the outer window edge (titlebar included) and survives
+/// the renderer replacing the content view's layer with its `CAMetalLayer`.
 unsafe fn apply_border(ns_window: Id, look: &WindowLook) { unsafe {
-    let Some(content) = send_id(ns_window, c"contentView") else { return };
-    msg_send!(content, c"setWantsLayer:", true => bool);
-    let Some(layer) = send_id(content, c"layer") else { return };
     let width = match look.border_style {
         WindowBorderStyle::Visible => look.border_thickness as f64,
         WindowBorderStyle::None => 0.0,
     };
+    let key = ns_window as usize;
+    let mut layers = BORDER_LAYERS.lock();
+    let layers = layers.get_or_insert_with(Default::default);
+    if width <= 0.0 {
+        if let Some(layer) = layers.remove(&key) {
+            remove_border_layer(layer as Id);
+        }
+        return;
+    }
+    let Some(frame_view) = send_id(ns_window, c"contentView").and_then(|v| send_id(v, c"superview")) else {
+        return;
+    };
+    msg_send!(frame_view, c"setWantsLayer:", true => bool);
+    let Some(host) = send_id(frame_view, c"layer") else { return };
+    let layer = match layers.get(&key) {
+        Some(&l) => l as Id,
+        None => {
+            let Some(cls) = class(c"CALayer") else { return };
+            let l = msg_send!(cls, c"new"; -> Id);
+            if l.is_null() {
+                return;
+            }
+            let bounds = msg_send!(host, c"bounds"; -> NSRect);
+            msg_send!(l, c"setFrame:", bounds => NSRect);
+            // kCALayerWidthSizable | kCALayerHeightSizable
+            msg_send!(l, c"setAutoresizingMask:", 18u32 => u32);
+            msg_send!(l, c"setZPosition:", 1000.0 => f64);
+            msg_send!(l, c"setCornerRadius:", BORDER_CORNER_RADIUS => f64);
+            msg_send!(host, c"addSublayer:", l => Id);
+            layers.insert(key, l as usize);
+            l
+        }
+    };
     msg_send!(layer, c"setBorderWidth:", width => f64);
-    if width > 0.0 && let Some(cls) = class(c"NSColor") {
-        let color = msg_send!(cls, c"separatorColor"; -> Id);
+    if let Some(cls) = class(c"NSColor") {
+        let color = msg_send!(cls, c"grayColor"; -> Id);
         if !color.is_null() {
             let cg = msg_send!(color, c"CGColor"; -> Id);
             msg_send!(layer, c"setBorderColor:", cg => Id);
@@ -80,11 +120,20 @@ unsafe fn apply_border(ns_window: Id, look: &WindowLook) { unsafe {
     }
 }}
 
+unsafe fn remove_border_layer(layer: Id) { unsafe {
+    msg_send!(layer, c"removeFromSuperlayer");
+    msg_send!(layer, c"release");
+}}
+
 /// Remove any saved zoom frame associated with `window` when the window closes.
 pub fn cleanup_window(window: &Window) {
     let Some((_, ns_window)) = ns_window_of(window) else { return };
     if let Some(map) = SAVED_FRAMES.lock().as_mut() {
         map.remove(&(ns_window as usize));
+    }
+    if let Some(layer) = BORDER_LAYERS.lock().as_mut().and_then(|m| m.remove(&(ns_window as usize))) {
+        // SAFETY: the layer was created by `apply_border` and is owned by this map.
+        unsafe { remove_border_layer(layer as Id) };
     }
 }
 
