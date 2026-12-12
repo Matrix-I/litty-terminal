@@ -28,6 +28,9 @@ pub struct Rect {
 
 pub use crate::render::PaneRect;
 
+/// Share of a split that one resize keypress moves its divider by.
+const RESIZE_STEP: f32 = 0.05;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SplitNode {
     Leaf(u64),
@@ -194,7 +197,6 @@ impl SplitNode {
         }
     }
 
-    #[allow(dead_code)]
     pub fn contains(&self, target_id: u64) -> bool {
         match self {
             SplitNode::Leaf(id) => *id == target_id,
@@ -219,30 +221,33 @@ impl SplitNode {
         }
     }
 
-    /// Adjust ratio of the innermost parent split containing `target_id`.
-    pub fn adjust_ratio(&mut self, target_id: u64, delta: f32) -> bool {
-        match self {
-            SplitNode::Leaf(_) => false,
-            SplitNode::Split {
-                ratio,
-                first,
-                second,
-                ..
-            } => {
-                if first.adjust_ratio(target_id, delta) || second.adjust_ratio(target_id, delta) {
-                    return true;
-                }
-                if matches!(**first, SplitNode::Leaf(id) if id == target_id) {
-                    *ratio = (*ratio + delta).clamp(0.15, 0.85);
-                    true
-                } else if matches!(**second, SplitNode::Leaf(id) if id == target_id) {
-                    *ratio = (*ratio - delta).clamp(0.15, 0.85);
-                    true
-                } else {
-                    false
-                }
-            }
+    /// Move a divider of `target_id` towards `arrow`: that of the innermost
+    /// enclosing split on the arrow's axis, whichever side the pane is on.
+    /// Returns false if no enclosing split has that axis.
+    pub fn adjust_ratio(&mut self, target_id: u64, arrow: Direction) -> bool {
+        let SplitNode::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        if first.adjust_ratio(target_id, arrow) || second.adjust_ratio(target_id, arrow) {
+            return true;
         }
+        let (axis, step) = match arrow {
+            Direction::Left => (SplitDirection::Vertical, -RESIZE_STEP),
+            Direction::Right => (SplitDirection::Vertical, RESIZE_STEP),
+            Direction::Up => (SplitDirection::Horizontal, -RESIZE_STEP),
+            Direction::Down => (SplitDirection::Horizontal, RESIZE_STEP),
+        };
+        if *direction != axis || !(first.contains(target_id) || second.contains(target_id)) {
+            return false;
+        }
+        *ratio = (*ratio + step).clamp(0.15, 0.85);
+        true
     }
 }
 
@@ -441,11 +446,11 @@ mod tests {
         node.split_pane(2, 3, SplitDirection::Horizontal);
 
         // Adjusting pane 2 should adjust the inner split between 2 and 3, not root
-        assert!(node.adjust_ratio(2, 0.1));
+        assert!(node.adjust_ratio(2, Direction::Down));
         if let SplitNode::Split { ratio: root_ratio, second, .. } = &node {
             assert_eq!(*root_ratio, 0.5, "root ratio untouched when adjusting nested split");
             if let SplitNode::Split { ratio: inner_ratio, .. } = second.as_ref() {
-                assert!((*inner_ratio - 0.6).abs() < 1e-4, "inner ratio adjusted to 0.6");
+                assert!((*inner_ratio - 0.55).abs() < 1e-4, "inner ratio adjusted to 0.55");
             } else {
                 panic!("second child should be Split");
             }
@@ -454,9 +459,77 @@ mod tests {
         }
 
         // Adjusting pane 1 should adjust the root split
-        assert!(node.adjust_ratio(1, 0.1));
+        assert!(node.adjust_ratio(1, Direction::Right));
         if let SplitNode::Split { ratio: root_ratio, .. } = &node {
-            assert!((*root_ratio - 0.6).abs() < 1e-4, "root ratio adjusted to 0.6");
+            assert!((*root_ratio - 0.55).abs() < 1e-4, "root ratio adjusted to 0.55");
+        }
+    }
+
+    /// Press Cmd+Ctrl+arrow with `focused` active, as the macOS shortcut does,
+    /// and return the resulting `(col, row)` origin of pane `probe`.
+    fn origin_after_resize(node: &mut SplitNode, focused: u64, arrow: crate::input::NamedKey, probe: u64) -> (usize, usize) {
+        use crate::keymap::{resolve, Action, Mods, Platform};
+
+        let mods = Mods { ctrl: true, alt: false, shift: false, sup: true };
+        let Some(Action::ResizeSplit(dir)) = resolve(Platform::MacOs, &crate::input::Key::Named(arrow), mods, false) else {
+            panic!("Cmd+Ctrl+arrow should resize a split");
+        };
+        node.adjust_ratio(focused, dir);
+
+        let mut rects = Vec::new();
+        node.compute_rects(Rect { col: 0, row: 0, cols: 100, rows: 50 }, &mut rects);
+        let pane = rects.iter().find(|p| p.id == probe).expect("probe pane exists");
+        (pane.col, pane.row)
+    }
+
+    #[test]
+    fn test_resize_arrow_moves_divider_that_way_from_either_side() {
+        use crate::input::NamedKey::{ArrowLeft, ArrowRight};
+
+        for (focused, arrow, divider_col) in [(1, ArrowRight, 55), (1, ArrowLeft, 45), (2, ArrowRight, 55), (2, ArrowLeft, 45)] {
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Vertical);
+            let (col, _) = origin_after_resize(&mut node, focused, arrow, 2);
+            assert_eq!(col, divider_col, "pane {focused} focused, {arrow:?}: divider column");
+        }
+    }
+
+    #[test]
+    fn test_resize_up_down_leaves_side_by_side_divider() {
+        use crate::input::NamedKey::{ArrowDown, ArrowUp};
+
+        for (focused, arrow) in [(1, ArrowUp), (1, ArrowDown), (2, ArrowUp), (2, ArrowDown)] {
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Vertical);
+            let (col, _) = origin_after_resize(&mut node, focused, arrow, 2);
+            assert_eq!(col, 50, "pane {focused} focused, {arrow:?}: divider column");
+        }
+    }
+
+    #[test]
+    fn test_resize_left_right_in_stacked_split_moves_outer_divider() {
+        use crate::input::NamedKey::{ArrowLeft, ArrowRight};
+
+        for (focused, arrow, divider_col) in [(2, ArrowRight, 55), (2, ArrowLeft, 45), (3, ArrowRight, 55), (3, ArrowLeft, 45)] {
+            // 1 | (2 / 3)
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Vertical);
+            node.split_pane(2, 3, SplitDirection::Horizontal);
+            let origin = origin_after_resize(&mut node, focused, arrow, 3);
+            assert_eq!(origin, (divider_col, 25), "pane {focused} focused, {arrow:?}: origin of pane 3");
+        }
+    }
+
+    #[test]
+    fn test_resize_up_down_moves_stacked_divider_from_either_side() {
+        use crate::input::NamedKey::{ArrowDown, ArrowUp};
+
+        // 50 rows: 0.45 and 0.55 round to 23 and 28.
+        for (focused, arrow, divider_row) in [(1, ArrowUp, 23), (1, ArrowDown, 28), (2, ArrowUp, 23), (2, ArrowDown, 28)] {
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Horizontal);
+            let (_, row) = origin_after_resize(&mut node, focused, arrow, 2);
+            assert_eq!(row, divider_row, "pane {focused} focused, {arrow:?}: divider row");
         }
     }
 

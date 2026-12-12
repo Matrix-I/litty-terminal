@@ -217,7 +217,7 @@ pub(super) fn run_tab_action(
                 }
             }
         }
-        A::ResizeSplit(delta) => resize_active_split(s, delta),
+        A::ResizeSplit(dir) => resize_active_split(s, dir),
         A::ZoomIn => zoom(s, 1.0),
         A::ZoomOut => zoom(s, -1.0),
         A::ZoomReset => zoom(s, 0.0),

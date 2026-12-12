@@ -60,7 +60,7 @@ pub enum Action {
     NextSplit,
     /// Move focus to the split in a direction (cycling tabs at the left/right edge).
     Navigate(Direction),
-    ResizeSplit(f32),
+    ResizeSplit(Direction),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -184,8 +184,7 @@ fn resolve_named(platform: Platform, key: NamedKey, m: Mods) -> Option<Action> {
     if let Some(dir) = arrow {
         let resize = m.only(true, false, false, true) || (!mac && m.only(true, true, true, false));
         if resize {
-            let step = if matches!(dir, Direction::Left | Direction::Up) { -0.05 } else { 0.05 };
-            return Some(Action::ResizeSplit(step));
+            return Some(Action::ResizeSplit(dir));
         }
         let navigate = if mac { m.sup && !m.ctrl && !m.shift } else { !m.shift && ((m.ctrl && m.alt) || (m.sup && !m.ctrl)) };
         if navigate {
@@ -375,8 +374,10 @@ pub fn parse_binding(s: &str) -> Result<Binding, String> {
             d => return Err(format!("unknown split target `{}`", d.unwrap_or_default())),
         },
         "resize_split" => match arg.and_then(|a| a.split(',').next()).map(str::trim) {
-            Some("left" | "up") => Action::ResizeSplit(-0.05),
-            Some("right" | "down") => Action::ResizeSplit(0.05),
+            Some("left") => Action::ResizeSplit(Direction::Left),
+            Some("right") => Action::ResizeSplit(Direction::Right),
+            Some("up") => Action::ResizeSplit(Direction::Up),
+            Some("down") => Action::ResizeSplit(Direction::Down),
             d => return Err(format!("unknown resize direction `{}`", d.unwrap_or_default())),
         },
         "equalize_splits" => Action::EqualizeSplits,
@@ -1272,11 +1273,28 @@ mod tests {
         let left = Key::Named(NamedKey::ArrowLeft);
         assert_eq!(mac(&left, CMD), Some(Action::Navigate(Direction::Left)));
         assert_eq!(mac(&left, Mods { alt: true, ..CMD }), Some(Action::Navigate(Direction::Left)));
-        assert_eq!(mac(&left, Mods { ctrl: true, ..CMD }), Some(Action::ResizeSplit(-0.05)));
         assert_eq!(linux(&left, CTRL_ALT), Some(Action::Navigate(Direction::Left)));
-        assert_eq!(linux(&left, Mods { shift: true, ..CTRL_ALT }), Some(Action::ResizeSplit(-0.05)));
         assert_eq!(mac(&left, ALT), None);
         assert_eq!(linux(&left, CTRL), None);
+    }
+
+    #[test]
+    fn resize_split_keeps_the_arrow_direction() {
+        let cmd_ctrl = Mods { ctrl: true, ..CMD };
+        for (key, name, dir) in [
+            (NamedKey::ArrowLeft, "left", Direction::Left),
+            (NamedKey::ArrowRight, "right", Direction::Right),
+            (NamedKey::ArrowUp, "up", Direction::Up),
+            (NamedKey::ArrowDown, "down", Direction::Down),
+        ] {
+            let key = Key::Named(key);
+            let resize = Some(Action::ResizeSplit(dir));
+            assert_eq!(mac(&key, cmd_ctrl), resize, "macOS Cmd+Ctrl+{name}");
+            assert_eq!(linux(&key, cmd_ctrl), resize, "Linux Super+Ctrl+{name}");
+            assert_eq!(linux(&key, Mods { shift: true, ..CTRL_ALT }), resize, "Linux Ctrl+Alt+Shift+{name}");
+            let bound = parse_binding(&format!("resize_split:{name},10")).unwrap();
+            assert_eq!(bound, Binding::Action(Action::ResizeSplit(dir)), "resize_split:{name}");
+        }
     }
 
     #[test]
