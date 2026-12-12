@@ -1,3 +1,4 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! Native AppKit window & view types for macOS (replaces winit on macOS).
 
 use std::ffi::c_void;
@@ -38,6 +39,7 @@ fn occlusion_event(state: usize) -> WindowEvent {
 
 /// Modifiers physically held right now, whichever window has key.
 fn held_modifiers() -> crate::platform::input::Mods {
+    // SAFETY: class method on NSEvent with no arguments, returning NSUInteger.
     let flags = class(c"NSEvent").map_or(0, |cls| unsafe { msg_send!(cls, c"modifierFlags"; -> usize) });
     super::events::convert_modifier_flags(flags)
 }
@@ -46,6 +48,7 @@ pub fn ensure_window_delegate_class() {
     if DELEGATE_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // SAFETY: every caller of this fn and every reader of SHARED_DELEGATE runs on one thread: the main thread in production (`create` runs in the event loop), and in the unit-test binary only `the_window_delegate_reports_occlusion_changes` calls it. Because callers are serialized, the write to SHARED_DELEGATE below completes before any reader can see the flag set; the swap alone would not ensure that. Each method's type encoding matches its extern "C" fn signature.
     unsafe {
         let superclass = class(c"NSObject").expect("NSObject class exists");
         let cls = objc_allocateClassPair(superclass, c"LittyWindowDelegate".as_ptr(), 0);
@@ -53,6 +56,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowDidBecomeKey:
         extern "C" fn window_did_become_key(_this: Id, _cmd: Id, notification: Id) {
+            // SAFETY: AppKit calls this on the main thread with an NSNotification whose object is the NSWindow; nil results are checked before use.
             unsafe {
                 let win = msg_send!(notification, c"object"; -> Id);
                 if !win.is_null() {
@@ -71,6 +75,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowDidResignKey:
         extern "C" fn window_did_resign_key(_this: Id, _cmd: Id, notification: Id) {
+            // SAFETY: AppKit calls this on the main thread with an NSNotification whose object is the NSWindow; nil results are checked before use.
             unsafe {
                 let win = msg_send!(notification, c"object"; -> Id);
                 if !win.is_null() {
@@ -89,6 +94,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowDidResize:
         extern "C" fn window_did_resize(_this: Id, _cmd: Id, notification: Id) {
+            // SAFETY: AppKit calls this on the main thread with an NSNotification whose object is the NSWindow; nil results are checked before use.
             unsafe {
                 let win = msg_send!(notification, c"object"; -> Id);
                 if !win.is_null() {
@@ -124,6 +130,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowDidChangeBackingProperties:
         extern "C" fn window_did_change_backing_properties(_this: Id, _cmd: Id, notification: Id) {
+            // SAFETY: AppKit calls this on the main thread with an NSNotification whose object is the NSWindow; nil results are checked before use.
             unsafe {
                 let win = msg_send!(notification, c"object"; -> Id);
                 if !win.is_null() {
@@ -143,6 +150,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowDidChangeOcclusionState:
         extern "C" fn window_did_change_occlusion_state(_this: Id, _cmd: Id, notification: Id) {
+            // SAFETY: AppKit calls this on the main thread with an NSNotification whose object is the NSWindow; nil results are checked before use.
             unsafe {
                 let win = msg_send!(notification, c"object"; -> Id);
                 if !win.is_null() {
@@ -162,6 +170,7 @@ pub fn ensure_window_delegate_class() {
 
         // windowShouldClose:
         extern "C" fn window_should_close(_this: Id, _cmd: Id, sender: Id) -> bool {
+            // SAFETY: AppKit calls this on the main thread with the closing NSWindow as sender; nil content view is checked.
             unsafe {
                 let view = msg_send!(sender, c"contentView"; -> Id);
                 if !view.is_null() {
@@ -193,15 +202,18 @@ pub struct NativeWindow {
 }
 
 pub struct NativeWindowInner {
-    pub ns_window: Id,
-    pub ns_view: Id,
+    ns_window: Id,
+    ns_view: Id,
 }
 
+// SAFETY: the pointers are only messaged and dropped on the main thread: windows are created by NativeWindow::create in the event loop (gui.rs LoopCtx::create_window) and held by State in App::windows, also only on the event loop; no spawned thread captures a NativeWindow, gui::Window or Arc<dyn RenderWindow>. The bound exists only to satisfy RenderWindow: Send + Sync.
 unsafe impl Send for NativeWindowInner {}
+// SAFETY: as for Send above: every access to the pointers happens on the main thread; the bound exists only to satisfy RenderWindow: Send + Sync.
 unsafe impl Sync for NativeWindowInner {}
 
 impl Drop for NativeWindowInner {
     fn drop(&mut self) {
+        // SAFETY: ns_window is the owned reference passed to the unsafe NativeWindow::new (only from create's into_raw) and released here once, on the main thread (the last Arc clone lives in App::windows' State on the event loop); close precedes release so AppKit stops using it.
         unsafe {
             if !self.ns_window.is_null() {
                 crate::platform::macos::app::forget_deferred_restore(self.ns_window);
@@ -238,8 +250,12 @@ fn next_key_window(front_to_back: impl IntoIterator<Item = KeyCandidate>) -> Opt
 /// leaves the app with no key window then, so keystrokes and Cmd+W reach no
 /// window until the user clicks one or reactivates the app. Where AppKit did
 /// pick one (e.g. a sibling native tab), it is left alone.
+///
+/// # Safety
+/// `closing` is a live NSWindow and the caller is on the main thread.
 unsafe fn hand_key_to_frontmost_window(closing: Id) {
     // Drop can run outside the event loop's pools (e.g. at exit).
+    // SAFETY: main thread per this fn's contract; orderedWindows' elements are live for the pool's scope.
     autoreleasepool(|| unsafe {
         let Some(app) = shared_application() else { return };
         if let Some(key) = send_id(app, c"keyWindow")
@@ -266,6 +282,7 @@ unsafe fn hand_key_to_frontmost_window(closing: Id) {
 }
 
 fn primary_screen_height() -> f64 {
+    // SAFETY: NSScreen class messages; nil arrays and elements are checked before use.
     unsafe {
         if let Some(screen_cls) = class(c"NSScreen") {
             let screens = msg_send!(screen_cls, c"screens"; -> Id);
@@ -284,8 +301,49 @@ fn primary_screen_height() -> f64 {
     }
 }
 
+/// One owned (+1) Objective-C reference, released on drop unless taken back
+/// with `into_raw`. Lets `NativeWindow::create` return early or unwind
+/// without leaking what it allocated.
+struct OwnedId(Id);
+
+impl OwnedId {
+    /// # Safety
+    /// `id` is null or an object the caller owns exactly one reference to,
+    /// which passes to the guard.
+    unsafe fn new(id: Id) -> Self {
+        Self(id)
+    }
+
+    fn get(&self) -> Id {
+        self.0
+    }
+
+    /// Hand the owned reference back to the caller, who must release it.
+    fn into_raw(self) -> Id {
+        let id = self.0;
+        std::mem::forget(self);
+        id
+    }
+}
+
+impl Drop for OwnedId {
+    fn drop(&mut self) {
+        // No test for this null check: a message to nil is a no-op in
+        // Objective-C, so no test could tell it apart; it only skips a call.
+        if !self.0.is_null() {
+            // SAFETY: `new`'s contract gives the guard one reference, and
+            // `into_raw` forgets the guard, so this releases it exactly once.
+            unsafe { msg_send!(self.0, c"release") }
+        }
+    }
+}
+
 impl NativeWindow {
-    pub fn new(id: WindowId, ns_window: Id, ns_view: Id) -> Self {
+    /// # Safety
+    /// `ns_window` is an NSWindow the caller owns one reference to, which
+    /// passes to the returned window (released in `NativeWindowInner::drop`);
+    /// `ns_view` is its content view, kept alive by the window.
+    unsafe fn new(id: WindowId, ns_window: Id, ns_view: Id) -> Self {
         Self {
             id,
             inner: Arc::new(NativeWindowInner { ns_window, ns_view }),
@@ -299,6 +357,7 @@ impl NativeWindow {
 
         let id = allocate_window_id();
 
+        // SAFETY: main thread (window creation runs in the event loop); ns_window is checked non-nil and owned by OwnedId; SHARED_DELEGATE is read on the same thread that wrote it in ensure_window_delegate_class (called just above), so the read cannot race the write; other objects are created inside this block, and a message to a nil one (e.g. an unchecked initWithFrame: result) is a no-op.
         unsafe {
             let width = spec.inner_size.width;
             let height = spec.inner_size.height;
@@ -322,7 +381,8 @@ impl NativeWindow {
                 win_cls,
                 c"alloc" ; -> Id
             );
-            let ns_window = msg_send!(
+            // `init…` consumes the `alloc` reference and returns an owned one (or nil).
+            let ns_window = OwnedId::new(msg_send!(
                 ns_window,
                 c"initWithContentRect:styleMask:backing:defer:",
                 rect => NSRect,
@@ -330,17 +390,17 @@ impl NativeWindow {
                 2usize => usize, // NSBackingStoreBuffered
                 false => bool
                 ; -> Id
-            );
+            ));
 
-            if ns_window.is_null() {
+            if ns_window.get().is_null() {
                 return Err(std::io::Error::other("failed to create NSWindow"));
             }
 
             // Do NOT let AppKit auto-release NSWindow when closed (Rust manages lifetime)
-            msg_send!(ns_window, c"setReleasedWhenClosed:", false => bool);
+            msg_send!(ns_window.get(), c"setReleasedWhenClosed:", false => bool);
 
             // Disallow native AppKit tab auto-grouping by default
-            msg_send!(ns_window, c"setTabbingMode:", 2isize => isize); // NSWindowTabbingModeDisallowed
+            msg_send!(ns_window.get(), c"setTabbingMode:", 2isize => isize); // NSWindowTabbingModeDisallowed
 
             // Create LittyView
             let view_cls = class(c"LittyView").ok_or_else(|| std::io::Error::other("no LittyView class"))?;
@@ -355,12 +415,12 @@ impl NativeWindow {
             msg_send!(ns_view, c"setWantsLayer:", true => bool);
 
             // Set content view (retains ns_view, so release our alloc retain)
-            msg_send!(ns_window, c"setContentView:", ns_view => Id);
+            msg_send!(ns_window.get(), c"setContentView:", ns_view => Id);
             msg_send!(ns_view, c"release");
 
             // Attach window delegate for focus, resize, close notifications
             if !SHARED_DELEGATE.is_null() {
-                msg_send!(ns_window, c"setDelegate:", SHARED_DELEGATE => Id);
+                msg_send!(ns_window.get(), c"setDelegate:", SHARED_DELEGATE => Id);
             }
 
             // Add tracking area for mouse move, hover, and enter/leave tracking
@@ -386,21 +446,21 @@ impl NativeWindow {
 
             // Title
             if let Some(ns_title) = ns_string(spec.title) {
-                msg_send!(ns_window, c"setTitle:", ns_title => Id);
+                msg_send!(ns_window.get(), c"setTitle:", ns_title => Id);
             }
 
             // Window configuration
-            msg_send!(ns_window, c"setAcceptsMouseMovedEvents:", true => bool);
+            msg_send!(ns_window.get(), c"setAcceptsMouseMovedEvents:", true => bool);
 
             if spec.position.is_none() {
-                center_on_main_screen(ns_window);
+                center_on_main_screen(ns_window.get());
             }
 
             if spec.visible {
-                msg_send!(ns_window, c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
+                msg_send!(ns_window.get(), c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
             }
 
-            Ok(NativeWindow::new(id, ns_window, ns_view))
+            Ok(NativeWindow::new(id, ns_window.into_raw(), ns_view))
         }
     }
 
@@ -420,18 +480,21 @@ impl NativeWindow {
 
     pub fn request_redraw(&self) {
         super::app::request_redraw(self.id());
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_view, c"setNeedsDisplay:", true => bool);
         }
     }
 
     pub fn scale_factor(&self) -> f64 {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"backingScaleFactor"; -> f64)
         }
     }
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let frame = msg_send!(self.inner.ns_view, c"frame"; -> NSRect);
             let scale = self.scale_factor();
@@ -440,6 +503,7 @@ impl NativeWindow {
     }
 
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, Unsupported> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let frame = msg_send!(self.inner.ns_window, c"frame"; -> NSRect);
             Ok(top_left_on_screen(frame, primary_screen_height(), self.scale_factor()))
@@ -449,6 +513,7 @@ impl NativeWindow {
     /// Top-left corner of the content view (below the title bar) on the screen,
     /// the origin pointer positions are relative to.
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, Unsupported> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let frame = msg_send!(self.inner.ns_window, c"frame"; -> NSRect);
             let content = msg_send!(self.inner.ns_window, c"contentRectForFrameRect:", frame => NSRect; -> NSRect);
@@ -457,6 +522,7 @@ impl NativeWindow {
     }
 
     pub fn set_outer_position(&self, position: LogicalPosition<f64>) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let frame = msg_send!(self.inner.ns_window, c"frame"; -> NSRect);
             let screen_h = primary_screen_height();
@@ -472,12 +538,14 @@ impl NativeWindow {
     }
 
     pub fn is_visible(&self) -> bool {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"isVisible"; -> bool)
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             if visible {
                 msg_send!(self.inner.ns_window, c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
@@ -488,6 +556,7 @@ impl NativeWindow {
     }
 
     pub fn is_minimized(&self) -> Option<bool> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let is_mini = msg_send!(self.inner.ns_window, c"isMiniaturized"; -> bool);
             Some(is_mini)
@@ -495,6 +564,7 @@ impl NativeWindow {
     }
 
     pub fn set_minimized(&self, minimized: bool) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             if minimized {
                 msg_send!(self.inner.ns_window, c"miniaturize:", std::ptr::null_mut::<c_void>() => Id);
@@ -505,12 +575,14 @@ impl NativeWindow {
     }
 
     pub fn is_maximized(&self) -> bool {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"isZoomed"; -> bool)
         }
     }
 
     pub fn set_maximized(&self, _maximized: bool) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"zoom:", std::ptr::null_mut::<c_void>() => Id);
         }
@@ -521,6 +593,7 @@ impl NativeWindow {
     pub fn request_inner_size(&self, _size: LogicalSize<f64>) {}
 
     pub fn is_fullscreen(&self) -> bool {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             let style = msg_send!(self.inner.ns_window, c"styleMask"; -> usize);
             (style & (1 << 14)) != 0 // NSWindowStyleMaskFullScreen
@@ -528,6 +601,7 @@ impl NativeWindow {
     }
 
     pub fn set_title(&self, title: &str) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             if let Some(ns_title) = ns_string(title) {
                 msg_send!(self.inner.ns_window, c"setTitle:", ns_title => Id);
@@ -540,12 +614,14 @@ impl NativeWindow {
     }
 
     pub fn focus_window(&self) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
         }
     }
 
     pub fn set_cursor(&self, icon: CursorIcon) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
             let sel_name = match icon {
                 CursorIcon::Pointer => c"pointingHandCursor",
@@ -570,6 +646,7 @@ impl NativeWindow {
     /// `setHiddenUntilMouseMoves:` has no counter, and AppKit shows the pointer
     /// on the next movement whichever window it is over.
     pub fn set_cursor_visible(&self, visible: bool) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
             if let Some(cursor_cls) = class(c"NSCursor") {
                 msg_send!(cursor_cls, c"setHiddenUntilMouseMoves:", !visible => bool);
@@ -586,6 +663,7 @@ impl NativeWindow {
     pub fn set_ime_cursor_area(&self, _position: PhysicalPosition<f64>, _size: PhysicalSize<f64>) {}
 
     pub fn request_attention(&self, requested: bool) {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
             if let Some(app) = shared_application()
                 && requested {
@@ -595,6 +673,7 @@ impl NativeWindow {
     }
 
     pub fn drag_window(&self) -> Result<(), Unsupported> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
             if let Some(app) = shared_application() {
                 let event = msg_send!(app, c"currentEvent"; -> Id);
@@ -612,6 +691,7 @@ impl NativeWindow {
     }
 
     pub fn current_monitor(&self) -> Option<Monitor> {
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
             let screen = send_id(self.inner.ns_window, c"screen")?;
             let frame = msg_send!(screen, c"frame"; -> NSRect);
@@ -640,13 +720,19 @@ fn top_left_on_screen(rect: NSRect, screen_h: f64, scale: f64) -> PhysicalPositi
 /// Center `ns_window` on the screen the user is working on: `mainScreen` is the
 /// screen of the key window, or the one with the active menu bar when no window
 /// is key (app launch, Dock reopen). AppKit's own `center` sits above center.
-unsafe fn center_on_main_screen(ns_window: Id) { unsafe {
-    let Some(screen) = class(c"NSScreen").and_then(|cls| send_id(cls, c"mainScreen")) else { return };
-    let visible = msg_send!(screen, c"visibleFrame"; -> NSRect);
-    let frame = msg_send!(ns_window, c"frame"; -> NSRect);
-    let origin = centered_origin(visible, frame.w, frame.h);
-    msg_send!(ns_window, c"setFrameOrigin:", origin => NSPoint);
-}}
+///
+/// # Safety
+/// `ns_window` is a live NSWindow and the caller is on the main thread.
+unsafe fn center_on_main_screen(ns_window: Id) {
+    // SAFETY: main thread per this fn's contract; mainScreen nil is checked.
+    unsafe {
+        let Some(screen) = class(c"NSScreen").and_then(|cls| send_id(cls, c"mainScreen")) else { return };
+        let visible = msg_send!(screen, c"visibleFrame"; -> NSRect);
+        let frame = msg_send!(ns_window, c"frame"; -> NSRect);
+        let origin = centered_origin(visible, frame.w, frame.h);
+        msg_send!(ns_window, c"setFrameOrigin:", origin => NSPoint);
+    }
+}
 
 /// Bottom-left origin (Cocoa coordinates) that centers a `w` x `h` pt window
 /// frame in `visible`. A frame larger than `visible` is pinned to its top-left
@@ -659,8 +745,7 @@ fn centered_origin(visible: NSRect, w: f64, h: f64) -> NSPoint {
 }
 
 pub fn allocate_window_id() -> WindowId {
-    let val = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
-    unsafe { std::mem::transmute(val) }
+    WindowId::from_raw(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -800,5 +885,82 @@ mod tests {
         let inner = top_left_on_screen(content, 1117.0, 2.0);
         assert_eq!(inner.x, outer.x);
         assert_eq!(inner.y - outer.y, 56, "28 pt at scale 2");
+    }
+
+    #[test]
+    fn window_ids_are_allocated_in_increasing_order() {
+        let first = allocate_window_id().raw();
+        let second = allocate_window_id().raw();
+        assert!(first >= 1, "ids start at 1, got {first}");
+        assert!(second > first, "{second} follows {first}");
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_initWeak(location: *mut Id, value: Id) -> Id;
+        fn objc_loadWeakRetained(location: *mut Id) -> Id;
+        fn objc_destroyWeak(location: *mut Id);
+    }
+
+    /// A fresh `NSObject` the caller owns (+1), with a weak slot watching it.
+    fn watched_object(weak: &mut Id) -> Id {
+        // SAFETY: `NSObject new` returns an owned object; `weak` is a fresh slot.
+        unsafe {
+            let obj = msg_send!(class(c"NSObject").unwrap(), c"new"; -> Id);
+            objc_initWeak(weak, obj);
+            obj
+        }
+    }
+
+    /// Whether the object watched by `weak` is still alive. Never touches the
+    /// object itself, so it is safe to call after the object was freed.
+    fn is_alive(weak: &mut Id) -> bool {
+        // SAFETY: `weak` was initialised by `objc_initWeak` in `watched_object`
+        // and is not yet destroyed; loading a weak slot to a freed object yields nil.
+        unsafe {
+            let alive = objc_loadWeakRetained(weak);
+            if !alive.is_null() {
+                msg_send!(alive, c"release");
+            }
+            !alive.is_null()
+        }
+    }
+
+    fn destroy_weak(weak: &mut Id) {
+        // SAFETY: `weak` was initialised by `objc_initWeak` and is destroyed once.
+        unsafe { objc_destroyWeak(weak) }
+    }
+
+    #[test]
+    fn an_owned_object_is_released_when_its_guard_drops() {
+        autoreleasepool(|| {
+            let mut weak: Id = std::ptr::null_mut();
+            // SAFETY: `watched_object` hands over one owned reference.
+            let guard = unsafe { OwnedId::new(watched_object(&mut weak)) };
+            assert!(is_alive(&mut weak), "alive while guarded");
+            drop(guard);
+            assert!(!is_alive(&mut weak), "the guard released its reference");
+            destroy_weak(&mut weak);
+        });
+    }
+
+    #[test]
+    fn an_object_taken_out_of_its_guard_stays_alive() {
+        autoreleasepool(|| {
+            let mut weak: Id = std::ptr::null_mut();
+            // SAFETY: `watched_object` hands over one owned reference.
+            let guard = unsafe { OwnedId::new(watched_object(&mut weak)) };
+            let raw = guard.into_raw();
+            // Checked through the weak slot only: if `into_raw` let the guard
+            // release, `raw` is dangling and must not be messaged.
+            let kept = is_alive(&mut weak);
+            if kept {
+                // SAFETY: balances the reference `into_raw` handed back.
+                unsafe { msg_send!(raw, c"release") };
+            }
+            assert!(kept, "into_raw keeps the reference");
+            assert!(!is_alive(&mut weak), "freed once the caller releases it");
+            destroy_weak(&mut weak);
+        });
     }
 }
