@@ -92,10 +92,7 @@ fn build_window(
     if let Some(size) = correction {
         window.request_inner_size(size);
     }
-    // Kept in cells across scale changes (one may only now report the real
-    // scale: sway) until something else resizes the window.
-    let config_size = (cfg.window_width.is_some() && cfg.window_height.is_some() && adopt.is_none())
-        .then(|| correction.unwrap_or(inner_size));
+    let config_size = kept_config_size(&cfg, cfg!(target_os = "linux"), adopt.is_some(), correction.unwrap_or(inner_size));
     platform::init_clipboard(&window);
     platform::set_tabbing_allowed(&window, false);
     window.set_visible(true);
@@ -803,6 +800,13 @@ fn config_size_correction(
     (wanted != initial).then_some(wanted)
 }
 
+/// The size `keep_config_size` holds in cells across scale changes (one may
+/// only now report the real scale: sway) until something else resizes the
+/// window. Linux only: macOS sizes a config-sized window once, at creation.
+fn kept_config_size(cfg: &config::Config, linux: bool, adopted: bool, size: LogicalSize<f64>) -> Option<LogicalSize<f64>> {
+    (linux && !adopted && cfg.window_width.is_some() && cfg.window_height.is_some()).then_some(size)
+}
+
 /// The size a config-sized window takes when its scale changes, while it is
 /// still at `set`, the size Litty last gave it: the config size at the new
 /// scale. `None` once anything else resized it (the user, a tiling WM), so
@@ -960,7 +964,7 @@ mod spec_tests {
 
 #[cfg(test)]
 mod size_tests {
-    use super::{config_size_correction, initial_inner_size, rescaled_config_size, LogicalSize};
+    use super::{config_size_correction, initial_inner_size, kept_config_size, rescaled_config_size, LogicalSize};
     use crate::config::Config;
 
     fn sized(cols: u32, rows: u32) -> Config {
@@ -987,6 +991,15 @@ mod size_tests {
 
     fn logical(w: f64, h: f64) -> LogicalSize<f64> {
         LogicalSize::new(w, h)
+    }
+
+    #[test]
+    fn only_linux_keeps_a_config_size_across_scale_changes() {
+        let cfg = sized(100, 30);
+        assert_eq!(kept_config_size(&cfg, true, false, logical(800.0, 480.0)), Some(logical(800.0, 480.0)), "Linux");
+        assert_eq!(kept_config_size(&cfg, false, false, logical(800.0, 480.0)), None, "macOS");
+        assert_eq!(kept_config_size(&cfg, true, true, logical(800.0, 480.0)), None, "torn-off tab");
+        assert_eq!(kept_config_size(&Config::default(), true, false, logical(960.0, 600.0)), None, "default size");
     }
 
     #[test]
@@ -1081,6 +1094,46 @@ mod size_tests {
         assert_eq!(config_size_correction(&cfg, (17.0, 32.0), 2.0, true, true, true, own), None, "torn-off tab keeps its size");
         assert_eq!(config_size_correction(&Config::default(), (17.0, 32.0), 2.0, true, true, false, logical(960.0, 600.0)), None, "default size");
     }
+}
+
+/// Run by the `native_activation` executable: `NSWindow` needs the main thread.
+/// The window is shown, as `build_window`'s is when it resizes it: AppKit
+/// limits a hidden window differently.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn assert_hidpi_config_size_reaches_the_window(event_loop: &LoopCtx) {
+    let (cols, rows, scale) = (100, 30, 2.0);
+    // SF Mono at 14 pt (the macOS default): 8.65 pt advance and 16.71 pt line
+    // at 14, 17.31 and 33.41 at 28 px, each rounded as `cell_size_pt` does.
+    let (cell_pt, cell_px) = ((9.0, 17.0), (17.0, 34.0));
+    let cfg = config::Config { window_width: Some(cols), window_height: Some(rows), ..config::Config::default() };
+    let initial = initial_inner_size(&cfg, cell_pt, false);
+    let spec = window_spec(initial, None, false, false);
+    let window = event_loop.create_window(&spec).expect("window");
+    // As `build_window` does once the scale is known.
+    if let Some(size) = config_size_correction(&cfg, cell_px, scale, false, false, false, initial) {
+        window.request_inner_size(size);
+    }
+    // In points, so the result does not depend on this host's display.
+    let got = window.inner_size().to_logical(window.scale_factor());
+    let fit = |points: f64, pad: f32, cell: f64| ((points - 2.0 * f64::from(pad)) * scale / cell).floor() as u32;
+    assert_eq!(
+        (fit(got.width, cfg.window_padding_x, cell_px.0), fit(got.height, cfg.window_padding_y, cell_px.1)),
+        (cols, rows),
+        "grid (cols, rows) at scale {scale} in a {}x{} pt window",
+        got.width,
+        got.height,
+    );
+    // More columns than the screen holds: the grid is cut to the screen, as rows are.
+    let wide = config::Config { window_width: Some(500), ..cfg };
+    let initial = initial_inner_size(&wide, cell_pt, false);
+    if let Some(size) = config_size_correction(&wide, cell_px, scale, false, false, false, initial) {
+        window.request_inner_size(size);
+    }
+    let factor = window.scale_factor();
+    let got = window.inner_size().to_logical(factor);
+    let screen = window.current_monitor().expect("a screen").size.to_logical(factor);
+    assert!(got.width <= screen.width, "a {} pt window on a {} pt screen", got.width, screen.width);
+    assert_eq!(fit(got.height, wide.window_padding_y, cell_px.1), rows, "rows of the cut window");
 }
 
 #[cfg(test)]

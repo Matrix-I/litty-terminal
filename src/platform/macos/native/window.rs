@@ -590,9 +590,28 @@ impl NativeWindow {
         }
     }
 
-    /// No-op: macOS sizes the window from `WindowSpec` with its native
-    /// title bar, which never changes the content rows.
-    pub fn request_inner_size(&self, _size: LogicalSize<f64>) {}
+    /// Resize the content area to `size` and center the window again, as its
+    /// creation did. A size larger than the screen is cut to its visible
+    /// frame, as AppKit does when it orders a window in.
+    pub fn request_inner_size(&self, size: LogicalSize<f64>) {
+        let content = NSRect { x: 0.0, y: 0.0, w: size.width, h: size.height };
+        // SAFETY: self.inner holds a live NSWindow (released only in Drop), messaged on the main thread; the NSRect arguments and returns match the selectors' signatures; mainScreen nil is checked.
+        unsafe {
+            let window = self.inner.ns_window;
+            let current = msg_send!(window, c"frame"; -> NSRect);
+            let mut frame = msg_send!(window, c"frameRectForContentRect:", content => NSRect; -> NSRect);
+            // The top-left stays put until the window is centered below.
+            frame.x = current.x;
+            frame.y = current.y + current.h - frame.h;
+            if let Some(screen) = class(c"NSScreen").and_then(|cls| send_id(cls, c"mainScreen")) {
+                // AppKit's constraint limits the height only.
+                frame = msg_send!(window, c"constrainFrameRect:toScreen:", frame => NSRect, screen => Id; -> NSRect);
+                frame.w = frame.w.min(msg_send!(screen, c"visibleFrame"; -> NSRect).w);
+            }
+            msg_send!(window, c"setFrame:display:", frame => NSRect, true => bool);
+            center_on_main_screen(window);
+        }
+    }
 
     pub fn is_fullscreen(&self) -> bool {
         // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
