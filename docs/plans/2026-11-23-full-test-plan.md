@@ -202,7 +202,7 @@ Unless a case says otherwise, start from an empty config and one window.
 | B-10 | Split right `Cmd+D` / `Ctrl+Shift+D`; split down `Cmd+Shift+D` / `Ctrl+Shift+E` (also `Super+Shift+D`, `Ctrl+Alt+D`) | Panes with hairline divider; new pane in the same directory | S manual | P | P |
 | B-11 | Navigate panes: `Cmd+Arrows`, `Cmd+Option+Arrows` / `Ctrl+Alt+Arrows`, `Super+Arrows` | Spatial focus; at the left/right edge it moves to the neighbour tab | S manual | P (Super+Arrows; Ctrl+Alt+Arrows taken by GNOME, C-10) | P (as X) |
 | B-12 | Cycle panes: `Cmd+[`/`]` / `Ctrl+Alt+[`/`]`, `Super+[`/`]` | Previous/next pane in the tab | S manual | P | P |
-| B-13 | Resize: `Cmd+Ctrl+Arrows` / `Super+Ctrl+Arrows`, `Ctrl+Alt+Shift+Arrows` | Active pane grows/shrinks 5% per press; shells get SIGWINCH (`tput cols` updates) | S manual | P (Super+Ctrl+Right +5%; Ctrl+Alt+Shift+Arrows do nothing on GNOME) | P (as X) |
+| B-13 | Resize: `Cmd+Ctrl+Arrows` / `Super+Ctrl+Arrows`, `Ctrl+Alt+Shift+Arrows` | Divider moves 5% per press in the arrow's direction, whichever pane is focused; no split on that axis: nothing changes; shells get SIGWINCH (`tput cols` updates) | S manual | P (Super+Ctrl+Right +5%; Ctrl+Alt+Shift+Arrows do nothing on GNOME) | P (as X) |
 | B-14 | Equalize: `Cmd+Option+=` / `Ctrl+Alt+=` | All ratios equal | S manual | P | P |
 | B-15 | Zoom: `Cmd+Shift+Enter` / `Ctrl+Shift+Enter` twice | Pane fills the tab, then restores | S manual | P | P |
 | B-16 | Drag a divider with the mouse | Resizes; shells get the new size | S manual | P | P |

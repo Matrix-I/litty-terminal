@@ -425,7 +425,7 @@ pub(super) fn equalize_splits(s: &mut State) {
     s.window.request_redraw();
 }
 
-pub(super) fn resize_active_split(s: &mut State, delta: f32) {
+pub(super) fn resize_active_split(s: &mut State, dir: Direction) {
     if s.tabs.is_empty() {
         return;
     }
@@ -433,7 +433,7 @@ pub(super) fn resize_active_split(s: &mut State, delta: f32) {
     if tab.panes.len() <= 1 {
         return;
     }
-    if tab.layout.adjust_ratio(tab.active_pane_id, delta) {
+    if tab.layout.adjust_ratio(tab.active_pane_id, dir) {
         sync_size(s);
         s.renderer.invalidate();
         s.window.request_redraw();
