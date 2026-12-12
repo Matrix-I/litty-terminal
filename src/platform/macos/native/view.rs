@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::platform::macos::objc::*;
@@ -80,23 +81,44 @@ pub struct NSRange {
 
 pub const NS_NOT_FOUND: usize = usize::MAX;
 
-static mut GLOBAL_EVENT_SINK: Option<Box<dyn Fn(WindowId, WindowEvent) + Send + Sync>> = None;
+type EventCallback = Box<dyn Fn(WindowId, WindowEvent) + Send + Sync>;
+
+/// Where `LittyView` and the window delegate send their events: the loop's
+/// queue, set once by `run_native` before any window exists.
+struct EventSink(OnceLock<EventCallback>);
+
+impl EventSink {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// # Panics
+    /// If a callback is already set: there is one event loop per process.
+    fn set(&self, cb: EventCallback) {
+        if self.0.set(cb).is_err() {
+            panic!("the event callback is set once, by run_native");
+        }
+    }
+
+    /// Deliver `event` to the callback; dropped while none is set.
+    fn emit(&self, id: WindowId, event: WindowEvent) {
+        if let Some(callback) = self.0.get() {
+            callback(id, event);
+        }
+    }
+}
+
+static GLOBAL_EVENT_SINK: EventSink = EventSink::new();
 
 pub fn set_event_callback<F>(cb: F)
 where
     F: Fn(WindowId, WindowEvent) + Send + Sync + 'static,
 {
-    unsafe {
-        GLOBAL_EVENT_SINK = Some(Box::new(cb));
-    }
+    GLOBAL_EVENT_SINK.set(Box::new(cb));
 }
 
 pub(super) fn emit_event(id: WindowId, event: WindowEvent) {
-    unsafe {
-        if let Some(ref sink) = GLOBAL_EVENT_SINK {
-            sink(id, event);
-        }
-    }
+    GLOBAL_EVENT_SINK.emit(id, event);
 }
 
 /// Register `LittyView` subclass of `NSView` conforming to `NSTextInputClient`.
@@ -332,5 +354,60 @@ pub fn ensure_litty_view_class() {
         }
 
         objc_registerClassPair(cls);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Seen = Arc<Mutex<Vec<(WindowId, WindowEvent)>>>;
+
+    /// A sink whose callback records every event it receives.
+    fn recording_sink(sink: &EventSink) -> Seen {
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        sink.set(Box::new(move |id, event| log.lock().unwrap().push((id, event))));
+        seen
+    }
+
+    #[test]
+    fn the_callback_receives_each_event_with_its_window_in_order() {
+        let sink = EventSink::new();
+        let seen = recording_sink(&sink);
+        sink.emit(WindowId::from_raw(3), WindowEvent::Focused(true));
+        sink.emit(WindowId::from_raw(4), WindowEvent::CloseRequested);
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(
+                seen.as_slice(),
+                [(a, WindowEvent::Focused(true)), (b, WindowEvent::CloseRequested)]
+                    if *a == WindowId::from_raw(3) && *b == WindowId::from_raw(4)
+            ),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn events_emitted_before_the_callback_is_set_are_dropped() {
+        // An event emitted while no callback is set is dropped, not kept for later.
+        let sink = EventSink::new();
+        sink.emit(WindowId::from_raw(1), WindowEvent::CloseRequested);
+        let seen = recording_sink(&sink);
+        sink.emit(WindowId::from_raw(2), WindowEvent::Focused(false));
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [(id, WindowEvent::Focused(false))] if *id == WindowId::from_raw(2)),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the event callback is set once")]
+    fn a_second_event_callback_is_refused() {
+        let sink = EventSink::new();
+        sink.set(Box::new(|_, _| {}));
+        sink.set(Box::new(|_, _| {}));
     }
 }
