@@ -1,8 +1,10 @@
 //! Event translation from NSEvent to WindowEvent and KeyInput.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::c_void;
 
-use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent, WindowId};
+use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent};
 use crate::platform::input::{Key, KeyCode, KeyInput, KeyLocation, Mods, NamedKey, PhysicalKey};
 use crate::platform::macos::objc::*;
 
@@ -12,7 +14,11 @@ use crate::platform::macos::objc::*;
 /// An event without a window (the pointer was over no window of ours when it was
 /// generated) carries screen coordinates in `locationInWindow`; it is first moved
 /// into `win`, the window it is being delivered to.
+///
+/// # Safety
+/// `event` is a live mouse or scroll `NSEvent`; `win` is nil or a live `NSWindow`; `view` is nil or a live `NSView` in `win`. Called on the main thread (view coordinate conversion is main-thread only).
 unsafe fn location_in_view(event: Id, win: Id, view: Id) -> NSPoint {
+    // SAFETY: receivers are live or nil per this fn's contract; nil view returns before converting, and win is messaged only when non-nil; each selector's signature matches (NSPoint in and out, nil fromView: means window coordinates).
     unsafe {
         let mut loc = msg_send!(event, c"locationInWindow"; -> NSPoint);
         if view.is_null() {
@@ -31,6 +37,9 @@ unsafe fn location_in_view(event: Id, win: Id, view: Id) -> NSPoint {
 ///
 /// Key events are not handled here: they go through AppKit to `LittyView`, which
 /// runs them through the input method first (see `view.rs`).
+///
+/// # Safety
+/// `event` is a live `NSEvent`; `win` is nil or the live `NSWindow` it is delivered to, and `view` is nil or that window's content view. Called on the main thread.
 pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
     event: Id,
     win: Id,
@@ -38,6 +47,7 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
     scale: f64,
     mut emit: F,
 ) {
+    // SAFETY: receivers live per this fn's contract; type-specific selectors (scrollingDeltaY, hasPreciseScrollingDeltas, phase, momentumPhase) are sent only for scroll events, and location_in_view is called only for mouse and scroll types, meeting its contract; hasPreciseScrollingDeltas's BOOL is read by msg_send! as a signed char, so any non-zero value is YES.
     unsafe {
         let event_type = msg_send!(event, c"type"; -> usize);
         match event_type {
@@ -121,17 +131,6 @@ fn scroll_phase(phase: usize, momentum: usize) -> TouchPhase {
         }
     };
     map(momentum).or_else(|| map(phase)).unwrap_or(TouchPhase::Moved)
-}
-
-#[allow(dead_code)]
-pub unsafe fn convert_ns_event(event: Id, _id: WindowId, scale: f64) -> Option<WindowEvent> {
-    let mut result = None;
-    unsafe {
-        process_ns_event(event, std::ptr::null_mut(), std::ptr::null_mut(), scale, |ev| {
-            result = Some(ev);
-        });
-    }
-    result
 }
 
 /// `NSEventModifierFlagCommand`.
@@ -220,7 +219,12 @@ pub(super) fn key_text(characters: Option<String>) -> Option<String> {
     characters.filter(|s| !s.chars().any(|c| APPKIT_FUNCTION_KEYS.contains(&c)))
 }
 
+/// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
+///
+/// # Safety
+/// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
 pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
+    // SAFETY: event is a live key event per this fn's contract, so keyCode, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
     unsafe {
         let key_code = msg_send!(event, c"keyCode"; -> u16);
         let is_repeat = if pressed {

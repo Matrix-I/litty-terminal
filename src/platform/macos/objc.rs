@@ -80,13 +80,25 @@ pub(super) const fn returns_in_memory<T>() -> bool {
     cfg!(target_arch = "x86_64") && std::mem::size_of::<T>() > 16
 }
 
+/// An Objective-C `BOOL` return read as its raw byte. On x86_64 `BOOL` is a
+/// `signed char` that may hold any value; reading it as Rust `bool` would be
+/// undefined behavior for anything but 0 or 1. On arm64 it is a C `bool`
+/// (0 or 1), so testing the byte for non-zero is correct on both.
+pub(super) const fn objc_bool(raw: i8) -> bool {
+    raw != 0
+}
+
 /// Send an Objective-C message with an explicit C signature:
 /// `msg_send!(receiver, c"selector:", arg: Type, ... => ReturnType)`.
 /// Struct returns that the ABI passes in memory are routed to
-/// `objc_msgSend_stret` on x86_64 (CWE-686).
+/// `objc_msgSend_stret` on x86_64 (CWE-686). A `bool` return is read as a
+/// signed char through `objc_bool`, so any non-zero `BOOL` is `true`.
 /// Must be used inside `unsafe`: the signature has to match the method.
 #[cfg(target_arch = "x86_64")]
 macro_rules! msg_send {
+    ($recv:expr_2021, $sel:expr_2021 $(, $arg:expr_2021 => $ty:ty)* ; -> bool) => {
+        objc_bool(msg_send!($recv, $sel $(, $arg => $ty)* ; -> i8))
+    };
     ($recv:expr_2021, $sel:expr_2021 $(, $arg:expr_2021 => $ty:ty)* ; -> $ret:ty) => {{
         if returns_in_memory::<$ret>() {
             let f: unsafe extern "C" fn(*mut $ret, Id, Id $(, $ty)*) =
@@ -107,6 +119,9 @@ macro_rules! msg_send {
 
 #[cfg(not(target_arch = "x86_64"))]
 macro_rules! msg_send {
+    ($recv:expr_2021, $sel:expr_2021 $(, $arg:expr_2021 => $ty:ty)* ; -> bool) => {
+        objc_bool(msg_send!($recv, $sel $(, $arg => $ty)* ; -> i8))
+    };
     ($recv:expr_2021, $sel:expr_2021 $(, $arg:expr_2021 => $ty:ty)* ; -> $ret:ty) => {{
         let f: unsafe extern "C" fn(Id, Id $(, $ty)*) -> $ret =
             std::mem::transmute(objc_msgSend as *const ());
@@ -190,5 +205,23 @@ mod tests {
             msg_send!(value, c"rectValue"; -> NSRect)
         };
         assert_eq!((got.x, got.y, got.w, got.h), (1.0, 2.0, 300.0, 400.0));
+    }
+
+    #[test]
+    fn objc_bool_treats_any_non_zero_byte_as_yes() {
+        assert!(!objc_bool(0));
+        assert!(objc_bool(1));
+        assert!(objc_bool(2));
+        assert!(objc_bool(-1));
+    }
+
+    #[test]
+    fn bool_return_roundtrips_through_a_real_objc_call() {
+        let object = class(c"NSObject").unwrap();
+        // SAFETY: NSObject (a class object) answers respondsToSelector:, which takes a SEL and returns BOOL.
+        unsafe {
+            assert!(responds_to(object, c"description"));
+            assert!(!responds_to(object, c"littyNoSuchSelector"));
+        }
     }
 }

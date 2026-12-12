@@ -1,15 +1,17 @@
 //! Native NSView subclass (`LittyView`) implementing `NSTextInputClient`
 //! for full Vietnamese Telex/VNI and CJK IME support.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{Ime, WindowEvent, WindowId};
 use super::events::{convert_key_event, key_down_outcome, KeyDownOutcome, MODIFIER_COMMAND};
 
-static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static CLASS_REGISTERED: Once = Once::new();
 static TAG_KEY: u8 = 0;
 /// Length (UTF-16 units) of the view's marked text; 0 when nothing is being composed.
 static MARKED_LEN_KEY: u8 = 0;
@@ -35,21 +37,38 @@ thread_local! {
     static KEY_DOWN: RefCell<KeyDownState> = RefCell::new(KeyDownState::default());
 }
 
+/// The id of the window `view` belongs to, stored in its `tag` by `NativeWindow::create`.
+///
+/// # Safety
+/// `view` is a live `LittyView`.
 unsafe fn view_window_id(view: Id) -> WindowId {
+    // SAFETY: view is a live LittyView per this fn's contract; its tag method returns NSInteger (q), read as usize of the same size.
     unsafe { WindowId::from_raw(msg_send!(view, c"tag"; -> usize) as u64) }
 }
 
+/// Length (UTF-16 units) of `view`'s marked text; 0 when none.
+///
+/// # Safety
+/// `view` is a live Objective-C object.
 unsafe fn marked_len(view: Id) -> usize {
+    // SAFETY: view is live per this fn's contract; the key is a static's address, valid for the whole program; the stored value is a plain integer (see set_marked_len), never dereferenced.
     unsafe { objc_getAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void) as usize }
 }
 
+/// # Safety
+/// `view` is a live Objective-C object.
 unsafe fn set_marked_len(view: Id, len: usize) {
+    // SAFETY: view is live per this fn's contract; the key is a static's address; ASSIGN stores the integer without retaining it, so it is never treated as an object.
     // OBJC_ASSOCIATION_ASSIGN (0): the value is a plain integer, not an object.
     unsafe { objc_setAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void, len as Id, 0) }
 }
 
 /// The text of an `NSString` or `NSAttributedString` passed by the input method.
+///
+/// # Safety
+/// `string` is nil, or a live `NSString` or `NSAttributedString`.
 unsafe fn input_text(string: Id) -> Option<String> {
+    // SAFETY: nil returns early; responds_to reads respondsToSelector:'s BOOL through msg_send! as a signed char, so any non-zero value is YES; a live NSAttributedString answers string with an NSString, and an NSString is passed as is to ns_string_to_string.
     unsafe {
         if string.is_null() {
             return None;
@@ -62,7 +81,12 @@ unsafe fn input_text(string: Id) -> Option<String> {
     }
 }
 
+/// Length of `string` in UTF-16 units; 0 for nil.
+///
+/// # Safety
+/// `string` is nil, or a live `NSString` or `NSAttributedString` (both answer `length`).
 unsafe fn utf16_len(string: Id) -> usize {
+    // SAFETY: nil returns early; length returns NSUInteger on both classes.
     unsafe {
         if string.is_null() {
             return 0;
@@ -80,63 +104,97 @@ pub struct NSRange {
 
 pub const NS_NOT_FOUND: usize = usize::MAX;
 
-static mut GLOBAL_EVENT_SINK: Option<Box<dyn Fn(WindowId, WindowEvent) + Send + Sync>> = None;
+type EventCallback = Box<dyn Fn(WindowId, WindowEvent) + Send + Sync>;
+
+/// Where `LittyView` and the window delegate send their events: the loop's
+/// queue, set once by `run_native` before any window exists.
+struct EventSink(OnceLock<EventCallback>);
+
+impl EventSink {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// # Panics
+    /// If a callback is already set: there is one event loop per process.
+    fn set(&self, cb: EventCallback) {
+        if self.0.set(cb).is_err() {
+            panic!("the event callback is set once, by run_native");
+        }
+    }
+
+    /// Deliver `event` to the callback; dropped while none is set.
+    fn emit(&self, id: WindowId, event: WindowEvent) {
+        if let Some(callback) = self.0.get() {
+            callback(id, event);
+        }
+    }
+}
+
+static GLOBAL_EVENT_SINK: EventSink = EventSink::new();
 
 pub fn set_event_callback<F>(cb: F)
 where
     F: Fn(WindowId, WindowEvent) + Send + Sync + 'static,
 {
-    unsafe {
-        GLOBAL_EVENT_SINK = Some(Box::new(cb));
-    }
+    GLOBAL_EVENT_SINK.set(Box::new(cb));
 }
 
 pub(super) fn emit_event(id: WindowId, event: WindowEvent) {
-    unsafe {
-        if let Some(ref sink) = GLOBAL_EVENT_SINK {
-            sink(id, event);
-        }
-    }
+    GLOBAL_EVENT_SINK.emit(id, event);
 }
 
 /// Register `LittyView` subclass of `NSView` conforming to `NSTextInputClient`.
 pub fn ensure_litty_view_class() {
-    if CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    CLASS_REGISTERED.call_once(register_litty_view_class);
+}
 
+/// Only called through `CLASS_REGISTERED`, which runs it once.
+fn register_litty_view_class() {
+    // SAFETY: CLASS_REGISTERED's Once runs this fn once and blocks every other caller until it returns, so only one call allocates and registers LittyView and none uses it before objc_registerClassPair (the runtime functions are themselves thread-safe); cls is checked non-null; each method's type encoding matches its extern "C" fn signature (tag's q is read as usize of the same size; NSRange, NSPoint and NSRect are #[repr(C)] like their encodings); a nil NSTextInputClient protocol is checked.
     unsafe {
         let superclass = class(c"NSView").expect("NSView class exists");
         let cls = objc_allocateClassPair(superclass, c"LittyView".as_ptr(), 0);
         assert!(!cls.is_null(), "failed to allocate LittyView class");
 
         // acceptsFirstResponder -> YES
-        extern "C" fn accepts_first_responder(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn accepts_first_responder(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"acceptsFirstResponder"), accepts_first_responder as *const (), c"B@:".as_ptr() as *const _);
 
         // wantsUpdateLayer -> YES
-        extern "C" fn wants_update_layer(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn wants_update_layer(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"wantsUpdateLayer"), wants_update_layer as *const (), c"B@:".as_ptr() as *const _);
 
         // isFlipped -> YES
-        extern "C" fn is_flipped(_this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn is_flipped(_this: Id, _cmd: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"isFlipped"), is_flipped as *const (), c"B@:".as_ptr() as *const _);
 
         // acceptsFirstMouse: -> YES (click-through on inactive window)
-        extern "C" fn accepts_first_mouse(_this: Id, _cmd: Id, _event: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn accepts_first_mouse(_this: Id, _cmd: Id, _event: Id) -> bool {
             true
         }
         class_addMethod(cls, sel(c"acceptsFirstMouse:"), accepts_first_mouse as *const (), c"B@:@".as_ptr() as *const _);
 
         // keyDown: runs the key through the input method (Telex, VNI, CJK, dead keys)
         // first; only a key it does not use reaches the terminal as `WindowEvent::Key`.
-        extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
+            // SAFETY: AppKit sends keyDown: on the main thread to a live LittyView with a live key-down NSEvent, meeting the contracts of view_window_id, marked_len and convert_key_event; the NSArray from arrayWithObject: is autoreleased (+0) and only passed on; a nil characters string gives None.
             unsafe {
                 let id = view_window_id(this);
                 let flags = msg_send!(event, c"modifierFlags"; -> usize);
@@ -171,7 +229,10 @@ pub fn ensure_litty_view_class() {
         }
         class_addMethod(cls, sel(c"keyDown:"), key_down as *const (), c"v@:@".as_ptr() as *const _);
 
-        extern "C" fn key_up(this: Id, _cmd: Id, event: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn key_up(this: Id, _cmd: Id, event: Id) {
+            // SAFETY: AppKit sends keyUp: on the main thread to a live LittyView with a live key-up NSEvent, meeting view_window_id's and convert_key_event's contracts.
             unsafe {
                 emit_event(view_window_id(this), WindowEvent::Key(convert_key_event(event, false)));
             }
@@ -180,13 +241,17 @@ pub fn ensure_litty_view_class() {
 
         // - (void)doCommandBySelector:(SEL)selector: the key is an editing command, not
         // text. Implemented so NSResponder does not NSBeep() for unhandled commands.
-        extern "C" fn do_command_by_selector(_this: Id, _cmd: Id, _selector: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn do_command_by_selector(_this: Id, _cmd: Id, _selector: Id) {
             KEY_DOWN.with(|k| k.borrow_mut().command = true);
         }
         class_addMethod(cls, sel(c"doCommandBySelector:"), do_command_by_selector as *const (), c"v@::".as_ptr() as *const _);
 
         // Mouse responder stubs so AppKit delivers drags and clicks without beeping
-        extern "C" fn mouse_event_stub(_this: Id, _cmd: Id, _event: Id) {}
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn mouse_event_stub(_this: Id, _cmd: Id, _event: Id) {}
         for sel_name in &[
             c"mouseDown:",
             c"mouseUp:",
@@ -204,14 +269,20 @@ pub fn ensure_litty_view_class() {
         }
 
         // tag and setTag:
-        extern "C" fn view_tag(this: Id, _cmd: Id) -> usize {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn view_tag(this: Id, _cmd: Id) -> usize {
+            // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_getAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void) as usize
             }
         }
         class_addMethod(cls, sel(c"tag"), view_tag as *const (), c"q@:".as_ptr() as *const _);
 
-        extern "C" fn view_set_tag(this: Id, _cmd: Id, tag: usize) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn view_set_tag(this: Id, _cmd: Id, tag: usize) {
+            // SAFETY: this is a live LittyView (the receiver of the message); the key is a static's address; ASSIGN stores the tag as a plain integer, never retained or dereferenced.
             unsafe {
                 objc_setAssociatedObject(this, &TAG_KEY as *const u8 as *const std::ffi::c_void, tag as Id, 0);
             }
@@ -221,13 +292,19 @@ pub fn ensure_litty_view_class() {
         // ---------------- NSTextInputClient protocol ----------------
 
         // - (BOOL)hasMarkedText
-        extern "C" fn has_marked_text(this: Id, _cmd: Id) -> bool {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn has_marked_text(this: Id, _cmd: Id) -> bool {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             unsafe { marked_len(this) > 0 }
         }
         class_addMethod(cls, sel(c"hasMarkedText"), has_marked_text as *const (), c"B@:".as_ptr() as *const _);
 
         // - (NSRange)markedRange
-        extern "C" fn marked_range(this: Id, _cmd: Id) -> NSRange {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn marked_range(this: Id, _cmd: Id) -> NSRange {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
                 length => NSRange { location: 0, length },
@@ -236,7 +313,10 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"markedRange"), marked_range as *const (), c"{_NSRange=QQ}@:".as_ptr() as *const _);
 
         // - (NSRange)selectedRange: the caret sits at the end of the marked text.
-        extern "C" fn selected_range(this: Id, _cmd: Id) -> NSRange {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn selected_range(this: Id, _cmd: Id) -> NSRange {
+            // SAFETY: the input system sends NSTextInputClient messages on the main thread to a live LittyView, meeting marked_len's contract.
             match unsafe { marked_len(this) } {
                 0 => NSRange { location: NS_NOT_FOUND, length: 0 },
                 length => NSRange { location: length, length: 0 },
@@ -245,7 +325,10 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"selectedRange"), selected_range as *const (), c"{_NSRange=QQ}@:".as_ptr() as *const _);
 
         // - (void)setMarkedText:(id)string selectedRange:(NSRange)selRange replacementRange:(NSRange)replacementRange
-        extern "C" fn set_marked_text(this: Id, _cmd: Id, string: Id, _sel_range: NSRange, _replacement_range: NSRange) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn set_marked_text(this: Id, _cmd: Id, string: Id, _sel_range: NSRange, _replacement_range: NSRange) {
+            // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's and utf16_len's contracts.
             unsafe {
                 let text = input_text(string).unwrap_or_default();
                 set_marked_len(this, if text.is_empty() { 0 } else { utf16_len(string) });
@@ -255,7 +338,10 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"setMarkedText:selectedRange:replacementRange:"), set_marked_text as *const (), c"v@:@{_NSRange=QQ}{_NSRange=QQ}".as_ptr() as *const _);
 
         // - (void)unmarkText
-        extern "C" fn unmark_text(this: Id, _cmd: Id) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn unmark_text(this: Id, _cmd: Id) {
+            // SAFETY: sent on the main thread to a live LittyView, meeting marked_len's, set_marked_len's and view_window_id's contracts.
             unsafe {
                 if marked_len(this) > 0 {
                     set_marked_len(this, 0);
@@ -266,7 +352,10 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"unmarkText"), unmark_text as *const (), c"v@:".as_ptr() as *const _);
 
         // - (void)insertText:(id)string replacementRange:(NSRange)replacementRange
-        extern "C" fn insert_text(this: Id, _cmd: Id, string: Id, _replacement_range: NSRange) {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn insert_text(this: Id, _cmd: Id, string: Id, _replacement_range: NSRange) {
+            // SAFETY: sent on the main thread to a live LittyView; string is nil, an NSString or an NSAttributedString (NSTextInputClient contract), meeting input_text's contract.
             unsafe {
                 let composing = marked_len(this) > 0;
                 set_marked_len(this, 0);
@@ -291,7 +380,10 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"insertText:replacementRange:"), insert_text as *const (), c"v@:@{_NSRange=QQ}".as_ptr() as *const _);
 
         // - (NSArray *)validAttributesForMarkedText
-        extern "C" fn valid_attributes(_this: Id, _cmd: Id) -> Id {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn valid_attributes(_this: Id, _cmd: Id) -> Id {
+            // SAFETY: NSArray's array takes no arguments and returns an autoreleased (+0) empty array, which this method's convention requires.
             unsafe {
                 let arr_cls = class(c"NSArray").unwrap();
                 msg_send!(arr_cls, c"array"; -> Id)
@@ -300,19 +392,26 @@ pub fn ensure_litty_view_class() {
         class_addMethod(cls, sel(c"validAttributesForMarkedText"), valid_attributes as *const (), c"@@:".as_ptr() as *const _);
 
         // - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange
-        extern "C" fn attributed_substring(_this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> Id {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn attributed_substring(_this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> Id {
             std::ptr::null_mut()
         }
         class_addMethod(cls, sel(c"attributedSubstringForProposedRange:actualRange:"), attributed_substring as *const (), c"@@:{_NSRange=QQ}^v".as_ptr() as *const _);
 
         // - (NSUInteger)characterIndexForPoint:(NSPoint)point
-        extern "C" fn character_index_for_point(_this: Id, _cmd: Id, _point: NSPoint) -> usize {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn character_index_for_point(_this: Id, _cmd: Id, _point: NSPoint) -> usize {
             NS_NOT_FOUND
         }
         class_addMethod(cls, sel(c"characterIndexForPoint:"), character_index_for_point as *const (), c"Q@:{CGPoint=dd}".as_ptr() as *const _);
 
         // - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange
-        extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
+        /// # Safety
+        /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
+        unsafe extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
+            // SAFETY: this is a live LittyView; a nil window is checked; frame returns an NSRect, which msg_send! routes through objc_msgSend_stret on x86_64.
             unsafe {
                 let win = msg_send!(this, c"window"; -> Id);
                 if !win.is_null() {
@@ -332,5 +431,76 @@ pub fn ensure_litty_view_class() {
         }
 
         objc_registerClassPair(cls);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn concurrent_callers_all_see_litty_view_registered() {
+        // A caller that returns before registration finishes would hand out a class
+        // objc_getClass cannot find yet.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    ensure_litty_view_class();
+                    assert!(class(c"LittyView").is_some(), "LittyView used before it was registered");
+                });
+            }
+        });
+    }
+
+    type Seen = Arc<Mutex<Vec<(WindowId, WindowEvent)>>>;
+
+    /// A sink whose callback records every event it receives.
+    fn recording_sink(sink: &EventSink) -> Seen {
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        sink.set(Box::new(move |id, event| log.lock().unwrap().push((id, event))));
+        seen
+    }
+
+    #[test]
+    fn the_callback_receives_each_event_with_its_window_in_order() {
+        let sink = EventSink::new();
+        let seen = recording_sink(&sink);
+        sink.emit(WindowId::from_raw(3), WindowEvent::Focused(true));
+        sink.emit(WindowId::from_raw(4), WindowEvent::CloseRequested);
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(
+                seen.as_slice(),
+                [(a, WindowEvent::Focused(true)), (b, WindowEvent::CloseRequested)]
+                    if *a == WindowId::from_raw(3) && *b == WindowId::from_raw(4)
+            ),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn events_emitted_before_the_callback_is_set_are_dropped() {
+        // An event emitted while no callback is set is dropped, not kept for later.
+        let sink = EventSink::new();
+        sink.emit(WindowId::from_raw(1), WindowEvent::CloseRequested);
+        let seen = recording_sink(&sink);
+        sink.emit(WindowId::from_raw(2), WindowEvent::Focused(false));
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [(id, WindowEvent::Focused(false))] if *id == WindowId::from_raw(2)),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the event callback is set once")]
+    fn a_second_event_callback_is_refused() {
+        let sink = EventSink::new();
+        sink.set(Box::new(|_, _| {}));
+        sink.set(Box::new(|_, _| {}));
     }
 }
