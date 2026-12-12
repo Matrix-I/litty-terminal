@@ -94,6 +94,7 @@ impl Lifecycle {
 impl EventHandler<AppEvent> for Lifecycle {
     fn cycle_started(&mut self, _: bool) {}
     fn resumed(&mut self, ctx: &LoopCtx) {
+        window::assert_hidpi_config_size_reaches_the_window(ctx);
         self.assert_benchmarks_do_not_advertise();
         // A stable real PTY child avoids executing the user's interactive shell.
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
