@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 
-use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent, WindowId};
+use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent};
 use crate::platform::input::{Key, KeyCode, KeyInput, KeyLocation, Mods, NamedKey, PhysicalKey};
 use crate::platform::macos::objc::*;
 
@@ -131,22 +131,6 @@ fn scroll_phase(phase: usize, momentum: usize) -> TouchPhase {
         }
     };
     map(momentum).or_else(|| map(phase)).unwrap_or(TouchPhase::Moved)
-}
-
-/// The last `WindowEvent` that `process_ns_event` makes of `event`, ignoring its window.
-///
-/// # Safety
-/// `event` is a live `NSEvent`; called on the main thread.
-#[allow(dead_code)]
-pub unsafe fn convert_ns_event(event: Id, _id: WindowId, scale: f64) -> Option<WindowEvent> {
-    let mut result = None;
-    // SAFETY: forwards this fn's contract to process_ns_event with a nil window and view, which its contract allows.
-    unsafe {
-        process_ns_event(event, std::ptr::null_mut(), std::ptr::null_mut(), scale, |ev| {
-            result = Some(ev);
-        });
-    }
-    result
 }
 
 /// `NSEventModifierFlagCommand`.
