@@ -69,7 +69,7 @@ unsafe fn set_marked_len(view: Id, len: usize) {
 /// # Safety
 /// `string` is nil, or a live `NSString` or `NSAttributedString`.
 unsafe fn input_text(string: Id) -> Option<String> {
-    // SAFETY: nil returns early; respondsToSelector:'s BOOL is read as bool, assuming it returns exactly YES or NO (on x86_64 BOOL is a signed char); a live NSAttributedString answers string with an NSString, and an NSString is passed as is to ns_string_to_string.
+    // SAFETY: nil returns early; responds_to reads respondsToSelector:'s BOOL through msg_send! as a signed char, so any non-zero value is YES; a live NSAttributedString answers string with an NSString, and an NSString is passed as is to ns_string_to_string.
     unsafe {
         if string.is_null() {
             return None;

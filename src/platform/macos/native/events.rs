@@ -47,7 +47,7 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
     scale: f64,
     mut emit: F,
 ) {
-    // SAFETY: receivers live per this fn's contract; type-specific selectors (scrollingDeltaY, hasPreciseScrollingDeltas, phase, momentumPhase) are sent only for scroll events, and location_in_view is called only for mouse and scroll types, meeting its contract; hasPreciseScrollingDeltas is read as bool, which assumes it returns exactly YES or NO: true on arm64, where BOOL is a C bool, and what AppKit does in practice on x86_64, where BOOL is a signed char, though not documented there.
+    // SAFETY: receivers live per this fn's contract; type-specific selectors (scrollingDeltaY, hasPreciseScrollingDeltas, phase, momentumPhase) are sent only for scroll events, and location_in_view is called only for mouse and scroll types, meeting its contract; hasPreciseScrollingDeltas's BOOL is read by msg_send! as a signed char, so any non-zero value is YES.
     unsafe {
         let event_type = msg_send!(event, c"type"; -> usize);
         match event_type {
@@ -224,7 +224,7 @@ pub(super) fn key_text(characters: Option<String>) -> Option<String> {
 /// # Safety
 /// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
 pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
-    // SAFETY: event is a live key event per this fn's contract, so keyCode, isARepeat (sent only when pressed; read as bool, assuming it returns exactly YES or NO, as for hasPreciseScrollingDeltas in process_ns_event) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
+    // SAFETY: event is a live key event per this fn's contract, so keyCode, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
     unsafe {
         let key_code = msg_send!(event, c"keyCode"; -> u16);
         let is_repeat = if pressed {
