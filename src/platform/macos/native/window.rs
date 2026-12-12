@@ -193,8 +193,8 @@ pub struct NativeWindow {
 }
 
 pub struct NativeWindowInner {
-    pub ns_window: Id,
-    pub ns_view: Id,
+    ns_window: Id,
+    ns_view: Id,
 }
 
 unsafe impl Send for NativeWindowInner {}
@@ -284,8 +284,49 @@ fn primary_screen_height() -> f64 {
     }
 }
 
+/// One owned (+1) Objective-C reference, released on drop unless taken back
+/// with `into_raw`. Lets `NativeWindow::create` return early or unwind
+/// without leaking what it allocated.
+struct OwnedId(Id);
+
+impl OwnedId {
+    /// # Safety
+    /// `id` is null or an object the caller owns exactly one reference to,
+    /// which passes to the guard.
+    unsafe fn new(id: Id) -> Self {
+        Self(id)
+    }
+
+    fn get(&self) -> Id {
+        self.0
+    }
+
+    /// Hand the owned reference back to the caller, who must release it.
+    fn into_raw(self) -> Id {
+        let id = self.0;
+        std::mem::forget(self);
+        id
+    }
+}
+
+impl Drop for OwnedId {
+    fn drop(&mut self) {
+        // No test for this null check: a message to nil is a no-op in
+        // Objective-C, so no test could tell it apart; it only skips a call.
+        if !self.0.is_null() {
+            // SAFETY: `new`'s contract gives the guard one reference, and
+            // `into_raw` forgets the guard, so this releases it exactly once.
+            unsafe { msg_send!(self.0, c"release") }
+        }
+    }
+}
+
 impl NativeWindow {
-    pub fn new(id: WindowId, ns_window: Id, ns_view: Id) -> Self {
+    /// # Safety
+    /// `ns_window` is an NSWindow the caller owns one reference to, which
+    /// passes to the returned window (released in `NativeWindowInner::drop`);
+    /// `ns_view` is its content view, kept alive by the window.
+    unsafe fn new(id: WindowId, ns_window: Id, ns_view: Id) -> Self {
         Self {
             id,
             inner: Arc::new(NativeWindowInner { ns_window, ns_view }),
@@ -322,7 +363,8 @@ impl NativeWindow {
                 win_cls,
                 c"alloc" ; -> Id
             );
-            let ns_window = msg_send!(
+            // `init…` consumes the `alloc` reference and returns an owned one (or nil).
+            let ns_window = OwnedId::new(msg_send!(
                 ns_window,
                 c"initWithContentRect:styleMask:backing:defer:",
                 rect => NSRect,
@@ -330,17 +372,17 @@ impl NativeWindow {
                 2usize => usize, // NSBackingStoreBuffered
                 false => bool
                 ; -> Id
-            );
+            ));
 
-            if ns_window.is_null() {
+            if ns_window.get().is_null() {
                 return Err(std::io::Error::other("failed to create NSWindow"));
             }
 
             // Do NOT let AppKit auto-release NSWindow when closed (Rust manages lifetime)
-            msg_send!(ns_window, c"setReleasedWhenClosed:", false => bool);
+            msg_send!(ns_window.get(), c"setReleasedWhenClosed:", false => bool);
 
             // Disallow native AppKit tab auto-grouping by default
-            msg_send!(ns_window, c"setTabbingMode:", 2isize => isize); // NSWindowTabbingModeDisallowed
+            msg_send!(ns_window.get(), c"setTabbingMode:", 2isize => isize); // NSWindowTabbingModeDisallowed
 
             // Create LittyView
             let view_cls = class(c"LittyView").ok_or_else(|| std::io::Error::other("no LittyView class"))?;
@@ -355,12 +397,12 @@ impl NativeWindow {
             msg_send!(ns_view, c"setWantsLayer:", true => bool);
 
             // Set content view (retains ns_view, so release our alloc retain)
-            msg_send!(ns_window, c"setContentView:", ns_view => Id);
+            msg_send!(ns_window.get(), c"setContentView:", ns_view => Id);
             msg_send!(ns_view, c"release");
 
             // Attach window delegate for focus, resize, close notifications
             if !SHARED_DELEGATE.is_null() {
-                msg_send!(ns_window, c"setDelegate:", SHARED_DELEGATE => Id);
+                msg_send!(ns_window.get(), c"setDelegate:", SHARED_DELEGATE => Id);
             }
 
             // Add tracking area for mouse move, hover, and enter/leave tracking
@@ -386,21 +428,21 @@ impl NativeWindow {
 
             // Title
             if let Some(ns_title) = ns_string(spec.title) {
-                msg_send!(ns_window, c"setTitle:", ns_title => Id);
+                msg_send!(ns_window.get(), c"setTitle:", ns_title => Id);
             }
 
             // Window configuration
-            msg_send!(ns_window, c"setAcceptsMouseMovedEvents:", true => bool);
+            msg_send!(ns_window.get(), c"setAcceptsMouseMovedEvents:", true => bool);
 
             if spec.position.is_none() {
-                center_on_main_screen(ns_window);
+                center_on_main_screen(ns_window.get());
             }
 
             if spec.visible {
-                msg_send!(ns_window, c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
+                msg_send!(ns_window.get(), c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
             }
 
-            Ok(NativeWindow::new(id, ns_window, ns_view))
+            Ok(NativeWindow::new(id, ns_window.into_raw(), ns_view))
         }
     }
 
@@ -807,5 +849,74 @@ mod tests {
         let second = allocate_window_id().raw();
         assert!(first >= 1, "ids start at 1, got {first}");
         assert!(second > first, "{second} follows {first}");
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_initWeak(location: *mut Id, value: Id) -> Id;
+        fn objc_loadWeakRetained(location: *mut Id) -> Id;
+        fn objc_destroyWeak(location: *mut Id);
+    }
+
+    /// A fresh `NSObject` the caller owns (+1), with a weak slot watching it.
+    fn watched_object(weak: &mut Id) -> Id {
+        // SAFETY: `NSObject new` returns an owned object; `weak` is a fresh slot.
+        unsafe {
+            let obj = msg_send!(class(c"NSObject").unwrap(), c"new"; -> Id);
+            objc_initWeak(weak, obj);
+            obj
+        }
+    }
+
+    /// Whether the object watched by `weak` is still alive. Never touches the
+    /// object itself, so it is safe to call after the object was freed.
+    fn is_alive(weak: &mut Id) -> bool {
+        // SAFETY: `weak` was initialised by `objc_initWeak` in `watched_object`
+        // and is not yet destroyed; loading a weak slot to a freed object yields nil.
+        unsafe {
+            let alive = objc_loadWeakRetained(weak);
+            if !alive.is_null() {
+                msg_send!(alive, c"release");
+            }
+            !alive.is_null()
+        }
+    }
+
+    fn destroy_weak(weak: &mut Id) {
+        // SAFETY: `weak` was initialised by `objc_initWeak` and is destroyed once.
+        unsafe { objc_destroyWeak(weak) }
+    }
+
+    #[test]
+    fn an_owned_object_is_released_when_its_guard_drops() {
+        autoreleasepool(|| {
+            let mut weak: Id = std::ptr::null_mut();
+            // SAFETY: `watched_object` hands over one owned reference.
+            let guard = unsafe { OwnedId::new(watched_object(&mut weak)) };
+            assert!(is_alive(&mut weak), "alive while guarded");
+            drop(guard);
+            assert!(!is_alive(&mut weak), "the guard released its reference");
+            destroy_weak(&mut weak);
+        });
+    }
+
+    #[test]
+    fn an_object_taken_out_of_its_guard_stays_alive() {
+        autoreleasepool(|| {
+            let mut weak: Id = std::ptr::null_mut();
+            // SAFETY: `watched_object` hands over one owned reference.
+            let guard = unsafe { OwnedId::new(watched_object(&mut weak)) };
+            let raw = guard.into_raw();
+            // Checked through the weak slot only: if `into_raw` let the guard
+            // release, `raw` is dangling and must not be messaged.
+            let kept = is_alive(&mut weak);
+            if kept {
+                // SAFETY: balances the reference `into_raw` handed back.
+                unsafe { msg_send!(raw, c"release") };
+            }
+            assert!(kept, "into_raw keeps the reference");
+            assert!(!is_alive(&mut weak), "freed once the caller releases it");
+            destroy_weak(&mut weak);
+        });
     }
 }
