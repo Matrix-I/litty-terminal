@@ -31,13 +31,13 @@ Severity S1–S4 as defined in the issue note.
 | # | Group | Effort | Items | Done |
 | --- | --- | --- | --- | --- |
 | 1 | Docs | L | 7 (+3 after decisions) | 7 (#105; ISSUE-026 on main) |
-| 2 | Test tooling | L–M | 8 | 7 (#106; ISSUE-020 closed, not treated as a bug) |
+| 2 | Test tooling | L–M | 8 | 8 (#106; ISSUE-020 closed, not treated as a bug) |
 | 3 | Lifecycle, config, CLI | L–M | 6 | 6 (#108) |
 | 4 | Update and AI | L–M | 4 | 4 (#109) |
 | 5 | Search, links, text, render | L–H | 10 | 8 (#110; ISSUE-033 to an ADR, ISSUE-036 not reproduced) |
 | 6 | Linux input and IME | M–H | 7 | 7 (#112; ISSUE-031, -049, -050 not reproduced) |
 | 7 | Windows, tabs, dialogs | M–H | 6 | 5 (#113; REV-09 verified; REV-02 verified except the RPM test; ISSUE-048, REV-01 closed, not treated as bugs) |
-| 8 | Performance | M–H | 5 | 2 (ISSUE-016 not reproduced; ISSUE-015 #115) |
+| 8 | Performance | M–H | 5 | 3 (ISSUE-001 on macOS; ISSUE-016 not reproduced; ISSUE-015 #115) |
 
 ## Decisions
 
@@ -109,9 +109,11 @@ the verification of every later group.
 
 - [x] **ISSUE-056** (S3, L) — two X11 tests fail with an ibus XIM; tests
   should clear `XMODIFIERS` or open no input context.
-- [ ] **ISSUE-002** (S4, L) — `poc_cwe22_macos_library_is_blocked` must
+- [x] **ISSUE-002** (S4, L) — `poc_cwe22_macos_library_is_blocked` must
   create `~/Library/Caches` itself. Fixed in #106 (`7e87de9`; branch `5b6218e`);
   tick after a Mac run with a fresh `HOME`.
+  Accepted on macOS arm64 (2026-12-13) at `21d818d`: passed with a fresh
+  `HOME`.
 - [x] **ISSUE-012** (S4, L) — PTY test depends on the user's `$SHELL` and
   `HOME`; pin a shell in the test.
 - [x] **ISSUE-013** (S4, L) — `linux_xdg_open_dispatch_smoke` opens real
@@ -581,13 +583,17 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   100 → 94 → 100 and the shell get two SIGWINCHes. Not seen on Xvfb.
   Found in the `fix/wayland-late-scale-size` review.
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, L) — macOS pass for fix/x11-hidpi-columns:
+- [x] **Follow-up** (S4, L) — macOS pass for fix/x11-hidpi-columns:
   compile and clippy on a Mac; Retina has the same rounding,
   `request_inner_size` is a no-op there, so config-sized windows may
   still be short of columns. Same for fix/wayland-late-scale-size: a
   scale change keeps the size in cells only on Linux; on a Mac an
   untouched window moved to another backing scale keeps its logical
   size.
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean. The short-columns case did occur
+  (100x30 gave 105 columns in another size) and was fixed in #160. Moving
+  a window to a display with another scale was not tested.
 - [ ] **Follow-up** (S4, L) — X11 pre-map resize and re-centre checked
   only under GNOME Xwayland and Xvfb; reparenting/tiling WMs (xfwm,
   KWin X11, i3) not checked.
@@ -690,11 +696,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **ISSUE-050** (S2, H, unconfirmed) — keys stop after the XIM server
   is killed; reproduce needs a user decision (it rewrites dconf input
   sources). Not reproduced 2026-12-01, closed (see issue note).
-- [ ] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
+- [x] **Follow-up** (S4, M) — macOS pass for `fix/linux-input` (Linux-only
   work for now): `cargo check --target aarch64-apple-darwin` with the new
   `NamedKey::AltGraph`; the shared `encode` change sends modified F1/F2/F4
   as `CSI 1;nP/Q/S` on macOS too; `cmd++` matching on Cmd+Shift+= is
   untested there.
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; modified F1/F2/F4 and `Cmd++` checked
+  by hand.
 - [ ] **Follow-up** (S4, L) — Kitty keyboard protocol: AltGr (`AltGraph`)
   has no functional code yet (Kitty uses 57453 for ISO_Level3_Shift).
   Parked until a user reports it (user decision 2026-12-03).
@@ -715,9 +724,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   on X11/Xvfb (see the issue note).
 - [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
+- [x] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
   compile, clippy, and check that `paste-confirm = false` skips the NSAlert
   (macOS not built on the Linux host).
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; `paste-confirm` checked by hand with
+  both values.
 - [x] **Follow-up** (S4, L) — Linux `confirm_close` closes without asking
   when zenity is missing (no notice).
   Fixed in #140 (a6f48c0): `confirm_close` goes through
@@ -826,10 +838,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed in #140 (a6f48c0): closed by `confirm_close`
   routing through `platform::confirm_if_available` (`--no-markup`); the
   unused `platform::confirm` export and Linux `confirm` were removed.
-- [ ] **Follow-up** (S4, L, macOS) — macOS pass for fix/linux-p1: compile
+- [x] **Follow-up** (S4, L, macOS) — macOS pass for fix/linux-p1: compile
   and clippy `confirm_close` through `confirm_if_available` and the
   removal of the `platform::confirm` export (macOS not built on the Linux
   host).
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean.
 - [ ] **Follow-up** (S4, L, macOS) — macOS `confirm`
   (`src/platform/macos/dialog.rs`) is only used by
   `confirm_if_available`; make it private.
@@ -889,11 +903,15 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   their own (their helpers do); the xdg-open smoke's `$BROWSER` now lives
   under `target/`, which `xdg-open` splits on spaces and `:`.
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+- [x] **Follow-up** (S4, L, macOS) — macOS pass for
   `fix/linux-ux-polish`: compile and clippy; `Cmd+V` into the history
   query untested; `set_ime_cursor_area` is a no-op on macOS
   (`src/platform/macos/native/window.rs:586`), so the candidate window does
   not follow the bars.
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; `Cmd+V` into the history query checked
+  by hand. The IME candidate window not following the bars remains a
+  limitation.
 - [x] **Follow-up** (S4, L) — the find box swallows `Shift+Insert`
   (`src/app/search_ui.rs` `handle_search_key`); the history bar pastes it.
   Status: done on `fix/linux-bar-followups` (843ad20, 036c8fb).
@@ -1027,23 +1045,33 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   2x factor and the 4096 floor only loosely (a boundary case, capacity
   2*len+4097 shrinks and 2*len+4096 stays, would pin it). Found in the
   `perf/find-incremental-scan` branch review.
-- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+- [x] **Follow-up** (S4, L, macOS) — macOS pass for
   perf/find-incremental-scan: the find e2e (find over a full 100 MB
   scrollback, Enter, regex `.` cap) was run on Linux only (macOS deferred).
-- [ ] **Follow-up** (S4, L) — (macOS) macOS pass for
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; find `.` over a large scrollback
+  checked by hand.
+- [x] **Follow-up** (S4, L) — (macOS) macOS pass for
   fix/linux-bar-followups: compile, clippy, `Cmd+V` into find and history
   bars.
-- [ ] **Follow-up** (S4, L) — history bar and find box: chords the bar
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; `Cmd+V` into both bars checked by
+  hand.
+- [x] **Follow-up** (S4, L) — history bar and find box: chords the bar
   consumes (`search_ui.rs` Ctrl arms, `_ => return true`) never reach
   non-paste user keybinds.
   Status: done on `fix/bar-unhandled-chords` (949401d): chords a bar does
   not use run their effective binding and stay out of the shell; bar keys
   need no Ctrl/Alt/Super. Verified on Xvfb (Ctrl+2, Ctrl+=, Ctrl+1, a
   user `ctrl+e=new_tab` with no `^E` leak).
-- [ ] **Follow-up** (S4, L, macOS) — macOS pass for
+  Accepted on macOS arm64 (2026-12-13): history bar chords checked by
+  hand.
+- [x] **Follow-up** (S4, L, macOS) — macOS pass for
   fix/bar-unhandled-chords: Cmd+Up/Down in the history bar now run
   `Navigate` (switch split) instead of moving the selection; Alt+Up/Down/
   Home/End in the history bar now do nothing on both platforms.
+  Accepted on macOS arm64 (2026-12-13): `Cmd+Up/Down` and
+  `Alt+Up/Down/Home/End` in the history bar checked by hand.
 - [ ] **Follow-up** (S4, L) — history bar: an unbound Alt+<char> falls
   through to the shell as ESC+char while the bar is open
   (`keyboard.rs` `HistoryKey::Pass`; pre-existing).
@@ -1059,10 +1087,12 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 
 - [ ] **ISSUE-010** (S4, M) — idle CPU time grows with cursor blink off
   (macOS; check focus state first).
-- [ ] **ISSUE-001** (S3, M) — benchmark worst frame stall sometimes > 3 ms
+- [x] **ISSUE-001** (S3, M) — benchmark worst frame stall sometimes > 3 ms
   (macOS; re-run on an idle Mac before treating as a bug). Not reproduced
   on Linux 2026-12-02 (idle, 12 of 12 `+bench-perf`, 3 of 3
   `+bench-stress 100000` pass); macOS part deferred.
+  Accepted on macOS arm64 (2026-12-13): worst stall 1.10-2.11 ms across
+  the benchmark and pre-release runs, under 3 ms.
 - [ ] **ISSUE-003** (S3, M–H) — macOS reports no refresh rate, scroll at
   60 fps. Needs decision D8.
 - [x] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
@@ -1072,11 +1102,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `+bench-stress` limits. (#115, bda838f; branch 3684fb7, 768e40d)
 - [ ] **Follow-up** (S4, L) — macOS: print the Low Power Mode state with the
   benchmark limits (the Linux power setting note has a no-op on macOS).
-- [ ] **Follow-up** (S4, L) — macOS pass for #115 (`perf/linux-bench-limits`):
+- [x] **Follow-up** (S4, L) — macOS pass for #115 (`perf/linux-bench-limits`):
   build and run `cargo clippy --all-targets -- -D warnings` and
   `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
   `macos_stress_floor_stays_350k` were never compiled; this Linux host
   cannot cross-compile, `build.rs` panics).
+  Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` clean; `cargo test bench::tests` passed (8,
+  including `macos_stress_floor_stays_350k`).
 - [x] **Follow-up** (S4, L) — print the CPU power setting in the other
   benches (`+bench-dsr`, `+bench-input-latency`, `+bench-first-frame`,
   `+bench-pty-throughput`, `+bench-scroll-fps`, `+bench-ram`) if their
