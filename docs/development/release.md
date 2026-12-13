@@ -90,9 +90,9 @@ scripts/pre-release-check.sh
 
 - `scripts/pre-release-check.sh` must exit 0. It writes
   `scripts/release-test-report.md`; archive it in
-  `docs/validation/release-X.Y.Z.md` and link that committed file in the release
-  notes. Keep packaging reports in `docs/validation/` too; do not upload reports
-  as release assets.
+  `docs/validation/release-X.Y.Z.md`. Release notes carry no validation or
+  known-limitations section; both belong in that report. Keep packaging reports
+  in `docs/validation/` too; do not upload reports as release assets.
 - Update the README badges **idle CPU** and **idle RAM**, and the Litty row
   of `docs/development/performance.md`. The suite checks budgets only and does
   not report idle CPU or idle RAM, so measure those yourself (macOS
@@ -101,15 +101,16 @@ scripts/pre-release-check.sh
   5,000,000 bytes (`ls -l`) and record the measured sizes in
   `docs/validation/release-X.Y.Z.md`; a release over budget is a blocker
   until the budget is raised on purpose. If a figure could not be measured, leave the old
-  value only after noting it under **Known limitations**. Fold the change into
+  value only after noting it in the validation report. Fold the change into
   the release commit (amend before tagging, or a `docs(readme)` commit).
-- Fill the release commit SHA in `RELEASE_NOTES.md` and the archived validation report
+- Fill the release commit SHA in the archived validation report
   only after the last amend, since amending changes the SHA. If code changed
   after the checks ran, rerun them on the final commit.
 - Linux runtime smoke test (when Docker/Podman is available):
   `scripts/linux/test.sh` — see `scripts/linux/README.md`.
 - Record anything that could not be run (e.g. Linux runtime, idle CPU) under
-  **Known limitations** in the release notes. Never claim an unrun check passed.
+  **Known limitations** in the validation report. Never claim an unrun check
+  passed.
 
 ## 4. Build artifacts
 
@@ -240,7 +241,7 @@ minisign -Vm "$OUT/SHA256SUMS.txt" -p resources/minisign.pub
 ```
 
 Signing keys never enter the repository. If a release is shipped unsigned,
-say so under **Known limitations** (users must update manually).
+say so in the release notes under **Downloads** (users must update manually).
 
 ## 6. Tag and publish
 
@@ -320,23 +321,10 @@ Then launch Litty normally from Spotlight or the Applications folder.
 
 - <user-visible change, grouped by area>
 
-## Validation
-
-Checked on <platform>; release commit <short sha>:
-
-- cargo check / Linux target check / clippy: <result>
-- cargo test: <N passed, M ignored>
-- Pre-release suite: <result + key numbers (idle RAM, PTY P99, throughput)>
-- <what was NOT run and why>
-
 ## Downloads
 
 - **macOS Apple Silicon:** `Litty.dmg` or `Litty-macos-aarch64.zip`.
 - **macOS standalone executable:** `litty-macos-aarch64`.
 - **Linux x86_64:** `litty-linux-x86_64`; requires glibc 2.34+.
 - Verify integrity with `SHA256SUMS.txt`.
-
-## Known limitations
-
-- <unsigned release, unmet targets, untested platforms, …>
 ````
