@@ -1,8 +1,9 @@
 # v0.15.0 Release Validation
 
-Status: prepared on 2026-12-13, not tagged or published.
+Status: published as [v0.15.0](https://github.com/Matrix-I/litty-terminal/releases/tag/v0.15.0)
+on 2026-12-13 (02:40:10 UTC).
 Source: `42eff43` plus v0.15.0 version metadata and documentation only.
-Release commit: not created yet.
+Release commit: `7b50c0c` (`chore(release): prepare v0.15.0 (#161)`).
 
 ## Verification
 
@@ -87,3 +88,27 @@ present in v0.14.1) was fixed in #160 and verified before merge.
 - Ignored tests were not enabled.
 - The older-build update flow (`+check-update` / `+update` from v0.14.1) was not
   exercised.
+
+## Final CI and published-release verification
+
+[Release workflow 49056540921](https://github.com/Matrix-I/litty-terminal/actions/runs/49056540921)
+completed successfully at tag `v0.15.0`: version check, macOS aarch64, Linux
+x86_64, Debian and Fedora packages, signing (`minisign -V` passed) and draft
+creation. CI on `main` at the same commit passed before the tag was pushed.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.15.0` marker.
+- The macOS and Linux binaries contain version 0.15.0 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.15.0.
+- CI binaries: macOS 2,421,376 bytes; Linux x86_64 4,946,056 bytes (54 KB below
+  the 5,000,000-byte budget).
+
+After publication: the release is the repository's latest, the downloaded
+`litty-macos-aarch64` matches the manifest and prints `litty 0.15.0`, and
+`+check-update` from installed v0.14.1 offers v0.15.0.
+
+Not checked: the minisign signature locally (`minisign` not installed; CI
+verified it), `litty +update` from v0.14.1, and installing the `.dmg`, `.deb`
+or `.rpm` from the release.
