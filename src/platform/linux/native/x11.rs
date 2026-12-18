@@ -729,15 +729,23 @@ fn wm_state_request(add: bool, first: c_long, second: c_long) -> [c_long; 5] {
     [c_long::from(add), first, second, 1, 0]
 }
 
+/// Bounds for the scale taken from `Xft.dpi` (24..=768 dpi). The property
+/// is writable by any client of the same user, and an unbounded scale
+/// reaches window creation (CARD16 sizes) and the grid allocation. 8x
+/// covers the largest real HiDPI setups (e.g. 8K at 400%).
+const MIN_SCALE: f64 = 0.25;
+const MAX_SCALE: f64 = 8.0;
+
 /// Scale factor from the `Xft.dpi` X resource (96 dpi = 1.0), as GNOME,
-/// KDE and XWayland's native scaling publish it; 1.0 when unset or invalid.
+/// KDE and XWayland's native scaling publish it; 1.0 when unset or invalid,
+/// clamped to `MIN_SCALE..=MAX_SCALE`.
 fn scale_from_resources(resources: &str) -> f64 {
     resources
         .lines()
         .find_map(|line| line.strip_prefix("Xft.dpi:"))
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|dpi| dpi.is_finite() && *dpi > 0.0)
-        .map_or(1.0, |dpi| dpi / 96.0)
+        .map_or(1.0, |dpi| (dpi / 96.0).clamp(MIN_SCALE, MAX_SCALE))
 }
 
 /// Read the root property directly: XResourceManagerString is a snapshot
@@ -1840,6 +1848,18 @@ pub(super) mod tests {
         assert_eq!(scale_from_resources("Xft.antialias:\t1\n"), 1.0);
         assert_eq!(scale_from_resources("Xft.dpi:\tjunk\n"), 1.0);
         assert_eq!(scale_from_resources("Xft.dpi:\t0\n"), 1.0);
+    }
+
+    /// `Xft.dpi` lives in a root property any same-user X client can write:
+    /// an absurd value must not become an absurd window and grid size.
+    #[test]
+    fn scale_from_xft_dpi_is_bounded() {
+        assert_eq!(scale_from_resources("Xft.dpi: 1000000000"), MAX_SCALE);
+        assert_eq!(scale_from_resources("Xft.dpi: 1e300"), MAX_SCALE);
+        assert_eq!(scale_from_resources("Xft.dpi: 0.001"), MIN_SCALE);
+        assert_eq!(scale_from_resources("Xft.dpi: inf"), 1.0);
+        assert_eq!(scale_from_resources("Xft.dpi: NaN"), 1.0);
+        assert_eq!(scale_from_resources("Xft.dpi: 768"), MAX_SCALE);
     }
 
     /// Every symbol `X11Lib` resolves must be a real libX11 export: one
