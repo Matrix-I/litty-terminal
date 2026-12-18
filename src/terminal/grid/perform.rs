@@ -447,7 +447,7 @@ impl Perform for Grid {
                 match params[1].first() {
                     Some(b'B') => {
                         self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
-                        self.prompt_input_mark = Some((self.abs_line(self.cur.row), self.cur.col));
+                        self.prompt_input_mark = Some((self.cursor_line(), self.cur.col));
                     }
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}
