@@ -1,12 +1,13 @@
 //! Desktop notifications through `org.freedesktop.Notifications` on the
 //! session bus, so a click can select the pane that sent it. The bus opens
-//! with the first notification; without one, `show` reports `Unsupported`
-//! and the caller uses `notify-send`.
+//! on a background thread at the first notification, which waits in a
+//! short queue meanwhile; without a bus, notifications use `notify-send`.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -37,6 +38,16 @@ const DEFAULT_ACTION: &CStr = c"default";
 /// Notifications remembered at once, both waiting for their `Notify` reply
 /// and while shown; the oldest is forgotten first, losing only its click.
 const MAX_TRACKED: usize = 32;
+/// Notifications held while the bus opens; past this, `show` reports
+/// `Unsupported` so the caller uses `notify-send` at once. Each pane sends
+/// at most one a second, so this covers an open that takes a while.
+const MAX_QUEUED: usize = 8;
+/// How long notifications wait for the bus to open before they fall back to
+/// `notify-send`, enforced by the opener thread itself. Past libdbus's
+/// default 25 s wait for the `Hello` reply, so it only ends an open that
+/// hangs where libdbus sets no timeout (a blocking `connect`, such as a
+/// `tcp:` address to an unreachable host or a full socket backlog).
+const OPEN_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The pane a notification's click selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,10 +338,13 @@ struct Bus {
     tracker: Tracker,
 }
 
-// The connection is only used under `BUS`'s lock.
+// The connection is only used under `BUS`'s lock: opened on the opener
+// thread, then handed over through it.
 unsafe impl Send for Bus {}
 
 impl Bus {
+    /// Blocks until the bus answers `Hello` (libdbus waits up to its default
+    /// 25 s), so it runs on the opener thread, never the event loop's.
     fn open() -> Option<Self> {
         Self::open_at(&dbus::session_address()?)
     }
@@ -459,8 +473,26 @@ fn unavailable(why: &'static str) -> io::Error {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Disconnected;
 
+/// A notification `show` accepted while the bus was still opening.
+struct Queued {
+    route: Route,
+    title: String,
+    body: String,
+    c_title: CString,
+    c_body: CString,
+}
+
+impl Queued {
+    fn fallback(self) -> Effect {
+        Effect::Fallback { title: self.title, body: self.body }
+    }
+}
+
 enum State {
     Unopened,
+    /// The opener thread is opening the bus since `since`; notifications
+    /// wait in `queue` until it is open, or fall back if it never opens.
+    Opening { since: Instant, queue: VecDeque<Queued> },
     Open(Box<Bus>),
     /// No bus, no watch, or the bus went away: `notify-send` from now on.
     Closed,
@@ -468,26 +500,137 @@ enum State {
 
 static BUS: Mutex<State> = Mutex::new(State::Unopened);
 
+/// A job for the opener thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// How the bus is opened and watched, and where effects go: the app's event
+/// loop, or a test's stand-ins.
+#[derive(Clone, Copy)]
+struct Hooks {
+    /// Opens the bus; may block, so it runs on the thread `spawn` starts.
+    open: fn() -> Option<Bus>,
+    spawn: fn(Job) -> io::Result<()>,
+    /// Watches the bus socket; `false` closes the bus.
+    watch: fn(RawFd) -> bool,
+    apply: fn(Effect),
+    /// How long the bus may take to open (`OPEN_DEADLINE` in the app).
+    deadline: Duration,
+}
+
+fn spawn_opener(job: Job) -> io::Result<()> {
+    std::thread::Builder::new().name("litty-notify-bus".into()).spawn(job).map(drop)
+}
+
+const APP_HOOKS: Hooks = Hooks {
+    open: Bus::open,
+    spawn: spawn_opener,
+    watch: super::app::watch_notification_bus,
+    apply: super::app::apply_notification_effect,
+    deadline: OPEN_DEADLINE,
+};
+
 /// Show a notification whose click selects `pane` in the instance `origin`.
-/// `Unsupported` when the session bus cannot carry it (the caller falls back
-/// to `notify-send`); `InvalidInput` for text libdbus cannot take.
+/// The first one opens the bus on a background thread, so a slow or hung
+/// bus never stalls the caller (the event loop); it and the next few wait
+/// for it and fall back to `notify-send` if it does not open. `Unsupported`
+/// when the session bus cannot carry it now (the caller falls back to
+/// `notify-send`); `InvalidInput` for text libdbus cannot take.
 pub(in crate::platform::linux) fn show(origin: &str, pane: u64, title: &str, body: &str) -> io::Result<()> {
+    show_with(&BUS, APP_HOOKS, origin, pane, title, body)
+}
+
+fn show_with(slot: &'static Mutex<State>, hooks: Hooks, origin: &str, pane: u64, title: &str, body: &str) -> io::Result<()> {
     let text = |s: &str| CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "notification contains NUL"));
     let (c_title, c_body) = (text(title)?, text(body)?);
-    let mut state = BUS.lock();
-    if matches!(*state, State::Unopened) {
-        *state = match Bus::open() {
-            Some(bus) if super::app::watch_notification_bus(bus.fd) => State::Open(Box::new(bus)),
-            _ => State::Closed,
-        };
-    }
+    let route = Route { origin: origin.to_owned(), pane };
+    let mut state = slot.lock();
     let mut effects = Vec::new();
-    let sent = send_on(&mut state, Route { origin: origin.to_owned(), pane }, title, body, &c_title, &c_body, &mut effects);
+    let sent = match &mut *state {
+        State::Unopened => {
+            // The opener takes the lock only once the bus is open, after
+            // this has set `Opening` and let go of it.
+            match (hooks.spawn)(Box::new(move || finish_open(slot, hooks))) {
+                Ok(()) => {
+                    let queued = Queued { route, title: title.to_owned(), body: body.to_owned(), c_title, c_body };
+                    *state = State::Opening { since: Instant::now(), queue: VecDeque::from([queued]) };
+                    Ok(())
+                }
+                Err(error) => {
+                    eprintln!("litty: cannot open the notification bus ({error}); notifications use notify-send");
+                    *state = State::Closed;
+                    Err(unavailable("notification bus thread did not start"))
+                }
+            }
+        }
+        State::Opening { since, queue } => {
+            // A safety net: the opener thread already gives up at the deadline.
+            if since.elapsed() >= hooks.deadline {
+                eprintln!("litty: the notification bus did not open in time; notifications use notify-send");
+                effects.extend(std::mem::take(queue).into_iter().map(Queued::fallback));
+                *state = State::Closed;
+                Err(unavailable("notification bus did not open"))
+            } else if queue.len() >= MAX_QUEUED {
+                Err(unavailable("notification bus still opening"))
+            } else {
+                queue.push_back(Queued { route, title: title.to_owned(), body: body.to_owned(), c_title, c_body });
+                Ok(())
+            }
+        }
+        State::Open(_) | State::Closed => send_on(&mut state, route, title, body, &c_title, &c_body, &mut effects),
+    };
     drop(state);
     for effect in effects {
-        super::app::apply_notification_effect(effect);
+        (hooks.apply)(effect);
     }
     sent
+}
+
+/// The opener thread: open the bus, hand it over to `slot`, and send what
+/// queued meanwhile. Queued notifications fall back when there is no bus,
+/// or when it has not opened within `hooks.deadline`: the open runs on an
+/// inner thread, so one that never returns strands only that thread. A bus
+/// opened after the wait ended or the app quit is closed unused.
+fn finish_open(slot: &Mutex<State>, hooks: Hooks) {
+    let (sent, received) = mpsc::sync_channel(1);
+    let open = hooks.open;
+    // A bus that opens after the wait finds the receiver gone, and the
+    // failed send drops (closes) it.
+    let opened = match (hooks.spawn)(Box::new(move || drop(sent.send(open())))) {
+        Ok(()) => match received.recv_timeout(hooks.deadline) {
+            Ok(opened) => opened,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("litty: the notification bus did not open in time; notifications use notify-send");
+                None
+            }
+            // The open panicked.
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        },
+        Err(error) => {
+            eprintln!("litty: cannot open the notification bus ({error}); notifications use notify-send");
+            None
+        }
+    };
+    let mut effects = Vec::new();
+    let mut state = slot.lock();
+    let State::Opening { queue, .. } = &mut *state else {
+        drop(state);
+        drop(opened);
+        return;
+    };
+    let queue = std::mem::take(queue);
+    *state = match opened {
+        Some(bus) if (hooks.watch)(bus.fd) => State::Open(Box::new(bus)),
+        _ => State::Closed,
+    };
+    for Queued { route, title, body, c_title, c_body } in queue {
+        if send_on(&mut state, route, &title, &body, &c_title, &c_body, &mut effects).is_err() {
+            effects.push(Effect::Fallback { title, body });
+        }
+    }
+    drop(state);
+    for effect in effects {
+        (hooks.apply)(effect);
+    }
 }
 
 /// Send on the open bus in `state`. A bus found lost on the way closes, and
@@ -571,8 +714,10 @@ fn withdraw_in(state: &mut State, window: Duration) {
 /// server never answered become `Fallback` effects, so they are still shown.
 pub(super) fn close(effects: &mut Vec<Effect>) {
     let mut state = BUS.lock();
-    if let State::Open(bus) = &mut *state {
-        bus.tracker.abandon(effects);
+    match &mut *state {
+        State::Open(bus) => bus.tracker.abandon(effects),
+        State::Opening { queue, .. } => effects.extend(std::mem::take(queue).into_iter().map(Queued::fallback)),
+        State::Unopened | State::Closed => {}
     }
     *state = State::Closed;
 }
@@ -667,14 +812,257 @@ mod tests {
     }
 
     #[test]
-    fn without_an_event_loop_notifications_are_unsupported() {
-        // No unit test runs the event loop, so the bus socket cannot be
-        // watched and nothing is left open.
-        *BUS.lock() = State::Unopened;
-        assert_eq!(show(ORIGIN, 1, "t", "b").unwrap_err().kind(), io::ErrorKind::Unsupported);
-        assert!(watch_fd().is_none());
+    fn text_libdbus_cannot_take_is_refused_before_the_bus() {
         assert_eq!(show(ORIGIN, 1, "t\0", "b").unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        *BUS.lock() = State::Unopened;
+        assert_eq!(show(ORIGIN, 1, "t", "b\0").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Bound for every test-side wait on the opener thread.
+    const OPENER_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Starts an opener thread (the opener, or its inner open) whose handle
+    /// `join_openers` takes, so a test can wait for it without sleeping.
+    fn spawn_joinable(job: Job, handles: &Mutex<Vec<std::thread::JoinHandle<()>>>) -> io::Result<()> {
+        handles.lock().push(std::thread::Builder::new().spawn(job)?);
+        Ok(())
+    }
+
+    /// Joins every opener thread, including the inner open each one starts.
+    fn join_openers(handles: &Mutex<Vec<std::thread::JoinHandle<()>>>) {
+        // Popped outside the join: the opener pushes its inner thread meanwhile.
+        loop {
+            let next = handles.lock().pop();
+            let Some(handle) = next else { break };
+            handle.join().expect("opener thread");
+        }
+    }
+
+    /// Runs `show_with` on its own thread and returns its result, or `None`
+    /// when it has not returned within `OPENER_DEADLINE`.
+    fn show_within(slot: &'static Mutex<State>, hooks: Hooks, title: &'static str) -> Option<io::Result<()>> {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The receiver is gone only when the test already failed.
+            let _ = done.send(show_with(slot, hooks, ORIGIN, 1, title, "body"));
+        });
+        result.recv_timeout(OPENER_DEADLINE).ok()
+    }
+
+    /// Regression (bug #8): the first notification opened the session bus
+    /// on the event loop's thread, so a bus that did not answer `Hello`
+    /// froze the UI for up to libdbus's 25 s. `show` now returns while the
+    /// bus is still opening, the next one queues behind it, and a failed
+    /// open shows both with the helper and leaves later calls falling back
+    /// at once instead of retrying the bus.
+    #[test]
+    fn a_slow_bus_open_never_blocks_show() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static APPLIED: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            // Blocks like a bus that does not answer, until the test lets go.
+            open: || {
+                let released = RELEASE.lock().take().expect("opened once");
+                let _ = released.recv_timeout(OPENER_DEADLINE);
+                None
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| panic!("no bus to watch"),
+            apply: |effect| APPLIED.lock().push(effect),
+            deadline: OPENER_DEADLINE,
+        };
+
+        let first = show_within(&SLOT, hooks, "first");
+        let second = first.is_some().then(|| show_within(&SLOT, hooks, "second")).flatten();
+        // Let the opener go before asserting, so a failure leaks no thread.
+        let _ = release.send(());
+        assert!(first.is_some(), "show blocked while the bus opened");
+        assert!(first.unwrap().is_ok(), "the first notification waits for the bus");
+        assert!(second.expect("show blocked while the bus opened").is_ok(), "the next one queues");
+
+        join_openers(&OPENERS);
+        assert_eq!(
+            *APPLIED.lock(),
+            [
+                Effect::Fallback { title: "first".into(), body: "body".into() },
+                Effect::Fallback { title: "second".into(), body: "body".into() },
+            ],
+            "queued notifications are shown with the helper once the bus fails",
+        );
+        assert!(matches!(*SLOT.lock(), State::Closed));
+        let later = show_within(&SLOT, hooks, "later").expect("show returns after a failed open");
+        assert_eq!(later.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(OPENERS.lock().is_empty(), "a failed bus is not opened again");
+    }
+
+    /// The queue is bounded: past `MAX_QUEUED`, notifications fall back at
+    /// once rather than pile up behind a bus that has not opened yet.
+    #[test]
+    fn notifications_beyond_the_queue_fall_back_at_once() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        let hooks = Hooks {
+            open: || None,
+            // Never started: the bus stays opening for the whole test.
+            spawn: |_| Ok(()),
+            watch: |_| panic!("no bus to watch"),
+            apply: |_| panic!("nothing falls back late"),
+            deadline: Duration::MAX,
+        };
+        for _ in 0..MAX_QUEUED {
+            assert!(show_with(&SLOT, hooks, ORIGIN, 1, "t", "b").is_ok());
+        }
+        assert_eq!(show_with(&SLOT, hooks, ORIGIN, 1, "t", "b").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(&*SLOT.lock(), State::Opening { queue, .. } if queue.len() == MAX_QUEUED));
+    }
+
+    /// The opener gives up by itself at the deadline: a notification queued
+    /// behind an open that never returns falls back with no later `show` to
+    /// notice, and a bus that opens after that is closed unused.
+    #[test]
+    fn a_hung_open_falls_back_by_itself_at_the_deadline() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static APPLIED: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            // Hangs until the test lets go, long after the deadline.
+            open: || {
+                let released = RELEASE.lock().take().expect("opened once");
+                let _ = released.recv_timeout(OPENER_DEADLINE);
+                None
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| panic!("no bus to watch"),
+            apply: |effect| APPLIED.lock().push(effect),
+            // Already over: the opener stops waiting at once.
+            deadline: Duration::ZERO,
+        };
+
+        assert!(show_with(&SLOT, hooks, ORIGIN, 1, "waiting", "b").is_ok());
+        // The opener was started first; its inner open still hangs.
+        let opener = OPENERS.lock().remove(0);
+        let joined = opener.join();
+        let fell_back = std::mem::take(&mut *APPLIED.lock());
+        let closed = matches!(*SLOT.lock(), State::Closed);
+        let _ = release.send(());
+        join_openers(&OPENERS);
+
+        joined.expect("opener thread");
+        assert_eq!(fell_back, [Effect::Fallback { title: "waiting".into(), body: "b".into() }]);
+        assert!(closed, "the bus is given up");
+        assert!(APPLIED.lock().is_empty(), "the late open changes nothing");
+        assert!(matches!(*SLOT.lock(), State::Closed));
+    }
+
+    /// `show` also gives up on an open past the deadline (a safety net for
+    /// the opener's own wait): the queue falls back, the call is refused,
+    /// and an opener finishing later changes nothing.
+    #[test]
+    fn show_gives_up_on_an_open_past_the_deadline() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        static APPLIED: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
+        let hooks = Hooks {
+            open: || None,
+            // Never started: only `show` can notice the deadline.
+            spawn: |_| Ok(()),
+            watch: |_| panic!("no bus to watch"),
+            apply: |effect| APPLIED.lock().push(effect),
+            // Already over when the next notification comes.
+            deadline: Duration::ZERO,
+        };
+        assert!(show_with(&SLOT, hooks, ORIGIN, 1, "waiting", "b").is_ok());
+
+        let late = show_with(&SLOT, hooks, ORIGIN, 1, "late", "b");
+
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(*APPLIED.lock(), [Effect::Fallback { title: "waiting".into(), body: "b".into() }]);
+        assert!(matches!(*SLOT.lock(), State::Closed));
+        // The opener finishing now finds the wait over and changes nothing.
+        finish_open(&SLOT, hooks);
+        assert!(matches!(*SLOT.lock(), State::Closed));
+        assert_eq!(APPLIED.lock().len(), 1);
+    }
+
+    /// Without a thread to open the bus on, notifications use the helper.
+    #[test]
+    fn no_opener_thread_means_no_bus() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        let hooks = Hooks {
+            open: || panic!("not opened inline"),
+            spawn: |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            watch: |_| panic!("no bus to watch"),
+            apply: |_| panic!("nothing was queued"),
+            deadline: Duration::MAX,
+        };
+        assert_eq!(show_with(&SLOT, hooks, ORIGIN, 1, "t", "b").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(*SLOT.lock(), State::Closed));
+    }
+
+    /// The private bus the opener of `open_through` connects to.
+    static OPEN_ADDRESS: Mutex<Option<CString>> = Mutex::new(None);
+
+    /// Opens a private bus through `show_with` with `watch`, and returns the
+    /// state once the opener finished with the effects it applied; `None`
+    /// without dbus. The bus is closed before the daemon stops.
+    fn open_through(
+        slot: &'static Mutex<State>,
+        watch: fn(RawFd) -> bool,
+        applied: &'static Mutex<Vec<Effect>>,
+        apply: fn(Effect),
+        check: impl FnOnce(&mut State, &[Effect]),
+    ) -> Option<()> {
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        // `OPEN_ADDRESS` is shared by the tests that use this.
+        static SERIAL: Mutex<()> = Mutex::new(());
+        lib()?;
+        let _serial = SERIAL.lock();
+        let daemon = PrivateBus::start()?;
+        *OPEN_ADDRESS.lock() = Some(daemon.address.clone());
+        let hooks = Hooks {
+            open: || Bus::open_at(OPEN_ADDRESS.lock().as_deref().expect("bus address")),
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch,
+            apply,
+            deadline: OPENER_DEADLINE,
+        };
+        assert!(show_with(slot, hooks, ORIGIN, 1, "queued", "body").is_ok());
+        join_openers(&OPENERS);
+        check(&mut slot.lock(), &applied.lock());
+        *slot.lock() = State::Closed;
+        drop(daemon);
+        Some(())
+    }
+
+    /// Once the bus opens, it is watched and the notification queued while
+    /// it opened is sent on it.
+    #[test]
+    fn a_notification_queued_while_opening_is_sent_once_the_bus_is_ready() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        static APPLIED: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
+        open_through(&SLOT, |_| true, &APPLIED, |effect| APPLIED.lock().push(effect), |state, applied| {
+            assert!(applied.is_empty(), "nothing fell back: {applied:?}");
+            let State::Open(bus) = state else { panic!("the bus is open") };
+            assert_eq!(bus.tracker.sent.len(), 1, "Notify sent on the bus");
+            assert_eq!(bus.tracker.sent[0].title, "queued");
+            assert_eq!(bus.tracker.sent[0].route, route(1));
+        });
+    }
+
+    /// A bus the event loop cannot watch (as in unit tests, which run no
+    /// event loop) is closed, and the queued notification falls back.
+    #[test]
+    fn an_unwatched_bus_closes_and_queued_notifications_fall_back() {
+        static SLOT: Mutex<State> = Mutex::new(State::Unopened);
+        static APPLIED: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
+        open_through(&SLOT, super::super::app::watch_notification_bus, &APPLIED, |effect| APPLIED.lock().push(effect), |state, applied| {
+            assert!(matches!(state, State::Closed));
+            assert_eq!(applied, [Effect::Fallback { title: "queued".into(), body: "body".into() }]);
+        });
     }
 
     /// A private `dbus-daemon`, so a test can take the bus away.
