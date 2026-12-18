@@ -53,6 +53,7 @@ pub(super) struct DBusLib {
     _handle: *mut c_void,
     pub(super) dbus_error_init: unsafe extern "C" fn(*mut DBusError),
     pub(super) dbus_error_free: unsafe extern "C" fn(*mut DBusError),
+    pub(super) dbus_threads_init_default: unsafe extern "C" fn() -> u32,
     pub(super) dbus_connection_open_private: unsafe extern "C" fn(*const c_char, *mut DBusError) -> *mut Conn,
     pub(super) dbus_bus_register: unsafe extern "C" fn(*mut Conn, *mut DBusError) -> u32,
     pub(super) dbus_bus_add_match: unsafe extern "C" fn(*mut Conn, *const c_char, *mut DBusError),
@@ -104,10 +105,11 @@ impl DBusLib {
             if handle.is_null() {
                 return None;
             }
-            Some(Self {
+            let lib = Self {
                 _handle: handle,
                 dbus_error_init: sym(handle, c"dbus_error_init")?,
                 dbus_error_free: sym(handle, c"dbus_error_free")?,
+                dbus_threads_init_default: sym(handle, c"dbus_threads_init_default")?,
                 dbus_connection_open_private: sym(handle, c"dbus_connection_open_private")?,
                 dbus_bus_register: sym(handle, c"dbus_bus_register")?,
                 dbus_bus_add_match: sym(handle, c"dbus_bus_add_match")?,
@@ -150,7 +152,15 @@ impl DBusLib {
                 dbus_bus_get_unique_name: sym(handle, c"dbus_bus_get_unique_name")?,
                 dbus_message_iter_open_container: sym(handle, c"dbus_message_iter_open_container")?,
                 dbus_message_iter_close_container: sym(handle, c"dbus_message_iter_close_container")?,
-            })
+            };
+            // Before any connection exists: the notification bus opens on its
+            // own thread while the event loop uses the portal's connection.
+            // libdbus 1.7+ initializes its locks by itself, making this a
+            // no-op; older ones need it before threads share the library.
+            if (lib.dbus_threads_init_default)() == 0 {
+                return None;
+            }
+            Some(lib)
         }
     }
 
