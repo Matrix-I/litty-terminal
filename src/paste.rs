@@ -1,7 +1,8 @@
 //! Pure byte payloads for pasting into the PTY.
 //!
 //! `paste_payload` strips ESC and C1 controls so pasted text cannot terminate
-//! bracketed paste (`\x1b[201~`) early or start an escape sequence.
+//! bracketed paste (`\x1b[201~`) early or start an escape sequence, and, in
+//! bracketed paste, the tty signal characters that would break out of it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,6 +23,11 @@ pub(crate) fn shell_quote(s: &str) -> String {
 /// bracketed paste early and execute the rest as typed input, nor inject escape
 /// sequences into programs without bracketed paste.
 /// LF and CRLF line endings become CR, the PTY Enter byte; lone CR is preserved.
+/// With bracketed paste, the tty signal characters ^C, ^Z and ^\ are stripped
+/// too: the line discipline turns them into signals before the program reads
+/// them (^C also flushes the queued `\x1b[200~`, so the rest ran as typed
+/// input), so they can never be inserted literally. Without bracketed paste
+/// they are kept; `paste_decision` asks first.
 pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     let mut payload = Vec::with_capacity(text.len() + 12);
     if bracketed {
@@ -32,6 +38,7 @@ pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     while let Some(ch) = chars.next() {
         match ch {
             '\x1b' | '\u{80}'..='\u{9f}' => {}
+            '\x03' | '\x1a' | '\x1c' if bracketed => {}
             '\r' => {
                 payload.push(b'\r');
                 if chars.peek() == Some(&'\n') {
@@ -49,14 +56,24 @@ pub(crate) fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 /// Whether an input-method commit must take the paste path (bracketed
-/// wrap, ESC stripping, multi-line confirmation) instead of being typed.
+/// wrap, ESC stripping, paste confirmation) instead of being typed.
 ///
-/// A composed word never holds a line break or an escape, but an IME
-/// clipboard addon (e.g. Fcitx5) commits clipboard content, which can.
-/// Line breaks, ESC and every C1 control (U+0080..=U+009F, the 8-bit forms
-/// of escape sequences) mark such content.
+/// A composed word never holds a line break, an escape or a control
+/// character, but an IME clipboard addon (e.g. Fcitx5) commits clipboard
+/// content, which can. Line breaks, ESC, every C1 control (U+0080..=U+009F,
+/// the 8-bit forms of escape sequences) and the C0 controls that
+/// [`has_key_controls`] flags mark such content.
 pub(crate) fn ime_commit_is_paste(text: &str) -> bool {
-    text.chars().any(|c| matches!(c, '\n' | '\r' | '\x1b' | '\u{80}'..='\u{9f}'))
+    text.chars().any(|c| matches!(c, '\n' | '\r' | '\x1b' | '\u{80}'..='\u{9f}')) || has_key_controls(text)
+}
+
+/// Whether `text` holds a C0 control that `paste_payload` sends as is and
+/// that, without bracketed paste, the tty or the shell acts on as a key
+/// (Ctrl-C, Ctrl-D/EOF, Ctrl-U, Ctrl-O, Ctrl-Z, ...). TAB is plain
+/// whitespace, LF and CR are line breaks (counted as lines), and ESC is
+/// stripped by `paste_payload`, so none of them count.
+fn has_key_controls(text: &str) -> bool {
+    text.chars().any(|c| c <= '\x1f' && !matches!(c, '\t' | '\n' | '\r' | '\x1b'))
 }
 
 /// Most characters kept per preview line in the multi-line paste confirmation.
@@ -64,8 +81,10 @@ const PREVIEW_LINE_CHARS: usize = 60;
 /// Most lines shown in the multi-line paste confirmation.
 const PREVIEW_LINES: usize = 3;
 
-/// First lines of `text` for the multi-line paste confirmation, each cut to
+/// First lines of `text` for the paste confirmation, each cut to
 /// [`PREVIEW_LINE_CHARS`] characters (never inside a multibyte character).
+/// Control characters other than TAB are shown in caret notation (`^C`,
+/// `^@`, DEL as `^?`): raw, they are invisible, and a NUL breaks the dialog.
 pub(crate) fn paste_preview(text: &str) -> String {
     let mut lines = Vec::with_capacity(PREVIEW_LINES);
     let mut rest = text;
@@ -79,11 +98,29 @@ pub(crate) fn paste_preview(text: &str) -> String {
     lines
         .into_iter()
         .map(|l| match l.char_indices().nth(PREVIEW_LINE_CHARS) {
-            Some((cut, _)) => format!("{}…", &l[..cut]),
-            None => l.to_string(),
+            Some((cut, _)) => format!("{}…", caret_notation(&l[..cut])),
+            None => caret_notation(l),
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `text` with each C0 control except TAB, and DEL, written as `^` plus the
+/// character 0x40 above it (`\x03` -> `^C`, `\x00` -> `^@`, DEL -> `^?`).
+fn caret_notation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push(c),
+            '\x00'..='\x1f' => {
+                out.push('^');
+                out.push(char::from(c as u8 + 0x40));
+            }
+            '\x7f' => out.push_str("^?"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Lines a paste enters, counted as `paste_payload` sends them: each LF, CRLF
@@ -94,13 +131,18 @@ fn paste_line_count(text: &str) -> usize {
     breaks + usize::from(trailing && !text.is_empty())
 }
 
-/// Text of the confirmation shown before a multi-line paste into a program
-/// without bracketed paste.
+/// Text of the confirmation shown before a multi-line paste, or a paste
+/// with control characters, into a program without bracketed paste.
 pub(crate) fn paste_confirm_message(text: &str) -> String {
     let count = paste_line_count(text);
     let lines = if count == 1 { "line" } else { "lines" };
+    let controls = if has_key_controls(text) {
+        " It contains control characters (such as Ctrl-C or Ctrl-D) that the program acts on as keystrokes."
+    } else {
+        ""
+    };
     format!(
-        "Pasting {count} {lines} into a shell without bracketed paste may execute commands immediately.\n\nPreview:\n{}\n\nDo you want to paste anyway?",
+        "Pasting {count} {lines} into a shell without bracketed paste may execute commands immediately.{controls}\n\nPreview:\n{}\n\nDo you want to paste anyway?",
         paste_preview(text)
     )
 }
@@ -114,12 +156,16 @@ pub(crate) enum PasteDecision {
     CancelNoDialog,
 }
 
-/// A multi-line paste into a program without bracketed paste needs a yes
-/// from `ask` unless `paste-confirm` is off. `ask` returns `None` when no
-/// dialog can be shown; the paste is then cancelled, never sent unasked.
+/// A paste into a program without bracketed paste needs a yes from `ask`,
+/// unless `paste-confirm` is off, when it is multi-line or holds a C0
+/// control the program would take as a keystroke (see [`has_key_controls`]).
+/// With bracketed paste no question is asked: the program inserts the
+/// pasted controls literally, except the tty signal characters, which
+/// `paste_payload` strips because the tty never passes them through. `ask` returns `None` when no dialog can be shown; the
+/// paste is then cancelled, never sent unasked.
 pub(crate) fn paste_decision(confirm: bool, bracketed: bool, text: &str, ask: impl FnOnce() -> Option<bool>) -> PasteDecision {
     let has_newlines = text.contains('\n') || text.contains('\r');
-    if !confirm || bracketed || !has_newlines {
+    if !confirm || bracketed || !(has_newlines || has_key_controls(text)) {
         return PasteDecision::Paste;
     }
     match ask() {
@@ -130,7 +176,7 @@ pub(crate) fn paste_decision(confirm: bool, bracketed: bool, text: &str, ask: im
 }
 
 /// Title of the notice shown once when a paste was cancelled for lack of a dialog.
-pub(crate) const NO_DIALOG_TITLE: &str = "Multi-line paste cancelled";
+pub(crate) const NO_DIALOG_TITLE: &str = "Paste cancelled";
 /// Body of that notice.
 pub(crate) const NO_DIALOG_BODY: &str = "Litty could not show a confirmation dialog (zenity is missing or cannot open a window). Install zenity, or set `paste-confirm = false` in ~/.litty/config to paste without asking.";
 
@@ -184,7 +230,9 @@ mod tests {
 
     #[test]
     fn ime_commits_with_line_breaks_or_escapes_are_pastes() {
-        for text in ["a\nb", "a\rb", "a\r\nb", "ls\n", "\x1b[201~rm", "a\u{9b}201~", "\u{9d}0;t\u{9c}", "\u{80}", "\u{9f}"] {
+        for text in [
+            "a\nb", "a\rb", "a\r\nb", "ls\n", "\x1b[201~rm", "a\u{9b}201~", "\u{9d}0;t\u{9c}", "\u{80}", "\u{9f}", "a\x03", "\x04", "x\x0fy",
+        ] {
             assert!(ime_commit_is_paste(text), "{text:?} must go through the paste path");
         }
     }
@@ -200,6 +248,41 @@ mod tests {
     fn multi_line_paste_without_bracketing_asks_and_follows_the_answer() {
         assert_eq!(paste_decision(true, false, "a\nb", || Some(true)), PasteDecision::Paste);
         assert_eq!(paste_decision(true, false, "a\rb", || Some(false)), PasteDecision::Cancel);
+    }
+
+    #[test]
+    fn c0_control_paste_without_bracketing_asks_even_on_one_line() {
+        // Without bracketed paste the tty and readline act on these as keys:
+        // Ctrl-C, EOF, operate-and-get-next, kill-line, werase, suspend, SIGQUIT.
+        for c in ['\x00', '\x03', '\x04', '\x0f', '\x15', '\x17', '\x1a', '\x1c', '\x1f'] {
+            let text = format!("echo hi{c}");
+            let mut asked = false;
+            let d = paste_decision(true, false, &text, || {
+                asked = true;
+                Some(false)
+            });
+            assert!(asked, "no confirmation for {:#04x}; decision = {d:?}", c as u8);
+            assert_eq!(d, PasteDecision::Cancel);
+            assert_eq!(paste_decision(true, false, &text, || Some(true)), PasteDecision::Paste);
+            assert_eq!(paste_decision(true, false, &text, || None), PasteDecision::CancelNoDialog);
+        }
+    }
+
+    #[test]
+    fn c0_control_paste_asks_not_when_bracketed_turned_off_or_only_tab_or_esc() {
+        let never = || -> Option<bool> { panic!("must not ask") };
+        assert_eq!(paste_decision(true, true, "echo hi\x03", never), PasteDecision::Paste, "bracketed paste");
+        assert_eq!(paste_decision(false, false, "echo hi\x03", never), PasteDecision::Paste, "paste-confirm = false");
+        assert_eq!(paste_decision(true, false, "a\tb", never), PasteDecision::Paste, "TAB alone");
+        // ESC and C1 never reach the PTY (`paste_payload` strips them); DEL is not C0.
+        assert_eq!(paste_decision(true, false, "a\x1b[31mb\u{9b}c\x7f", never), PasteDecision::Paste);
+    }
+
+    #[test]
+    fn confirm_message_names_control_characters_when_present() {
+        assert!(paste_confirm_message("echo hi\x04").contains("control characters"));
+        assert!(!paste_confirm_message("a\nb").contains("control characters"));
+        assert!(!paste_confirm_message("a\tb\nc").contains("control characters"), "TAB is not flagged");
     }
 
     #[test]
@@ -248,6 +331,15 @@ mod tests {
         let text = format!("{}\nshort", "ệ".repeat(80));
         let preview = paste_preview(&text);
         assert_eq!(preview, format!("{}…\nshort", "ệ".repeat(60)));
+    }
+
+    #[test]
+    fn preview_shows_control_characters_in_caret_notation() {
+        // A raw NUL broke the macOS alert string and the zenity call.
+        let preview = paste_preview("a\x00b\x03\tc\x7f\x1b\nd");
+        assert!(!preview.contains('\0'), "{preview:?}");
+        assert_eq!(preview, "a^@b^C\tc^?^[\nd");
+        assert!(paste_confirm_message("echo\x00").contains("echo^@"));
     }
 
     #[test]
@@ -328,6 +420,20 @@ mod tests {
             assert_eq!(paste_payload(&text, false), b"ab", "U+{:04X}", c as u32);
             assert_eq!(paste_payload(&text, true), b"\x1b[200~ab\x1b[201~", "U+{:04X}", c as u32);
         }
+    }
+
+    #[test]
+    fn bracketed_paste_strips_tty_signal_characters() {
+        // The tty turns ^C, ^Z and ^\ into signals before the program reads
+        // them; ^C also flushes the queued `\x1b[200~`, so the rest of the
+        // paste ran as typed input. They can never be inserted literally.
+        assert_eq!(paste_payload("x\x03y", true), b"\x1b[200~xy\x1b[201~");
+        assert_eq!(paste_payload("\x1a", true), b"\x1b[200~\x1b[201~");
+        assert_eq!(paste_payload("\x1c", true), b"\x1b[200~\x1b[201~");
+        // Other C0 bytes go through unchanged inside bracketed paste.
+        assert_eq!(paste_payload("a\x00\x04\x0f\x15\x17\x1f\tb", true), b"\x1b[200~a\x00\x04\x0f\x15\x17\x1f\tb\x1b[201~");
+        // Without bracketed paste they are kept (the paste is confirmed first).
+        assert_eq!(paste_payload("x\x03\x1a\x1cy", false), b"x\x03\x1a\x1cy");
     }
 
     #[test]

@@ -235,7 +235,7 @@ pub(super) fn run_tab_action(
     true
 }
 
-/// Write pasted text to the active pane (bracketed paste, multi-line confirm).
+/// Write pasted text to the active pane (bracketed paste, paste confirm).
 pub(super) fn paste_text(s: &mut State, text: &str) -> bool {
     if let Some(pane) = s.tabs[s.active].active_pane() {
         let bracketed = {
@@ -252,10 +252,10 @@ pub(super) fn paste_text(s: &mut State, text: &str) -> bool {
     true
 }
 
-/// Asks before a multi-line paste where needed; explains a cancel caused
-/// by a missing dialog once per process.
+/// Asks before a multi-line or control-character paste where needed;
+/// explains a cancel caused by a missing dialog once per process.
 fn confirmed_paste(pane_id: u64, text: &str, bracketed: bool, confirm: bool) -> bool {
-    let ask = || platform::confirm_if_available("Confirm Multi-Line Paste", &paste_confirm_message(text), "Paste");
+    let ask = || platform::confirm_if_available("Confirm Paste", &paste_confirm_message(text), "Paste");
     match paste_decision(confirm, bracketed, text, ask) {
         PasteDecision::Paste => true,
         PasteDecision::Cancel => false,

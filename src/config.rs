@@ -130,7 +130,7 @@ pub struct Config {
     pub copy_on_select: bool,
     /// Allow programs to write to the system clipboard via OSC 52 (default true).
     pub clipboard_write: bool,
-    /// Ask before a multi-line paste into a program without bracketed paste (default true).
+    /// Ask before a multi-line or control-character paste into a program without bracketed paste (default true).
     pub paste_confirm: bool,
     /// Fixed window title instead of the running program's.
     pub title: Option<String>,
