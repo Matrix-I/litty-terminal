@@ -691,6 +691,20 @@ fn cluster_line(g: &Grid, r: usize) -> String {
 }
 
 #[test]
+fn clear_screen_and_history_on_alt_keeps_main_clusters() {
+    let mut g = Grid::new(20, 3);
+    g.modes.grapheme_mode = true;
+    let family = "👨\u{200D}👩\u{200D}👧";
+    feed(&mut g, &format!("{family}|"));
+    assert_eq!(cluster_line(&g, 0), format!("{family}|"));
+    feed(&mut g, "\x1b[?1049h");
+    g.clear_screen_and_history();
+    feed(&mut g, "🇻🇳🇺🇸");
+    feed(&mut g, "\x1b[?1049l");
+    assert_eq!(cluster_line(&g, 0), format!("{family}|"));
+}
+
+#[test]
 fn grapheme_clusters_in_mode_2027() {
     let mut g = Grid::new(20, 3);
     g.modes.grapheme_mode = true;
