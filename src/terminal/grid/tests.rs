@@ -648,6 +648,20 @@ fn parses_x11_color_specs() {
 }
 
 #[test]
+fn x11_color_rejects_malformed_channels_without_panicking() {
+    // 8+ hex digits used to shift `1u32` by >= 32 bits (overflow panic in debug builds).
+    for spec in [&b"rgb:00000000/0/0"[..], b"rgb:0/00000000/0", b"rgb:0/0/00000", b"rgb:/0/0", b"rgb:0/0/", b"rgb://"] {
+        assert_eq!(parse_x11_color(spec), None, "{}", String::from_utf8_lossy(spec));
+    }
+    let mut g = Grid::new(20, 5);
+    let (fg, bg) = (g.fg_color(), g.bg_color());
+    let pal = palette_with(&g.palette_override, 1);
+    feed(&mut g, "\x1b]10;rgb:00000000/0/0\x07\x1b]11;rgb:/0/0\x07\x1b]4;1;rgb:00000000/0/0\x07");
+    assert_eq!((g.fg_color(), g.bg_color()), (fg, bg), "OSC 10/11 ignore a malformed spec");
+    assert_eq!(palette_with(&g.palette_override, 1), pal, "OSC 4 ignores a malformed spec");
+}
+
+#[test]
 fn kitty_and_sixel_images_are_placed_at_the_cursor() {
     let mut g = Grid::new(20, 5);
     g.cell_px = (10, 20);

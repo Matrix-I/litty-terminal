@@ -486,8 +486,10 @@ pub(super) fn parse_x11_color(spec: &[u8]) -> Option<u32> {
         let mut parts = rest.split('/');
         let mut channel = || {
             let p = parts.next()?;
+            // Validate (1..=4 digits) before deriving `max`: a longer channel would overflow the shift.
+            let v = hex(p)?;
             let max = (1u32 << (4 * p.len())) - 1;
-            Some((hex(p)? * 255 + max / 2) / max)
+            Some((v * 255 + max / 2) / max)
         };
         let rgb = (channel()?, channel()?, channel()?);
         if parts.next().is_some() {
