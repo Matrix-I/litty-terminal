@@ -190,6 +190,7 @@ fn build_window(
         last_notification: None,
         secure_input: false,
         config: cfg,
+        color_scheme_dark: dark,
         config_mtime,
         consumed_keys: Vec::new(),
         locks: 0,
@@ -738,6 +739,7 @@ pub(super) fn zoom(s: &mut State, delta_pt: f32) {
 /// Follow a Light/Dark switch: re-resolve `theme = light:X,dark:Y` and tell
 /// applications that set DECSET 2031.
 pub(super) fn apply_system_appearance(s: &mut State) {
+    s.color_scheme_dark = grid::color_scheme_is_dark();
     if s.config.theme.as_deref().is_some_and(config::theme_is_conditional) {
         s.requests.reload_config = true;
     }
@@ -747,6 +749,21 @@ pub(super) fn apply_system_appearance(s: &mut State) {
             write_pty(pane, grid::color_scheme_report());
         }
     }
+}
+
+/// Switch to the system appearance `dark`: the global scheme, then every
+/// window still showing the other one. Compared per window, not with the
+/// global scheme: a window opened after the switch (taking a late settings
+/// portal's first answer itself) already set the global scheme, and the
+/// windows opened before it would otherwise keep their config and never
+/// report the change (2031).
+pub(super) fn switch_system_appearance(windows: &mut [State], dark: bool) {
+    grid::set_color_scheme_dark(dark);
+    for_windows_showing_other(windows, dark, |s| s.color_scheme_dark, apply_system_appearance);
+}
+
+fn for_windows_showing_other<W>(windows: &mut [W], dark: bool, shown_dark: impl Fn(&W) -> bool, apply: impl FnMut(&mut W)) {
+    windows.iter_mut().filter(|w| shown_dark(w) != dark).for_each(apply);
 }
 
 /// Rows of each band drawn above the grid (title bar, tab strip): see
@@ -846,6 +863,32 @@ pub(super) fn keep_config_size(s: &mut State, scale: f64) {
 fn grid_defers_frame(g: &crate::terminal::grid::Grid) -> bool {
     g.holding_redraw
         || g.modes.sync_output && g.modes.sync_started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::for_windows_showing_other;
+
+    /// A late settings portal: window 1 opened in the dark default, window
+    /// 2 opened after the portal answered light and set the global scheme
+    /// light itself. The switch to light still reaches window 1, which the
+    /// global comparison skipped, and leaves window 2 alone.
+    #[test]
+    fn a_switch_reaches_windows_opened_before_another_set_the_scheme() {
+        // (window, the scheme it shows: dark?)
+        let mut windows = [(1, true), (2, false)];
+        let mut switched = Vec::new();
+        for_windows_showing_other(&mut windows, false, |w| w.1, |w| {
+            w.1 = false;
+            switched.push(w.0);
+        });
+        assert_eq!(switched, [1]);
+        assert_eq!(windows, [(1, false), (2, false)]);
+
+        switched.clear();
+        for_windows_showing_other(&mut windows, false, |w| w.1, |w| switched.push(w.0));
+        assert!(switched.is_empty(), "a repeated switch changes nothing");
+    }
 }
 
 #[cfg(test)]

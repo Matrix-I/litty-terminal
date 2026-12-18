@@ -175,11 +175,13 @@ impl DBusLib {
                 dbus_message_iter_open_container: sym(handle, c"dbus_message_iter_open_container")?,
                 dbus_message_iter_close_container: sym(handle, c"dbus_message_iter_close_container")?,
             };
-            // Before any connection exists: the notification bus opens on its
-            // own thread while the event loop uses the portal's connection.
+            // Before any connection exists: the notification bus and the
+            // settings portal open on their own threads, possibly at once.
             // libdbus 1.7+ initializes its locks by itself, making this a
-            // no-op; older ones need it before threads share the library.
-            if (lib.dbus_threads_init_default)() == 0 {
+            // no-op; older ones need it before threads share the library,
+            // and need it run once, not by two threads together.
+            static THREADS_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*THREADS_READY.get_or_init(|| (lib.dbus_threads_init_default)() != 0) {
                 return None;
             }
             Some(lib)
@@ -318,6 +320,29 @@ mod tests {
             return;
         };
         assert!(open_session(&lib, c"unix:path=/nonexistent/litty-test-bus").is_none());
+    }
+
+    /// The portal's and the notification bus's opener threads load the
+    /// library at once; both get it, through one thread initialization.
+    #[test]
+    fn two_threads_load_the_library_at_once() {
+        if DBusLib::load().is_none() {
+            eprintln!("libdbus-1 not installed; skipping");
+            return;
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let loads: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    DBusLib::load().is_some()
+                })
+            })
+            .collect();
+        for load in loads {
+            assert!(load.join().expect("loader thread"));
+        }
     }
 
     /// A reachable session bus gives a registered connection with a socket.
