@@ -19,6 +19,8 @@ use parking_lot::Mutex;
 
 #[cfg(target_os = "macos")]
 mod coretext;
+#[cfg(any(test, not(target_os = "macos")))]
+mod fallback;
 mod fonts;
 #[cfg(not(target_os = "macos"))]
 mod linux;
@@ -94,6 +96,15 @@ pub fn set_font_tweaks(width: MetricAdjust, height: MetricAdjust, thicken: bool)
         THICKEN.store(thicken, Ordering::Relaxed);
         *FONT_CACHE.lock() = None;
     }
+}
+
+/// Fallback lookups deferred so far (see `system::deferred_fallbacks`); a
+/// glyph rasterized while this changed is redrawn by [`Atlas::resolve_deferred`].
+fn deferred_fallbacks() -> u32 {
+    let n = system::deferred_fallbacks();
+    #[cfg(test)]
+    let n = n.wrapping_add(tests::DEFERRALS.with(std::cell::Cell::get));
+    n
 }
 
 /// Slot 0 is always blank (space / empty cell).
@@ -206,6 +217,10 @@ pub struct Atlas {
     /// Grapheme clusters drawn so far, interned for their slot keys.
     clusters: Vec<Box<str>>,
     cluster_ids: HashMap<Box<str>, u32>,
+    /// Keys drawn while a system fallback lookup was deferred (a double-width
+    /// key as `base | WIDE_LEFT | WIDE_RIGHT`); redrawn in place by
+    /// [`Atlas::resolve_deferred`] once the grid lock is released.
+    deferred: Vec<u32>,
 }
 
 /// Ascent / descent split used when a font has no `hhea` table (typical
@@ -315,6 +330,7 @@ impl Atlas {
             wide_rgba_scratch: vec![0; (2 * cell_w * cell_h * 4) as usize],
             clusters: Vec::new(),
             cluster_ids: HashMap::new(),
+            deferred: Vec::new(),
         };
         atlas.preload_ascii(queue);
         atlas
@@ -440,7 +456,7 @@ impl Atlas {
             self.next_free += 1;
             self.lru_push_tail(s);
 
-            self.rasterize(c);
+            self.rasterize_tracked(c);
             let slot = s as u32;
             let sx = (slot % self.slots_per_row) * self.cell_w;
             let sy = (slot / self.slots_per_row) * self.cell_h;
@@ -594,74 +610,72 @@ impl Atlas {
             return (sl, sr);
         }
 
-        let (cw, ch) = (self.cell_w as usize, self.cell_h as usize);
+        let (wide_r8, wide_rgba, color) = self.rasterize_wide_tracked(base_key);
+        let mut halves = [BLANK_SLOT; 2];
+        for (half, (key, is_right)) in halves.iter_mut().zip([(k_left, false), (k_right, true)]) {
+            *half = match self.map.get(&key).copied() {
+                Some(s) => {
+                    self.slot_used[s as usize] = self.frame;
+                    self.lru_touch(s);
+                    s
+                }
+                None => {
+                    let s = self.alloc_slot(key);
+                    if s != BLANK_SLOT {
+                        self.store_wide_half(queue, s, is_right, color, &wide_r8, &wide_rgba);
+                    }
+                    s
+                }
+            };
+        }
+        self.wide_r8_scratch = wide_r8;
+        self.wide_rgba_scratch = wide_rgba;
+        (halves[0], halves[1])
+    }
+
+    /// Rasterize a double-width key into the wide scratch buffers, which are
+    /// taken from `self` and must be handed back; remembers the key when a
+    /// system fallback lookup was deferred.
+    fn rasterize_wide_tracked(&mut self, base_key: u32) -> (Vec<u8>, Vec<u8>, bool) {
         let mut wide_r8 = std::mem::take(&mut self.wide_r8_scratch);
         let mut wide_rgba = std::mem::take(&mut self.wide_rgba_scratch);
         wide_r8.fill(0);
         wide_rgba.fill(0);
+        let deferred = deferred_fallbacks();
         let color = self.rasterize_wide(base_key, &mut wide_r8, &mut wide_rgba);
+        if deferred_fallbacks() != deferred {
+            self.deferred.push(base_key | WIDE_LEFT | WIDE_RIGHT);
+        }
+        (wide_r8, wide_rgba, color)
+    }
 
-        let sl = match cached_left {
-            Some(s) => {
-                self.slot_used[s as usize] = self.frame;
-                self.lru_touch(s);
-                s
+    /// Upload the left or right half of a rasterized double-width glyph into slot `s`.
+    fn store_wide_half(
+        &mut self,
+        queue: &crate::render::backend::Queue,
+        s: u16,
+        is_right: bool,
+        color: bool,
+        wide_r8: &[u8],
+        wide_rgba: &[u8],
+    ) {
+        let (cw, ch) = (self.cell_w as usize, self.cell_h as usize);
+        let x0 = if is_right { cw } else { 0 };
+        if color {
+            for y in 0..ch {
+                let row = &wide_rgba[(y * 2 * cw + x0) * 4..][..cw * 4];
+                self.color_scratch[y * cw * 4..(y + 1) * cw * 4].copy_from_slice(row);
             }
-            None => {
-                let s = self.alloc_slot(k_left);
-                if s != BLANK_SLOT {
-                    if color {
-                        for y in 0..ch {
-                            let row = &wide_rgba[y * 2 * cw * 4..][..cw * 4];
-                            self.color_scratch[y * cw * 4..(y + 1) * cw * 4].copy_from_slice(row);
-                        }
-                        self.scratch.fill(0);
-                        self.upload(queue, s);
-                        self.upload_color(queue, s);
-                    } else {
-                        for y in 0..ch {
-                            self.scratch[y * cw..(y + 1) * cw].copy_from_slice(&wide_r8[y * 2 * cw..y * 2 * cw + cw]);
-                        }
-                        self.upload(queue, s);
-                    }
-                    self.slot_color[s as usize] = color;
-                }
-                s
+            self.scratch.fill(0);
+            self.upload(queue, s);
+            self.upload_color(queue, s);
+        } else {
+            for y in 0..ch {
+                self.scratch[y * cw..(y + 1) * cw].copy_from_slice(&wide_r8[y * 2 * cw + x0..][..cw]);
             }
-        };
-
-        let sr = match self.map.get(&k_right).copied() {
-            Some(s) => {
-                self.slot_used[s as usize] = self.frame;
-                self.lru_touch(s);
-                s
-            }
-            None => {
-                let s = self.alloc_slot(k_right);
-                if s != BLANK_SLOT {
-                    if color {
-                        for y in 0..ch {
-                            let row = &wide_rgba[y * 2 * cw * 4 + cw * 4..][..cw * 4];
-                            self.color_scratch[y * cw * 4..(y + 1) * cw * 4].copy_from_slice(row);
-                        }
-                        self.scratch.fill(0);
-                        self.upload(queue, s);
-                        self.upload_color(queue, s);
-                    } else {
-                        for y in 0..ch {
-                            self.scratch[y * cw..(y + 1) * cw].copy_from_slice(&wide_r8[y * 2 * cw + cw..y * 2 * cw + 2 * cw]);
-                        }
-                        self.upload(queue, s);
-                    }
-                    self.slot_color[s as usize] = color;
-                }
-                s
-            }
-        };
-
-        self.wide_r8_scratch = wide_r8;
-        self.wide_rgba_scratch = wide_rgba;
-        (sl, sr)
+            self.upload(queue, s);
+        }
+        self.slot_color[s as usize] = color;
     }
 
     /// Atlas slot for `cp` (optionally tagged with `WIDE_LEFT` / `WIDE_RIGHT`),
@@ -690,13 +704,79 @@ impl Atlas {
         if s == BLANK_SLOT {
             return BLANK_SLOT;
         }
-        let color = self.rasterize(cp);
+        self.store(queue, s, cp);
+        s
+    }
+
+    /// Rasterize `key` into slot `s` and upload it.
+    fn store(&mut self, queue: &crate::render::backend::Queue, s: u16, key: u32) {
+        let color = self.rasterize_tracked(key);
         self.upload(queue, s);
         if color {
             self.upload_color(queue, s);
         }
         self.slot_color[s as usize] = color;
-        s
+    }
+
+    /// [`Atlas::rasterize`], remembering `key` when a system fallback lookup was deferred.
+    fn rasterize_tracked(&mut self, key: u32) -> bool {
+        let deferred = deferred_fallbacks();
+        let color = self.rasterize(key);
+        if deferred_fallbacks() != deferred {
+            self.deferred.push(key);
+        }
+        color
+    }
+
+    /// The slot currently holding `key`, if any.
+    fn cached_slot(&self, key: u32) -> Option<u16> {
+        let s = if key < 128 {
+            Some(self.ascii[key as usize]).filter(|&s| s != BLANK_SLOT)
+        } else {
+            self.map.get(&key).copied()
+        };
+        s.filter(|&s| self.slot_cp[s as usize] == key)
+    }
+
+    /// Resolve the system fallback fonts glyphs drawn this frame were waiting
+    /// for, and redraw those glyphs in their slots. This is the only place the
+    /// fallback fonts are matched and opened (blocking I/O), so call it with
+    /// no grid lock held. Instances keep their slots, so no row is rebuilt.
+    pub fn resolve_deferred(&mut self, queue: &crate::render::backend::Queue) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        system::resolve_deferred_fallbacks();
+        let mut keys = std::mem::take(&mut self.deferred);
+        for &key in &keys {
+            if key & (WIDE_LEFT | WIDE_RIGHT) == WIDE_LEFT | WIDE_RIGHT {
+                self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
+            } else if let Some(s) = self.cached_slot(key) {
+                self.store(queue, s, key);
+            }
+        }
+        keys.clear();
+        // Keys deferred again (another thread queued meanwhile) wait for the next frame.
+        if self.deferred.is_empty() {
+            self.deferred = keys;
+        }
+    }
+
+    /// Redraw both halves of a double-width key in the slots they still hold.
+    fn restore_wide(&mut self, queue: &crate::render::backend::Queue, base_key: u32) {
+        let left = self.cached_slot(base_key | WIDE_LEFT);
+        let right = self.cached_slot(base_key | WIDE_RIGHT);
+        if left.is_none() && right.is_none() {
+            return;
+        }
+        let (wide_r8, wide_rgba, color) = self.rasterize_wide_tracked(base_key);
+        for (s, is_right) in [(left, false), (right, true)] {
+            if let Some(s) = s {
+                self.store_wide_half(queue, s, is_right, color, &wide_r8, &wide_rgba);
+            }
+        }
+        self.wide_r8_scratch = wide_r8;
+        self.wide_rgba_scratch = wide_rgba;
     }
 
     /// Atlas slots for a grapheme cluster (see [`Atlas::glyph_slots`]).

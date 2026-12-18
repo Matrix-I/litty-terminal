@@ -1,0 +1,286 @@
+//! System fallback faces for codepoints no configured font covers, resolved
+//! outside the grid lock.
+//!
+//! Glyphs are rasterized while the renderer holds a pane's grid `Mutex`, so
+//! [`FallbackFaces::lookup`] answers from memory only: a codepoint seen for the
+//! first time is queued and reported [`Lookup::Pending`]. The renderer calls
+//! [`FallbackFaces::resolve_pending`] once the lock is released; that is the
+//! only place the font matcher runs or a font file is opened, and each file is
+//! opened once however many codepoints resolve to it.
+
+use std::collections::HashMap;
+
+/// Hard cap on remembered codepoints. When the map is full, resolved entries
+/// are forgotten (faces stay open, so re-resolving opens no file) as long as at
+/// most half of it is queued, which keeps a miss amortized O(1). With more
+/// queued than that (thousands of new codepoints in one frame), a further
+/// unseen codepoint is answered `NoFace` without being queued: it draws blank
+/// until the atlas evicts its slot, instead of growing the map or the queue.
+const MAX_CHARS: usize = 4096;
+/// Open faces kept between batches; sessions rarely need more than a few. One
+/// batch may open more (every face it resolves stays valid until it ends);
+/// the excess is dropped before the next batch resolves.
+const MAX_FACES: usize = 32;
+
+/// What [`FallbackFaces::lookup`] knows about a codepoint.
+pub(super) enum Lookup<'a, F> {
+    /// The fallback face that has a glyph for it.
+    Face(&'a F),
+    /// No system font has a glyph for it.
+    NoFace,
+    /// Not resolved yet: queued for [`FallbackFaces::resolve_pending`].
+    Pending,
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Pending,
+    NoFace,
+    Face(u16),
+}
+
+/// The system font matcher and loader: `resolve` maps a codepoint to a font
+/// file path, `load` opens it, `has_glyph` checks the opened face.
+pub(super) struct Resolver<F> {
+    pub resolve: fn(char) -> Option<String>,
+    pub load: fn(&str) -> Option<F>,
+    pub has_glyph: fn(&F, char) -> bool,
+}
+
+pub(super) struct FallbackFaces<F> {
+    resolver: Resolver<F>,
+    chars: HashMap<char, Entry>,
+    faces: Vec<(Box<str>, F)>,
+    /// Codepoints queued by `lookup`, each once (its entry is `Pending`).
+    pending: Vec<char>,
+}
+
+impl<F> FallbackFaces<F> {
+    pub(super) fn new(resolver: Resolver<F>) -> Self {
+        Self { resolver, chars: HashMap::new(), faces: Vec::new(), pending: Vec::new() }
+    }
+
+    /// The fallback face for `ch`, from memory only: never runs the matcher or
+    /// opens a file. An unseen codepoint is queued and reported `Pending`.
+    pub(super) fn lookup(&mut self, ch: char) -> Lookup<'_, F> {
+        match self.chars.get(&ch).copied() {
+            Some(Entry::Face(i)) => Lookup::Face(&self.faces[i as usize].1),
+            Some(Entry::NoFace) => Lookup::NoFace,
+            Some(Entry::Pending) => Lookup::Pending,
+            None => {
+                if self.chars.len() >= MAX_CHARS {
+                    if self.pending.len() > MAX_CHARS / 2 {
+                        return Lookup::NoFace;
+                    }
+                    // Frees at least half the map, so this runs at most once
+                    // per `MAX_CHARS / 2` new codepoints.
+                    self.chars.retain(|_, e| matches!(e, Entry::Pending));
+                }
+                self.chars.insert(ch, Entry::Pending);
+                self.pending.push(ch);
+                Lookup::Pending
+            }
+        }
+    }
+
+    /// True while some codepoint waits for [`Self::resolve_pending`].
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Resolve every queued codepoint: blocking font matching and file I/O,
+    /// so call it without the grid lock. A face already open for the matched
+    /// path is reused.
+    pub(super) fn resolve_pending(&mut self) {
+        if self.faces.len() >= MAX_FACES {
+            // Indices into `faces` become invalid: forget the codepoints that
+            // use them. Done before the batch, so none it resolves is dropped.
+            self.faces.clear();
+            self.chars.retain(|_, e| !matches!(e, Entry::Face(_)));
+        }
+        for ch in std::mem::take(&mut self.pending) {
+            let entry = self.resolve_one(ch);
+            self.chars.insert(ch, entry);
+        }
+    }
+
+    fn resolve_one(&mut self, ch: char) -> Entry {
+        let Some(path) = (self.resolver.resolve)(ch) else { return Entry::NoFace };
+        let index = match self.faces.iter().position(|(p, _)| **p == *path) {
+            Some(i) => i,
+            None => {
+                let Some(face) = (self.resolver.load)(&path) else { return Entry::NoFace };
+                self.faces.push((path.into(), face));
+                self.faces.len() - 1
+            }
+        };
+        if (self.resolver.has_glyph)(&self.faces[index].1, ch)
+            && let Ok(index) = u16::try_from(index)
+        {
+            Entry::Face(index)
+        } else {
+            Entry::NoFace
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    thread_local! {
+        static RESOLVED: RefCell<Vec<char>> = const { RefCell::new(Vec::new()) };
+        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// CJK resolves to one file, Greek to another, each mathematical
+    /// alphanumeric to its own file, anything else to none.
+    fn resolve(ch: char) -> Option<String> {
+        RESOLVED.with(|r| r.borrow_mut().push(ch));
+        match ch {
+            '\u{4E00}'..='\u{9FFF}' => Some("/fonts/cjk.ttc".into()),
+            'α'..='ω' => Some("/fonts/greek.ttf".into()),
+            '\u{1D400}'..='\u{1D7FF}' => Some(format!("/fonts/math-{:X}.ttf", ch as u32)),
+            _ => None,
+        }
+    }
+
+    /// `n` distinct codepoints from Linear B, which `resolve` maps to no font.
+    fn unmatched(n: usize) -> impl Iterator<Item = char> {
+        (0x10000..0x10000 + n as u32).map(|cp| char::from_u32(cp).unwrap())
+    }
+
+    fn math(i: usize) -> char {
+        char::from_u32(0x1D400 + i as u32).unwrap()
+    }
+
+    fn load(path: &str) -> Option<String> {
+        OPENED.with(|o| o.borrow_mut().push(path.into()));
+        Some(path.into())
+    }
+
+    fn has_glyph(_face: &String, ch: char) -> bool {
+        ch != '龘'
+    }
+
+    fn faces() -> FallbackFaces<String> {
+        RESOLVED.with(|r| r.borrow_mut().clear());
+        OPENED.with(|o| o.borrow_mut().clear());
+        FallbackFaces::new(Resolver { resolve, load, has_glyph })
+    }
+
+    fn resolved() -> Vec<char> {
+        RESOLVED.with(|r| r.borrow().clone())
+    }
+
+    fn opened() -> Vec<String> {
+        OPENED.with(|o| o.borrow().clone())
+    }
+
+    fn face_of(faces: &mut FallbackFaces<String>, ch: char) -> Option<String> {
+        match faces.lookup(ch) {
+            Lookup::Face(f) => Some(f.clone()),
+            Lookup::NoFace | Lookup::Pending => None,
+        }
+    }
+
+    #[test]
+    fn lookup_never_matches_or_opens_fonts_it_only_queues() {
+        let mut faces = faces();
+        assert!(matches!(faces.lookup('中'), Lookup::Pending));
+        assert!(matches!(faces.lookup('中'), Lookup::Pending), "still pending, queued once");
+        assert!(matches!(faces.lookup('α'), Lookup::Pending));
+        assert_eq!(resolved(), [], "no font matching while the grid lock may be held");
+        assert_eq!(opened(), Vec::<String>::new(), "no font file opened while the grid lock may be held");
+        assert!(faces.has_pending());
+    }
+
+    #[test]
+    fn resolving_opens_each_fallback_file_once() {
+        let mut faces = faces();
+        for ch in ['中', '文', 'α'] {
+            let _ = faces.lookup(ch);
+        }
+        faces.resolve_pending();
+        assert!(!faces.has_pending());
+        assert_eq!(resolved(), ['中', '文', 'α'], "each queued codepoint matched once");
+        assert_eq!(opened(), ["/fonts/cjk.ttc", "/fonts/greek.ttf"], "two codepoints share one open face");
+        assert_eq!(face_of(&mut faces, '中').as_deref(), Some("/fonts/cjk.ttc"));
+        assert_eq!(face_of(&mut faces, '文').as_deref(), Some("/fonts/cjk.ttc"));
+
+        // A later miss resolving to an open file reuses it.
+        let _ = faces.lookup('字');
+        faces.resolve_pending();
+        assert_eq!(opened().len(), 2, "the CJK face is not reopened");
+        assert_eq!(face_of(&mut faces, '字').as_deref(), Some("/fonts/cjk.ttc"));
+        assert_eq!(resolved().len(), 4, "repeat lookups hit memory");
+    }
+
+    #[test]
+    fn unmatched_codepoints_and_faces_without_the_glyph_resolve_to_no_face() {
+        let mut faces = faces();
+        let _ = faces.lookup('\u{E000}');
+        let _ = faces.lookup('龘');
+        faces.resolve_pending();
+        assert!(matches!(faces.lookup('\u{E000}'), Lookup::NoFace));
+        assert!(matches!(faces.lookup('龘'), Lookup::NoFace));
+        assert!(!faces.has_pending(), "a known miss is not queued again");
+        assert_eq!(resolved().len(), 2);
+    }
+
+    #[test]
+    fn a_full_map_forgets_resolved_codepoints_and_keeps_queued_ones() {
+        let mut faces = faces();
+        for ch in unmatched(MAX_CHARS - 1) {
+            let _ = faces.lookup(ch);
+        }
+        faces.resolve_pending();
+        let _ = faces.lookup('α'); // fills the map
+        assert_eq!(faces.chars.len(), MAX_CHARS);
+        let _ = faces.lookup('中'); // over the cap: resolved entries are dropped, 'α' stays queued
+        assert_eq!(faces.chars.len(), 2, "only the queued codepoints are left");
+        assert!(matches!(faces.lookup('α'), Lookup::Pending));
+        faces.resolve_pending();
+        assert_eq!(face_of(&mut faces, 'α').as_deref(), Some("/fonts/greek.ttf"));
+        assert_eq!(face_of(&mut faces, '中').as_deref(), Some("/fonts/cjk.ttc"));
+    }
+
+    #[test]
+    fn a_full_queue_answers_no_face_without_growing() {
+        let mut faces = faces();
+        for ch in unmatched(MAX_CHARS) {
+            let _ = faces.lookup(ch);
+        }
+        assert!(matches!(faces.lookup('中'), Lookup::NoFace), "hard cap: not queued");
+        assert_eq!((faces.chars.len(), faces.pending.len()), (MAX_CHARS, MAX_CHARS));
+        assert_eq!(resolved(), [], "still no font matching under the lock");
+        faces.resolve_pending();
+        assert!(matches!(faces.lookup('中'), Lookup::Pending), "queued once there is room");
+        faces.resolve_pending();
+        assert_eq!(face_of(&mut faces, '中').as_deref(), Some("/fonts/cjk.ttc"));
+    }
+
+    #[test]
+    fn one_batch_over_the_face_cap_keeps_every_codepoint_it_resolved() {
+        let mut faces = faces();
+        let n = MAX_FACES + 8;
+        for i in 0..n {
+            let _ = faces.lookup(math(i));
+        }
+        faces.resolve_pending();
+        assert_eq!(opened().len(), n);
+        for i in 0..n {
+            assert!(matches!(faces.lookup(math(i)), Lookup::Face(_)), "{i} resolved, not dropped mid-batch");
+        }
+        assert!(!faces.has_pending(), "nothing waits for another frame");
+
+        // The excess is trimmed before the next batch, which resolves again.
+        let _ = faces.lookup(math(n));
+        faces.resolve_pending();
+        assert_eq!(faces.faces.len(), 1, "faces from earlier batches were dropped first");
+        assert_eq!(face_of(&mut faces, math(n)), Some(format!("/fonts/math-{:X}.ttf", 0x1D400 + n)));
+        assert!(matches!(faces.lookup(math(0)), Lookup::Pending), "a dropped codepoint is resolved again on its next miss");
+    }
+}
