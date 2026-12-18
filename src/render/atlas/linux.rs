@@ -12,7 +12,7 @@ use std::sync::{LazyLock, OnceLock};
 use parking_lot::Mutex;
 
 use super::blit_fit;
-use super::fallback::{FallbackFaces, Lookup, Resolver};
+use super::fallback::{DeferredFace, FallbackFaces, Lookup, Resolver};
 use super::shaper::{FontFeature, ShapedGlyph, FONT_FEATURES};
 use super::{synthesized_line_metrics, LineMetrics};
 
@@ -711,12 +711,18 @@ pub(super) fn macos_coretext_rasterize(
         }
         Lookup::NoFace => false,
         Lookup::Pending => {
-            #[cfg(test)]
-            DEFERRED_HERE.with(|n| n.set(n.get() + 1));
-            DEFERRED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            note_deferred();
             false
         }
     }
+}
+
+/// Record a lookup answered `Pending`, so the atlas redraws the glyph after
+/// [`resolve_deferred_fallbacks`].
+fn note_deferred() {
+    #[cfg(test)]
+    DEFERRED_HERE.with(|n| n.set(n.get() + 1));
+    DEFERRED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count of fallback lookups deferred so far: a glyph rasterized while it
@@ -728,6 +734,7 @@ pub(super) fn deferred_fallbacks() -> u32 {
 /// Match and open the fallback fonts for every deferred codepoint (blocking
 /// Fontconfig and file I/O): call it without any grid lock held.
 pub(super) fn resolve_deferred_fallbacks() {
+    EMOJI_FONT.resolve();
     let mut faces = FALLBACK_FACES.lock();
     if faces.has_pending() {
         faces.resolve_pending();
@@ -743,6 +750,8 @@ thread_local! {
     static FC_MATCHED: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Lookups answered `Pending`.
     static DEFERRED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Attempts to open the color emoji font.
+    static EMOJI_OPENS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn open_fallback(path: &str) -> Option<NativeFont> {
@@ -794,17 +803,30 @@ pub(super) fn rasterize_text_cluster(_buf: &mut [u8], _w: u32, _h: u32, _baselin
     false
 }
 
+/// The color emoji font, opened by [`resolve_deferred_fallbacks`] outside the
+/// grid lock after the first emoji asks for it.
+static EMOJI_FONT: DeferredFace<NativeFont> = DeferredFace::new(open_emoji_font);
+
+fn open_emoji_font() -> Option<NativeFont> {
+    #[cfg(test)]
+    EMOJI_OPENS.with(|n| n.set(n.get() + 1));
+    let face = crate::render::fontdb::find_family("Noto Color Emoji")?;
+    parse_font(&face.path, face.index, true)
+}
+
 /// Bitmap color emoji (`FT_LOAD_COLOR` BGRA strikes from Noto Color Emoji via FreeType + HarfBuzz).
+///
+/// Runs under the grid lock, so before the emoji font is opened this draws
+/// nothing and defers the open (see [`deferred_fallbacks`]): the atlas draws a
+/// blank mono glyph meanwhile, then redraws it once the font is resolved.
 pub(super) fn rasterize_color(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str) -> bool {
-    static EMOJI_FONT: OnceLock<Option<NativeFont>> = OnceLock::new();
-    let Some(font) = EMOJI_FONT
-        .get_or_init(|| {
-            let face = crate::render::fontdb::find_family("Noto Color Emoji")?;
-            parse_font(&face.path, face.index, true)
-        })
-        .as_ref()
-    else {
-        return false;
+    let font = match EMOJI_FONT.lookup() {
+        Lookup::Face(font) => font,
+        Lookup::NoFace => return false,
+        Lookup::Pending => {
+            note_deferred();
+            return false;
+        }
     };
     let Some(ft_api) = ft_api() else { return false };
     let gid = if let (Some(hb_mutex), Some(hb_api)) = (&font.hb, hb_api()) {
@@ -887,8 +909,8 @@ fn bgra_to_straight_rgba(src: &[u8], width: u32, rows: u32, pitch: i32) -> Optio
 #[cfg(test)]
 mod tests {
     use super::{
-        bgra_to_straight_rgba, macos_coretext_rasterize, parse_font, resolve_deferred_fallbacks, DEFERRED_HERE,
-        FALLBACK_FACES, FALLBACK_OPENED, FC_MATCHED, LIVE_LIBS,
+        bgra_to_straight_rgba, macos_coretext_rasterize, parse_font, rasterize_color, resolve_deferred_fallbacks,
+        DEFERRED_HERE, EMOJI_FONT, EMOJI_OPENS, FALLBACK_FACES, FALLBACK_OPENED, FC_MATCHED, LIVE_LIBS,
     };
     use crate::render::atlas::fallback::Lookup;
 
@@ -933,6 +955,31 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(opened.len(), unique.len(), "no fallback file opened twice: {opened:?}");
+    }
+
+    #[test]
+    fn the_emoji_font_is_opened_only_outside_the_grid_lock() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let mut buf = vec![0u8; 32 * 32 * 4];
+        // The font is opened once per process: only the first emoji anywhere
+        // in the test binary takes the deferred path checked here.
+        if matches!(EMOJI_FONT.lookup(), Lookup::Pending) {
+            let deferred = deferred_fallbacks();
+            // What the renderer calls under the grid lock: memory only.
+            assert!(!rasterize_color(&mut buf, 32, 32, 28.0, "😀"), "no glyph for now");
+            assert!(buf.iter().all(|&v| v == 0), "nothing drawn before resolution");
+            assert!(deferred_fallbacks() != deferred, "the atlas learns the glyph must be redrawn");
+            assert_eq!(EMOJI_OPENS.with(std::cell::Cell::get), 0, "no font file opened under the grid lock");
+            resolve_deferred_fallbacks();
+            assert_eq!(EMOJI_OPENS.with(std::cell::Cell::get), 1, "opened once, after the lock");
+        }
+        resolve_deferred_fallbacks();
+        assert!(!matches!(EMOJI_FONT.lookup(), Lookup::Pending), "resolved");
+        let deferred = deferred_fallbacks();
+        buf.fill(0);
+        let _ = rasterize_color(&mut buf, 32, 32, 28.0, "😀");
+        assert_eq!(deferred_fallbacks(), deferred, "a resolved emoji font is not deferred again");
+        assert!(EMOJI_OPENS.with(std::cell::Cell::get) <= 1, "never reopened");
     }
 
     // Two 1-px rows with 4 bytes of row padding: top row opaque blue, bottom row opaque red (BGRA).

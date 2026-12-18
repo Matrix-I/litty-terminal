@@ -157,6 +157,9 @@ pub struct Renderer {
     bg_opacity: f32,
     cursor_style: u32,
     force_full: bool,
+    /// The last frame left glyphs to redraw (see [`Atlas::resolve_deferred`]):
+    /// the next frame must be drawn even though no pane changed.
+    redraw_glyphs: bool,
     last_cursor: Option<(usize, usize)>,
     last_cursor_visible: bool,
     /// Hovered link and the id of the pane it belongs to.
@@ -285,6 +288,7 @@ impl Renderer {
             bg_opacity: bg_opacity.clamp(0.0, 1.0),
             cursor_style,
             force_full: true,
+            redraw_glyphs: false,
             last_cursor: None,
             last_cursor_visible: true,
             last_hovered_link: None,
@@ -478,6 +482,12 @@ impl Renderer {
     /// A custom shader wants a new frame on its own (`iTime`).
     pub fn animating(&self) -> bool {
         self.animate
+    }
+
+    /// True once after a frame that left glyphs to redraw: request another
+    /// frame, which rebuilds every row (see [`Atlas::resolve_deferred`]).
+    pub fn take_glyph_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw_glyphs)
     }
 
     pub fn set_mouse(&mut self, x: f64, y: f64) {
