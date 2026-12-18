@@ -34,7 +34,7 @@ mod viewport;
 mod visual;
 mod width;
 
-pub use simd::BitSet512;
+pub use simd::BitSet;
 pub use width::{char_width, is_wide_cp};
 use width::is_pictographic;
 pub use modes::{TerminalModes, set_grapheme_default};
@@ -106,8 +106,8 @@ pub struct Grid {
 
     /// Per physical main-screen row: the line continues on the next row (soft wrap).
     wrapped: Vec<bool>,
-    /// Horizontal tab stops, one bit per column (up to 512 columns on stack).
-    tab_stops: BitSet512,
+    /// Horizontal tab stops, one bit per column.
+    tab_stops: BitSet,
     /// Lines ever pushed into scrollback; anchors absolute line numbers.
     lines_pushed: usize,
 
@@ -161,8 +161,8 @@ pub struct Grid {
     /// Bumped whenever scrollback lines are rewritten, renumbered or dropped in place (ED 3, clear, resize, alt switch); pushes and evictions keep it.
     pub(crate) scrollback_epoch: u64,
 
-    /// Per visible row dirty flags (up to 512 rows on stack), plus a "everything changed" shortcut.
-    pub dirty: BitSet512,
+    /// Per visible row dirty flags, plus a "everything changed" shortcut.
+    pub dirty: BitSet,
     pub all_dirty: bool,
 
     /// Bytes the terminal must send back to the shell (DSR, DA replies).
@@ -235,7 +235,7 @@ impl Grid {
             scroll_top: 0,
             scroll_bot: rows - 1,
             wrapped: vec![false; cap],
-            tab_stops: default_tab_stops(cols),
+            tab_stops: BitSet::default_tabs(cols),
             lines_pushed: 0,
             modes: TerminalModes {
                 cursor_visible: true,
@@ -284,7 +284,7 @@ impl Grid {
             selection: None,
             search_matches: Vec::new(),
             search_current: None,
-            dirty: BitSet512::ones(rows),
+            dirty: BitSet::ones(rows),
             all_dirty: true,
             response: Vec::with_capacity(256),
             extras: vec![None],
@@ -1052,7 +1052,7 @@ impl Grid {
         self.title_changed = true;
         self.palette_override = Vec::new();
         self.color_override = [0; 3];
-        self.tab_stops = default_tab_stops(self.cols);
+        self.tab_stops.fill_default_tabs(self.cols);
         self.selection = None;
         self.clusters.texts.clear();
         self.clusters.ids.clear();
@@ -1070,10 +1070,6 @@ impl Grid {
         self.clear_history();
     }
 
-}
-
-fn default_tab_stops(cols: usize) -> BitSet512 {
-    BitSet512::default_tabs(cols)
 }
 
 /// DEC Special Graphics (ESC ( 0) used by tmux, mc, etc. for box drawing.

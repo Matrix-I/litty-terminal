@@ -1,104 +1,99 @@
 //! Architecture-specific SIMD fast paths for the terminal grid:
 //! - 64-byte / 32-byte printable-ASCII prefix scanning (`0x20..=0x7E`)
 //! - Vectorized `u8` → `12-byte Cell` row splatting
-//! - Compact 512-bit stack bitset (`BitSet512`, `[u64; 8]`) for zero-heap row
-//!   dirty flags and column tab stops
+//! - Grid-sized bitset (`BitSet`) for row dirty flags and column tab stops,
+//!   allocated at construction/resize so the hot paths never allocate
 
 use super::{Cell, is_wide_cp};
 
-/// Fixed 512-bit stack bitset (`[u64; 8]`, 64 bytes) replacing heap-allocated
-/// `Vec<bool>` for visible row dirty tracking and column tab stops.
-/// Coordinates `>= 512` saturate/clamp safely.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct BitSet512 {
-    words: [u64; 8],
+/// Bitset sized to the grid (one bit per visible row or column) for row dirty
+/// flags and column tab stops. Storage is sized only by `fill_ones` /
+/// `fill_default_tabs` (construction, resize, RIS), which reuse the existing
+/// allocation when it is large enough; `set`/`get`/`any`/`clear` and the scans
+/// never allocate. Indices `>= len` are ignored by `set` and read as unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BitSet {
+    words: Vec<u64>,
+    len: usize,
 }
 
-impl BitSet512 {
-    pub const EMPTY: Self = Self { words: [0; 8] };
-
-    /// Bitset with bits `0..len` set to 1.
-    #[inline]
+impl BitSet {
+    /// Bitset of `len` bits, all set.
     pub fn ones(len: usize) -> Self {
-        let mut set = Self::EMPTY;
-        let len = len.min(512);
-        let full = len / 64;
-        for w in &mut set.words[..full] {
-            *w = u64::MAX;
-        }
-        let rem = len % 64;
-        if rem > 0 {
-            set.words[full] = (1u64 << rem) - 1;
-        }
+        let mut set = Self::default();
+        set.fill_ones(len);
         set
     }
 
-    /// Default 8-column tab stops (`col > 0 && col % 8 == 0`) up to `cols`.
-    #[inline]
+    /// Default 8-column tab stops (`col > 0 && col % 8 == 0`) for `cols` columns.
     pub fn default_tabs(cols: usize) -> Self {
-        let mut set = Self::EMPTY;
-        let cols = cols.min(512);
+        let mut set = Self::default();
+        set.fill_default_tabs(cols);
+        set
+    }
+
+    /// Resize to `len` bits, all set.
+    pub fn fill_ones(&mut self, len: usize) {
+        self.fill_pattern(len, u64::MAX);
+    }
+
+    /// Resize to `cols` bits holding the default 8-column tab stops.
+    pub fn fill_default_tabs(&mut self, cols: usize) {
         // Every 8th bit set: 0x0101_0101_0101_0101
         const TAB_WORD: u64 = 0x0101_0101_0101_0101;
-        let full = cols / 64;
-        for w in &mut set.words[..full] {
-            *w = TAB_WORD;
-        }
-        let rem = cols % 64;
-        if rem > 0 {
-            set.words[full] = TAB_WORD & ((1u64 << rem) - 1);
-        }
+        self.fill_pattern(cols, TAB_WORD);
         // Column 0 is never a tab stop.
-        set.words[0] &= !1u64;
-        set
+        if let Some(w) = self.words.first_mut() {
+            *w &= !1u64;
+        }
+    }
+
+    /// Resize to `len` bits, every word set to `word`, bits `>= len` cleared.
+    fn fill_pattern(&mut self, len: usize, word: u64) {
+        self.len = len;
+        self.words.clear();
+        self.words.resize(len.div_ceil(64), word);
+        let rem = len % 64;
+        if rem > 0
+            && let Some(last) = self.words.last_mut()
+        {
+            *last &= (1u64 << rem) - 1;
+        }
     }
 
     #[inline(always)]
     pub fn set(&mut self, idx: usize, val: bool) {
-        if idx < 512 {
-            let w = idx >> 6;
-            let b = idx & 63;
-            let mask = 1u64 << b;
+        if idx < self.len {
+            let mask = 1u64 << (idx & 63);
+            let w = &mut self.words[idx >> 6];
             if val {
-                self.words[w] |= mask;
+                *w |= mask;
             } else {
-                self.words[w] &= !mask;
+                *w &= !mask;
             }
         }
     }
 
     #[inline(always)]
     pub fn get(&self, idx: usize) -> bool {
-        if idx < 512 {
-            (self.words[idx >> 6] >> (idx & 63)) & 1 != 0
-        } else {
-            false
-        }
+        idx < self.len && (self.words[idx >> 6] >> (idx & 63)) & 1 != 0
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn any(&self) -> bool {
-        (self.words[0]
-            | self.words[1]
-            | self.words[2]
-            | self.words[3]
-            | self.words[4]
-            | self.words[5]
-            | self.words[6]
-            | self.words[7])
-            != 0
+        self.words.iter().any(|&w| w != 0)
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear(&mut self) {
-        self.words = [0; 8];
+        self.words.fill(0);
     }
 
     /// First set bit strictly after `after` and below `limit`, if any.
     #[inline]
     pub fn next_set(&self, after: usize, limit: usize) -> Option<usize> {
         let start = after + 1;
-        let limit = limit.min(512);
+        let limit = limit.min(self.len);
         if start >= limit {
             return None;
         }
@@ -121,7 +116,7 @@ impl BitSet512 {
     /// Last set bit strictly before `before` and at or above `min_idx`, if any.
     #[inline]
     pub fn prev_set(&self, before: usize, min_idx: usize) -> Option<usize> {
-        let before = before.min(512);
+        let before = before.min(self.len);
         if before <= min_idx || before == 0 {
             return None;
         }

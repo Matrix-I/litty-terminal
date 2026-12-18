@@ -285,13 +285,13 @@ impl Grid {
             c.row = c.row.min(rows - 1);
             c.col = c.col.min(cols - 1);
         }
-        self.tab_stops = default_tab_stops(cols);
+        self.tab_stops.fill_default_tabs(cols);
         self.scroll_top = 0;
         self.scroll_bot = rows - 1;
         self.wrap_pending = false;
         self.selection = None;
         self.prompt_input_mark = None;
-        self.dirty = BitSet512::ones(rows);
+        self.dirty.fill_ones(rows);
         self.all_dirty = true;
         self.extras_dirty = true;
         if !self.graphics.virtuals.is_empty() {

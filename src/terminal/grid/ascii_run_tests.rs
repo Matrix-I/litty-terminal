@@ -19,7 +19,7 @@ fn snapshot(g: &Grid) -> impl PartialEq + std::fmt::Debug {
         g.history,
         (g.cur.row, g.cur.col),
         g.wrap_pending,
-        g.dirty,
+        g.dirty.clone(),
         g.all_dirty,
         g.extras_dirty,
         g.lines_pushed,

@@ -1082,6 +1082,63 @@ fn tab_stops_set_clear_and_move() {
 }
 
 #[test]
+fn tab_stops_work_beyond_512_columns() {
+    let mut g = Grid::new(600, 1);
+    feed(&mut g, "\x1b[516G"); // column 515 (0-based)
+    feed(&mut g, "\t");
+    assert_eq!(g.cur.col, 520, "default stop past column 511");
+    // Custom stop via HTS, then TBC 0 clears it again.
+    feed(&mut g, "\x1b[3g\x1b[551G\x1bH\r\t");
+    assert_eq!(g.cur.col, 550, "HTS past column 511");
+    feed(&mut g, "\x1b[Z");
+    assert_eq!(g.cur.col, 0);
+    feed(&mut g, "\x1b[551G\x1b[0g\r\t");
+    assert_eq!(g.cur.col, 599, "TBC 0 past column 511");
+    // Resize and RIS restore default stops across the full width.
+    g.resize(700, 1);
+    feed(&mut g, "\x1b[650G\t");
+    assert_eq!(g.cur.col, 656);
+    feed(&mut g, "\x1b[3g\x1bc\x1b[650G\t");
+    assert_eq!(g.cur.col, 656);
+}
+
+#[test]
+fn bitset_scans_across_word_edges_and_refills_cleanly() {
+    let mut s = BitSet::default_tabs(130);
+    assert_eq!(s.next_set(0, 130), Some(8));
+    assert_eq!(s.next_set(120, 130), Some(128));
+    assert_eq!(s.next_set(128, 130), None);
+    assert_eq!(s.prev_set(128, 1), Some(120));
+    s.set(63, true);
+    s.set(64, true);
+    assert_eq!(s.next_set(56, 130), Some(63));
+    assert_eq!(s.prev_set(72, 1), Some(64));
+    s.set(130, true);
+    assert!(!s.get(130), "index past len is ignored");
+    s.fill_ones(70);
+    assert!(s.get(69) && !s.get(70));
+    s.clear();
+    assert!(!s.any());
+    s.fill_default_tabs(9);
+    assert_eq!(s.next_set(0, 100), Some(8));
+    assert!(!s.get(0) && !s.get(16));
+}
+
+#[test]
+fn dirty_rows_are_tracked_beyond_512_rows() {
+    let mut g = Grid::new(10, 600);
+    g.all_dirty = false;
+    g.dirty.clear();
+    assert!(!g.dirty.any());
+    g.cur.row = 550;
+    feed(&mut g, "x");
+    assert!(g.dirty.get(550), "row 550 was written but is not marked dirty");
+    assert!(g.dirty.any());
+    g.resize(10, 700);
+    assert!(g.dirty.get(699), "resize must mark every row dirty");
+}
+
+#[test]
 fn insert_mode_shifts_text_right() {
     let mut g = Grid::new(8, 1);
     feed(&mut g, "abc\r\x1b[4hX\x1b[4lY");
