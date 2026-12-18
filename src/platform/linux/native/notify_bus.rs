@@ -1940,14 +1940,6 @@ mod tests {
             assert_eq!(bus.tracker.owner.as_deref(), Some(server_name.as_str()), "the bus driver names the owner");
             let client = CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)).to_owned();
             let (attacker, _) = dbus::open_session(&lib, &daemon.address).expect("attacker connection");
-            let attacker_name = CStr::from_ptr((lib.dbus_bus_get_unique_name)(attacker)).to_owned();
-            // The attacker leaving is the barrier: the daemon delivers its
-            // messages before announcing that its name is gone.
-            let rule = CString::new(format!(
-                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
-                attacker_name.to_str().unwrap(),
-            )).unwrap();
-            (bus.lib.dbus_bus_add_match)(bus.conn, rule.as_ptr(), std::ptr::null_mut());
 
             bus.send(route(1), "t", "b", c"t", c"b").expect("notify sent");
             let serial = bus.tracker.sent[0].serial;
@@ -1958,10 +1950,16 @@ mod tests {
             let mut iter = DBusMessageIter::new();
             (lib.dbus_message_iter_init_append)(forged, &mut iter);
             const FORGED_ID: u32 = 66;
+            const BARRIER: &CStr = c"LittyTestBarrier";
             assert!(lib.append_u32(&mut iter, FORGED_ID));
             assert!((lib.dbus_connection_send)(attacker, forged, std::ptr::null_mut()) != 0);
             (lib.dbus_message_unref)(forged);
             send_signal(&lib, attacker, &client, c"ActionInvoked", FORGED_ID, Some(c"default"));
+            // The barrier: a last unicast from the attacker, which the daemon
+            // delivers after its earlier messages to us. Not its disconnect:
+            // a match rule for that, sent without a round trip, may reach the
+            // daemon after the attacker is gone.
+            send_signal(&lib, attacker, &client, BARRIER, 0, Some(c""));
             (lib.dbus_connection_close)(attacker);
             (lib.dbus_connection_unref)(attacker);
 
@@ -1977,7 +1975,7 @@ mod tests {
                     if msg.is_null() {
                         break;
                     }
-                    barrier |= (bus.lib.dbus_message_is_signal)(msg, c"org.freedesktop.DBus".as_ptr(), c"NameOwnerChanged".as_ptr()) != 0;
+                    barrier |= (bus.lib.dbus_message_is_signal)(msg, NOTIFY_IFACE.as_ptr(), BARRIER.as_ptr()) != 0;
                     let incoming = bus.lib.notification_incoming(msg);
                     let sender = bus.lib.sender_of(msg);
                     (bus.lib.dbus_message_unref)(msg);
