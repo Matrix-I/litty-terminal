@@ -311,7 +311,7 @@ impl Drop for NativeFont {
                     (api.done_face)(ft.face);
                 }
                 if !ft.lib.is_null() {
-                    (api.done_lib)(ft.lib);
+                    release_lib(api, ft.lib);
                 }
             }
         }
@@ -610,6 +610,23 @@ unsafe fn blit_ft_bitmap(bmp: &FT_Bitmap, dst: &mut [u8], cw: i32, chh: i32, x0:
     }
 }
 
+// Live `FT_Library` handles per thread, so tests can observe a leak on error
+// paths without interference from tests loading fonts in parallel.
+#[cfg(test)]
+thread_local! {
+    static LIVE_LIBS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Releases an `FT_Library` obtained from `FT_Init_FreeType`.
+///
+/// # Safety
+/// `lib` must be a live library handle that is not used afterwards.
+unsafe fn release_lib(api: &FtApi, lib: *mut c_void) {
+    #[cfg(test)]
+    LIVE_LIBS.with(|c| c.set(c.get() - 1));
+    unsafe { (api.done_lib)(lib) };
+}
+
 pub(super) fn parse_font(path: &str, collection_index: u32, substitutions: bool) -> Option<NativeFont> {
     let ft = ft_api()?;
     let c_path = CString::new(path).ok()?;
@@ -618,8 +635,12 @@ pub(super) fn parse_font(path: &str, collection_index: u32, substitutions: bool)
         if (ft.init)(&mut lib) != 0 || lib.is_null() {
             return None;
         }
+        #[cfg(test)]
+        LIVE_LIBS.with(|c| c.set(c.get() + 1));
         let mut face: *mut FT_FaceRec = ptr::null_mut();
         if (ft.new_face)(lib, c_path.as_ptr(), collection_index as c_long, &mut face) != 0 || face.is_null() {
+            // No `NativeFont` exists yet, so its `Drop` will never free the library.
+            release_lib(ft, lib);
             return None;
         }
 
@@ -804,7 +825,7 @@ fn bgra_to_straight_rgba(src: &[u8], width: u32, rows: u32, pitch: i32) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::bgra_to_straight_rgba;
+    use super::{bgra_to_straight_rgba, parse_font, LIVE_LIBS};
 
     // Two 1-px rows with 4 bytes of row padding: top row opaque blue, bottom row opaque red (BGRA).
     const TOP_BLUE: [u8; 4] = [255, 0, 0, 255];
@@ -844,5 +865,20 @@ mod tests {
         // overflow; the checked products matter on 32-bit targets.
         assert_eq!(bgra_to_straight_rgba(&[], u32::MAX, u32::MAX, i32::MIN), None);
         assert_eq!(bgra_to_straight_rgba(&[], 1, u32::MAX, i32::MAX), None);
+    }
+
+    #[test]
+    fn parse_font_failure_releases_ft_library() {
+        // Both paths below make FT_New_Face fail after FT_Init_FreeType succeeded.
+        // Skip when libfreetype is absent: parse_font then fails before init.
+        let garbage = std::env::temp_dir().join(format!("litty-not-a-font-{}.ttf", std::process::id()));
+        std::fs::write(&garbage, b"this is not a font").unwrap();
+        // The counter is thread-local, so parallel tests loading fonts cannot disturb it.
+        let before = LIVE_LIBS.with(|c| c.get());
+        assert!(parse_font("/nonexistent/litty/font.ttf", 0, false).is_none());
+        assert!(parse_font(garbage.to_str().unwrap(), 0, false).is_none());
+        let after = LIVE_LIBS.with(|c| c.get());
+        std::fs::remove_file(&garbage).unwrap();
+        assert_eq!(after, before, "parse_font leaked an FT_Library on its error path");
     }
 }
