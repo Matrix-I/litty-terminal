@@ -184,7 +184,10 @@ fn image_count_eviction_releases_placements_and_animation_frames() {
 }
 
 #[test]
-fn kitty_shared_memory_transmission() {
+/// `t=s` names a local shared memory object chosen by whatever prints to the
+/// terminal (also a remote SSH host): it is refused before `shm_open`, so the
+/// reply cannot reveal the object and the object is neither read nor unlinked.
+fn kitty_shared_memory_transmission_is_refused_without_touching_the_object() {
     let name = format!("/litty-test-{}", std::process::id());
     let cname = std::ffi::CString::new(name.clone()).unwrap();
     // SAFETY: plain POSIX calls on a descriptor this test owns.
@@ -210,42 +213,27 @@ fn kitty_shared_memory_transmission() {
         out
     };
     let mut store = Store::default();
-    assert_eq!(run(&mut store, &format!("Ga=t,t=s,f=32,s=1,v=1,S=4,i=4;{}", b64(&name))).as_deref(), Some("i=4;OK"));
-    assert_eq!(&store.image(4).unwrap().rgba[..], [1, 2, 3, 255]);
-    // SAFETY: as above.
-    let gone = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) } < 0;
-    assert!(gone, "unlinked after reading");
-}
-
-/// A writer that shrinks the object after `fstat` must not kill the terminal
-/// with `SIGBUS`; the stale length just yields fewer bytes.
-#[test]
-#[cfg(target_os = "linux")]
-fn kitty_shared_memory_truncated_after_fstat_reads_short() {
-    let name = format!("/litty-test-trunc-{}", std::process::id());
-    let cname = std::ffi::CString::new(name).unwrap();
-    // SAFETY: plain POSIX calls on descriptors this test owns.
-    unsafe {
-        let fd = libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
-        assert!(fd >= 0);
-        // Unlinked at once so a failing assertion leaves nothing in /dev/shm.
-        libc::shm_unlink(cname.as_ptr());
-        assert_eq!(libc::pwrite(fd, [7u8; 16].as_ptr().cast(), 16, 0), 16);
-        let stale_len = 8192;
-        assert_eq!(libc::ftruncate(fd, 4), 0);
-        let whole = read_shm_bytes(fd, stale_len, 0, 0);
-        let past_end = read_shm_bytes(fd, stale_len, 100, 8);
-        libc::close(fd);
-        assert_eq!(whole.as_deref(), Ok(&[7u8; 4][..]));
-        assert_eq!(past_end.as_deref(), Ok(&[][..]));
+    let missing = format!("/litty-test-missing-{}", std::process::id());
+    for n in [&name, &missing] {
+        assert_eq!(
+            run(&mut store, &format!("Ga=q,t=s,f=32,s=1,v=1,i=4;{}", b64(n))).as_deref(),
+            Some("i=4;EINVAL:unsupported transmission medium"),
+            "{n}"
+        );
     }
-}
-
-/// `fstat` failing is reported as a stat error: nothing has been mapped yet,
-/// and Linux never maps shared memory at all.
-#[test]
-fn kitty_shared_memory_fstat_failure_reports_stat_error() {
-    assert_eq!(shm_len(-1), Err("EIO:cannot stat shared memory".to_string()));
+    assert_eq!(
+        run(&mut store, &format!("Ga=t,t=s,f=32,s=1,v=1,i=4;{}", b64(&name))).as_deref(),
+        Some("i=4;EINVAL:unsupported transmission medium")
+    );
+    assert!(store.image(4).is_none());
+    // SAFETY: as above.
+    let still_there = unsafe {
+        let fd = libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0);
+        if fd >= 0 { libc::close(fd); }
+        libc::shm_unlink(cname.as_ptr());
+        fd >= 0
+    };
+    assert!(still_there, "the named object must not be unlinked");
 }
 
 #[test]
@@ -311,30 +299,29 @@ fn kitty_file_transmission_security() {
         out
     };
 
-    let mut store = Store::default();
-
-    // 1. Temporary file (t=t) outside temp dir must be rejected with EPERM
-    let fake_temp = "/etc/tty-graphics-protocol-test";
-    let res = run(&mut store, &format!("Ga=t,t=t,f=24,s=1,v=1,i=10;{}", b64(fake_temp)));
-    assert!(res.as_deref().unwrap_or("").contains("EPERM") || res.as_deref().unwrap_or("").contains("ENOENT"));
-
-    // 2. Sensitive paths (t=f) like /etc/passwd or .ssh or hidden dotfiles must be rejected
-    let res = run(&mut store, &format!("Ga=t,t=f,f=24,s=1,v=1,i=11;{}", b64("/etc/passwd")));
-    assert_eq!(res.as_deref(), Some("i=11;EPERM:access denied"));
-    let res_hidden = run(&mut store, &format!("Ga=t,t=f,f=24,s=1,v=1,i=13;{}", b64("/tmp/.env")));
-    assert!(res_hidden.as_deref().unwrap_or("").contains("EPERM") || res_hidden.as_deref().unwrap_or("").contains("ENOENT"));
-
-    // 3. Unauthorized shared memory prefix must be rejected
-    let res_shm = run(&mut store, &format!("Ga=t,t=s,f=24,s=1,v=1,i=14;{}", b64("/arbitrary_shm_seg")));
-    assert_eq!(res_shm.as_deref(), Some("i=14;EPERM:unauthorized shared memory prefix"));
-
-    // 4. Temporary file inside temp dir with tty-graphics-protocol in name is allowed and unlinked
-    let temp_path = std::env::temp_dir().join("tty-graphics-protocol-unittest.raw");
+    // File (`t=f`), temporary file (`t=t`) and shared memory (`t=s`) media
+    // are refused with one reply, whatever the name: nothing is opened,
+    // read or deleted.
+    let temp_path = std::env::temp_dir().join(format!("tty-graphics-protocol-unittest-{}.raw", std::process::id()));
     std::fs::write(&temp_path, [255u8, 0, 0]).expect("write temp file");
-    let path_str = temp_path.to_str().unwrap();
-    let res = run(&mut store, &format!("Ga=t,t=t,f=24,s=1,v=1,i=12;{}", b64(path_str)));
-    assert_eq!(res.as_deref(), Some("i=12;OK"));
-    assert!(!temp_path.exists(), "temp file must be deleted after reading");
+    let temp = temp_path.to_str().unwrap().to_owned();
+    let mut store = Store::default();
+    for (medium, name) in [
+        ("t", "/etc/tty-graphics-protocol-test"),
+        ("t", temp.as_str()),
+        ("f", "/etc/passwd"),
+        ("f", "/tmp/.env"),
+        ("f", temp.as_str()),
+        ("s", "/arbitrary_shm_seg"),
+        ("s", "/kitty-unittest"),
+    ] {
+        let res = run(&mut store, &format!("Ga=t,t={medium},f=24,s=1,v=1,i=12;{}", b64(name)));
+        assert_eq!(res.as_deref(), Some("i=12;EINVAL:unsupported transmission medium"), "t={medium} {name}");
+        assert!(store.image(12).is_none(), "t={medium} {name}");
+    }
+    let kept = temp_path.exists();
+    std::fs::remove_file(&temp_path).expect("remove temp file");
+    assert!(kept, "t=t must not delete the named file");
 }
 
 #[test]
@@ -821,9 +808,15 @@ fn security_task2_file_decode_failures_do_not_reveal_existence() {
             let missing = decode_kitty(&cmd, &payload).unwrap_err();
             std::fs::write(&path, bytes).unwrap();
             let invalid = decode_kitty(&cmd, &payload).unwrap_err();
-            if path.exists() { std::fs::remove_file(&path).unwrap(); }
+            // A file that decodes (one RGB or RGBA pixel) is refused the same way.
+            std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
+            let valid = decode_kitty(&KittyCommand { format: 32, compression: 0, ..cmd }, &payload).unwrap_err();
+            let kept = path.exists();
+            if kept { std::fs::remove_file(&path).unwrap(); }
+            assert!(kept, "medium {} must not delete the file", char::from(medium));
             assert_eq!(invalid, missing, "medium {} format {format} compression {compression}", char::from(medium));
-            assert_eq!(invalid, "EPERM:access denied");
+            assert_eq!(valid, missing, "medium {} format {format} compression {compression}", char::from(medium));
+            assert_eq!(invalid, "EINVAL:unsupported transmission medium");
         }
     }
 }

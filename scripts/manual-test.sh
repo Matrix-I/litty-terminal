@@ -135,6 +135,7 @@ def solid(w, h, rgba):
     return bytes(rgba) * (w * h)
 
 mode = sys.argv[1]
+SHM_NAME = "litty-manual-test-%s" % (sys.argv[2] if len(sys.argv) > 2 else os.getpid())
 if mode == "png":
     send("a=T,f=100,q=2", png(160, 80))
 elif mode == "cells":
@@ -149,14 +150,33 @@ elif mode == "anim":
     send("a=f,i=77,f=32,s=32,v=32,z=400,q=2", solid(32, 32, (40, 200, 80, 255)))
     out.write(b"\x1b_Ga=a,i=77,r=1,z=400,q=2\x1b\\\x1b_Ga=a,i=77,s=3,v=1,q=2\x1b\\")
 elif mode == "shm":
+    # Shared-memory (t=s) transfers are refused (CWE-200): the segment name
+    # comes from whatever prints to the terminal, also a remote host. Create a
+    # real segment and print the transfer for `query` to send (\e escapes, so
+    # no q=2: the refusal reply is checked); the terminal must neither read nor
+    # unlink it, and `img shm-cleanup` removes it afterwards.
     from multiprocessing import shared_memory, resource_tracker
     data = png(160, 80)
-    # The terminal only opens segments named /litty-* (allowlist in src/terminal/graphics/kitty.rs).
-    shm = shared_memory.SharedMemory(create=True, size=len(data), name="litty-%d" % os.getpid())
+    try:
+        shared_memory.SharedMemory(name=SHM_NAME).unlink()  # left over from an aborted run
+    except FileNotFoundError:
+        pass
+    shm = shared_memory.SharedMemory(create=True, size=len(data), name=SHM_NAME)
     shm.buf[:len(data)] = data
-    resource_tracker.unregister(shm._name, "shared_memory")  # the terminal unlinks it
-    send("a=T,f=100,t=s,S=%d,q=2" % len(data), shm._name.encode())
+    resource_tracker.unregister(shm._name, "shared_memory")  # kept until shm-cleanup
+    name = base64.b64encode(shm._name.encode()).decode()
+    out.write(("\\e_Ga=T,i=31,f=100,t=s,S=%d;%s\\e\\\\" % (len(data), name)).encode())
     shm.close()
+elif mode == "shm-cleanup":
+    from multiprocessing import shared_memory
+    try:
+        shm = shared_memory.SharedMemory(name=SHM_NAME)
+    except FileNotFoundError:
+        out.write(b"gone")
+    else:
+        shm.close()
+        shm.unlink()
+        out.write(b"kept")
 elif mode == "placeholder":
     send("a=t,i=42,f=100,q=2", png(160, 80))
     out.write(b"\x1b_Ga=p,U=1,i=42,c=10,r=4,q=2\x1b\\")
@@ -377,13 +397,15 @@ g23() { GROUP="Color emoji and grapheme clusters"
     run "printf '\e[1m😀\e[0m \e[7m👍🏽\e[0m\n'"; verdict "bold / inverse emoji still in color"
 }
 
-g24() { GROUP="Kitty graphics: z-index, placeholders, animation, shm"
+g24() { GROUP="Kitty graphics: z-index, placeholders, animation, shm refused"
     run "img under; printf '\e[3A'; echo 'TEXT OVER THE IMAGE'; printf '\e[41m   red bg   \e[0m\n\n\n'"; verdict "image behind text, red cells cover it"
     run "img deep; printf '\e[3A'; printf '\e[41m   red bg   \e[0m\n\n\n\n'"; verdict "image behind colored cells too"
     run "img placeholder"; verdict "placeholder image 10x4 cells"
     note "tmux: run 'tmux', then 'bash $REPO/scripts/manual-test.sh 24' inside it"
     run "img anim; echo"; verdict "red→blue→green animation, ~0% CPU when scrolled away"
-    run "img shm; echo"; verdict "image via shared memory"
+    query "$(img shm $$)" '\'; auto "t=s refused" "$REPLY_V" '*i=31;EINVAL:unsupported transmission medium*'
+    auto "t=s segment neither read nor unlinked" "$(img shm-cleanup $$)" kept
+    verdict "no image drawn for the shared-memory transfer"
 }
 
 g25() { GROUP="Right-to-left text"

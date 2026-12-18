@@ -1,6 +1,7 @@
 //! Kitty graphics protocol: command parsing, chunked transmission, reply
-//! formatting and the CPU-side decoders (raw RGB/RGBA, PNG, file and
-//! shared-memory media).
+//! formatting and the CPU-side decoders (raw RGB/RGBA, PNG). Only direct
+//! (`t=d`) transmission is accepted; file, temporary file and shared memory
+//! media are refused (see `UNSUPPORTED_MEDIUM`).
 
 use std::time::{Duration, Instant};
 
@@ -37,9 +38,6 @@ pub struct KittyCommand {
     pub src_left: u32,
     pub src_top: u32,
     pub overwrite: bool,
-    /// `S=` / `O=`: bytes to read and where to start, for file and shared memory.
-    pub size: u32,
-    pub offset: u32,
     /// `d=` delete selector.
     pub delete: u8,
 }
@@ -87,8 +85,6 @@ pub fn parse_kitty(body: &[u8]) -> Option<(KittyCommand, &[u8])> {
                 c.src_left = num();
             }
             b"Y" => c.src_top = num(),
-            b"S" => c.size = num(),
-            b"O" => c.offset = num(),
             b"d" => c.delete = ch,
             _ => {}
         }
@@ -264,177 +260,31 @@ impl Store {
     }
 }
 
-fn is_temp_dir(dir: &std::path::Path) -> bool {
-    let temp_dirs = [
-        std::env::temp_dir(),
-        std::path::PathBuf::from("/tmp"),
-        std::path::PathBuf::from("/var/tmp"),
-        #[cfg(target_os = "macos")]
-        std::path::PathBuf::from("/private/tmp"),
-        #[cfg(target_os = "macos")]
-        std::path::PathBuf::from("/private/var/tmp"),
-    ];
-    let Ok(canonical_dir) = dir.canonicalize() else {
-        return false;
-    };
-    temp_dirs.iter().any(|td| {
-        td.canonicalize().is_ok_and(|ctd| canonical_dir.starts_with(&ctd))
-    })
-}
+/// The one reply for file (`t=f`), temporary file (`t=t`) and shared memory
+/// (`t=s`) transmissions, sent before any filesystem or shared memory access.
+/// Their names come from whatever prints to the terminal, also a program on a
+/// remote SSH host: any answer that depended on the named object (read and
+/// decoded, too small, missing) told it which local files exist and their
+/// minimum size (CWE-200), and `t=t` / `t=s` deleted the object once read.
+const UNSUPPORTED_MEDIUM: &str = "EINVAL:unsupported transmission medium";
 
-/// The one reply for every failed `t=f` / `t=t` read or decode. Distinct errors
-/// (`ENOENT` vs `EPERM` vs `EINVAL`) let any program that can print to the
-/// terminal probe which private files exist (CWE-200).
-const FILE_DENIED: &str = "EPERM:access denied";
-
-/// Resolve `.` and `..` without touching the filesystem.
-fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn is_sensitive_path(path: &std::path::Path) -> bool {
-    for c in path.components() {
-        let name = c.as_os_str().to_string_lossy();
-        if name.starts_with('.') && name != "." && name != ".." {
-            return true;
-        }
-    }
-    // APFS and HFS+ are case-insensitive by default: `/ETC/hosts` is `/etc/hosts`.
-    let path_str = if cfg!(target_os = "macos") {
-        path.to_string_lossy().to_lowercase()
-    } else {
-        path.to_string_lossy().into_owned()
-    };
-    let under = |prefix: &str| {
-        path_str.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    if ["/etc", "/private/etc", "/dev", "/proc", "/sys", "/var/root", "/root", "/private/var/root"]
-        .into_iter()
-        .any(under)
-    {
-        return true;
-    }
-    if cfg!(target_os = "macos") {
-        // Keychains, cookies, mail, messages and app containers.
-        if ["/library/keychains", "/private/var/db"].into_iter().any(under) {
-            return true;
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            let lib = std::path::Path::new(&home).join("Library").to_string_lossy().to_lowercase();
-            if under(&lib) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Read a `t=f` (file) or `t=t` (temporary file) transmission. Every
-/// failure, including a missing file, returns [`FILE_DENIED`].
-fn read_file_medium(c: &KittyCommand, raw: Vec<u8>) -> Result<Vec<u8>, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let denied = || FILE_DENIED.to_string();
-    let path_str = String::from_utf8(raw).map_err(|_| denied())?;
-    let path = std::path::Path::new(&path_str);
-    // A relative path would resolve against Litty's own working directory.
-    if !path.is_absolute() {
-        return Err(denied());
-    }
-    // Reject sensitive locations before any filesystem access, so that the
-    // answer cannot depend on whether the file exists.
-    let lexical = lexical_normalize(path);
-    if c.medium == b'f' && is_sensitive_path(&lexical) {
-        return Err(denied());
-    }
-    let canonical = path.canonicalize().map_err(|_| denied())?;
-    if c.medium == b't' {
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !file_name.contains("tty-graphics-protocol")
-            || !path.parent().is_some_and(is_temp_dir)
-            || !canonical.parent().is_some_and(is_temp_dir)
-        {
-            return Err(denied());
-        }
-    } else if is_sensitive_path(&canonical) {
-        return Err(denied());
-    }
-    // O_NOFOLLOW: the canonical path has no symlinks, so one appearing now is a
-    // swap. O_NONBLOCK: never hang on a FIFO. The type and size are checked on
-    // the opened descriptor, not on the path (no TOCTOU window).
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&canonical)
-        .map_err(|_| denied())?;
-    let meta = file.metadata().map_err(|_| denied())?;
-    if !meta.is_file() || meta.len() > STORE_LIMIT as u64 {
-        return Err(denied());
-    }
-    let data = read_range(file, c.offset, c.size).map_err(|_| denied())?;
-    // Temporary files are deleted once read, but only verified temp files.
-    if c.medium == b't' {
-        let _ = std::fs::remove_file(&canonical);
-    }
-    Ok(data)
-}
-
-/// Decode a transmission into `(width, height, rgba)`.
+/// Decode a transmission into `(width, height, rgba)`. Only direct (`t=d`)
+/// data is accepted.
 pub(crate) fn decode_kitty(c: &KittyCommand, payload: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if c.medium != b'd' {
+        return Err(UNSUPPORTED_MEDIUM.into());
+    }
     if matches!(c.format, 24 | 32) {
         let (w, h) = (c.width, c.height);
         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || (w as usize) * (h as usize) > MAX_PIXELS {
             return Err("EINVAL:bad image size".into());
         }
     }
-    let raw = base64_decode(payload).ok_or("EINVAL:bad base64")?;
-    let data = match c.medium {
-        b'd' => raw,
-        b'f' | b't' => read_file_medium(c, raw)?,
-        b's' => {
-            // POSIX shared memory, unlinked once read (as kitty does).
-            let name_str = String::from_utf8(raw.clone()).map_err(|_| "EINVAL:bad name")?;
-            let valid_prefix = name_str.starts_with("/kitty-")
-                || name_str.starts_with("/litty-")
-                || name_str.starts_with("/ghostty-")
-                || name_str.starts_with("/shm-");
-            if !valid_prefix {
-                return Err("EPERM:unauthorized shared memory prefix".into());
-            }
-
-            let name = std::ffi::CString::new(raw).map_err(|_| "EINVAL:bad name")?;
-            // SAFETY: a NUL-terminated name; the descriptor is owned by `file`.
-            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-            if fd < 0 {
-                return Err("ENOENT:shared memory not found".into());
-            }
-            // SAFETY: `fd` is open and owned here; it is closed after the object is unlinked.
-            let data = unsafe {
-                let res = shm_len(fd).and_then(|len| read_shm_bytes(fd, len, c.offset, c.size));
-                libc::shm_unlink(name.as_ptr());
-                libc::close(fd);
-                res
-            };
-            data?
-        }
-        _ => return Err("EINVAL:unsupported transmission medium".into()),
-    };
-    decode_kitty_pixels(c, data).map_err(|error| {
-        if matches!(c.medium, b'f' | b't') { FILE_DENIED.to_string() } else { error }
-    })
+    let data = base64_decode(payload).ok_or("EINVAL:bad base64")?;
+    decode_kitty_pixels(c, data)
 }
 
-/// Decode bytes after reading the medium so file failures share one reply.
+/// Decode the transmitted bytes (zlib, then PNG or raw RGB/RGBA).
 fn decode_kitty_pixels(c: &KittyCommand, data: Vec<u8>) -> DecodedImage {
     let data = if c.compression == b'z' {
         super::png::zlib_decompress_with_limit(&data, STORE_LIMIT).map_err(String::from)?
@@ -480,83 +330,6 @@ pub(super) fn compose_pixel(dst: &mut [u8], src: &[u8], replace: bool) {
         }
     }
     dst[3] = out_a as u8;
-}
-
-/// Length of the shared memory object behind `fd`, from `fstat`.
-pub(super) fn shm_len(fd: libc::c_int) -> Result<usize, String> {
-    // SAFETY: `fstat` only writes the zeroed `stat` it is given; a bad `fd` fails with `EBADF`.
-    let (res, st) = unsafe {
-        let mut st: libc::stat = core::mem::zeroed();
-        (libc::fstat(fd, &mut st), st)
-    };
-    if res != 0 || st.st_size < 0 {
-        return Err("EIO:cannot stat shared memory".to_string());
-    }
-    Ok(st.st_size as usize)
-}
-
-/// Copy `size` bytes (0 = to the end) from `offset` of a shared memory object
-/// whose `fstat` length was `len`. Mapped, since macOS cannot read() shared
-/// memory objects.
-///
-/// # Safety
-/// `fd` must be an open shared memory descriptor; it stays open.
-#[cfg(target_os = "macos")]
-pub(super) unsafe fn read_shm_bytes(fd: libc::c_int, len: usize, offset: u32, size: u32) -> Result<Vec<u8>, String> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: a read-only mapping of `len` bytes, unmapped before returning.
-    unsafe {
-        let ptr = libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
-        if ptr == libc::MAP_FAILED {
-            return Err("EIO:cannot map shared memory".to_string());
-        }
-        let start = (offset as usize).min(len);
-        let end = if size == 0 { len } else { (start + size as usize).min(len) };
-        let res = if end - start > STORE_LIMIT {
-            Err("EINVAL:too large".to_string())
-        } else {
-            Ok(core::slice::from_raw_parts((ptr as *const u8).add(start), end - start).to_vec())
-        };
-        libc::munmap(ptr, len);
-        res
-    }
-}
-
-/// Linux reads instead of mapping: another same-UID process can shrink a
-/// `/dev/shm` object after `fstat`, and touching mapped pages past the new end
-/// raises `SIGBUS` (`MAP_PRIVATE` too). A read just comes back short.
-///
-/// # Safety
-/// `fd` must be an open shared memory descriptor; it stays open.
-#[cfg(not(target_os = "macos"))]
-pub(super) unsafe fn read_shm_bytes(fd: libc::c_int, len: usize, offset: u32, size: u32) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::os::fd::FromRawFd;
-    let start = (offset as usize).min(len);
-    let end = if size == 0 { len } else { (start + size as usize).min(len) };
-    if end - start > STORE_LIMIT {
-        return Err("EINVAL:too large".to_string());
-    }
-    // SAFETY: borrows the caller's descriptor; `ManuallyDrop` leaves closing to the caller.
-    let file = core::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
-    let mut file: &std::fs::File = &file;
-    file.seek(SeekFrom::Start(start as u64)).map_err(|_| "EIO:cannot read shared memory")?;
-    let mut data = Vec::new();
-    file.take((end - start) as u64).read_to_end(&mut data).map_err(|_| "EIO:cannot read shared memory")?;
-    Ok(data)
-}
-
-/// Read `size` bytes (0 = to the end) from `offset`, within the store limit.
-fn read_range(file: std::fs::File, offset: u32, size: u32) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = file;
-    file.seek(SeekFrom::Start(offset as u64)).map_err(|_| "EINVAL:bad offset")?;
-    let limit = if size == 0 { STORE_LIMIT as u64 } else { (size as u64).min(STORE_LIMIT as u64) };
-    let mut data = Vec::new();
-    file.take(limit).read_to_end(&mut data).map_err(|_| "EIO:cannot read")?;
-    Ok(data)
 }
 
 /// Standard base64 (padding optional, whitespace ignored).

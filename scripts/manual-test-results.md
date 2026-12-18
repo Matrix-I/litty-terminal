@@ -156,7 +156,7 @@
 | Kitty graphics: z-index, placeholders, animation, shm | pass | image behind colored cells too |  |
 | Kitty graphics: z-index, placeholders, animation, shm | pass | placeholder image 10x4 cells |  |
 | Kitty graphics: z-index, placeholders, animation, shm | pass | red→blue→green animation, ~0% CPU when scrolled away |  |
-| Kitty graphics: z-index, placeholders, animation, shm | pass | image via shared memory |  |
+| Kitty graphics: z-index, placeholders, animation, shm | changed | image via shared memory | superseded 2026-12-18: `t=s` is now refused (CWE-200); group 24 checks the `EINVAL:unsupported transmission medium` reply instead |
 | Right-to-left text | pass | Hebrew right to left, rest unchanged |  |
 | Right-to-left text | pass | Arabic letters joined, RTL order |  |
 | Right-to-left text | pass | click/drag in Hebrew selects cell under mouse, copy logical order |  |
