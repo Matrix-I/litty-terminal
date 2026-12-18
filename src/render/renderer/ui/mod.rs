@@ -141,6 +141,7 @@ mod tests {
 fn warm_overlay_builders_do_not_allocate() {
     use crate::render::atlas::{Atlas,load_font};
     use crate::terminal::{search::SearchBar,history::{SortMode,MatchResult}};
+    let _gpu = crate::render::backend::TEST_GPU.lock();
     let (device, queue) = crate::render::backend::shared_device_and_queue();
     let mut atlas=Atlas::new(&device,&queue,load_font(&[]),16.0);
     let mut instances=vec![Instance::default();160*40];

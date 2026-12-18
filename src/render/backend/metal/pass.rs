@@ -301,6 +301,7 @@ mod tests {
 
     #[test]
     fn in_flight_wait_returns_after_the_gpu_finishes() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
         let (_device, queue) = shared_device_and_queue();
         let in_flight = InFlight::default();
         let encoder = CommandEncoder::new(&queue);
@@ -318,6 +319,7 @@ mod tests {
 
     #[test]
     fn in_flight_wait_completed_reports_success() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
         let (_device, queue) = shared_device_and_queue();
         let in_flight = InFlight::default();
         CommandEncoder::new(&queue).submit_in_flight(&in_flight);
