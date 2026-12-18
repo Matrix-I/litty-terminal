@@ -20,8 +20,9 @@ enum CommitTarget {
 }
 
 /// Open bars take every commit (as the first line of it, control characters
-/// dropped); otherwise a commit that holds a line break or an escape (an IME
-/// clipboard addon) is pasted, anything else is typed.
+/// dropped); otherwise a commit that holds a line break, an escape or a
+/// control character (an IME clipboard addon) is pasted, anything else is
+/// typed.
 fn commit_target(history_open: bool, search_open: bool, text: &str) -> CommitTarget {
     if history_open {
         CommitTarget::HistorySearch
