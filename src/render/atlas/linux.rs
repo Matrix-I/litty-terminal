@@ -6,7 +6,6 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
 use parking_lot::Mutex;
@@ -682,15 +681,22 @@ pub(super) fn line_metrics(font: &NativeFont, px: f32) -> LineMetrics {
 
 /// System fallback faces (Fontconfig + FreeType), resolved by
 /// [`resolve_deferred_fallbacks`] outside the grid lock.
-static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<NativeFont>>> = LazyLock::new(|| {
+static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<NativeFont, String>>> = LazyLock::new(|| {
     Mutex::new(FallbackFaces::new(Resolver {
         resolve: fontconfig_match,
-        load: open_fallback,
+        key: String::as_str,
+        load: |path| open_fallback(&path),
         has_glyph: |font, ch| font.lookup_glyph_index(ch) != 0,
     }))
 });
-/// Lookups answered `Pending`; the atlas compares it around a rasterization.
-static DEFERRED_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    /// Lookups answered `Pending` on this thread. The atlas compares it around
+    /// a rasterization, a synchronous call on its own thread, so only the
+    /// lookups that call deferred change it: a lookup deferred meanwhile on
+    /// another thread (another window's renderer, a test) is never misread as
+    /// the glyph's own.
+    static DEFERRED_LOOKUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// System fallback when a codepoint is missing from the configured primary and
 /// fallback fonts, from already open faces only: this runs under the grid lock,
@@ -720,15 +726,14 @@ pub(super) fn macos_coretext_rasterize(
 /// Record a lookup answered `Pending`, so the atlas redraws the glyph after
 /// [`resolve_deferred_fallbacks`].
 fn note_deferred() {
-    #[cfg(test)]
-    DEFERRED_HERE.with(|n| n.set(n.get() + 1));
-    DEFERRED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    DEFERRED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
 }
 
-/// Count of fallback lookups deferred so far: a glyph rasterized while it
-/// changed must be redrawn after [`resolve_deferred_fallbacks`].
+/// Count of fallback lookups deferred so far on this thread: a glyph
+/// rasterized while it changed must be redrawn after
+/// [`resolve_deferred_fallbacks`].
 pub(super) fn deferred_fallbacks() -> u32 {
-    DEFERRED_LOOKUPS.load(Ordering::Relaxed)
+    DEFERRED_LOOKUPS.with(std::cell::Cell::get)
 }
 
 /// Match and open the fallback fonts for every deferred codepoint (blocking
@@ -748,8 +753,6 @@ thread_local! {
     static FALLBACK_OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Codepoints passed to Fontconfig, in order.
     static FC_MATCHED: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Lookups answered `Pending`.
-    static DEFERRED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Attempts to open the color emoji font.
     static EMOJI_OPENS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -909,8 +912,8 @@ fn bgra_to_straight_rgba(src: &[u8], width: u32, rows: u32, pitch: i32) -> Optio
 #[cfg(test)]
 mod tests {
     use super::{
-        bgra_to_straight_rgba, macos_coretext_rasterize, parse_font, rasterize_color, resolve_deferred_fallbacks,
-        DEFERRED_HERE, EMOJI_FONT, EMOJI_OPENS, FALLBACK_FACES, FALLBACK_OPENED, FC_MATCHED, LIVE_LIBS,
+        bgra_to_straight_rgba, deferred_fallbacks, macos_coretext_rasterize, parse_font, rasterize_color,
+        resolve_deferred_fallbacks, EMOJI_FONT, EMOJI_OPENS, FALLBACK_FACES, FALLBACK_OPENED, FC_MATCHED, LIVE_LIBS,
     };
     use crate::render::atlas::fallback::Lookup;
 
@@ -918,15 +921,12 @@ mod tests {
         FC_MATCHED.with(|m| m.borrow().iter().filter(|&&c| c == ch).count())
     }
 
-    fn deferred_fallbacks() -> u32 {
-        DEFERRED_HERE.with(std::cell::Cell::get)
-    }
-
     // Codepoints no other test draws. The call records are per thread, and
     // `TEST_GPU` keeps the renderer and atlas tests (the only other callers of
     // `resolve_deferred_fallbacks`) from resolving them meanwhile.
     const CYRILLIC_MULTIOCULAR_O: char = '\u{A66E}';
     const VAI_SYLLABLE_EE: char = '\u{A500}';
+    const CHEROKEE_A: char = '\u{13A0}';
 
     #[test]
     fn fallback_fonts_are_matched_and_opened_only_outside_the_grid_lock() {
@@ -955,6 +955,26 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(opened.len(), unique.len(), "no fallback file opened twice: {opened:?}");
+    }
+
+    /// The atlas compares the count around a rasterization on its own thread,
+    /// so a lookup deferred meanwhile on another thread must not change it, or
+    /// the glyph being drawn is recorded as deferred for nothing.
+    #[test]
+    fn a_lookup_deferred_on_another_thread_is_not_counted_on_this_one() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let before = deferred_fallbacks();
+        std::thread::spawn(|| {
+            let deferred = deferred_fallbacks();
+            let mut buf = vec![0u8; 16 * 32];
+            assert!(!macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, CHEROKEE_A));
+            assert!(deferred_fallbacks() != deferred, "counted on the thread that deferred it");
+        })
+        .join()
+        .unwrap();
+        assert_eq!(deferred_fallbacks(), before, "not counted on this thread");
+        // Leave nothing queued for the exact counts of the other tests.
+        resolve_deferred_fallbacks();
     }
 
     #[test]

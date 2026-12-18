@@ -19,7 +19,6 @@ use parking_lot::Mutex;
 
 #[cfg(target_os = "macos")]
 mod coretext;
-#[cfg(any(test, not(target_os = "macos")))]
 mod fallback;
 mod fonts;
 #[cfg(not(target_os = "macos"))]
@@ -42,7 +41,7 @@ use linux as system;
 
 /// Called by the CoreText benchmark in `app::latency_benchmarks`.
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use coretext::macos_coretext_rasterize;
+pub(crate) use coretext::{macos_coretext_rasterize, resolve_deferred_fallbacks};
 
 const MAX_ATLAS_SIDE: u32 = 4096;
 // Reserve at least four slots: blank and both halves of a wide glyph.
