@@ -67,6 +67,25 @@ pub fn watch_notification_bus(fd: RawFd) -> bool {
     watch_bus_fd(*EPOLL_FD.lock(), fd)
 }
 
+/// Watch the settings portal's bus socket (event 4), from the portal's
+/// opener thread; `false` when it cannot be watched, so the portal closes
+/// instead of letting its signals pile up unread. Adding a socket while the
+/// loop waits in `epoll_wait` is safe, and one already readable wakes it.
+pub fn watch_settings_portal(fd: RawFd) -> bool {
+    watch_portal_fd(*EPOLL_FD.lock(), fd)
+}
+
+fn watch_portal_fd(epoll: Option<RawFd>, fd: RawFd) -> bool {
+    let Some(epoll) = epoll else { return false };
+    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 4 };
+    if unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    eprintln!("litty: cannot watch the settings portal ({err}); light/dark switches are not followed");
+    false
+}
+
 fn watch_bus_fd(epoll: Option<RawFd>, fd: RawFd) -> bool {
     let Some(epoll) = epoll else { return false };
     let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 7 };
@@ -310,9 +329,10 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
 
         *WAKE_EVENTFD.lock() = Some(event_fd);
 
-        // Settings portal bus socket: opened before the first window, so
-        // its theme answer arrives while the app starts up.
-        let portal_fd = watch_portal(epoll_fd);
+        // Settings portal: opened before the first window, so its theme
+        // answer arrives while the app starts up; a hung bus delays startup
+        // only by the portal's bounded startup wait.
+        super::portal::start();
 
         let (tx, rx): (Sender<T>, Receiver<T>) = channel();
         let proxy = EventProxy::from_native_linux(tx, event_fd);
@@ -404,7 +424,7 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
                     } else if tag == 3 {
                         // X11 display socket readable: events will be drained on the next loop cycle
                     } else if tag == 4 {
-                        portal_readable(epoll_fd, portal_fd);
+                        portal_readable(epoll_fd);
                     } else if tag == 5 {
                         // Wayland socket readable (or writable again: the read then
                         // finds nothing, and the next cycle flushes): read now,
@@ -452,36 +472,16 @@ fn deliver_queued<T>(rx: &Receiver<T>, queued: &mut Vec<T>, mut deliver: impl Fn
     }
 }
 
-/// Watch the settings portal's bus socket (event 4). A socket epoll
-/// refuses would never be read: close the portal instead, keeping the theme
-/// it already read, so its signals do not pile up unread.
-fn watch_portal(epoll_fd: RawFd) -> Option<RawFd> {
-    let fd = super::portal::watch_fd()?;
-    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: 4 };
-    if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) } == 0 {
-        return Some(fd);
-    }
-    let err = std::io::Error::last_os_error();
-    eprintln!("litty: cannot watch the settings portal ({err}); light/dark switches are not followed");
-    super::portal::close();
-    None
-}
-
-/// Read the settings portal's bus traffic and report a light/dark switch;
-/// stop watching a bus that went away, or `EPOLLHUP` would spin the loop.
-fn portal_readable(epoll_fd: RawFd, portal_fd: Option<RawFd>) {
-    match super::portal::dispatch() {
-        Ok(Some(theme)) => crate::platform::linux::EVENTS.emit(crate::platform::PlatformEvent::SystemAppearance {
-            dark: theme == crate::platform::gui::Theme::Dark,
-        }),
-        Ok(None) => {}
-        Err(super::portal::Disconnected) => {
-            // Deregister before the socket closes, so a reused fd number is never removed.
-            if let Some(fd) = portal_fd {
-                unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
-            }
-            super::portal::close();
+/// Read the settings portal's bus traffic (it reports a light/dark switch
+/// itself); stop watching a bus that went away, or `EPOLLHUP` would spin
+/// the loop.
+fn portal_readable(epoll_fd: RawFd) {
+    if super::portal::dispatch().is_err() {
+        // Deregister before the socket closes, so a reused fd number is never removed.
+        if let Some(fd) = super::portal::watch_fd() {
+            unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
         }
+        super::portal::close();
     }
 }
 
@@ -561,19 +561,28 @@ mod tests {
         }
     }
 
-    /// A bus socket epoll refuses is never read: the portal is closed, so
-    /// its signals do not pile up unread and the failure is not silent.
+    /// A portal socket epoll refuses is reported, so the portal closes
+    /// (its opener sees `false`) instead of its signals piling up unread.
     #[test]
-    fn a_portal_socket_epoll_refuses_closes_the_portal() {
-        let _serial = super::super::portal::tests::STATE_TESTS.lock();
-        super::super::portal::reopen_for_test();
-        if super::super::portal::watch_fd().is_none() {
-            eprintln!("no settings portal bus; skipping");
-            return;
+    fn portal_sockets_are_watched_only_when_epoll_accepts_them() {
+        assert!(!watch_portal_fd(None, 0), "no event loop");
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(epoll >= 0);
+        assert!(!watch_portal_fd(Some(epoll), -1));
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // A late portal's answer may be on its socket before it is watched.
+        assert_eq!(unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) }, 1);
+        assert!(watch_portal_fd(Some(epoll), pipe[0]));
+        let mut events: [libc::epoll_event; 1] = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::epoll_wait(epoll, events.as_mut_ptr(), 1, 0) }, 1, "already readable wakes the loop");
+        let token = events[0].u64;
+        assert_eq!(token, 4, "the portal's event");
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+            libc::close(epoll);
         }
-        assert_eq!(watch_portal(-1), None);
-        assert_eq!(super::super::portal::dispatch(), Err(super::super::portal::Disconnected));
-        super::super::portal::reopen_for_test();
     }
 
     /// A PTY wake-up re-arms its waker and renders; output arriving during

@@ -4,7 +4,10 @@
 //! settings portal publish it on X11 and Wayland alike.
 
 use std::ffi::{c_char, c_int, CStr};
+use std::io;
 use std::os::fd::RawFd;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -26,6 +29,20 @@ member='SettingChanged',path='/org/freedesktop/portal/desktop',arg0='org.freedes
 /// its first answer, so it opens in the right theme; a later answer still
 /// applies, as a theme change.
 const FIRST_READ_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long the event loop's startup (and so the first window) waits for
+/// the portal's bus to open on the opener thread. The bus normally opens
+/// in a few milliseconds, so the first window still gets the real theme
+/// (then `FIRST_READ_WAIT` for its answer); a hung bus delays startup by
+/// no more than this, the window opens in the dark default, and a portal
+/// that opens later switches it with a `SystemAppearance` event.
+const STARTUP_WAIT: Duration = Duration::from_millis(200);
+/// How long the opener thread waits for the bus to open before it gives up
+/// (`Closed`, never retried). Past libdbus's default 25 s wait for the
+/// `Hello` reply, so it only ends an open that hangs where libdbus sets no
+/// timeout (a blocking `connect`, such as a `tcp:` address to an
+/// unreachable host or a full socket backlog).
+const OPEN_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What is left of `FIRST_READ_WAIT` once `elapsed` passed since opening.
 fn first_read_wait_left(elapsed: std::time::Duration) -> std::time::Duration {
@@ -127,14 +144,20 @@ struct Portal {
     opened_at: std::time::Instant,
 }
 
-// The connection is only used under `PORTAL`'s lock.
+// The connection is used by one thread at a time: the opener's inner
+// thread until it hands the portal over, then only under `PORTAL`'s lock.
 unsafe impl Send for Portal {}
 
 impl Portal {
+    /// Blocks until the bus answers `Hello` (libdbus waits up to its default
+    /// 25 s), so it runs on the opener thread, never the event loop's.
     fn open() -> Option<Self> {
-        let address = dbus::session_address()?;
+        Self::open_at(&dbus::session_address()?)
+    }
+
+    fn open_at(address: &CStr) -> Option<Self> {
         let lib = DBusLib::load()?;
-        let (conn, fd) = dbus::open_session(&lib, &address)?;
+        let (conn, fd) = dbus::open_session(&lib, address)?;
         // Subscribe before reading, so a switch in between is not lost.
         // No error out-parameter: the match is sent without waiting for the reply.
         unsafe { (lib.dbus_bus_add_match)(conn, CHANGE_MATCH.as_ptr(), std::ptr::null_mut()) };
@@ -173,23 +196,27 @@ impl Portal {
     }
 
     /// Take an answer already sent, then wait for one for what is left of
-    /// `FIRST_READ_WAIT`.
-    fn wait_for_first_answer(&mut self) {
+    /// `FIRST_READ_WAIT`; the new theme when it changed.
+    fn wait_for_first_answer(&mut self) -> Option<Theme> {
+        let mut changed = None;
         if self.pending.is_some() {
             unsafe { (self.lib.dbus_connection_read_write)(self.conn, 0) };
-            self.drain();
+            changed = self.drain();
         }
         let left = first_read_wait_left(self.opened_at.elapsed());
         if !left.is_zero() {
-            self.wait_for_read(left);
+            changed = self.wait_for_read(left).or(changed);
         }
+        changed
     }
 
     /// Process bus traffic until the pending read is answered or `limit`
     /// passed; a missing portal answers with an error at once, so this
-    /// only bounds a hung or slow-starting one.
-    fn wait_for_read(&mut self, limit: std::time::Duration) {
+    /// only bounds a hung or slow-starting one. The new theme when it
+    /// changed.
+    fn wait_for_read(&mut self, limit: std::time::Duration) -> Option<Theme> {
         let deadline = std::time::Instant::now() + limit;
+        let mut changed = None;
         while self.pending.is_some() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -199,8 +226,9 @@ impl Portal {
             if unsafe { (self.lib.dbus_connection_read_write)(self.conn, millis) } == 0 {
                 break;
             }
-            self.drain();
+            changed = self.drain().or(changed);
         }
+        changed
     }
 
     /// Handle every queued message; the new theme when it changed.
@@ -257,68 +285,242 @@ impl Drop for Portal {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Disconnected;
 
-enum State {
+/// What the opener and the event loop need from the portal connection; the
+/// tests stand in a connection that needs no D-Bus.
+trait Connection: Send + 'static {
+    /// The bus socket the event loop watches.
+    fn fd(&self) -> RawFd;
+    /// The last theme the portal reported.
+    fn theme(&self) -> Option<Theme>;
+    /// Wait (briefly) for the first read's answer; the new theme when it changed.
+    fn first_answer(&mut self) -> Option<Theme>;
+    /// Read what the bus sent; the new theme when it changed.
+    fn dispatch(&mut self) -> Result<Option<Theme>, Disconnected>;
+}
+
+impl Connection for Portal {
+    fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    fn theme(&self) -> Option<Theme> {
+        self.theme
+    }
+
+    fn first_answer(&mut self) -> Option<Theme> {
+        self.wait_for_first_answer()
+    }
+
+    fn dispatch(&mut self) -> Result<Option<Theme>, Disconnected> {
+        Portal::dispatch(self)
+    }
+}
+
+enum State<P> {
     Unopened,
-    Open(Box<Portal>),
+    /// The opener thread is opening the bus. `announce` once startup
+    /// stopped waiting for it: the first window then opened in the dark
+    /// default, so the theme the portal reports is sent as an event.
+    Opening { announce: bool },
+    Open { portal: Box<P>, announce: bool },
     /// No portal, or its bus went away: the last theme it reported stays.
     Closed(Option<Theme>),
 }
 
-static PORTAL: Mutex<State> = Mutex::new(State::Unopened);
+static PORTAL: Mutex<State<Portal>> = Mutex::new(State::Unopened);
 
-fn with_portal<R>(f: impl FnOnce(&mut Portal) -> R) -> Option<R> {
-    let mut state = PORTAL.lock();
-    if matches!(*state, State::Unopened) {
-        *state = Portal::open().map_or(State::Closed(None), |p| State::Open(Box::new(p)));
+/// A job for the opener thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// How the portal is opened and watched, and where theme changes go: the
+/// app's event loop, or a test's stand-ins.
+struct Hooks<P> {
+    /// Opens the bus; may block, so it runs on a thread `spawn` starts.
+    open: fn() -> Option<P>,
+    spawn: fn(Job) -> io::Result<()>,
+    /// Watches the bus socket; `false` closes the portal.
+    watch: fn(RawFd) -> bool,
+    /// Reports a theme change to the app.
+    emit: fn(Theme),
+    /// How long startup waits for the open (`STARTUP_WAIT` in the app).
+    startup_wait: Duration,
+    /// How long the bus may take to open (`OPEN_DEADLINE` in the app).
+    deadline: Duration,
+}
+
+impl<P> Clone for Hooks<P> {
+    fn clone(&self) -> Self {
+        *self
     }
-    match &mut *state {
-        State::Open(portal) => Some(f(portal)),
-        _ => None,
+}
+
+impl<P> Copy for Hooks<P> {}
+
+fn spawn_opener(job: Job) -> io::Result<()> {
+    std::thread::Builder::new().name("litty-portal".into()).spawn(job).map(drop)
+}
+
+fn emit_appearance(theme: Theme) {
+    crate::platform::linux::EVENTS
+        .emit(crate::platform::PlatformEvent::SystemAppearance { dark: theme == Theme::Dark });
+}
+
+const APP_HOOKS: Hooks<Portal> = Hooks {
+    open: Portal::open,
+    spawn: spawn_opener,
+    watch: super::app::watch_settings_portal,
+    emit: emit_appearance,
+    startup_wait: STARTUP_WAIT,
+    deadline: OPEN_DEADLINE,
+};
+
+/// Open the portal on the opener thread (once per process), and wait for
+/// it at most `STARTUP_WAIT`, so a hung session bus never holds up the
+/// event loop's startup and the first window. Called by the event loop
+/// before the first window, so the theme answer arrives while the app
+/// starts up; the opener watches the bus socket itself.
+pub fn start() {
+    start_in(&PORTAL, APP_HOOKS);
+}
+
+fn start_in<P: Connection>(slot: &'static Mutex<State<P>>, hooks: Hooks<P>) {
+    let (done, finished) = mpsc::sync_channel(1);
+    {
+        let mut state = slot.lock();
+        if !matches!(*state, State::Unopened) {
+            return;
+        }
+        // The opener takes the lock only once the bus is open, after this
+        // has set `Opening` and let go of it.
+        match (hooks.spawn)(Box::new(move || finish_open(slot, hooks, done))) {
+            Ok(()) => *state = State::Opening { announce: false },
+            Err(error) => {
+                eprintln!("litty: cannot open the settings portal ({error}); light/dark switches are not followed");
+                *state = State::Closed(None);
+                return;
+            }
+        }
     }
+    if finished.recv_timeout(hooks.startup_wait).is_err()
+        && let State::Opening { announce } = &mut *slot.lock()
+    {
+        *announce = true;
+    }
+}
+
+/// The opener thread: open the bus on an inner thread and wait for it at
+/// most `hooks.deadline`, so one that never returns strands only that
+/// thread; then watch its socket and hand it over to `slot`. No bus, or
+/// none in time, closes the portal for good. A bus opened after the wait
+/// ended, or after the portal was closed meanwhile, is closed unused.
+fn finish_open<P: Connection>(slot: &Mutex<State<P>>, hooks: Hooks<P>, done: mpsc::SyncSender<()>) {
+    let (sent, received) = mpsc::sync_channel(1);
+    let open = hooks.open;
+    // A bus that opens after the wait finds the receiver gone, and the
+    // failed send drops (closes) it.
+    let opened = match (hooks.spawn)(Box::new(move || drop(sent.send(open())))) {
+        Ok(()) => match received.recv_timeout(hooks.deadline) {
+            Ok(opened) => opened,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("litty: the settings portal did not open in time; light/dark switches are not followed");
+                None
+            }
+            // The open panicked.
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        },
+        Err(error) => {
+            eprintln!("litty: cannot open the settings portal ({error}); light/dark switches are not followed");
+            None
+        }
+    };
+    let mut state = slot.lock();
+    let State::Opening { announce } = *state else {
+        drop(state);
+        drop(opened);
+        return;
+    };
+    // Watched under the lock: the event loop's read of a socket already
+    // readable then finds the portal open, not still opening.
+    *state = match opened {
+        Some(portal) if (hooks.watch)(portal.fd()) => State::Open { portal: Box::new(portal), announce },
+        _ => State::Closed(None),
+    };
+    drop(state);
+    // Startup may have stopped waiting already.
+    let _ = done.send(());
 }
 
 /// The desktop's light/dark preference; `None` without a settings portal,
-/// before its first answer, or when it states no preference.
+/// while it is still opening, before its first answer, or when it states
+/// no preference.
 pub fn system_theme() -> Option<Theme> {
-    with_portal(|p| {
-        p.wait_for_first_answer();
-        p.theme
-    })
-    .unwrap_or_else(|| match &*PORTAL.lock() {
-        State::Closed(theme) => *theme,
-        _ => None,
-    })
+    system_theme_in(&PORTAL, APP_HOOKS)
 }
 
-/// The bus socket to watch for preference changes.
+fn system_theme_in<P: Connection>(slot: &'static Mutex<State<P>>, hooks: Hooks<P>) -> Option<Theme> {
+    start_in(slot, hooks);
+    let mut state = slot.lock();
+    let (theme, changed) = match &mut *state {
+        State::Open { portal, announce } => {
+            let changed = portal.first_answer();
+            // A late portal's first answer taken here would otherwise never
+            // reach the windows that opened in the default.
+            (portal.theme(), changed.filter(|_| *announce))
+        }
+        State::Closed(theme) => (*theme, None),
+        State::Unopened | State::Opening { .. } => (None, None),
+    };
+    drop(state);
+    if let Some(theme) = changed {
+        (hooks.emit)(theme);
+    }
+    theme
+}
+
+/// The bus socket the event loop watches, while the portal is open.
 pub fn watch_fd() -> Option<RawFd> {
-    with_portal(|p| p.fd)
+    watch_fd_in(&PORTAL)
 }
 
-/// Handle bus traffic after `watch_fd` became readable: the new theme when
-/// the preference changed (dark again when it no longer states one).
-/// `Err` once the bus is gone: the caller stops watching the socket, then
-/// calls `close`.
-pub fn dispatch() -> Result<Option<Theme>, Disconnected> {
-    match &mut *PORTAL.lock() {
-        State::Open(portal) => portal.dispatch(),
-        _ => Err(Disconnected),
+fn watch_fd_in<P: Connection>(slot: &Mutex<State<P>>) -> Option<RawFd> {
+    match &*slot.lock() {
+        State::Open { portal, .. } => Some(portal.fd()),
+        _ => None,
     }
 }
 
-/// Forget the connection state, so the next call opens the portal again.
-#[cfg(test)]
-pub fn reopen_for_test() {
-    *PORTAL.lock() = State::Unopened;
+/// Handle bus traffic after `watch_fd` became readable, and report a
+/// light/dark switch to the app (dark again when the portal no longer
+/// states a preference), the portal's first answer included. `Err` once
+/// the bus is gone: the caller stops watching the socket, then calls
+/// `close`.
+pub fn dispatch() -> Result<(), Disconnected> {
+    dispatch_in(&PORTAL, APP_HOOKS)
 }
 
-/// Drop the connection (and its socket), keeping the last known theme.
+fn dispatch_in<P: Connection>(slot: &Mutex<State<P>>, hooks: Hooks<P>) -> Result<(), Disconnected> {
+    let changed = match &mut *slot.lock() {
+        State::Open { portal, .. } => portal.dispatch()?,
+        _ => return Err(Disconnected),
+    };
+    if let Some(theme) = changed {
+        (hooks.emit)(theme);
+    }
+    Ok(())
+}
+
+/// Drop the connection (and its socket), keeping the last known theme. A
+/// portal still opening is closed unused once it opens.
 pub fn close() {
-    let mut state = PORTAL.lock();
+    close_in(&PORTAL);
+}
+
+fn close_in<P: Connection>(slot: &Mutex<State<P>>) {
+    let mut state = slot.lock();
     let theme = match &*state {
-        State::Open(portal) => portal.theme,
+        State::Open { portal, .. } => portal.theme(),
         State::Closed(theme) => *theme,
-        State::Unopened => None,
+        State::Unopened | State::Opening { .. } => None,
     };
     *state = State::Closed(theme);
 }
@@ -484,22 +686,447 @@ pub(super) mod tests {
         *PORTAL.lock() = saved;
     }
 
+    /// Bound for every test-side wait on the opener thread.
+    const OPENER_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Starts an opener thread (the opener, or its inner open) whose handle
+    /// `join_openers` takes, so a test can wait for it without sleeping.
+    fn spawn_joinable(job: Job, handles: &Mutex<Vec<std::thread::JoinHandle<()>>>) -> io::Result<()> {
+        handles.lock().push(std::thread::Builder::new().spawn(job)?);
+        Ok(())
+    }
+
+    /// Joins every opener thread, including the inner open each one starts.
+    fn join_openers(handles: &Mutex<Vec<std::thread::JoinHandle<()>>>) {
+        // Popped outside the join: the opener pushes its inner thread meanwhile.
+        loop {
+            let next = handles.lock().pop();
+            let Some(handle) = next else { break };
+            handle.join().expect("opener thread");
+        }
+    }
+
+    /// Runs `f` on its own thread and returns its result, or `None` when it
+    /// has not returned within `OPENER_DEADLINE`.
+    fn within<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The receiver is gone only when the test already failed.
+            let _ = done.send(f());
+        });
+        result.recv_timeout(OPENER_DEADLINE).ok()
+    }
+
+    /// A portal connection without D-Bus: `answer` is the first read's
+    /// answer, already on its socket.
+    struct Fake {
+        fd: RawFd,
+        theme: Option<Theme>,
+        answer: Option<Option<Theme>>,
+        dropped: &'static std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fake {
+        fn answering(answer: Option<Theme>, dropped: &'static std::sync::atomic::AtomicUsize) -> Self {
+            Self { fd: 42, theme: None, answer: Some(answer), dropped }
+        }
+
+        /// Take the answer, as `drain` does: the new theme when it changed.
+        fn take_answer(&mut self) -> Option<Theme> {
+            let theme = self.answer.take()?;
+            (theme != self.theme).then(|| {
+                self.theme = theme;
+                theme.unwrap_or(Theme::Dark)
+            })
+        }
+    }
+
+    impl Connection for Fake {
+        fn fd(&self) -> RawFd {
+            self.fd
+        }
+
+        fn theme(&self) -> Option<Theme> {
+            self.theme
+        }
+
+        fn first_answer(&mut self) -> Option<Theme> {
+            self.take_answer()
+        }
+
+        fn dispatch(&mut self) -> Result<Option<Theme>, Disconnected> {
+            Ok(self.take_answer())
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Blocks like a bus that does not answer `Hello`, until the test lets
+    /// go of `release`.
+    fn hang(release: &Mutex<Option<mpsc::Receiver<()>>>) {
+        let released = release.lock().take().expect("opened once");
+        let _ = released.recv_timeout(OPENER_DEADLINE);
+    }
+
+    /// Regression: the event loop opened the portal's session bus itself,
+    /// under `PORTAL`, before the first window, so a bus that did not
+    /// answer `Hello` held up startup (no window) for up to libdbus's 25 s.
+    /// Startup now waits for the opener thread only `startup_wait`, the
+    /// first window gets the dark default without blocking, and no socket
+    /// is watched while the bus is still opening.
+    #[test]
+    fn a_hung_bus_never_holds_up_startup() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            open: || {
+                hang(&RELEASE);
+                None
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| panic!("no bus to watch"),
+            emit: |theme| panic!("nothing to report: {theme:?}"),
+            startup_wait: Duration::from_millis(20),
+            deadline: OPENER_DEADLINE,
+        };
+
+        let started = within(move || start_in(&SLOT, hooks));
+        let theme = started.is_some().then(|| within(move || system_theme_in(&SLOT, hooks))).flatten();
+        // Let the opener go before asserting, so a failure leaks no thread.
+        let _ = release.send(());
+        assert!(started.is_some(), "startup blocked while the bus opened");
+        assert_eq!(theme.expect("the first window blocked while the bus opened"), None, "dark default");
+        join_openers(&OPENERS);
+        assert!(matches!(*SLOT.lock(), State::Closed(None)), "no bus: closed");
+        assert_eq!(watch_fd_in(&SLOT), None);
+        assert_eq!(dispatch_in(&SLOT, hooks), Err(Disconnected));
+        assert_eq!(system_theme_in(&SLOT, hooks), None);
+        assert!(OPENERS.lock().is_empty(), "a failed portal is not opened again");
+    }
+
+    /// An open that never returns gives up by itself at the deadline: the
+    /// portal closes for good (no retry), and the bus that opens after all
+    /// is closed unused.
+    #[test]
+    fn a_hung_open_falls_back_by_itself_at_the_deadline() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            open: || {
+                hang(&RELEASE);
+                Some(Fake::answering(Some(Theme::Light), &DROPPED))
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| panic!("a bus past the deadline is not watched"),
+            emit: |theme| panic!("nothing to report: {theme:?}"),
+            // Startup waits for the opener's verdict, which the deadline gives.
+            startup_wait: OPENER_DEADLINE,
+            deadline: Duration::ZERO,
+        };
+
+        let started = within(move || start_in(&SLOT, hooks));
+        let state_closed = matches!(*SLOT.lock(), State::Closed(None));
+        let _ = release.send(());
+        assert!(started.is_some(), "startup blocked while the bus opened");
+        assert!(state_closed, "the opener gave up at the deadline, before the open returned");
+        join_openers(&OPENERS);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1, "the late bus is closed");
+        assert_eq!(system_theme_in(&SLOT, hooks), None);
+        assert_eq!(watch_fd_in(&SLOT), None);
+        assert!(OPENERS.lock().is_empty(), "not opened again");
+    }
+
+    /// A portal that opens after startup stopped waiting is watched by the
+    /// opener, and its first answer reaches the app as a theme change when
+    /// the event loop reads it: the first window opened in the dark
+    /// default, so no later `SettingChanged` is needed to switch it.
+    #[test]
+    fn a_late_portal_is_watched_and_reports_its_first_theme() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static WATCHED: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
+        static EMITTED: Mutex<Vec<Theme>> = Mutex::new(Vec::new());
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            open: || {
+                hang(&RELEASE);
+                Some(Fake::answering(Some(Theme::Light), &DROPPED))
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |fd| {
+                WATCHED.lock().push(fd);
+                true
+            },
+            emit: |theme| EMITTED.lock().push(theme),
+            startup_wait: Duration::ZERO,
+            deadline: OPENER_DEADLINE,
+        };
+
+        let first_window = within(move || {
+            start_in(&SLOT, hooks);
+            system_theme_in(&SLOT, hooks)
+        });
+        let _ = release.send(());
+        let first_window = first_window.expect("startup blocked while the bus opened");
+        assert_eq!(first_window, None, "dark default");
+        join_openers(&OPENERS);
+        assert_eq!(*WATCHED.lock(), [42], "the opener watches the late socket");
+        assert_eq!(watch_fd_in(&SLOT), Some(42));
+        assert!(EMITTED.lock().is_empty(), "nothing read yet");
+        assert_eq!(dispatch_in(&SLOT, hooks), Ok(()));
+        assert_eq!(*EMITTED.lock(), [Theme::Light], "the first answer switches the windows");
+        assert_ne!(Some(Theme::Light), first_window, "it differs from the theme the first window opened in");
+        assert_eq!(system_theme_in(&SLOT, hooks), Some(Theme::Light), "later windows open light");
+        assert_eq!(*EMITTED.lock(), [Theme::Light], "reported once");
+        close_in(&SLOT);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A window that asks a late portal before the event loop read its
+    /// first answer takes the answer itself; it is still reported, so the
+    /// windows that opened in the dark default switch too.
+    #[test]
+    fn a_late_portals_first_answer_taken_by_a_window_is_still_reported() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static EMITTED: Mutex<Vec<Theme>> = Mutex::new(Vec::new());
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock() = Some(released);
+        let hooks = Hooks {
+            open: || {
+                hang(&RELEASE);
+                Some(Fake::answering(Some(Theme::Light), &DROPPED))
+            },
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| true,
+            emit: |theme| EMITTED.lock().push(theme),
+            startup_wait: Duration::ZERO,
+            deadline: OPENER_DEADLINE,
+        };
+
+        let first_window = within(move || {
+            start_in(&SLOT, hooks);
+            system_theme_in(&SLOT, hooks)
+        });
+        let _ = release.send(());
+        let first_window = first_window.expect("startup blocked while the bus opened");
+        assert_eq!(first_window, None, "window 1 opens in the dark default");
+        join_openers(&OPENERS);
+        // Window 2 takes the answer before the event loop reads it.
+        assert_eq!(system_theme_in(&SLOT, hooks), Some(Theme::Light));
+        // Window 1 is switched by the event (`switch_system_appearance`
+        // compares per window, so window 2 having set the scheme does not
+        // hide it).
+        assert_eq!(*EMITTED.lock(), [Theme::Light], "window 1 is told");
+        assert_ne!(Some(Theme::Light), first_window);
+        assert_eq!(dispatch_in(&SLOT, hooks), Ok(()));
+        assert_eq!(*EMITTED.lock(), [Theme::Light], "reported once");
+        close_in(&SLOT);
+    }
+
+    /// A bus that opens within the startup wait behaves as before: the
+    /// first window gets the portal's theme synchronously, and no event is
+    /// sent for the theme it opened in.
+    #[test]
+    fn a_fast_open_keeps_the_synchronous_first_theme() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static EMITTED: Mutex<Vec<Theme>> = Mutex::new(Vec::new());
+        let hooks = Hooks {
+            open: || Some(Fake::answering(Some(Theme::Light), &DROPPED)),
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| true,
+            emit: |theme| EMITTED.lock().push(theme),
+            // Returns as soon as the opener is done.
+            startup_wait: OPENER_DEADLINE,
+            deadline: OPENER_DEADLINE,
+        };
+
+        let first_window = within(move || {
+            start_in(&SLOT, hooks);
+            system_theme_in(&SLOT, hooks)
+        });
+        join_openers(&OPENERS);
+        assert_eq!(first_window.expect("startup returned"), Some(Theme::Light));
+        assert!(matches!(*SLOT.lock(), State::Open { announce: false, .. }));
+        assert_eq!(dispatch_in(&SLOT, hooks), Ok(()));
+        assert!(EMITTED.lock().is_empty(), "the window opened in the theme already: {:?}", EMITTED.lock());
+        close_in(&SLOT);
+    }
+
+    /// A socket the event loop cannot watch (no loop, or epoll refuses it)
+    /// closes the portal, so its signals do not pile up unread; so does an
+    /// opener thread that cannot start.
+    #[test]
+    fn an_unwatched_portal_or_no_opener_thread_means_no_portal() {
+        static SLOT: Mutex<State<Fake>> = Mutex::new(State::Unopened);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let hooks = Hooks {
+            open: || Some(Fake::answering(Some(Theme::Light), &DROPPED)),
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| false,
+            emit: |theme| panic!("nothing to report: {theme:?}"),
+            startup_wait: OPENER_DEADLINE,
+            deadline: OPENER_DEADLINE,
+        };
+        start_in(&SLOT, hooks);
+        join_openers(&OPENERS);
+        assert!(matches!(*SLOT.lock(), State::Closed(None)));
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1, "the unwatched bus is closed");
+
+        *SLOT.lock() = State::Unopened;
+        let no_thread = Hooks { spawn: |_| Err(io::Error::from(io::ErrorKind::WouldBlock)), ..hooks };
+        assert_eq!(system_theme_in(&SLOT, no_thread), None);
+        assert!(matches!(*SLOT.lock(), State::Closed(None)));
+    }
+
     /// A window that asks after the first wait ran out still gets the
     /// answer already on the socket, instead of opening in the dark default
-    /// and flipping when the event loop reads it.
+    /// and flipping when the event loop reads it (on the real session bus).
     #[test]
     fn a_late_first_read_takes_the_answer_already_sent() {
-        let _serial = STATE_TESTS.lock();
-        reopen_for_test();
-        let answered = system_theme();
-        reopen_for_test();
-        if watch_fd().is_none() {
+        static SLOT: Mutex<State<Portal>> = Mutex::new(State::Unopened);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        let hooks = Hooks {
+            open: Portal::open,
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |_| true,
+            emit: |_| {},
+            startup_wait: OPENER_DEADLINE,
+            deadline: OPENER_DEADLINE,
+        };
+        let answered = system_theme_in(&SLOT, hooks);
+        join_openers(&OPENERS);
+        *SLOT.lock() = State::Unopened;
+        start_in(&SLOT, hooks);
+        join_openers(&OPENERS);
+        if watch_fd_in(&SLOT).is_none() {
             eprintln!("no settings portal bus; skipping");
             return;
         }
         std::thread::sleep(FIRST_READ_WAIT * 3);
-        assert_eq!(system_theme(), answered);
-        reopen_for_test();
+        assert_eq!(system_theme_in(&SLOT, hooks), answered);
+        close_in(&SLOT);
+    }
+
+    /// A bus with no service directories, so nothing (no desktop's
+    /// xdg-desktop-portal) can be activated on it.
+    const PRIVATE_BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:dir=DIR</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+    /// A private `dbus-daemon` (no portal service on it).
+    struct PrivateBus {
+        daemon: std::process::Child,
+        address: std::ffi::CString,
+        dir: std::path::PathBuf,
+    }
+
+    impl PrivateBus {
+        fn start() -> Option<Self> {
+            use std::io::BufRead;
+            let dir = std::env::temp_dir().join(format!("litty-portal-bus-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let config = dir.join("bus.conf");
+            std::fs::write(&config, PRIVATE_BUS_CONFIG.replace("DIR", &dir.display().to_string())).unwrap();
+            let spawned = std::process::Command::new("dbus-daemon")
+                .args(["--nofork", "--print-address=1"])
+                .arg(format!("--config-file={}", config.display()))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let mut daemon = match spawned {
+                Ok(daemon) => daemon,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("dbus-daemon not installed; skipping");
+                    std::fs::remove_dir(&dir).unwrap();
+                    return None;
+                }
+                Err(error) => panic!("dbus-daemon did not start: {error}"),
+            };
+            let mut line = String::new();
+            let stdout = daemon.stdout.take().unwrap();
+            std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
+            let address = std::ffi::CString::new(line.trim()).unwrap();
+            Some(Self { daemon, address, dir })
+        }
+    }
+
+    // Reports instead of panicking: a panic while a failed test unwinds aborts.
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            if let Ok(None) = self.daemon.try_wait()
+                && let Err(error) = self.daemon.kill().and_then(|()| self.daemon.wait().map(drop))
+            {
+                eprintln!("dbus-daemon {} left running: {error}", self.daemon.id());
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                eprintln!("{} left behind: {error}", self.dir.display());
+            }
+        }
+    }
+
+    /// On a real bus, the opener thread opens the portal, watches its
+    /// socket and hands it over; a bus without a portal states no
+    /// preference, so nothing is reported and windows keep the default.
+    #[test]
+    fn a_real_bus_opens_on_the_opener_thread_and_is_watched() {
+        static SLOT: Mutex<State<Portal>> = Mutex::new(State::Unopened);
+        static OPENERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+        static ADDRESS: Mutex<Option<std::ffi::CString>> = Mutex::new(None);
+        static WATCHED: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
+        if lib().is_none() {
+            return;
+        }
+        let Some(daemon) = PrivateBus::start() else { return };
+        *ADDRESS.lock() = Some(daemon.address.clone());
+        let hooks = Hooks {
+            open: || Portal::open_at(ADDRESS.lock().as_deref().expect("bus address")),
+            spawn: |job| spawn_joinable(job, &OPENERS),
+            watch: |fd| {
+                WATCHED.lock().push(fd);
+                true
+            },
+            emit: |theme| panic!("no portal, no preference: {theme:?}"),
+            startup_wait: OPENER_DEADLINE,
+            deadline: OPENER_DEADLINE,
+        };
+        start_in(&SLOT, hooks);
+        join_openers(&OPENERS);
+        let fd = watch_fd_in(&SLOT).expect("the private bus opened");
+        assert!(fd >= 0);
+        assert_eq!(*WATCHED.lock(), [fd], "the opener watched the portal's socket");
+        assert_eq!(system_theme_in(&SLOT, hooks), None);
+        assert_eq!(dispatch_in(&SLOT, hooks), Ok(()));
+        close_in(&SLOT);
+        drop(daemon);
     }
 
     /// The first window waits for the portal's answer only for what is

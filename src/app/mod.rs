@@ -35,7 +35,6 @@ use state::State;
 use tabs::confirm_close;
 use tabs::end_tab_drag;
 use terminal_io::handle_terminal_requests;
-use window::apply_system_appearance;
 use tab_tearoff::{adopt_dropped_tab, follow_torn_window, restore_tab, set_pointer_from_screen, tab_bar_hit_x};
 use tabs::drag_tab;
 use window::create_window;
@@ -47,7 +46,6 @@ use window::sync_all_tabs;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use crate::terminal::grid;
 use crate::render::frame_metrics;
 use crate::{bench, update};
 use crate::platform;
@@ -455,12 +453,7 @@ impl EventHandler<AppEvent> for App {
                 }
                 self.process_window_requests(event_loop);
             }
-            AppEvent::SystemAppearance { dark } => {
-                if dark != grid::color_scheme_is_dark() {
-                    grid::set_color_scheme_dark(dark);
-                    self.windows.iter_mut().for_each(apply_system_appearance);
-                }
-            }
+            AppEvent::SystemAppearance { dark } => window::switch_system_appearance(&mut self.windows, dark),
             AppEvent::Reopen => self.on_reopen(event_loop),
             AppEvent::UpdateCheckResult(result) => self.on_update_check_result(result),
             AppEvent::UpdateInstallResult(result) => {

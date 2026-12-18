@@ -36,6 +36,10 @@ pub(super) struct State {
     /// Secure Keyboard Entry requested (macOS); held only while focused.
     pub(super) secure_input: bool,
     pub(super) config: config::Config,
+    /// The color scheme this window opened in or last applied, so a system
+    /// appearance switch reaches it even after another window already set
+    /// the global scheme (`switch_system_appearance`).
+    pub(super) color_scheme_dark: bool,
     pub(super) config_mtime: Option<std::time::SystemTime>,
     /// Keys whose press Litty handled itself (shortcuts, search box), so their
     /// release is not reported to a Kitty-protocol application either.
