@@ -806,6 +806,15 @@ pub(super) fn rasterize_text_cluster(_buf: &mut [u8], _w: u32, _h: u32, _baselin
     false
 }
 
+/// No-op: CoreText (macOS) typesets lines during [`unlocked`]; here clusters
+/// have no system shaping path.
+pub(super) fn unlocked<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// No-op: no typeset lines are kept here.
+pub(super) fn release_typeset_lines() {}
+
 /// The color emoji font, opened by [`resolve_deferred_fallbacks`] outside the
 /// grid lock after the first emoji asks for it.
 static EMOJI_FONT: DeferredFace<NativeFont> = DeferredFace::new(open_emoji_font);

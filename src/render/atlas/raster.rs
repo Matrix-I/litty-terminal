@@ -148,7 +148,12 @@ impl Atlas {
         if self.fonts.primary.rasterize_cluster_primary(buf, w, self.cell_h, self.baseline, self.px, text) {
             return;
         }
-        if !rasterize_text_cluster(buf, w, self.cell_h, self.baseline, self.px, text) {
+        let deferred = super::deferred_fallbacks();
+        // Blank, not its first character, while CoreText's line for it waits
+        // for the resolution: the atlas redraws it then.
+        if !rasterize_text_cluster(buf, w, self.cell_h, self.baseline, self.px, text)
+            && super::deferred_fallbacks() == deferred
+        {
             buf.fill(0);
             let first = text.chars().next().map_or(0, |c| c as u32);
             self.rasterize_into(buf, w, first);

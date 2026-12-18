@@ -785,6 +785,8 @@ unsafe fn cached_ct_base_font(is_emoji: bool, size: f64) -> *const c_void {
         if cf_name.is_null() {
             return ptr::null();
         }
+        #[cfg(test)]
+        FONTS_BY_NAME.with(|n| n.set(n.get() + 1));
         let font = CTFontCreateWithName(cf_name, size, ptr::null());
         CFRelease(cf_name);
         if font.is_null() {
@@ -842,6 +844,10 @@ thread_local! {
 thread_local! {
     /// Codepoints passed to `CTFontCreateForString`.
     static FONT_MATCHES: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Calls to `CTLineCreateWithAttributedString` for clusters and emoji.
+    static LINES_TYPESET: Cell<u32> = const { Cell::new(0) };
+    /// Calls to `CTFontCreateWithName` for the base font of those lines.
+    static FONTS_BY_NAME: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The font CoreText's cascade picks for `ch` after Menlo, unless it is
@@ -1046,11 +1052,136 @@ pub(super) fn rasterize_text_cluster(buf: &mut [u8], w: u32, h: u32, baseline: i
     coretext_line(buf, w, h, px, text, Some(baseline))
 }
 
-fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: Option<i32>) -> bool {
-    const PREMULTIPLIED_LAST: u32 = 1;
-    const GLYPH_PATH_BOUNDS: usize = 1 << 3;
+/// What a [`CtLine`] was typeset for: the text, the canvas, the size, and
+/// the baseline (`None` for a color emoji, scaled to fit and centered).
+struct LineKey {
+    text: Box<str>,
+    w: u32,
+    h: u32,
+    px: u32,
+    baseline: Option<i32>,
+}
 
-    let units: Vec<u16> = text.encode_utf16().collect();
+impl LineKey {
+    fn is(&self, text: &str, w: u32, h: u32, px: f32, baseline: Option<i32>) -> bool {
+        (self.w, self.h, self.px, self.baseline) == (w, h, px.to_bits(), baseline) && &*self.text == text
+    }
+}
+
+/// A retained `CTLineRef`, released on drop.
+struct CtLine(*const c_void);
+
+// SAFETY: Core Text layout objects such as `CTLine` must be used by one
+// thread at a time. A line is drawn by the thread that typeset it before it
+// is shared, and afterwards drawn and released only while `TYPESET_LINES`
+// is held. Not `Sync`: no `&CtLine` leaves that lock.
+unsafe impl Send for CtLine {}
+
+impl Drop for CtLine {
+    fn drop(&mut self) {
+        // SAFETY: `CtLine` owns one retain on a non-null line.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// Lines kept, replaced round-robin: they spare a later miss of the same
+/// glyph (another window at that size, a glyph the atlas evicted) a blank
+/// frame. Correctness never depends on a line staying: the redraw that
+/// follows a deferral typesets its line itself (see [`unlocked`]).
+const LINES: usize = 256;
+
+/// Lines typeset outside the grid lock (`None` when CoreText typeset nothing).
+struct Lines {
+    typeset: Vec<(LineKey, Option<CtLine>)>,
+    next: usize,
+}
+
+static TYPESET_LINES: Mutex<Lines> = Mutex::new(Lines { typeset: Vec::new(), next: 0 });
+
+impl Lines {
+    fn find(&self, text: &str, w: u32, h: u32, px: f32, baseline: Option<i32>) -> Option<&Option<CtLine>> {
+        self.typeset.iter().find(|(k, _)| k.is(text, w, h, px, baseline)).map(|(_, line)| line)
+    }
+
+    fn insert(&mut self, key: LineKey, line: Option<CtLine>) {
+        if self.typeset.len() < LINES {
+            self.typeset.push((key, line));
+        } else {
+            self.typeset[self.next] = (key, line);
+            self.next = (self.next + 1) % LINES;
+        }
+    }
+}
+
+thread_local! {
+    /// Set by [`unlocked`]: this thread holds no grid lock, so a line missing
+    /// from the cache is typeset on the spot.
+    static GRID_UNLOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, a redraw of deferred glyphs, knowing no grid lock is held: the
+/// CoreText lines it misses are typeset on the spot rather than deferred
+/// again, so a deferred glyph is redrawn by the first resolution whatever
+/// the other windows put in the shared cache meanwhile.
+pub(super) fn unlocked<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GRID_UNLOCKED.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(GRID_UNLOCKED.with(|u| u.replace(true)));
+    f()
+}
+
+/// Release the typeset lines, so none outlives the last window.
+pub(super) fn release_typeset_lines() {
+    let lines = {
+        let mut cache = TYPESET_LINES.lock();
+        cache.next = 0;
+        std::mem::take(&mut cache.typeset)
+    };
+    // Released outside the lock: no line is shared any more.
+    drop(lines);
+}
+
+/// Draw `text` from its typeset line into `buf`, a zeroed canvas. Under the
+/// grid lock a line not typeset yet draws nothing and counts as deferred
+/// (see [`deferred_fallbacks`]), as CoreText may load fonts to typeset it;
+/// the atlas redraws the glyph within [`unlocked`], which typesets it.
+fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: Option<i32>) -> bool {
+    let lines = TYPESET_LINES.lock();
+    match lines.find(text, w, h, px, baseline) {
+        // SAFETY: a live line, drawn while the lock is held.
+        Some(Some(line)) => unsafe { draw_line(line.0, buf, w, h, baseline) },
+        Some(None) => return false,
+        None if !GRID_UNLOCKED.with(Cell::get) => {
+            DEFERRED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
+            return false;
+        }
+        None => {
+            drop(lines);
+            let key = LineKey { text: text.into(), w, h, px: px.to_bits(), baseline };
+            let line = typeset_line(&key);
+            if let Some(line) = &line {
+                // SAFETY: a live line no other thread has seen yet.
+                unsafe { draw_line(line.0, buf, w, h, baseline) };
+            }
+            TYPESET_LINES.lock().insert(key, line);
+        }
+    }
+    match baseline {
+        None => buf.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
+        Some(_) => buf.iter().any(|&v| v != 0),
+    }
+}
+
+const GLYPH_PATH_BOUNDS: usize = 1 << 3;
+
+/// The line `key` draws: typeset at its size, then smaller when it does not fit.
+fn typeset_line(key: &LineKey) -> Option<CtLine> {
+    let (w, h, px, baseline) = (key.w, key.h, f32::from_bits(key.px), key.baseline);
+    let units: Vec<u16> = key.text.encode_utf16().collect();
     let is_emoji_font = baseline.is_none();
     unsafe {
         let cf_text = CFStringCreateWithCharacters(ptr::null(), units.as_ptr(), units.len() as isize);
@@ -1078,6 +1209,8 @@ fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: 
             if attributed.is_null() {
                 return ptr::null();
             }
+            #[cfg(test)]
+            LINES_TYPESET.with(|n| n.set(n.get() + 1));
             let line = CTLineCreateWithAttributedString(attributed);
             CFRelease(attributed);
             line
@@ -1100,9 +1233,16 @@ fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: 
         if !cf_text.is_null() {
             CFRelease(cf_text);
         }
-        if line.is_null() {
-            return false;
-        }
+        if line.is_null() { None } else { Some(CtLine(line)) }
+    }
+}
+
+/// Draw a typeset `line` into `buf`, a zeroed `w × h` canvas: premultiplied
+/// RGBA and centered for an emoji (`baseline` `None`), else coverage on the
+/// baseline. Its fonts are already resolved: no font lookup.
+unsafe fn draw_line(line: *const c_void, buf: &mut [u8], w: u32, h: u32, baseline: Option<i32>) {
+    const PREMULTIPLIED_LAST: u32 = 1;
+    unsafe {
         let b = CTLineGetBoundsWithOptions(line, GLYPH_PATH_BOUNDS);
         let (cs, bpp, info) = match baseline {
             None => (CGColorSpaceCreateDeviceRGB(), 4, PREMULTIPLIED_LAST),
@@ -1111,8 +1251,7 @@ fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: 
         let ctx = CGBitmapContextCreate(buf.as_mut_ptr() as *mut c_void, w as usize, h as usize, 8, w as usize * bpp, cs, info);
         CGColorSpaceRelease(cs);
         if ctx.is_null() {
-            CFRelease(line);
-            return false;
+            return;
         }
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
         let x = (w as f64 - b.size.width) / 2.0 - b.origin.x;
@@ -1123,17 +1262,15 @@ fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: 
         CGContextSetTextPosition(ctx, x, y);
         CTLineDraw(line, ctx);
         CGContextRelease(ctx);
-        CFRelease(line);
-    }
-    match baseline {
-        None => buf.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
-        Some(_) => buf.iter().any(|&v| v != 0),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_fallbacks, macos_coretext_rasterize, resolve_deferred_fallbacks, FALLBACK_FACES, FONT_MATCHES};
+    use super::{
+        deferred_fallbacks, macos_coretext_rasterize, rasterize_color, rasterize_text_cluster, release_typeset_lines,
+        resolve_deferred_fallbacks, unlocked, FALLBACK_FACES, FONTS_BY_NAME, FONT_MATCHES, LINES_TYPESET,
+    };
     use crate::render::atlas::fallback::Lookup;
 
     /// Matches of this test's codepoints on this thread: a resolution here
@@ -1178,6 +1315,59 @@ mod tests {
             }
         });
         assert_eq!(allocations, 0, "a resolved lookup allocates nothing");
+    }
+
+    /// CoreText calls that may load a font (from the disk or the font server)
+    /// made on this thread: lines typeset, base fonts created by name.
+    fn font_loading_calls() -> (u32, u32) {
+        (LINES_TYPESET.with(std::cell::Cell::get), FONTS_BY_NAME.with(std::cell::Cell::get))
+    }
+
+    /// A color emoji and a grapheme cluster are typeset by CoreText (its own
+    /// font cascade, and the base font at a new size) only outside the grid
+    /// lock: under it they draw blank and defer; the redraw outside it
+    /// typesets them, and later draws under the lock reuse those lines.
+    #[test]
+    fn coretext_lines_are_typeset_only_outside_the_grid_lock() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        // Every test that typesets lines holds `TEST_GPU`: none is cached now.
+        release_typeset_lines();
+        let px = 27.25;
+        let (cw, h, baseline) = (18u32, 34u32, 26);
+        let draw = |color: &mut Vec<u8>, mono: &mut Vec<u8>| {
+            color.fill(0);
+            mono.fill(0);
+            (
+                rasterize_color(color, 2 * cw, h, px, "😀"),
+                rasterize_text_cluster(mono, cw, h, baseline, px, "\u{0915}\u{093F}"),
+            )
+        };
+        let mut color = vec![0u8; (2 * cw * h * 4) as usize];
+        let mut mono = vec![0u8; (cw * h) as usize];
+        let before = font_loading_calls();
+        let deferred = deferred_fallbacks();
+        // What the atlas calls under the grid lock: memory only.
+        let drawn = draw(&mut color, &mut mono);
+        assert_eq!(font_loading_calls(), before, "no CTLine typeset nor CTFontCreateWithName while the grid lock may be held");
+        assert_eq!(drawn, (false, false), "nothing drawn before resolution");
+        assert!(deferred_fallbacks() != deferred, "the atlas learns the glyphs must be redrawn");
+
+        // The atlas's redraw, with no grid lock held.
+        let deferred = deferred_fallbacks();
+        assert_eq!(unlocked(|| draw(&mut color, &mut mono)), (true, true), "typeset and drawn on the spot");
+        assert_eq!(deferred_fallbacks(), deferred, "not deferred again");
+        let typeset = font_loading_calls();
+        assert!(typeset.0 > before.0, "typeset outside the lock");
+        assert!(color.as_chunks::<4>().0.iter().any(|p| p[3] > 200 && (p[0] as i32 - p[2] as i32).abs() > 60), "in color");
+        assert!(mono.iter().any(|&v| v != 0));
+        assert_eq!(draw(&mut color, &mut mono), (true, true), "under the lock, drawn from the typeset lines");
+        assert_eq!(font_loading_calls(), typeset, "repeat draws hit memory");
+        let allocations = crate::test_alloc::allocations(|| {
+            for _ in 0..16 {
+                assert_eq!(draw(&mut color, &mut mono), (true, true));
+            }
+        });
+        assert_eq!(allocations, 0, "drawing from a typeset line allocates nothing");
     }
 
     /// The atlas compares the count around a rasterization on its own thread,

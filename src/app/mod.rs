@@ -301,6 +301,9 @@ impl App {
             }
             s.renderer.shrink_drawables();
             drop(s);
+            if self.windows.is_empty() {
+                crate::render::atlas::release_shared_glyph_caches();
+            }
             platform::release_free_memory();
         }
     }

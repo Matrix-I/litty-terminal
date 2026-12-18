@@ -32,23 +32,31 @@ fn blit_fit_scales_premultiplies_and_centers() {
     assert_eq!(px(7, 3), [0, 0, 128, 128], "premultiplied");
 }
 
+/// `draw` with no grid lock held, so its CoreText line is typeset on the spot.
+#[cfg(target_os = "macos")]
+fn typeset(buf: &mut [u8], draw: impl Fn(&mut [u8]) -> bool) -> bool {
+    super::system::unlocked(|| draw(buf))
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn color_emoji_rasterizes_in_color() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
     let (w, h) = (36, 34);
     let mut buf = vec![0u8; (w * h * 4) as usize];
-    assert!(rasterize_color(&mut buf, w, h, 28.0, "😀"), "😀 from Apple Color Emoji");
+    assert!(typeset(&mut buf, |b| rasterize_color(b, w, h, 28.0, "😀")), "😀 from Apple Color Emoji");
     assert!(buf.as_chunks::<4>().0.iter().any(|p| p[3] > 200 && (p[0] as i32 - p[2] as i32).abs() > 60), "colored, not gray");
     buf.fill(0);
-    assert!(rasterize_color(&mut buf, w, h, 28.0, "🇻🇳"), "a flag");
+    assert!(typeset(&mut buf, |b| rasterize_color(b, w, h, 28.0, "🇻🇳")), "a flag");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn text_clusters_render_through_coretext() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
     let (w, h) = (18, 34);
     let mut buf = vec![0u8; (w * h) as usize];
-    assert!(rasterize_text_cluster(&mut buf, w, h, 26, 28.0, "\u{0915}\u{093F}"), "Devanagari ki");
+    assert!(typeset(&mut buf, |b| rasterize_text_cluster(b, w, h, 26, 28.0, "\u{0915}\u{093F}")), "Devanagari ki");
     let ink_rows = (0..h as usize).filter(|y| buf[y * w as usize..][..w as usize].iter().any(|&v| v > 0)).count();
     assert!(ink_rows > 10, "a real glyph, not a dot");
 }
@@ -490,6 +498,7 @@ fn an_emoji_creates_the_color_texture() {
     let _gpu = crate::render::backend::TEST_GPU.lock();
     let (mut atlas, queue) = test_atlas();
     let (left, _) = atlas.glyph_slots(&queue, '😀' as u32, 2, GlyphStyle::default());
+    atlas.resolve_deferred(&queue);
     assert!(atlas.is_color(left));
     assert_eq!(color_side(&atlas), atlas.size);
 }
@@ -679,6 +688,58 @@ fn a_system_fallback_glyph_is_redrawn_in_its_slot_after_resolution() {
     assert!(atlas.deferred.is_empty());
     assert_eq!(atlas.slot(&queue, cp), s, "same slot");
     assert_eq!(atlas.next_free, next_free, "redrawn in place, no slot allocated");
+}
+
+/// A color emoji and a cluster CoreText typesets are drawn blank under the
+/// grid lock, then redrawn in the slots they hold once `resolve_deferred`
+/// typesets them; the emoji turning color asks for a rebuild.
+#[cfg(target_os = "macos")]
+#[test]
+fn coretext_lines_are_redrawn_in_their_slots_after_resolution() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    // Every test that typesets lines holds `TEST_GPU`: none is cached now.
+    release_shared_glyph_caches();
+    let (mut atlas, queue) = test_atlas();
+    let (left, right) = atlas.glyph_slots(&queue, '🦀' as u32, 2, GlyphStyle::default());
+    let cluster = atlas.cluster_slots(&queue, "\u{0915}\u{094D}\u{0937}", 1, GlyphStyle::default()).0;
+    assert_eq!(atlas.deferred.len(), 2, "both recorded for a redraw");
+    assert!(!atlas.is_color(left) && !atlas.is_color(right), "a blank mono glyph meanwhile");
+    assert!(atlas.scratch.iter().all(|&v| v == 0), "nothing drawn under the lock");
+    let next_free = atlas.next_free;
+    assert!(atlas.resolve_deferred(&queue), "mono became color: the rows must be rebuilt");
+    assert!(atlas.deferred.is_empty());
+    assert!(atlas.is_color(left) && atlas.is_color(right), "both halves redrawn in color");
+    assert_eq!(atlas.glyph_slots(&queue, '🦀' as u32, 2, GlyphStyle::default()), (left, right), "same slots");
+    assert_eq!(atlas.cluster_slots(&queue, "\u{0915}\u{094D}\u{0937}", 1, GlyphStyle::default()).0, cluster);
+    assert_eq!(atlas.next_free, next_free, "redrawn in place, no slot allocated");
+}
+
+/// Windows share the CoreText line cache but each resolves only its own
+/// glyphs: more new lines across them than the cache holds (every window at
+/// its own size after a zoom) must still be redrawn by each window's first
+/// resolution, or the glyphs stay blank and every frame asks for another.
+#[cfg(target_os = "macos")]
+#[test]
+fn coretext_lines_of_many_windows_converge_in_one_resolution_each() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    release_shared_glyph_caches();
+    let (device, queue) = crate::render::backend::shared_device_and_queue();
+    // 4 windows x 80 emoji: more lines than the shared cache keeps.
+    let emoji: Vec<u32> = (0x1F600..0x1F650).collect();
+    let mut windows: Vec<(Atlas, Vec<(u16, u16)>)> = (0..4)
+        .map(|i| {
+            let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0 + i as f32);
+            assert!(atlas.n_slots as usize > 2 * emoji.len(), "room for every glyph without eviction");
+            let slots = emoji.iter().map(|&cp| atlas.glyph_slots(&queue, cp, 2, GlyphStyle::default())).collect();
+            assert_eq!(atlas.deferred.len(), emoji.len(), "drawn blank under the lock");
+            (atlas, slots)
+        })
+        .collect();
+    for (atlas, slots) in &mut windows {
+        atlas.resolve_deferred(&queue);
+        assert!(atlas.deferred.is_empty(), "nothing deferred again: no frame after frame");
+        assert!(slots.iter().all(|&(l, r)| atlas.is_color(l) && atlas.is_color(r)), "every emoji redrawn in color");
+    }
 }
 
 #[test]
