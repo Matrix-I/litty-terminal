@@ -29,8 +29,14 @@ pub(super) struct DBusError {
 }
 
 impl DBusError {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { name: std::ptr::null(), message: std::ptr::null(), bits: 0, padding: std::ptr::null_mut() }
+    }
+
+    /// The error's name, once a call has set it.
+    pub(super) fn name(&self) -> Option<&CStr> {
+        // Set by libdbus to a NUL-terminated string it owns until `dbus_error_free`.
+        (!self.name.is_null()).then(|| unsafe { CStr::from_ptr(self.name) })
     }
 }
 
@@ -66,6 +72,7 @@ pub(super) struct DBusLib {
     pub(super) dbus_connection_read_write: unsafe extern "C" fn(*mut Conn, c_int) -> u32,
     pub(super) dbus_connection_pop_message: unsafe extern "C" fn(*mut Conn) -> *mut Msg,
     pub(super) dbus_connection_send: unsafe extern "C" fn(*mut Conn, *mut Msg, *mut u32) -> u32,
+    pub(super) dbus_connection_send_with_reply_and_block: unsafe extern "C" fn(*mut Conn, *mut Msg, c_int, *mut DBusError) -> *mut Msg,
     pub(super) dbus_message_new_method_call: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> *mut Msg,
     pub(super) dbus_message_unref: unsafe extern "C" fn(*mut Msg),
     pub(super) dbus_message_is_signal: unsafe extern "C" fn(*mut Msg, *const c_char, *const c_char) -> u32,
@@ -89,6 +96,10 @@ pub(super) struct DBusLib {
     pub(super) dbus_message_set_destination: unsafe extern "C" fn(*mut Msg, *const c_char) -> u32,
     #[cfg(test)]
     pub(super) dbus_message_set_serial: unsafe extern "C" fn(*mut Msg, u32),
+    #[cfg(test)]
+    pub(super) dbus_message_new: unsafe extern "C" fn(c_int) -> *mut Msg,
+    #[cfg(test)]
+    pub(super) dbus_message_set_reply_serial: unsafe extern "C" fn(*mut Msg, u32) -> u32,
     #[cfg(test)]
     pub(super) dbus_message_get_signature: unsafe extern "C" fn(*mut Msg) -> *const c_char,
     #[cfg(test)]
@@ -125,6 +136,7 @@ impl DBusLib {
                 dbus_connection_read_write: sym(handle, c"dbus_connection_read_write")?,
                 dbus_connection_pop_message: sym(handle, c"dbus_connection_pop_message")?,
                 dbus_connection_send: sym(handle, c"dbus_connection_send")?,
+                dbus_connection_send_with_reply_and_block: sym(handle, c"dbus_connection_send_with_reply_and_block")?,
                 dbus_message_new_method_call: sym(handle, c"dbus_message_new_method_call")?,
                 dbus_message_unref: sym(handle, c"dbus_message_unref")?,
                 dbus_message_is_signal: sym(handle, c"dbus_message_is_signal")?,
@@ -148,6 +160,10 @@ impl DBusLib {
                 dbus_message_set_destination: sym(handle, c"dbus_message_set_destination")?,
                 #[cfg(test)]
                 dbus_message_set_serial: sym(handle, c"dbus_message_set_serial")?,
+                #[cfg(test)]
+                dbus_message_new: sym(handle, c"dbus_message_new")?,
+                #[cfg(test)]
+                dbus_message_set_reply_serial: sym(handle, c"dbus_message_set_reply_serial")?,
                 #[cfg(test)]
                 dbus_message_get_signature: sym(handle, c"dbus_message_get_signature")?,
                 #[cfg(test)]

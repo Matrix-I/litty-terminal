@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::dbus::{
-    self, Conn, DBusLib, DBusMessageIter, Msg, DBUS_MESSAGE_TYPE_ERROR, DBUS_MESSAGE_TYPE_METHOD_RETURN,
+    self, Conn, DBusError, DBusLib, DBusMessageIter, Msg, DBUS_MESSAGE_TYPE_ERROR, DBUS_MESSAGE_TYPE_METHOD_RETURN,
     DBUS_MESSAGE_TYPE_SIGNAL, DBUS_TYPE_ARRAY, DBUS_TYPE_DICT_ENTRY, DBUS_TYPE_INT32, DBUS_TYPE_STRING,
     DBUS_TYPE_UINT32, DBUS_TYPE_VARIANT,
 };
@@ -30,6 +30,23 @@ const NOTIFY_IFACE: &CStr = c"org.freedesktop.Notifications";
 /// Only the notification server's own broadcasts are routed here.
 const SIGNAL_MATCH: &CStr = c"type='signal',sender='org.freedesktop.Notifications',\
 interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'";
+/// The bus driver: the daemon itself, the only connection that can send
+/// with this sender. It answers `GetNameOwner` and announces owner changes.
+const BUS_DRIVER: &str = "org.freedesktop.DBus";
+const BUS_DRIVER_NAME: &CStr = c"org.freedesktop.DBus";
+const BUS_DRIVER_PATH: &CStr = c"/org/freedesktop/DBus";
+/// `GetNameOwner`'s error when nobody owns the name (no notification server
+/// runs yet; one may still be started by the first `Notify`).
+const NAME_HAS_NO_OWNER: &CStr = c"org.freedesktop.DBus.Error.NameHasNoOwner";
+/// Owner changes of the notification server's name, from the bus driver.
+const OWNER_MATCH: &CStr = c"type='signal',sender='org.freedesktop.DBus',\
+interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus',\
+arg0='org.freedesktop.Notifications'";
+/// How long opening waits for the bus driver to answer `GetNameOwner`,
+/// never libdbus's default 25 s: the driver answers at once, so a bus that
+/// already answered `Hello` but not this is broken. Keeps `Hello`'s 25 s
+/// plus this within `OPEN_DEADLINE`.
+const OWNER_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const APP_NAME: &CStr = c"Litty";
 /// The desktop entry (`resources/linux/litty.desktop`) gives the icon and name.
 const DESKTOP_ENTRY: &CStr = c"litty";
@@ -82,6 +99,9 @@ enum Incoming {
     Token { id: u32, token: String },
     Invoked { id: u32, action: String },
     Closed { id: u32 },
+    /// `NameOwnerChanged` for `org.freedesktop.Notifications`: the unique
+    /// name that owns it now, `None` when it was released.
+    OwnerChanged { owner: Option<String> },
     Other,
 }
 
@@ -99,23 +119,40 @@ pub(super) enum Effect {
 struct Tracker {
     sent: VecDeque<Sent>,
     live: VecDeque<Live>,
-    /// Unique bus name (`:1.N`) the last accepted `Notify` reply came from.
-    /// Signals are trusted only from it: unicast signals bypass the match
-    /// rule, so any client on the session bus could otherwise forge a click.
-    /// Complete only where the bus drops replies nobody asked for
-    /// (dbus-broker always does; dbus-daemon depending on its policy, and
-    /// stock `session.conf` allows eavesdropping). Elsewhere a forger needs
-    /// our pending `Notify` serial and must beat the real reply, a window of
-    /// well under a millisecond.
-    server: Option<String>,
+    /// Unique bus name (`:1.N`) that owns `org.freedesktop.Notifications`,
+    /// as the bus driver reported it (`GetNameOwner` at open, then
+    /// `NameOwnerChanged`). `Notify` replies and notification signals are
+    /// trusted only from it: unicast signals bypass the match rule, and a bus
+    /// may deliver a reply nobody asked for, so any client on the session
+    /// bus could otherwise forge a click or name itself the server.
+    owner: Option<String>,
 }
 
-/// Whether a notification signal sent by `sender` comes from the server that
-/// answered our `Notify` calls. With no reply seen yet (`server` is `None`)
-/// nothing is accepted: a genuine signal names an id that only a reply
-/// hands out, and the server sends the reply first.
-fn from_server(server: Option<&str>, sender: Option<&str>) -> bool {
-    matches!((server, sender), (Some(server), Some(sender)) if server == sender)
+/// Whether a message sent by `sender` comes from `owner`, the notification
+/// server's unique name. With no owner known nothing is accepted: a server
+/// started by our `Notify` is announced by the driver before it can reply.
+fn from_server(owner: Option<&str>, sender: Option<&str>) -> bool {
+    matches!((owner, sender), (Some(owner), Some(sender)) if owner == sender)
+}
+
+/// Whether `sender` is the bus driver. Only the daemon can send as it: it
+/// stamps every other message with the sending connection's unique name.
+fn from_bus_driver(sender: Option<&str>) -> bool {
+    sender == Some(BUS_DRIVER)
+}
+
+/// Why the notification server's owner could not be learned at open.
+#[derive(Debug, PartialEq, Eq)]
+struct OwnerUnknown;
+
+/// The owner a `GetNameOwner` reply from `sender` names. Only the bus
+/// driver's answer counts: a bus that delivers unrequested replies lets any
+/// client answer with our call's serial.
+fn owner_from_reply(sender: Option<&str>, owner: Option<String>) -> Result<String, OwnerUnknown> {
+    match owner {
+        Some(owner) if from_bus_driver(sender) && !owner.is_empty() => Ok(owner),
+        _ => Err(OwnerUnknown),
+    }
 }
 
 impl Tracker {
@@ -153,23 +190,55 @@ impl Tracker {
         self.live.remove(at)
     }
 
-    /// `on`, for a message `sender` put on the bus: signals from anyone but
-    /// the notification server are dropped. The server is the sender of the
-    /// reply to a `Notify` call we made; see `server` for when a bus lets
-    /// a forged reply through.
+    /// What a message `sender` put on the bus means, added to `effects`.
+    /// Owner changes are taken only from the bus driver; everything else
+    /// goes through `on_from`.
+    fn receive(&mut self, incoming: Incoming, sender: Option<&str>, effects: &mut Vec<Effect>) {
+        match incoming {
+            Incoming::OwnerChanged { owner } => {
+                if from_bus_driver(sender) {
+                    self.owner_changed(owner, effects);
+                }
+            }
+            incoming => effects.extend(self.on_from(incoming, sender)),
+        }
+    }
+
+    /// The bus driver reports `owner` for the notification server's name.
+    /// A previous owner's calls still unanswered fall back at once: the
+    /// daemon delivers its messages before announcing the change, so it
+    /// will never answer them (it crashed, or was replaced). With no
+    /// previous owner, the calls wait: they started the new owner, which
+    /// answers them.
+    fn owner_changed(&mut self, owner: Option<String>, effects: &mut Vec<Effect>) {
+        if owner == self.owner {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.owner, owner);
+        // The old server and its notifications are gone; a new one may
+        // reuse their ids for other clients' notifications.
+        self.live.clear();
+        if previous.is_some() {
+            effects.extend(self.sent.drain(..).map(|sent| Effect::Fallback { title: sent.title, body: sent.body }));
+        }
+    }
+
+    /// `on`, for a message `sender` put on the bus: replies and signals from
+    /// anyone but the notification server's owner are dropped. Errors may
+    /// also come from the driver (no server to start, or it did not answer).
+    /// Owner changes are `receive`'s.
     fn on_from(&mut self, incoming: Incoming, sender: Option<&str>) -> Option<Effect> {
-        match &incoming {
-            Incoming::Shown { serial, .. } => {
-                if self.sent.iter().any(|s| s.serial == *serial) {
-                    self.server = sender.map(str::to_owned);
-                }
+        let owner = self.owner.as_deref();
+        let trusted = match &incoming {
+            Incoming::Shown { .. } | Incoming::Token { .. } | Incoming::Invoked { .. } | Incoming::Closed { .. } => {
+                from_server(owner, sender)
             }
-            Incoming::Token { .. } | Incoming::Invoked { .. } | Incoming::Closed { .. } => {
-                if !from_server(self.server.as_deref(), sender) {
-                    return None;
-                }
-            }
-            Incoming::Failed { .. } | Incoming::Other => {}
+            Incoming::Failed { .. } => from_server(owner, sender) || from_bus_driver(sender),
+            Incoming::OwnerChanged { .. } => false,
+            Incoming::Other => true,
+        };
+        if !trusted {
+            return None;
         }
         self.on(incoming)
     }
@@ -205,7 +274,8 @@ impl Tracker {
                 self.take_live(id);
                 None
             }
-            Incoming::Other => None,
+            // Taken only through `receive`, which checks the sender.
+            Incoming::OwnerChanged { .. } | Incoming::Other => None,
         }
     }
 }
@@ -337,6 +407,28 @@ impl DBusLib {
         }
     }
 
+    /// `NameOwnerChanged(s name, s old_owner, s new_owner)` at `iter`, when
+    /// `name` is the notification server's.
+    ///
+    /// # Safety
+    /// `iter` must be a valid iterator at the first argument of a live message.
+    unsafe fn owner_changed(&self, iter: &mut DBusMessageIter) -> Incoming {
+        unsafe {
+            if self.string_at(iter) != Some(NOTIFY_DEST) {
+                return Incoming::Other;
+            }
+            for _ in 0..2 {
+                if (self.dbus_message_iter_next)(iter) == 0 {
+                    return Incoming::Other;
+                }
+            }
+            match self.string_at(iter).and_then(|s| s.to_str().ok()) {
+                Some(owner) => Incoming::OwnerChanged { owner: (!owner.is_empty()).then(|| owner.to_owned()) },
+                None => Incoming::Other,
+            }
+        }
+    }
+
     /// The unique bus name that sent `msg`, if it has one.
     ///
     /// # Safety
@@ -358,6 +450,9 @@ impl DBusLib {
             let mut iter = DBusMessageIter::new();
             if (self.dbus_message_iter_init)(msg, &mut iter) == 0 {
                 return Incoming::Other;
+            }
+            if (self.dbus_message_is_signal)(msg, BUS_DRIVER_NAME.as_ptr(), c"NameOwnerChanged".as_ptr()) != 0 {
+                return self.owner_changed(&mut iter);
             }
             let Some(id) = self.u32_at(&mut iter) else { return Incoming::Other };
             if is(c"NotificationClosed") {
@@ -393,17 +488,86 @@ unsafe impl Send for Bus {}
 
 impl Bus {
     /// Blocks until the bus answers `Hello` (libdbus waits up to its default
-    /// 25 s), so it runs on the opener thread, never the event loop's.
+    /// 25 s) and `GetNameOwner` (up to `OWNER_QUERY_TIMEOUT`), so it runs on
+    /// the opener thread, never the event loop's.
     fn open() -> Option<Self> {
         Self::open_at(&dbus::session_address()?)
     }
 
+    /// `None` also when the bus driver's answer to `GetNameOwner` cannot be
+    /// trusted or did not come: notifications then use `notify-send`.
     fn open_at(address: &CStr) -> Option<Self> {
         let lib = DBusLib::load()?;
         let (conn, fd) = dbus::open_session(&lib, address)?;
-        // No error out-parameter: the match is sent without waiting for the reply.
-        unsafe { (lib.dbus_bus_add_match)(conn, SIGNAL_MATCH.as_ptr(), std::ptr::null_mut()) };
-        Some(Self { lib, conn, fd, tracker: Tracker::default() })
+        let mut bus = Self { lib, conn, fd, tracker: Tracker::default() };
+        // No error out-parameter: the matches are sent without waiting for
+        // their replies. The daemon handles messages in order, so the owner
+        // match is in place before `GetNameOwner` is answered and no change
+        // is missed between the two. A `NameOwnerChanged` queued while
+        // waiting was sent before the answer, so it names an older owner or
+        // the same one; it is read after the answer, and the last of them
+        // names the owner the answer did.
+        unsafe {
+            (bus.lib.dbus_bus_add_match)(conn, SIGNAL_MATCH.as_ptr(), std::ptr::null_mut());
+            (bus.lib.dbus_bus_add_match)(conn, OWNER_MATCH.as_ptr(), std::ptr::null_mut());
+        }
+        match bus.query_owner() {
+            Ok(owner) => bus.tracker.owner = owner,
+            Err(OwnerUnknown) => {
+                eprintln!("litty: the notification server's bus name could not be resolved; notifications use notify-send");
+                return None;
+            }
+        }
+        Some(bus)
+    }
+
+    /// The unique name owning `org.freedesktop.Notifications`, asked of the
+    /// bus driver. `Ok(None)` when nobody owns it: the bus is still used, as
+    /// the first `Notify` either starts a server, which the driver announces
+    /// before it can reply, or is answered by the driver with an error that
+    /// falls back to `notify-send`, as it does without this query.
+    fn query_owner(&self) -> Result<Option<String>, OwnerUnknown> {
+        let lib = &self.lib;
+        unsafe {
+            let msg = (lib.dbus_message_new_method_call)(
+                BUS_DRIVER_NAME.as_ptr(), BUS_DRIVER_PATH.as_ptr(), BUS_DRIVER_NAME.as_ptr(), c"GetNameOwner".as_ptr(),
+            );
+            if msg.is_null() {
+                return Err(OwnerUnknown);
+            }
+            let mut args = DBusMessageIter::new();
+            (lib.dbus_message_iter_init_append)(msg, &mut args);
+            if !lib.append_str(&mut args, NOTIFY_DEST) {
+                (lib.dbus_message_unref)(msg);
+                return Err(OwnerUnknown);
+            }
+            let mut err = DBusError::new();
+            (lib.dbus_error_init)(&mut err);
+            let timeout = read_write_millis(OWNER_QUERY_TIMEOUT);
+            let reply = (lib.dbus_connection_send_with_reply_and_block)(self.conn, msg, timeout, &mut err);
+            (lib.dbus_message_unref)(msg);
+            if reply.is_null() {
+                // An error reply's sender is not reported here, so a forged
+                // `NameHasNoOwner` cannot be told from the driver's. Known
+                // residual: a client that wins the race with one (the serial
+                // is predictable: `Hello` 1, the two `AddMatch` 2 and 3, this
+                // call 4) leaves no owner while a server runs. Its replies are
+                // then dropped, so up to `MAX_TRACKED` notifications are
+                // shown but their clicks never route. It cannot make any
+                // client trusted; a `NameOwnerChanged` from the driver, or
+                // the next bus open, clears it.
+                let no_owner = err.name() == Some(NAME_HAS_NO_OWNER);
+                (lib.dbus_error_free)(&mut err);
+                return if no_owner { Ok(None) } else { Err(OwnerUnknown) };
+            }
+            let sender = lib.sender_of(reply);
+            let mut iter = DBusMessageIter::new();
+            let owner = ((lib.dbus_message_iter_init)(reply, &mut iter) != 0)
+                .then(|| lib.string_at(&mut iter).and_then(|s| s.to_str().ok()).map(str::to_owned))
+                .flatten();
+            (lib.dbus_message_unref)(reply);
+            owner_from_reply(sender.as_deref(), owner).map(Some)
+        }
     }
 
     /// Send `Notify` without waiting; the reply arrives through `dispatch`.
@@ -450,7 +614,7 @@ impl Bus {
             let incoming = unsafe { self.lib.notification_incoming(msg) };
             let sender = unsafe { self.lib.sender_of(msg) };
             unsafe { (self.lib.dbus_message_unref)(msg) };
-            effects.extend(self.tracker.on_from(incoming, sender.as_deref()));
+            self.tracker.receive(incoming, sender.as_deref(), effects);
         }
         if !self.connected() {
             return Err(Disconnected);
@@ -809,18 +973,23 @@ mod tests {
         );
     }
 
+    /// A tracker that trusts `owner`, as the bus driver reported it at open.
+    fn owned_by(owner: &str) -> Tracker {
+        Tracker { owner: Some(owner.to_owned()), ..Tracker::default() }
+    }
+
     #[test]
     fn signals_are_accepted_only_from_the_notification_server() {
         assert!(from_server(Some(":1.5"), Some(":1.5")));
         assert!(!from_server(Some(":1.5"), Some(":1.9")), "another client");
         assert!(!from_server(Some(":1.5"), None), "no sender");
-        assert!(!from_server(None, Some(":1.9")), "no reply seen yet");
+        assert!(!from_server(None, Some(":1.9")), "no owner known");
         assert!(!from_server(None, None));
     }
 
     #[test]
     fn a_signal_from_another_sender_changes_nothing() {
-        let mut tracker = Tracker::default();
+        let mut tracker = owned_by(":1.5");
         tracker.sent(5, route(1), "title".into(), "body".into());
         assert_eq!(tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5")), None);
         let forged = [
@@ -839,45 +1008,170 @@ mod tests {
         );
     }
 
+    /// Regression: the sender of the first `Notify` reply became the trusted
+    /// server, so a client that answered with our pending serial before the
+    /// real server (a bus delivering unrequested replies lets it) could then
+    /// forge clicks. Only the owner the bus driver names is trusted now.
     #[test]
-    fn a_failed_reply_never_names_the_server() {
-        let mut tracker = Tracker::default();
+    fn a_reply_from_a_non_owner_is_rejected() {
+        let mut tracker = owned_by(":1.5");
         tracker.sent(5, route(1), "title".into(), "body".into());
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 5, id: 66 }, Some(":1.9")), None);
+        assert_eq!(tracker.owner.as_deref(), Some(":1.5"), "the forger is not trusted");
+        assert!(tracker.live.is_empty(), "the forged id is not tracked");
+        assert!(tracker.has_unanswered(), "the call still waits for the real reply");
+        assert_eq!(tracker.on_from(Incoming::Invoked { id: 66, action: "default".into() }, Some(":1.9")), None);
+        // A forged error does not fall back either (it would show the notification twice).
+        assert_eq!(tracker.on_from(Incoming::Failed { serial: 5 }, Some(":1.9")), None);
+        // The real reply and click still work.
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5")), None);
         assert_eq!(
-            tracker.on_from(Incoming::Failed { serial: 5 }, Some(":1.9")),
-            Some(Effect::Fallback { title: "title".into(), body: "body".into() }),
+            tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5")),
+            Some(Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }),
         );
-        tracker.sent(6, route(1), "title".into(), "body".into());
-        tracker.on_from(Incoming::Shown { serial: 6, id: 77 }, Some(":1.5"));
-        tracker.sent(7, route(1), "title".into(), "body".into());
-        tracker.on_from(Incoming::Failed { serial: 7 }, Some(":1.9"));
-        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None, "the error's sender stays untrusted");
-        assert!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5")).is_some());
     }
 
     #[test]
-    fn a_restarted_server_replaces_the_trusted_name() {
-        let mut tracker = Tracker::default();
+    fn errors_are_accepted_from_the_owner_and_the_bus_driver() {
+        let mut tracker = owned_by(":1.5");
+        tracker.sent(5, route(1), "first".into(), "body".into());
+        tracker.sent(6, route(1), "second".into(), "body".into());
+        assert_eq!(
+            tracker.on_from(Incoming::Failed { serial: 5 }, Some(":1.5")),
+            Some(Effect::Fallback { title: "first".into(), body: "body".into() }),
+        );
+        // No server to start, or it did not answer: the driver replies.
+        assert_eq!(
+            tracker.on_from(Incoming::Failed { serial: 6 }, Some(BUS_DRIVER)),
+            Some(Effect::Fallback { title: "second".into(), body: "body".into() }),
+        );
+        let mut unowned = Tracker::default();
+        unowned.sent(7, route(1), "third".into(), "body".into());
+        assert_eq!(
+            unowned.on_from(Incoming::Failed { serial: 7 }, Some(BUS_DRIVER)),
+            Some(Effect::Fallback { title: "third".into(), body: "body".into() }),
+            "ServiceUnknown with no server still falls back",
+        );
+    }
+
+    #[test]
+    fn owner_changes_are_accepted_only_from_the_bus_driver() {
+        assert!(from_bus_driver(Some("org.freedesktop.DBus")));
+        assert!(!from_bus_driver(Some(":1.9")));
+        assert!(!from_bus_driver(None));
+        let mut tracker = owned_by(":1.5");
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.9".into()) }, Some(":1.9"), &mut effects);
+        tracker.receive(Incoming::OwnerChanged { owner: None }, None, &mut effects);
+        assert!(effects.is_empty());
+        assert_eq!(tracker.owner.as_deref(), Some(":1.5"), "a forged NameOwnerChanged is ignored");
+    }
+
+    #[test]
+    fn an_owner_change_switches_the_trusted_name() {
+        let mut tracker = owned_by(":1.5");
         tracker.sent(5, route(1), "title".into(), "body".into());
         tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"));
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.8".into()) }, Some(BUS_DRIVER), &mut effects);
+        assert!(effects.is_empty(), "nothing was unanswered");
+        assert_eq!(tracker.owner.as_deref(), Some(":1.8"));
+        assert!(tracker.live.is_empty(), "the old server's notifications are forgotten");
+        assert_eq!(tracker.take_shown(), Vec::<u32>::new(), "nothing left to withdraw from the new server");
         tracker.sent(6, route(2), "title".into(), "body".into());
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 6, id: 78 }, Some(":1.5")), None);
+        assert!(tracker.live.is_empty(), "the old owner is no longer trusted");
         tracker.on_from(Incoming::Shown { serial: 6, id: 78 }, Some(":1.8"));
-        assert_eq!(tracker.on_from(Incoming::Invoked { id: 78, action: "default".into() }, Some(":1.5")), None, "the old name is no longer trusted");
         assert_eq!(
             tracker.on_from(Incoming::Invoked { id: 78, action: "default".into() }, Some(":1.8")),
             Some(Effect::Click { origin: ORIGIN.into(), pane: 2, token: None }),
         );
+        // Released: nobody is trusted until the driver names a new owner.
+        tracker.receive(Incoming::OwnerChanged { owner: None }, Some(BUS_DRIVER), &mut effects);
+        assert_eq!(tracker.owner, None);
+    }
+
+    /// The server crashed before answering: the daemon announces it gone
+    /// after delivering all it sent, so the pending call falls back once.
+    #[test]
+    fn a_crashed_servers_pending_call_falls_back_once() {
+        let mut tracker = owned_by(":1.5");
+        tracker.sent(5, route(1), "pending".into(), "body".into());
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: None }, Some(BUS_DRIVER), &mut effects);
+        assert_eq!(effects, [Effect::Fallback { title: "pending".into(), body: "body".into() }]);
+        assert!(!tracker.has_unanswered());
+        tracker.abandon(&mut effects);
+        assert_eq!(effects.len(), 1, "a later bus loss does not fall back again");
+    }
+
+    /// Replaced (`ReplaceExisting`) with a call queued: it falls back once,
+    /// and the old owner answering late shows nothing twice.
+    #[test]
+    fn a_replaced_servers_pending_call_falls_back_once() {
+        let mut tracker = owned_by(":1.5");
+        tracker.sent(5, route(1), "pending".into(), "body".into());
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.8".into()) }, Some(BUS_DRIVER), &mut effects);
+        assert_eq!(effects, [Effect::Fallback { title: "pending".into(), body: "body".into() }]);
+        tracker.receive(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"), &mut effects);
+        tracker.receive(Incoming::Failed { serial: 5 }, Some(":1.5"), &mut effects);
+        assert_eq!(effects.len(), 1, "the old owner's late reply changes nothing");
+        assert!(tracker.live.is_empty());
+        tracker.abandon(&mut effects);
+        assert_eq!(effects.len(), 1, "a later bus loss does not fall back again");
+    }
+
+    /// Activation: a call sent with no owner waits for the server it starts.
+    #[test]
+    fn an_activated_server_answers_the_call_that_started_it() {
+        let mut tracker = Tracker::default();
+        tracker.sent(5, route(1), "pending".into(), "body".into());
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.5".into()) }, Some(BUS_DRIVER), &mut effects);
+        assert!(effects.is_empty(), "the call still waits: {effects:?}");
+        assert!(tracker.has_unanswered());
+        tracker.receive(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"), &mut effects);
+        tracker.receive(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5"), &mut effects);
+        assert_eq!(effects, [Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }]);
     }
 
     #[test]
-    fn signals_before_any_reply_are_rejected() {
+    fn an_owner_change_to_the_same_owner_changes_nothing() {
+        let mut tracker = owned_by(":1.5");
+        tracker.sent(5, route(1), "shown".into(), "body".into());
+        tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"));
+        tracker.sent(6, route(2), "pending".into(), "body".into());
+        let mut effects = Vec::new();
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.5".into()) }, Some(BUS_DRIVER), &mut effects);
+        assert!(effects.is_empty());
+        assert!(tracker.has_unanswered(), "the pending call is kept");
+        assert_eq!(tracker.live.len(), 1, "the shown notification is kept");
+    }
+
+    /// No server at open: one started by our `Notify` is announced by the
+    /// driver before its reply, so the reply and its clicks are accepted.
+    #[test]
+    fn a_server_started_by_notify_is_trusted_once_announced() {
         let mut tracker = Tracker::default();
         tracker.sent(5, route(1), "title".into(), "body".into());
-        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None);
-        // A reply for a call we never made does not name the server.
-        assert_eq!(tracker.on_from(Incoming::Shown { serial: 99, id: 77 }, Some(":1.9")), None);
-        tracker.on(Incoming::Shown { serial: 5, id: 77 });
-        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None);
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.9")), None);
+        assert!(tracker.live.is_empty(), "no reply is trusted before an owner is known");
+        tracker.receive(Incoming::OwnerChanged { owner: Some(":1.5".into()) }, Some(BUS_DRIVER), &mut Vec::new());
+        tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"));
+        assert_eq!(
+            tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5")),
+            Some(Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }),
+        );
+    }
+
+    #[test]
+    fn only_the_bus_drivers_get_name_owner_reply_names_the_owner() {
+        assert_eq!(owner_from_reply(Some(BUS_DRIVER), Some(":1.5".into())), Ok(":1.5".into()));
+        assert_eq!(owner_from_reply(Some(":1.9"), Some(":1.9".into())), Err(OwnerUnknown), "a forged reply");
+        assert_eq!(owner_from_reply(None, Some(":1.5".into())), Err(OwnerUnknown));
+        assert_eq!(owner_from_reply(Some(BUS_DRIVER), None), Err(OwnerUnknown), "no name in the reply");
+        assert_eq!(owner_from_reply(Some(BUS_DRIVER), Some(String::new())), Err(OwnerUnknown));
     }
 
     #[test]
@@ -1194,16 +1488,47 @@ mod tests {
         dir: std::path::PathBuf,
     }
 
+    /// A session bus that, unlike the stock policy, also delivers replies
+    /// nobody asked for: the bus a forged `Notify` reply gets through.
+    const UNREQUESTED_REPLIES_CONFIG: &str = r#"<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+    <allow send_requested_reply="false" send_type="method_return"/>
+    <allow receive_requested_reply="false" receive_type="method_return"/>
+  </policy>
+</busconfig>
+"#;
+
     impl PrivateBus {
         fn start() -> Option<Self> {
+            Self::start_with(None)
+        }
+
+        /// A bus with the stock session policy, or with `config` (its
+        /// `<listen>` is overridden by the private socket directory).
+        fn start_with(config: Option<&str>) -> Option<Self> {
             use std::io::BufRead;
             use std::sync::atomic::{AtomicU32, Ordering};
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir()
                 .join(format!("litty-bus-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             std::fs::create_dir(&dir).unwrap();
+            let policy = match config {
+                Some(config) => {
+                    let path = dir.join("bus.conf");
+                    std::fs::write(&path, config).unwrap();
+                    format!("--config-file={}", path.display())
+                }
+                None => "--session".to_owned(),
+            };
             let spawned = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(policy)
+                .args(["--nofork", "--print-address=1"])
                 .arg(format!("--address=unix:dir={}", dir.display()))
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -1575,7 +1900,7 @@ mod tests {
                     let incoming = bus.lib.notification_incoming(msg);
                     let sender = bus.lib.sender_of(msg);
                     (bus.lib.dbus_message_unref)(msg);
-                    effects.extend(bus.tracker.on_from(incoming, sender.as_deref()));
+                    bus.tracker.receive(incoming, sender.as_deref(), &mut effects);
                 }
             }
             assert!(effects.is_empty(), "forged signals produced {effects:?}");
@@ -1588,6 +1913,132 @@ mod tests {
             assert_eq!(effects, [Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }]);
             (lib.dbus_connection_close)(server);
             (lib.dbus_connection_unref)(server);
+        }
+    }
+
+    /// Through a real bus that delivers unrequested replies, a third client
+    /// answers our pending `Notify` with its serial before the server does.
+    /// The owner the bus driver named at open stays the only trusted one:
+    /// the forged reply is not taken as the server's, and neither is the
+    /// click it then forges for the id it made up.
+    #[test]
+    fn a_forged_notify_reply_is_not_trusted_on_a_real_bus() {
+        if lib().is_none() {
+            return;
+        }
+        let Some(daemon) = PrivateBus::start_with(Some(UNREQUESTED_REPLIES_CONFIG)) else { return };
+        let lib = DBusLib::load().expect("libdbus-1");
+        unsafe {
+            // The server owns the name before we open, so `GetNameOwner` names it.
+            let (server, _) = dbus::open_session(&lib, &daemon.address).expect("server connection");
+            const DO_NOT_QUEUE: u32 = 4;
+            const PRIMARY_OWNER: std::ffi::c_int = 1;
+            let owned = (lib.dbus_bus_request_name)(server, NOTIFY_DEST.as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(owned, PRIMARY_OWNER, "fake server owns the name");
+            let server_name = CStr::from_ptr((lib.dbus_bus_get_unique_name)(server)).to_str().unwrap().to_owned();
+            let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+            assert_eq!(bus.tracker.owner.as_deref(), Some(server_name.as_str()), "the bus driver names the owner");
+            let client = CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)).to_owned();
+            let (attacker, _) = dbus::open_session(&lib, &daemon.address).expect("attacker connection");
+
+            bus.send(route(1), "t", "b", c"t", c"b").expect("notify sent");
+            let serial = bus.tracker.sent[0].serial;
+            // The server never answers: the forgery always comes first.
+            let forged = (lib.dbus_message_new)(DBUS_MESSAGE_TYPE_METHOD_RETURN);
+            assert!((lib.dbus_message_set_reply_serial)(forged, serial) != 0);
+            assert!((lib.dbus_message_set_destination)(forged, client.as_ptr()) != 0);
+            let mut iter = DBusMessageIter::new();
+            (lib.dbus_message_iter_init_append)(forged, &mut iter);
+            const FORGED_ID: u32 = 66;
+            const BARRIER: &CStr = c"LittyTestBarrier";
+            assert!(lib.append_u32(&mut iter, FORGED_ID));
+            assert!((lib.dbus_connection_send)(attacker, forged, std::ptr::null_mut()) != 0);
+            (lib.dbus_message_unref)(forged);
+            send_signal(&lib, attacker, &client, c"ActionInvoked", FORGED_ID, Some(c"default"));
+            // The barrier: a last unicast from the attacker, which the daemon
+            // delivers after its earlier messages to us. Not its disconnect:
+            // a match rule for that, sent without a round trip, may reach the
+            // daemon after the attacker is gone.
+            send_signal(&lib, attacker, &client, BARRIER, 0, Some(c""));
+            (lib.dbus_connection_close)(attacker);
+            (lib.dbus_connection_unref)(attacker);
+
+            // `dispatch_within` read as `dispatch_within` does, but stops at the barrier.
+            let deadline = Instant::now() + TEST_DEADLINE;
+            let (mut barrier, mut delivered) = (false, false);
+            let mut effects = Vec::new();
+            while !barrier {
+                let left = deadline.checked_duration_since(Instant::now()).expect("attacker's messages delivered in time");
+                (bus.lib.dbus_connection_read_write)(bus.conn, read_write_millis(left));
+                loop {
+                    let msg = (bus.lib.dbus_connection_pop_message)(bus.conn);
+                    if msg.is_null() {
+                        break;
+                    }
+                    barrier |= (bus.lib.dbus_message_is_signal)(msg, NOTIFY_IFACE.as_ptr(), BARRIER.as_ptr()) != 0;
+                    let incoming = bus.lib.notification_incoming(msg);
+                    let sender = bus.lib.sender_of(msg);
+                    (bus.lib.dbus_message_unref)(msg);
+                    delivered |= incoming == Incoming::Shown { serial, id: FORGED_ID };
+                    bus.tracker.receive(incoming, sender.as_deref(), &mut effects);
+                }
+            }
+            assert!(delivered, "the bus delivered the forged reply, so this tests the tracker");
+            assert!(effects.is_empty(), "forged reply and click produced {effects:?}");
+            assert!(bus.tracker.live.is_empty(), "the forged id is not tracked");
+            assert!(bus.tracker.has_unanswered(), "Notify still waits for the server's reply");
+            assert_eq!(bus.tracker.owner.as_deref(), Some(server_name.as_str()), "the forger is not trusted");
+            drop(bus);
+            (lib.dbus_connection_close)(server);
+            (lib.dbus_connection_unref)(server);
+        }
+    }
+
+    /// Through a real bus that delivers unrequested replies, a third client
+    /// answers our `GetNameOwner` (its serial is predictable) with itself
+    /// as the owner before the bus driver can. The answer is not trusted.
+    #[test]
+    fn a_forged_get_name_owner_reply_is_rejected_on_a_real_bus() {
+        if lib().is_none() {
+            return;
+        }
+        let Some(daemon) = PrivateBus::start_with(Some(UNREQUESTED_REPLIES_CONFIG)) else { return };
+        let lib = DBusLib::load().expect("libdbus-1");
+        unsafe {
+            let (server, _) = dbus::open_session(&lib, &daemon.address).expect("server connection");
+            const DO_NOT_QUEUE: u32 = 4;
+            const PRIMARY_OWNER: std::ffi::c_int = 1;
+            let owned = (lib.dbus_bus_request_name)(server, NOTIFY_DEST.as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(owned, PRIMARY_OWNER, "fake server owns the name");
+            // Opened by hand so its unique name is known before the query.
+            let bus_lib = DBusLib::load().expect("libdbus-1");
+            let (conn, fd) = dbus::open_session(&bus_lib, &daemon.address).expect("private bus");
+            let bus = Bus { lib: bus_lib, conn, fd, tracker: Tracker::default() };
+            let client = CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)).to_owned();
+            // `Hello` took serial 1, so `query_owner`'s call takes 2.
+            const QUERY_SERIAL: u32 = 2;
+            let (attacker, _) = dbus::open_session(&lib, &daemon.address).expect("attacker connection");
+            let forged = (lib.dbus_message_new)(DBUS_MESSAGE_TYPE_METHOD_RETURN);
+            assert!((lib.dbus_message_set_reply_serial)(forged, QUERY_SERIAL) != 0);
+            assert!((lib.dbus_message_set_destination)(forged, client.as_ptr()) != 0);
+            let attacker_name = CStr::from_ptr((lib.dbus_bus_get_unique_name)(attacker)).to_owned();
+            let mut iter = DBusMessageIter::new();
+            (lib.dbus_message_iter_init_append)(forged, &mut iter);
+            append_text(&lib, &mut iter, &attacker_name);
+            assert!((lib.dbus_connection_send)(attacker, forged, std::ptr::null_mut()) != 0);
+            (lib.dbus_message_unref)(forged);
+            // A round trip to the daemon on the attacker's connection: the
+            // daemon handles its messages in order, so the forgery is routed
+            // to us before our query is even sent, and arrives first.
+            let other = (lib.dbus_bus_request_name)(attacker, c"org.example.Attacker".as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(other, PRIMARY_OWNER);
+
+            assert_eq!(bus.query_owner(), Err(OwnerUnknown), "the forged answer is rejected");
+            drop(bus);
+            for conn in [attacker, server] {
+                (lib.dbus_connection_close)(conn);
+                (lib.dbus_connection_unref)(conn);
+            }
         }
     }
 
@@ -1703,6 +2154,21 @@ mod tests {
             append_text(&lib, &mut iter, c"default");
             assert_eq!(lib.notification_incoming(other), Incoming::Other);
             (lib.dbus_message_unref)(other);
+
+            for (name, new_owner, expected) in [
+                (NOTIFY_DEST, c":1.5", Incoming::OwnerChanged { owner: Some(":1.5".into()) }),
+                (NOTIFY_DEST, c"", Incoming::OwnerChanged { owner: None }),
+                (c"org.example.Other", c":1.5", Incoming::Other),
+            ] {
+                let msg = (lib.dbus_message_new_signal)(BUS_DRIVER_PATH.as_ptr(), BUS_DRIVER_NAME.as_ptr(), c"NameOwnerChanged".as_ptr());
+                let mut iter = DBusMessageIter::new();
+                (lib.dbus_message_iter_init_append)(msg, &mut iter);
+                append_text(&lib, &mut iter, name);
+                append_text(&lib, &mut iter, c":1.4");
+                append_text(&lib, &mut iter, new_owner);
+                assert_eq!(lib.notification_incoming(msg), expected, "{name:?} -> {new_owner:?}");
+                (lib.dbus_message_unref)(msg);
+            }
         }
     }
 }
