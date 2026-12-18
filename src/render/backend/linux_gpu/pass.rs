@@ -197,6 +197,7 @@ impl CommandEncoder {
 ///
 /// # Safety
 /// `batch` has ended recording; the semaphore and fence belong to `vk.device`.
+/// The caller may hold `vk.uploads`, never `vk.in_flight` (lock order).
 pub(super) unsafe fn give_up_frame(vk: &VulkanCore, batch: Option<VkCommandBuffer>, image_avail_sem: VkSemaphore, fence: VkFence) {
     let cmds: &[VkCommandBuffer] = match &batch {
         Some(batch) => std::slice::from_ref(batch),
@@ -205,8 +206,14 @@ pub(super) unsafe fn give_up_frame(vk: &VulkanCore, batch: Option<VkCommandBuffe
     let wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     let submit = SubmitInfo::waiting(cmds, &image_avail_sem, &wait_stage);
     unsafe {
-        if !vk_try("vkQueueSubmit", || (vk.lib.vkQueueSubmit)(vk.queue, 1, &submit as *const _ as *const c_void, fence)) {
+        if vk_try("vkQueueSubmit", || (vk.lib.vkQueueSubmit)(vk.queue, 1, &submit as *const _ as *const c_void, fence)) {
+            // The batch's command buffer and retired buffers are reused and
+            // freed after `wait_for_last_frame`, which waits on this record.
+            vk.in_flight.lock().submitted(fence);
+        } else {
             // Still signal the fence so the next frame's wait cannot hang.
+            // Not recorded: this submit uses no shared state, and should it
+            // fail too, the fence never signals and a recorded wait would hang.
             (vk.lib.vkQueueSubmit)(vk.queue, 0, std::ptr::null(), fence);
         }
     }
