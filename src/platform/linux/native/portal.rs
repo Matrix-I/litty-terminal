@@ -3,7 +3,7 @@
 //! loaded `libdbus-1.so.3`. GNOME, KDE and the other desktops that ship a
 //! settings portal publish it on X11 and Wayland alike.
 
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::mpsc;
@@ -25,6 +25,14 @@ const APPEARANCE_NS: &CStr = c"org.freedesktop.appearance";
 const COLOR_SCHEME_KEY: &CStr = c"color-scheme";
 const CHANGE_MATCH: &CStr = c"type='signal',interface='org.freedesktop.portal.Settings',\
 member='SettingChanged',path='/org/freedesktop/portal/desktop',arg0='org.freedesktop.appearance'";
+/// The bus driver: the only sender of `NameOwnerChanged` and of the
+/// `GetNameOwner` reply.
+const BUS_DRIVER: &CStr = c"org.freedesktop.DBus";
+const BUS_DRIVER_PATH: &CStr = c"/org/freedesktop/DBus";
+const GET_NAME_OWNER: &CStr = c"GetNameOwner";
+const NAME_OWNER_CHANGED: &CStr = c"NameOwnerChanged";
+const OWNER_MATCH: &CStr = c"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
+member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'";
 /// The first window waits up to this long after the portal was opened for
 /// its first answer, so it opens in the right theme; a later answer still
 /// applies, as a theme change.
@@ -85,6 +93,66 @@ impl DBusLib {
         }
     }
 
+    /// The new owner of `org.freedesktop.portal.Desktop` from a
+    /// `NameOwnerChanged(name, old, new)` signal (`None` when the name was
+    /// released); `None` for any other message. The sender is not checked
+    /// here: `Tracker::apply` takes it only from the bus driver.
+    ///
+    /// # Safety
+    /// `msg` must be a live message.
+    unsafe fn portal_owner_change(&self, msg: *mut Msg) -> Option<Option<CString>> {
+        let mut iter = DBusMessageIter::new();
+        unsafe {
+            if (self.dbus_message_is_signal)(msg, BUS_DRIVER.as_ptr(), NAME_OWNER_CHANGED.as_ptr()) == 0
+                || (self.dbus_message_iter_init)(msg, &mut iter) == 0
+                || self.string_at(&mut iter)? != PORTAL_DEST
+                || (self.dbus_message_iter_next)(&mut iter) == 0
+                || (self.dbus_message_iter_next)(&mut iter) == 0
+            {
+                return None;
+            }
+            let owner = self.string_at(&mut iter)?;
+            Some((!owner.is_empty()).then(|| owner.to_owned()))
+        }
+    }
+
+    /// The portal name's owner from the reply to `GetNameOwner` call
+    /// `query` (`None` from an error: no owner); `None` for any other
+    /// message. The sender is not checked here: `Tracker::apply` takes it
+    /// only from the bus driver.
+    ///
+    /// # Safety
+    /// `msg` must be a live message.
+    unsafe fn portal_owner_reply(&self, msg: *mut Msg, query: Option<u32>) -> Option<Option<CString>> {
+        unsafe {
+            let kind = (self.dbus_message_get_type)(msg);
+            if !matches!(kind, DBUS_MESSAGE_TYPE_METHOD_RETURN | DBUS_MESSAGE_TYPE_ERROR)
+                || query != Some((self.dbus_message_get_reply_serial)(msg))
+            {
+                return None;
+            }
+            if kind == DBUS_MESSAGE_TYPE_ERROR {
+                return Some(None);
+            }
+            let mut iter = DBusMessageIter::new();
+            if (self.dbus_message_iter_init)(msg, &mut iter) == 0 {
+                return Some(None);
+            }
+            Some(self.string_at(&mut iter).filter(|owner| !owner.is_empty()).map(CStr::to_owned))
+        }
+    }
+
+    /// The unique name that sent `msg`, if it names one.
+    ///
+    /// # Safety
+    /// `msg` must be a live message; the name lives as long as it does.
+    unsafe fn portal_msg_sender<'a>(&self, msg: *mut Msg) -> Option<&'a CStr> {
+        unsafe {
+            let sender = (self.dbus_message_get_sender)(msg);
+            (!sender.is_null()).then(|| CStr::from_ptr(sender))
+        }
+    }
+
     /// What `msg` means for the read awaiting the reply `pending`.
     ///
     /// # Safety
@@ -100,6 +168,9 @@ impl DBusLib {
                     _ => Incoming::ReadFailed,
                 };
             }
+            if let Some(owner) = self.portal_owner_change(msg) {
+                return Incoming::OwnerChanged(owner);
+            }
             self.scheme_in_signal(msg).map_or(Incoming::Other, Incoming::Changed)
         }
     }
@@ -114,7 +185,70 @@ enum Incoming {
     Changed(u32),
     /// The read failed: an error reply, or a value that is no `u32`.
     ReadFailed,
+    /// `NameOwnerChanged` for the portal's name: its new owner, if any.
+    OwnerChanged(Option<CString>),
+    /// The reply to our `GetNameOwner`: the portal name's owner, if any.
+    OwnerReply(Option<CString>),
     Other,
+}
+
+/// What a message did to the `Tracker`.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Not believed (a forged sender), or nothing the tracker follows.
+    Ignored,
+    /// Believed; the theme stays.
+    Kept,
+    /// Believed; the new theme.
+    Changed(Theme),
+    /// The bus driver says a (restarted) portal took the name: read its
+    /// current theme.
+    Reread,
+}
+
+/// Whether a `SettingChanged` or a read's answer from `sender` comes from
+/// the portal, whose unique name is `owner`. Any client on the session bus
+/// can send the signal straight to us (a unicast signal skips match rules),
+/// so only the owner's is believed; none is before the owner is known.
+fn from_portal(owner: Option<&CStr>, sender: Option<&CStr>) -> bool {
+    owner.is_some() && owner == sender
+}
+
+/// The theme the portal reported, and who the portal is: the owner of
+/// `org.freedesktop.portal.Desktop` as only the bus driver tells it (the
+/// `GetNameOwner` reply, then `NameOwnerChanged`, which also covers a
+/// portal activated by our read). A reply's own sender never sets it.
+#[derive(Default)]
+struct Tracker {
+    theme: Option<Theme>,
+    owner: Option<CString>,
+}
+
+impl Tracker {
+    /// Apply `incoming`, sent by `sender`. A theme change is dark again
+    /// when the portal no longer states a preference.
+    fn apply(&mut self, incoming: Incoming, sender: Option<&CStr>) -> Outcome {
+        let from_driver = sender == Some(BUS_DRIVER);
+        let scheme = match incoming {
+            Incoming::OwnerReply(owner) if from_driver => {
+                self.owner = owner;
+                return Outcome::Kept;
+            }
+            Incoming::OwnerChanged(owner) if from_driver => {
+                let reread = owner.is_some();
+                self.owner = owner;
+                return if reread { Outcome::Reread } else { Outcome::Kept };
+            }
+            Incoming::Answer(scheme) | Incoming::Changed(scheme) if from_portal(self.owner.as_deref(), sender) => scheme,
+            _ => return Outcome::Ignored,
+        };
+        let theme = theme_from_scheme(scheme);
+        if theme == self.theme {
+            return Outcome::Kept;
+        }
+        self.theme = theme;
+        Outcome::Changed(theme.unwrap_or(Theme::Dark))
+    }
 }
 
 /// The portal's two methods for one setting: `ReadOne` (portal version 2),
@@ -136,10 +270,12 @@ struct Portal {
     lib: DBusLib,
     conn: *mut Conn,
     fd: RawFd,
-    theme: Option<Theme>,
+    tracker: Tracker,
     /// The read awaiting its reply: the call's serial and its index in
     /// `READ_METHODS`.
     pending: Option<(u32, usize)>,
+    /// Our `GetNameOwner` call awaiting the bus driver's reply.
+    owner_query: Option<u32>,
     /// When the first read was sent (`FIRST_READ_WAIT`).
     opened_at: std::time::Instant,
 }
@@ -160,11 +296,48 @@ impl Portal {
         let (conn, fd) = dbus::open_session(&lib, address)?;
         // Subscribe before reading, so a switch in between is not lost.
         // No error out-parameter: the match is sent without waiting for the reply.
-        unsafe { (lib.dbus_bus_add_match)(conn, CHANGE_MATCH.as_ptr(), std::ptr::null_mut()) };
-        let mut portal = Self { lib, conn, fd, theme: None, pending: None, opened_at: std::time::Instant::now() };
-        // Not waited for here: the answer comes while the app starts up.
+        unsafe {
+            (lib.dbus_bus_add_match)(conn, CHANGE_MATCH.as_ptr(), std::ptr::null_mut());
+            (lib.dbus_bus_add_match)(conn, OWNER_MATCH.as_ptr(), std::ptr::null_mut());
+        }
+        let mut portal = Self {
+            lib,
+            conn,
+            fd,
+            tracker: Tracker::default(),
+            pending: None,
+            owner_query: None,
+            opened_at: std::time::Instant::now(),
+        };
+        // Who the portal is, before the read it answers. Neither is waited
+        // for here: the answers come while the app starts up.
+        portal.send_owner_query();
         portal.send_read(0);
         Some(portal)
+    }
+
+    /// Ask the bus driver who owns the portal's name, without waiting: the
+    /// reply arrives through `dispatch` (flushed with the read after it).
+    fn send_owner_query(&mut self) {
+        let lib = &self.lib;
+        unsafe {
+            let msg = (lib.dbus_message_new_method_call)(
+                BUS_DRIVER.as_ptr(), BUS_DRIVER_PATH.as_ptr(), BUS_DRIVER.as_ptr(), GET_NAME_OWNER.as_ptr(),
+            );
+            if msg.is_null() {
+                return;
+            }
+            let mut args = DBusMessageIter::new();
+            (lib.dbus_message_iter_init_append)(msg, &mut args);
+            let ptr = PORTAL_DEST.as_ptr();
+            let mut serial = 0u32;
+            if (lib.dbus_message_iter_append_basic)(&mut args, DBUS_TYPE_STRING, (&ptr as *const *const c_char).cast()) != 0
+                && (lib.dbus_connection_send)(self.conn, msg, &mut serial) != 0
+            {
+                self.owner_query = Some(serial);
+            }
+            (lib.dbus_message_unref)(msg);
+        }
     }
 
     /// Ask for `color-scheme` with `READ_METHODS[method]`, without waiting:
@@ -239,25 +412,41 @@ impl Portal {
             if msg.is_null() {
                 return changed;
             }
-            let incoming = unsafe { self.lib.classify(msg, self.pending.map(|(serial, _)| serial)) };
-            unsafe { (self.lib.dbus_message_unref)(msg) };
+            let incoming = match unsafe { self.lib.portal_owner_reply(msg, self.owner_query) } {
+                Some(owner) => Incoming::OwnerReply(owner),
+                None => unsafe { self.lib.classify(msg, self.pending.map(|(serial, _)| serial)) },
+            };
+            // The sender lives in `msg`: used before it is released.
+            let sender = unsafe { self.lib.portal_msg_sender(msg) };
             match incoming {
-                Incoming::Answer(scheme) | Incoming::Changed(scheme) => {
-                    if matches!(incoming, Incoming::Answer(_)) {
-                        self.pending = None;
-                    }
-                    let theme = theme_from_scheme(scheme);
-                    if theme != self.theme {
-                        self.theme = theme;
-                        changed = Some(theme.unwrap_or(Theme::Dark));
-                    }
-                }
+                // An error from the portal (no `ReadOne` on an old one) or
+                // from the bus driver (no portal); not from anyone else.
                 Incoming::ReadFailed => {
-                    let next = self.pending.map_or(READ_METHODS.len(), |(_, method)| method + 1);
-                    self.send_read(next);
+                    if from_portal(self.tracker.owner.as_deref(), sender) || sender == Some(BUS_DRIVER) {
+                        let next = self.pending.map_or(READ_METHODS.len(), |(_, method)| method + 1);
+                        self.send_read(next);
+                    }
                 }
-                Incoming::Other => {}
+                incoming => {
+                    let answer = matches!(incoming, Incoming::Answer(_));
+                    let owner_reply = matches!(incoming, Incoming::OwnerReply(_));
+                    let outcome = self.tracker.apply(incoming, sender);
+                    if outcome != Outcome::Ignored {
+                        if answer {
+                            self.pending = None;
+                        }
+                        if owner_reply {
+                            self.owner_query = None;
+                        }
+                    }
+                    match outcome {
+                        Outcome::Changed(theme) => changed = Some(theme),
+                        Outcome::Reread => self.send_read(0),
+                        Outcome::Ignored | Outcome::Kept => {}
+                    }
+                }
             }
+            unsafe { (self.lib.dbus_message_unref)(msg) };
         }
     }
 
@@ -304,7 +493,7 @@ impl Connection for Portal {
     }
 
     fn theme(&self) -> Option<Theme> {
-        self.theme
+        self.tracker.theme
     }
 
     fn first_answer(&mut self) -> Option<Theme> {
@@ -668,6 +857,124 @@ pub(super) mod tests {
             let signal = setting_changed(&lib, APPEARANCE_NS, COLOR_SCHEME_KEY, 1);
             assert_eq!(lib.classify(signal, Some(7)), Incoming::Changed(1));
             (lib.dbus_message_unref)(signal);
+        }
+    }
+
+    /// Only the portal's own unique name is believed, and only once known.
+    #[test]
+    fn setting_changes_count_only_from_the_portals_unique_name() {
+        assert!(from_portal(Some(c":1.7"), Some(c":1.7")));
+        assert!(!from_portal(Some(c":1.7"), Some(c":1.9")), "another client");
+        assert!(!from_portal(Some(c":1.7"), None), "no sender");
+        assert!(!from_portal(None, Some(c":1.7")), "owner not known yet");
+        assert!(!from_portal(None, None));
+    }
+
+    /// Regression: any client on the session bus could send `SettingChanged`
+    /// straight to us (unicast signals skip match rules) and flip every
+    /// window's theme. Only the owner of the portal's name, as the bus
+    /// driver tells it, is now believed; a forged read reply cannot claim
+    /// the name either.
+    #[test]
+    fn a_forged_setting_change_changes_nothing() {
+        use Outcome::*;
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.66")), Ignored, "before the owner is known");
+        assert_eq!(tracker.apply(Incoming::Answer(2), Some(c":1.66")), Ignored, "a forged read reply");
+        assert_eq!(tracker.owner, None, "a reply's sender never becomes the owner");
+        assert_eq!(tracker.apply(Incoming::OwnerReply(Some(c":1.66".to_owned())), Some(c":1.66")), Ignored, "a forged owner reply");
+        assert_eq!(tracker.owner, None);
+
+        assert_eq!(tracker.apply(Incoming::OwnerReply(Some(c":1.7".to_owned())), Some(BUS_DRIVER)), Kept);
+        assert_eq!(tracker.apply(Incoming::Answer(1), Some(c":1.66")), Ignored, "a forged read reply");
+        assert_eq!(tracker.apply(Incoming::Answer(1), Some(c":1.7")), Changed(Theme::Dark));
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.66")), Ignored, "a forged sender");
+        assert_eq!(tracker.theme, Some(Theme::Dark));
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.7")), Changed(Theme::Light), "the portal");
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.7")), Kept, "no change");
+
+        // A forged NameOwnerChanged cannot hand the portal's name over.
+        assert_eq!(tracker.apply(Incoming::OwnerChanged(Some(c":1.66".to_owned())), Some(c":1.66")), Ignored);
+        assert_eq!(tracker.apply(Incoming::Changed(1), Some(c":1.66")), Ignored);
+        assert_eq!(tracker.theme, Some(Theme::Light));
+
+        // A restarted portal, announced by the bus driver, is believed and read.
+        assert_eq!(tracker.apply(Incoming::OwnerChanged(Some(c":1.80".to_owned())), Some(BUS_DRIVER)), Reread);
+        assert_eq!(tracker.apply(Incoming::Changed(1), Some(c":1.7")), Ignored, "the old portal is gone");
+        assert_eq!(tracker.apply(Incoming::Changed(1), Some(c":1.80")), Changed(Theme::Dark));
+        // The portal went away: nobody is believed until one takes the name.
+        assert_eq!(tracker.apply(Incoming::OwnerChanged(None), Some(BUS_DRIVER)), Kept);
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.80")), Ignored);
+    }
+
+    /// A portal that answers the reads with an error (its backend not ready
+    /// yet at login) is still the owner the bus driver named, so its later
+    /// `SettingChanged` signals are believed.
+    #[test]
+    fn a_portal_whose_reads_failed_still_reports_changes() {
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.apply(Incoming::OwnerReply(Some(c":1.7".to_owned())), Some(BUS_DRIVER)), Outcome::Kept);
+        // The reads' errors leave the tracker alone (`drain` moves to the next method).
+        assert_eq!(tracker.apply(Incoming::ReadFailed, Some(c":1.7")), Outcome::Ignored);
+        assert_eq!(tracker.apply(Incoming::Changed(2), Some(c":1.7")), Outcome::Changed(Theme::Light));
+    }
+
+    /// The bus driver's reply to our `GetNameOwner` names the portal's
+    /// owner; its error reply (no owner) names none; replies to other calls
+    /// are not taken for it.
+    #[test]
+    fn the_owner_query_reply_is_read() {
+        let Some(lib) = lib() else { return };
+        unsafe {
+            let call = read_call(&lib, 5);
+            let reply = (lib.dbus_message_new_method_return)(call);
+            let mut iter = DBusMessageIter::new();
+            (lib.dbus_message_iter_init_append)(reply, &mut iter);
+            append_str(&lib, &mut iter, c":1.80");
+            assert_eq!(lib.portal_owner_reply(reply, Some(5)), Some(Some(c":1.80".to_owned())));
+            assert_eq!(lib.portal_owner_reply(reply, Some(6)), None, "a reply to another call");
+            assert_eq!(lib.portal_owner_reply(reply, None), None);
+            (lib.dbus_message_unref)(reply);
+
+            let error = (lib.dbus_message_new_error)(call, c"org.freedesktop.DBus.Error.NameHasNoOwner".as_ptr(), c"no".as_ptr());
+            assert_eq!(lib.portal_owner_reply(error, Some(5)), Some(None));
+            (lib.dbus_message_unref)(error);
+
+            let signal = setting_changed(&lib, APPEARANCE_NS, COLOR_SCHEME_KEY, 1);
+            assert_eq!(lib.portal_owner_reply(signal, Some(5)), None);
+            (lib.dbus_message_unref)(signal);
+            (lib.dbus_message_unref)(call);
+        }
+    }
+
+    /// `NameOwnerChanged` for the portal's name is read as its new owner
+    /// (none when released); other names are not.
+    #[test]
+    fn owner_changes_of_the_portals_name_are_read() {
+        let Some(lib) = lib() else { return };
+        unsafe fn owner_changed(lib: &DBusLib, name: &CStr, old: &CStr, new: &CStr) -> *mut Msg {
+            unsafe {
+                let msg = (lib.dbus_message_new_signal)(c"/org/freedesktop/DBus".as_ptr(), BUS_DRIVER.as_ptr(), NAME_OWNER_CHANGED.as_ptr());
+                let mut iter = DBusMessageIter::new();
+                (lib.dbus_message_iter_init_append)(msg, &mut iter);
+                for arg in [name, old, new] {
+                    append_str(lib, &mut iter, arg);
+                }
+                msg
+            }
+        }
+        unsafe {
+            let taken = owner_changed(&lib, PORTAL_DEST, c"", c":1.80");
+            assert_eq!(lib.classify(taken, None), Incoming::OwnerChanged(Some(c":1.80".to_owned())));
+            (lib.dbus_message_unref)(taken);
+
+            let released = owner_changed(&lib, PORTAL_DEST, c":1.80", c"");
+            assert_eq!(lib.classify(released, None), Incoming::OwnerChanged(None));
+            (lib.dbus_message_unref)(released);
+
+            let other = owner_changed(&lib, c"org.example.Other", c"", c":1.81");
+            assert_eq!(lib.classify(other, None), Incoming::Other);
+            (lib.dbus_message_unref)(other);
         }
     }
 
@@ -1126,6 +1433,62 @@ pub(super) mod tests {
         assert_eq!(system_theme_in(&SLOT, hooks), None);
         assert_eq!(dispatch_in(&SLOT, hooks), Ok(()));
         close_in(&SLOT);
+        drop(daemon);
+    }
+
+    /// Send a `color-scheme` `SettingChanged` on `conn`, to `destination`
+    /// only when given (a unicast signal skips match rules).
+    unsafe fn send_scheme(lib: &DBusLib, conn: *mut Conn, value: u32, destination: Option<&CStr>) {
+        unsafe {
+            let msg = setting_changed(lib, APPEARANCE_NS, COLOR_SCHEME_KEY, value);
+            if let Some(destination) = destination {
+                assert_ne!((lib.dbus_message_set_destination)(msg, destination.as_ptr()), 0);
+            }
+            assert_ne!((lib.dbus_connection_send)(conn, msg, std::ptr::null_mut()), 0);
+            (lib.dbus_message_unref)(msg);
+            (lib.dbus_connection_flush)(conn);
+        }
+    }
+
+    /// On a real bus: a client that does not own the portal's name sends
+    /// us a light `SettingChanged` directly; the portal (the name's owner,
+    /// as the bus driver tells it, though it never answered the read) then
+    /// signals dark. Only the portal's signal changes the theme.
+    #[test]
+    fn on_a_real_bus_only_the_portal_name_owner_changes_the_theme() {
+        let Some(lib) = lib() else { return };
+        let Some(daemon) = PrivateBus::start() else { return };
+        let (owner, _) = dbus::open_session(&lib, &daemon.address).expect("owner connection");
+        // Primary owner (1), without queueing (4).
+        let owned = unsafe { (lib.dbus_bus_request_name)(owner, PORTAL_DEST.as_ptr(), 4, std::ptr::null_mut()) };
+        assert_eq!(owned, 1, "the fake portal owns the name");
+        let mut portal = Portal::open_at(&daemon.address).expect("portal connection");
+        let (forger, _) = dbus::open_session(&lib, &daemon.address).expect("forger connection");
+        unsafe {
+            let us = CStr::from_ptr((lib.dbus_bus_get_unique_name)(portal.conn)).to_owned();
+            send_scheme(&lib, forger, 2, Some(&us));
+            // A round trip to the bus: it has then routed the forged signal
+            // to us, ahead of the portal's below.
+            (lib.dbus_bus_request_name)(forger, c"org.example.Forger".as_ptr(), 4, std::ptr::null_mut());
+            send_scheme(&lib, owner, 1, None);
+        }
+        let deadline = std::time::Instant::now() + OPENER_DEADLINE;
+        let mut changes = Vec::new();
+        while portal.tracker.theme != Some(Theme::Dark) && std::time::Instant::now() < deadline {
+            unsafe { (lib.dbus_connection_read_write)(portal.conn, 100) };
+            changes.extend(portal.drain());
+        }
+        assert_eq!(changes, [Theme::Dark], "the forged light signal was believed, or the portal's was not");
+        assert_eq!(portal.tracker.owner.as_deref().map(CStr::to_bytes), unsafe {
+            Some(CStr::from_ptr((lib.dbus_bus_get_unique_name)(owner)).to_bytes())
+        });
+        unsafe {
+            for conn in [owner, forger] {
+                (lib.dbus_connection_close)(conn);
+                (lib.dbus_connection_unref)(conn);
+            }
+        }
+        drop(portal);
         drop(daemon);
     }
 
