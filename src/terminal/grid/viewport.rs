@@ -91,8 +91,9 @@ impl Grid {
         self.cur.row = 0;
         self.cur.col = 0;
         self.wrap_pending = false;
-        self.clusters.texts.clear();
-        self.clusters.ids.clear();
+        // Collect, never wipe: the other screen (saved main cells while on alt)
+        // may still reference cluster ids.
+        self.gc_clusters();
         self.trim_extras();
         self.apc_state = 0;
         self.apc_buf.clear();

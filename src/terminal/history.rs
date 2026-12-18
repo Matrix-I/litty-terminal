@@ -1020,11 +1020,41 @@ fn match_ascii_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) ->
     })
 }
 
+/// Maps each char index of the lowercased text back to the char index of the
+/// original text it came from. `None` when lowercasing kept every char count
+/// (the maps are then identical). A char such as U+0130 lowercases to several
+/// chars, which would otherwise shift every later position.
+fn lower_to_original_map(text: &str, lower_len: usize, orig_len: usize) -> Option<Vec<usize>> {
+    if lower_len == orig_len {
+        return None;
+    }
+    let mut map = Vec::with_capacity(lower_len);
+    for (orig_idx, c) in text.chars().enumerate() {
+        map.extend(std::iter::repeat_n(orig_idx, c.to_lowercase().count()));
+    }
+    debug_assert_eq!(map.len(), lower_len);
+    Some(map)
+}
+
+/// Appends the original-text char indices covered by the half-open range
+/// `start..end` of the search target (translated through `map` when the
+/// target is the lowercased text).
+fn extend_original_range(out: &mut Vec<usize>, map: Option<&[usize]>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    match map {
+        Some(m) => out.extend(m[start]..=m[end - 1]),
+        None => out.extend(start..end),
+    }
+}
+
 /// Unicode fallback matcher for multilingual commands and search queries.
 fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) -> Option<MatchResult> {
-    let t_lower: Vec<char> = text.to_lowercase().chars().collect();
     let t_str_lower = text.to_lowercase();
+    let t_lower: Vec<char> = t_str_lower.chars().collect();
     let t_chars: Vec<char> = text.chars().collect();
+    let lower_map = lower_to_original_map(text, t_lower.len(), t_chars.len());
 
     let mut total_score = 0i32;
     let mut all_match_indices = Vec::new();
@@ -1034,6 +1064,9 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
         let p_pat = if is_smart_case { &term.pattern } else { &term.pattern_lower };
         let target = if is_smart_case { text } else { &t_str_lower };
         let p_chars = &term.pattern_chars;
+        // Chars of `target`, and the map from their indices to original-text ones.
+        let (target_chars, idx_map): (&[char], Option<&[usize]>) =
+            if is_smart_case { (&t_chars, None) } else { (&t_lower, lower_map.as_deref()) };
 
         match term.kind {
             TermKind::Inverse => {
@@ -1053,8 +1086,7 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
             }
             TermKind::Prefix => {
                 if target.starts_with(p_pat.as_str()) {
-                    let p_len = p_chars.len();
-                    all_match_indices.extend(0..p_len);
+                    extend_original_range(&mut all_match_indices, idx_map, 0, p_chars.len());
                     total_score += 3000;
                 } else {
                     return None;
@@ -1062,9 +1094,9 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
             }
             TermKind::Suffix => {
                 if target.ends_with(p_pat.as_str()) {
-                    let p_len = p_chars.len();
-                    let start = t_chars.len().saturating_sub(p_len);
-                    all_match_indices.extend(start..t_chars.len());
+                    let end = target_chars.len();
+                    let start = end.saturating_sub(p_chars.len());
+                    extend_original_range(&mut all_match_indices, idx_map, start, end);
                     total_score += 2500;
                 } else {
                     return None;
@@ -1073,13 +1105,12 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
             TermKind::Exact => {
                 let byte_pos = target.find(p_pat.as_str())?;
                 let char_pos = target[..byte_pos].chars().count();
-                let p_len = p_chars.len();
-                all_match_indices.extend(char_pos..char_pos + p_len);
+                extend_original_range(&mut all_match_indices, idx_map, char_pos, char_pos + p_chars.len());
                 total_score += 2000 - (char_pos as i32 * 3);
                 if char_pos == 0 {
                     total_score += 500;
                 } else {
-                    let prev = t_chars[char_pos - 1];
+                    let prev = target_chars[char_pos - 1];
                     if prev == ' ' || prev == '-' || prev == '_' || prev == '/' || prev == '.' {
                         total_score += 300;
                     }
@@ -1088,13 +1119,12 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
             TermKind::Fuzzy => {
                 if let Some(byte_pos) = target.find(p_pat.as_str()) {
                     let char_pos = target[..byte_pos].chars().count();
-                    let p_len = p_chars.len();
-                    all_match_indices.extend(char_pos..char_pos + p_len);
+                    extend_original_range(&mut all_match_indices, idx_map, char_pos, char_pos + p_chars.len());
                     total_score += 1500 - (char_pos as i32 * 2);
                     if char_pos == 0 {
                         total_score += 400;
                     } else {
-                        let prev = t_chars[char_pos - 1];
+                        let prev = target_chars[char_pos - 1];
                         if prev == ' ' || prev == '-' || prev == '_' || prev == '/' || prev == '.' {
                             total_score += 250;
                         }
@@ -1103,12 +1133,11 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
                     let mut p_idx = 0;
                     let mut last_match: Option<usize> = None;
                     let mut term_score = 600;
-                    let search_target: &[char] = if is_smart_case { &t_chars } else { &t_lower };
                     let start_len = all_match_indices.len();
 
-                    for (t_idx, &tch) in search_target.iter().enumerate() {
+                    for (t_idx, &tch) in target_chars.iter().enumerate() {
                         if p_idx < p_chars.len() && tch == p_chars[p_idx] {
-                            all_match_indices.push(t_idx);
+                            extend_original_range(&mut all_match_indices, idx_map, t_idx, t_idx + 1);
                             if let Some(last) = last_match
                                 && last + 1 == t_idx {
                                     term_score += 50;
@@ -1116,7 +1145,7 @@ fn match_unicode_terms(terms: &[PreparedTerm], text: &str, recency_rank: usize) 
                             if t_idx == 0 {
                                 term_score += 100;
                             } else {
-                                let prev = t_chars[t_idx - 1];
+                                let prev = target_chars[t_idx - 1];
                                 if prev == ' ' || prev == '-' || prev == '_' || prev == '/' || prev == '.' {
                                     term_score += 80;
                                 }
@@ -1594,5 +1623,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(status.success(), "child failed: {status}");
         assert!(ran, "child test did not run (wrong --exact path?)");
+    }
+
+    fn highlight(query: &str, text: &str) -> Option<Vec<usize>> {
+        match_fzf_terms(&parse_fzf_query(query), text, 0).map(|m| m.match_indices)
+    }
+
+    /// Asserts that every highlighted index is in range and picks out `expected`.
+    fn assert_highlights(query: &str, text: &str, expected: &str) {
+        let n = text.chars().count();
+        let idx = highlight(query, text).unwrap_or_else(|| panic!("{query:?} must match {text:?}"));
+        assert!(idx.iter().all(|&i| i < n), "{query:?} on {text:?}: indices {idx:?} out of range (len {n})");
+        let picked: String = idx.iter().filter_map(|&i| text.chars().nth(i)).collect();
+        assert_eq!(picked, expected, "{query:?} on {text:?}: indices {idx:?} point at the wrong chars");
+    }
+
+    // U+0130 lowercases to two chars ("i" + U+0307), so lowercased char positions
+    // drift from original ones; indices must be mapped back.
+    #[test]
+    fn unicode_expanding_lowercase_exact_highlights_original_chars() {
+        assert_highlights("'foo", "\u{130}\u{130}\u{130} foo", "foo");
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_exact_does_not_panic() {
+        assert_highlights("'foo", "\u{130}\u{130}\u{130}\u{130}foo", "foo");
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_fuzzy_contiguous_does_not_panic() {
+        assert_highlights("foo", "\u{130}\u{130}\u{130}\u{130}foo", "foo");
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_fuzzy_subsequence_highlights_original_chars() {
+        assert_highlights("foo", "\u{130}\u{130}\u{130} f-o-o", "foo");
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_prefix_and_suffix_highlight_original_chars() {
+        assert_highlights("foo$", "\u{130}\u{130}\u{130} foo", "foo");
+        assert_eq!(highlight("^foo", "foo \u{130}\u{130}").unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_pattern_matching_expanded_char_highlights_it_once() {
+        // Pattern "i\u{307}" is the 2-char lowercase of U+0130: one original char.
+        assert_eq!(highlight("^i\u{307}", "\u{130}foo").unwrap(), vec![0]);
+        assert_eq!(highlight("i\u{307}$", "fo\u{130}").unwrap(), vec![2]);
+        assert_eq!(highlight("'i\u{307}", "ab\u{130}cd").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_word_boundary_uses_original_text() {
+        // A match right after a separator scores higher than one inside a word,
+        // also when an expanding char precedes it.
+        let after_sep = match_fzf_terms(&parse_fzf_query("'foo"), "\u{130}\u{130} foo", 0).unwrap().score;
+        let inside = match_fzf_terms(&parse_fzf_query("'foo"), "\u{130}\u{130}xfoo", 0).unwrap().score;
+        assert!(after_sep > inside, "boundary bonus lost: {after_sep} <= {inside}");
+    }
+
+    #[test]
+    fn unicode_non_expanding_text_keeps_char_indices() {
+        assert_highlights("'foo", "\u{65e5}\u{672c} foo", "foo");
+        assert_highlights("foo", "\u{65e5}\u{672c} f-o-o", "foo");
     }
 }
