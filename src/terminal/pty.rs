@@ -1580,24 +1580,14 @@ mod tests {
     }
 
     #[test]
-    fn kitty_file_reads_are_deferred_and_ui_clear_cancels_inflight_image() {
+    fn kitty_decodes_are_deferred_and_ui_clear_cancels_inflight_image() {
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let mut parser = vte::Parser::new();
         let mut reply = Vec::new();
-        let path = std::env::temp_dir().join(format!("tty-graphics-protocol-deferred-{}-{}.raw",
-            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        std::io::Write::write_all(&mut file, &[255, 0, 0, 255]).unwrap();
-        drop(file);
-        let mut encoded = String::new();
-        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for bytes in path.to_str().unwrap().as_bytes().chunks(3) {
-            let n = (bytes[0] as u32) << 16 | (*bytes.get(1).unwrap_or(&0) as u32) << 8 | *bytes.get(2).unwrap_or(&0) as u32;
-            for i in 0..=bytes.len() { encoded.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char); }
-        }
-        let stream = format!("\x1b_Ga=T,t=t,i=8,f=32,s=1,v=1,C=1;{encoded}\x1b\\");
+        // One red RGBA pixel, base64.
+        let stream = "\x1b_Ga=T,i=8,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\";
         feed_output(&grid, &mut parser, stream.as_bytes(), &mut reply, |job| {
-            // Emulate a slow filesystem at the decode boundary. The UI can
+            // Emulate a slow decode at the decode boundary. The UI can
             // still acquire its guard while the reader is stalled here.
             let other = Arc::clone(&grid);
             let ui = std::thread::spawn(move || {
@@ -1605,20 +1595,18 @@ mod tests {
             });
             std::thread::sleep(std::time::Duration::from_millis(20));
             ui.join().unwrap();
-            assert!(path.exists(), "temporary input has not been read under the grid lock");
             job.decode()
         });
-        assert!(!path.exists(), "temporary medium is removed after reading");
         assert_eq!(&*grid.lock().graphics.image(8).unwrap().rgba, &[255, 0, 0, 255]);
         assert!(String::from_utf8_lossy(&reply).contains("i=8;OK"));
         reply.clear();
-        // A denied path must still pass through the unlocked job, returning
-        // exactly the same uniform protocol error as synchronous decoding.
+        // A refused file medium must still pass through the unlocked job,
+        // returning exactly the same protocol error as synchronous decoding.
         feed_output(&grid, &mut parser, b"\x1b_Ga=t,t=f,i=9,f=32,s=1,v=1;L2V0Yy9wYXNzd2Q=\x1b\\", &mut reply, |job| {
             assert!(grid.try_lock().is_some());
             job.decode()
         });
-        assert!(String::from_utf8_lossy(&reply).contains("EPERM"));
+        assert!(String::from_utf8_lossy(&reply).contains("i=9;EINVAL:unsupported transmission medium"));
         assert!(grid.lock().graphics.image(9).is_none());
         reply.clear();
         feed_output(&grid, &mut parser, b"\x1b_Ga=T,i=10,f=32,s=1,v=1;AAAAAA==\x1b\\", &mut reply, |job| {

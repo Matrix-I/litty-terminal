@@ -6,7 +6,7 @@ use super::*;
 use super::colors::palette_with;
 
 /// A single image operation, completed by the PTY reader before parsing more
-/// bytes. No grid reference is retained while decoding or accessing files.
+/// bytes. No grid reference is retained while decoding.
 pub(crate) enum ImageJob {
     Sixel(Vec<u8>, bool),
     Kitty(crate::terminal::graphics::KittyCommand, Vec<u8>),

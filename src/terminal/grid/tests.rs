@@ -107,6 +107,51 @@ fn kitty_composition_overflow_returns_protocol_error_through_grid() {
     assert_eq!(g.display_row(0)[0].codepoint, 's' as u32);
 }
 
+/// CWE-200: any program printing to the terminal (also one on a remote SSH
+/// host) could probe local files through `t=f` / `t=t`: a readable file large
+/// enough for `s`x`v` answered `OK`, everything else `EPERM`. File media are
+/// refused before any filesystem access, with one reply for every path.
+#[test]
+fn kitty_file_media_are_refused_without_revealing_local_files() {
+    let dir = std::env::temp_dir().join(format!("tty-graphics-protocol-oracle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _cleanup = Cleanup(dir.clone());
+    // Names a `t=t` transfer would accept: in a temp dir, `tty-graphics-protocol` in the name.
+    let ok = dir.join("tty-graphics-protocol-ok.bin");
+    let small = dir.join("tty-graphics-protocol-small.bin");
+    let missing = dir.join("tty-graphics-protocol-missing.bin");
+    std::fs::write(&ok, [0u8; 4]).unwrap();
+    std::fs::write(&small, [0u8; 2]).unwrap();
+    let b64 = |p: &std::path::Path| {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in p.to_str().unwrap().as_bytes().chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                s.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        s
+    };
+    for medium in ["f", "t"] {
+        for action in ["q", "t"] {
+            for p in [&ok, &small, &missing] {
+                let mut g = Grid::new(20, 5);
+                feed(&mut g, &format!("\x1b_Ga={action},i=1,t={medium},f=32,s=1,v=1;{}\x1b\\", b64(p)));
+                assert_eq!(
+                    String::from_utf8_lossy(&g.response),
+                    "\x1b_Gi=1;EINVAL:unsupported transmission medium\x1b\\",
+                    "a={action} t={medium} {}", p.display()
+                );
+                assert!(g.graphics.image(1).is_none(), "a={action} t={medium} stored {}", p.display());
+            }
+        }
+    }
+    assert!(ok.exists() && small.exists(), "t=t must not delete (or touch) the named file");
+}
+
 fn line(g: &Grid, r: usize) -> String {
     g.display_row(r)
         .iter()
