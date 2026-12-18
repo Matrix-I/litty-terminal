@@ -85,6 +85,7 @@ const PREVIEW_LINES: usize = 3;
 /// [`PREVIEW_LINE_CHARS`] characters (never inside a multibyte character).
 /// Control characters other than TAB are shown in caret notation (`^C`,
 /// `^@`, DEL as `^?`): raw, they are invisible, and a NUL breaks the dialog.
+/// C1 controls (U+0080..=U+009F) are shown as `<U+009B>`.
 pub(crate) fn paste_preview(text: &str) -> String {
     let mut lines = Vec::with_capacity(PREVIEW_LINES);
     let mut rest = text;
@@ -106,7 +107,10 @@ pub(crate) fn paste_preview(text: &str) -> String {
 }
 
 /// `text` with each C0 control except TAB, and DEL, written as `^` plus the
-/// character 0x40 above it (`\x03` -> `^C`, `\x00` -> `^@`, DEL -> `^?`).
+/// character 0x40 above it (`\x03` -> `^C`, `\x00` -> `^@`, DEL -> `^?`), and
+/// each C1 control as its code point (`\u{9b}` -> `<U+009B>`): caret notation
+/// has no standard form for them, and the code point names the 8-bit CSI/OSC
+/// that `paste_payload` strips.
 fn caret_notation(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -117,6 +121,7 @@ fn caret_notation(text: &str) -> String {
                 out.push(char::from(c as u8 + 0x40));
             }
             '\x7f' => out.push_str("^?"),
+            '\u{80}'..='\u{9f}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
             c => out.push(c),
         }
     }
@@ -340,6 +345,18 @@ mod tests {
         assert!(!preview.contains('\0'), "{preview:?}");
         assert_eq!(preview, "a^@b^C\tc^?^[\nd");
         assert!(paste_confirm_message("echo\x00").contains("echo^@"));
+    }
+
+    #[test]
+    fn preview_shows_c1_controls_as_code_points() {
+        // Raw C1 controls (U+0080..=U+009F) are invisible in the dialog, and
+        // U+009B is the 8-bit CSI.
+        let preview = paste_preview("a\u{9b}b\u{80}\u{9f}\u{a0}\u{e9}");
+        assert!(!preview.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)), "{preview:?}");
+        assert_eq!(preview, "a<U+009B>b<U+0080><U+009F>\u{a0}\u{e9}");
+        // Expansion happens after the 60-character cut, so it is never split.
+        let long = format!("{}\u{9b}tail", "A".repeat(59));
+        assert_eq!(paste_preview(&long), format!("{}<U+009B>…", "A".repeat(59)));
     }
 
     #[test]
