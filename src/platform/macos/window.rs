@@ -1,7 +1,8 @@
 //! Window look and behavior: vibrancy, blur, color space, title-bar zoom.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Once;
 
 use crate::platform::gui::Window;
 
@@ -56,8 +57,6 @@ pub fn apply_window_config(window: &Window, look: &WindowLook) {
         }
 
         apply_border(ns_window, look);
-
-        install_header_double_click_hook(ns_window);
     }
 }
 
@@ -137,11 +136,11 @@ pub fn cleanup_window(window: &Window) {
     }
 }
 
-static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static LITTY_WINDOW_CLASS_REGISTERED: Once = Once::new();
 
-static ORIGINAL_SEND_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-
-static ORIGINAL_ZOOM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// `NSWindow`, the superclass `LittyWindow` chains unhandled events to; set
+/// once, before the class (and so any instance of it) exists.
+static WINDOW_SUPERCLASS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static SAVED_FRAMES: parking_lot::Mutex<Option<std::collections::HashMap<usize, NSRect>>> =
     parking_lot::Mutex::new(None);
@@ -256,58 +255,46 @@ extern "C" fn custom_send_event(this: Id, cmd: Id, event: Id) {
         }
     }
 
-    let orig = ORIGINAL_SEND_EVENT.load(Ordering::Relaxed);
-    if !orig.is_null() {
-        let f: extern "C" fn(Id, Id, Id) = unsafe { std::mem::transmute(orig) };
+    let superclass = WINDOW_SUPERCLASS.load(Ordering::Acquire);
+    // SAFETY: only `LittyWindow` instances run this method, and they exist only
+    // after `register_litty_window_class` stored NSWindow here; the runtime
+    // returns NSWindow's current `sendEvent:` (`v@:@`, matching `f`), which we
+    // call like `[super sendEvent:event]`.
+    unsafe {
+        let f: extern "C" fn(Id, Id, Id) = std::mem::transmute(class_getMethodImplementation(superclass, cmd));
         f(this, cmd, event);
     }
 }
 
-unsafe fn install_header_double_click_hook(ns_window: Id) { unsafe {
-    if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+/// Register `LittyWindow`, the `NSWindow` subclass every Litty window is
+/// created from: its `sendEvent:` turns a header double-click into a zoom and
+/// its `zoom:` runs Litty's toggle. Overriding in a subclass, not swizzling
+/// NSWindow, keeps AppKit's own windows (alerts, open/save panels) untouched.
+pub(super) fn ensure_litty_window_class() {
+    LITTY_WINDOW_CLASS_REGISTERED.call_once(register_litty_window_class);
+}
 
-    let Some(window_cls) = send_id(ns_window, c"class") else { return };
-
-    // Swizzle sendEvent:
-    let send_event_sel = sel(c"sendEvent:");
-    let send_event_m = class_getInstanceMethod(window_cls, send_event_sel);
-    if !send_event_m.is_null() {
-        let orig_imp = method_getImplementation(send_event_m);
-        let added = class_addMethod(
-            window_cls,
-            send_event_sel,
-            custom_send_event as *const (),
-            c"v@:@".as_ptr(),
-        );
-        let prev = if added {
-            orig_imp
-        } else {
-            method_setImplementation(send_event_m, custom_send_event as *const ())
-        };
-        ORIGINAL_SEND_EVENT.store(prev as *mut c_void, Ordering::SeqCst);
+/// Only called through `LITTY_WINDOW_CLASS_REGISTERED`, which runs it once.
+fn register_litty_window_class() {
+    // SAFETY: the Once runs this fn once and blocks other callers until it
+    // returns, so LittyWindow is allocated and registered once and nobody
+    // instantiates it before `objc_registerClassPair`; WINDOW_SUPERCLASS is
+    // stored before the class exists. `cls` is checked non-null; both methods'
+    // `v@:@` encoding matches their `extern "C" fn(Id, Id, Id)` signature.
+    unsafe {
+        let superclass = class(c"NSWindow").expect("NSWindow class exists");
+        WINDOW_SUPERCLASS.store(superclass, Ordering::Release);
+        let cls = objc_allocateClassPair(superclass, c"LittyWindow".as_ptr(), 0);
+        assert!(!cls.is_null(), "failed to allocate LittyWindow class");
+        let methods: [(&std::ffi::CStr, *const ()); 2] =
+            [(c"sendEvent:", custom_send_event as *const ()), (c"zoom:", custom_zoom as *const ())];
+        for (name, imp) in methods {
+            // A fresh subclass has no methods of its own, so adding cannot fail.
+            assert!(class_addMethod(cls, sel(name), imp, c"v@:@".as_ptr()), "LittyWindow already has {name:?}");
+        }
+        objc_registerClassPair(cls);
     }
-
-    // Swizzle zoom:
-    let zoom_sel = sel(c"zoom:");
-    let zoom_m = class_getInstanceMethod(window_cls, zoom_sel);
-    if !zoom_m.is_null() {
-        let orig_imp = method_getImplementation(zoom_m);
-        let added = class_addMethod(
-            window_cls,
-            zoom_sel,
-            custom_zoom as *const (),
-            c"v@:@".as_ptr(),
-        );
-        let prev = if added {
-            orig_imp
-        } else {
-            method_setImplementation(zoom_m, custom_zoom as *const ())
-        };
-        ORIGINAL_ZOOM.store(prev as *mut c_void, Ordering::SeqCst);
-    }
-}}
+}
 
 /// Set the window and CAMetalLayer color space so Metal outputs sRGB or Display P3.
 unsafe fn apply_color_space(ns_view: Id, ns_window: Id, space: ColorSpace) { unsafe {
@@ -418,6 +405,35 @@ pub fn set_window_represented_filename(window: &Window, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The implementation `cls` instances run for `selector`.
+    fn imp(cls: Id, selector: &std::ffi::CStr) -> *const () {
+        // SAFETY: `cls` is a registered class and `sel` returns a registered
+        // selector; the lookup only reads the runtime's method tables.
+        unsafe { class_getMethodImplementation(cls, sel(selector)) }
+    }
+
+    #[test]
+    fn header_zoom_hooks_stay_off_appkit_window_classes() {
+        let ns_window = class(c"NSWindow").expect("NSWindow class exists");
+        let ns_panel = class(c"NSPanel").expect("NSPanel class exists");
+        let hooked = [(ns_window, c"sendEvent:"), (ns_window, c"zoom:"), (ns_panel, c"sendEvent:"), (ns_panel, c"zoom:")];
+        let before = hooked.map(|(cls, s)| imp(cls, s));
+
+        ensure_litty_window_class();
+
+        assert_eq!(hooked.map(|(cls, s)| imp(cls, s)), before, "AppKit's own window methods were replaced");
+        // Order-independent: holds even if an earlier test registered the class
+        // before `before` was taken.
+        for (cls, s) in hooked {
+            let current = imp(cls, s);
+            assert_ne!(current, custom_send_event as *const (), "{s:?} on an AppKit class runs custom_send_event");
+            assert_ne!(current, custom_zoom as *const (), "{s:?} on an AppKit class runs custom_zoom");
+        }
+        let litty = class(c"LittyWindow").expect("LittyWindow is registered");
+        assert_eq!(imp(litty, c"sendEvent:"), custom_send_event as *const ());
+        assert_eq!(imp(litty, c"zoom:"), custom_zoom as *const ());
+    }
 
     #[test]
     fn test_default_unzoomed_frame() {
