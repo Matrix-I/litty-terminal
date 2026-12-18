@@ -968,10 +968,53 @@ mod tests {
             // (a validation run reports VUID-vkQueueSubmit-pSignalSemaphores-00067 otherwise).
             assert!(vk_try("vkQueueSubmit", || (vk.lib.vkQueueSubmit)(vk.queue, 1, &signal as *const _ as *const c_void, 0)));
             (vk.lib.vkQueueWaitIdle)(vk.queue);
+            // As `Surface` does before destroying its fence: a later frame must not wait on it.
+            vk.in_flight.lock().release(fence);
             (vk.lib.vkDestroyFence)(vk.device, fence, std::ptr::null());
             (vk.lib.vkDestroySemaphore)(vk.device, sem, std::ptr::null());
         }
         assert_eq!(center(&draw_image(&image, || {})), RED, "the batch the frame had taken still ran");
+    }
+
+    /// The give-up submit runs the upload batch, whose command buffer and
+    /// retired staging buffers are reset and freed once `wait_for_last_frame`
+    /// returns. That wait only covers the fence recorded in `in_flight`, so
+    /// a given-up frame must record its fence there like a submitted one, or
+    /// the next frame frees what the GPU may still be reading.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn a_given_up_frame_records_its_fence_as_the_last_frame() {
+        let _gpu = fault::GPU.lock();
+        let (device, queue) = super::super::device::shared_device_and_queue();
+        let Some(vk) = device.vk.as_ref() else { return };
+        let image = Texture::new(&device, 4, 4, TextureFormat::Rgba8Unorm, false);
+        image.write_rect(&queue, 0, 0, 4, 4, &RED.repeat(16), 16);
+        unsafe {
+            let sem = super::super::surface::create_semaphore(vk);
+            assert_ne!(sem, 0);
+            let signal = super::super::upload::SubmitInfo::signaling(&sem);
+            assert!(vk_try("vkQueueSubmit", || (vk.lib.vkQueueSubmit)(vk.queue, 1, &signal as *const _ as *const c_void, 0)));
+            #[repr(C)]
+            struct FenceInfo {
+                s_type: u32,
+                p_next: *const c_void,
+                flags: u32,
+            }
+            let info = FenceInfo { s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, p_next: std::ptr::null(), flags: 0 };
+            let mut fence = 0u64;
+            assert!(vk_try("vkCreateFence", || (vk.lib.vkCreateFence)(vk.device, &info as *const _ as *const c_void, std::ptr::null(), &mut fence)));
+
+            let batch = vk.uploads.lock().take_for_frame(vk);
+            assert!(batch.is_some(), "the upload is pending");
+            super::super::pass::give_up_frame(vk, batch, sem, fence);
+            let recorded = vk.in_flight.lock().take();
+
+            (vk.lib.vkQueueWaitIdle)(vk.queue);
+            (vk.lib.vkDestroyFence)(vk.device, fence, std::ptr::null());
+            (vk.lib.vkDestroySemaphore)(vk.device, sem, std::ptr::null());
+            vk.uploads.lock().free_retired(vk);
+            assert_eq!(recorded, Some(fence), "the next frame must wait for the give-up submit");
+        }
     }
 
     /// Not a check: prints how long a frame with many new glyphs takes
