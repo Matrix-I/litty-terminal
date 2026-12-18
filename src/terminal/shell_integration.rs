@@ -142,11 +142,35 @@ fn write_scripts(dir: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Write to a temp file and rename, so a shell starting in another window
-        // never reads a half-written script.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, content)?;
-        std::fs::rename(&tmp, &path)?;
+        write_atomic(&path, content)?;
+    }
+    Ok(())
+}
+
+/// Write `content` to a private, uniquely named temp file next to `path` and
+/// `rename` it into place, so a shell starting in another window never reads a
+/// half-written script and concurrent writers (other processes first-running
+/// this version, other threads) never share a temp file.
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.litty-{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    // `create_new` (O_EXCL) never writes through a pre-planted file or symlink.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
+    let written = file.write_all(content.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        // Another process may have installed the same content meanwhile.
+        if std::fs::read_to_string(path).is_ok_and(|now| now == content) {
+            return Ok(());
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -201,6 +225,54 @@ mod tests {
         assert!(dir.join("data/fish/vendor_conf.d/litty-integration.fish").exists());
         assert!(dir.join("data/nushell/vendor/autoload/litty.nu").exists());
         assert!(dir.join("data/elvish/lib/litty.elv").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two processes first-running a new version write the same scripts at once.
+    /// Every call must succeed: a failure is cached for the process lifetime and
+    /// disables shell integration. Two threads model the two processes.
+    #[test]
+    fn concurrent_write_scripts_never_fails() {
+        let root = std::env::temp_dir().join(format!("litty-si-race-{}", std::process::id()));
+        let mut failures = Vec::new();
+        for round in 0..100 {
+            let dir = root.join(round.to_string());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (dir, barrier) = (dir.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        write_scripts(&dir)
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Err(e) = h.join().unwrap() {
+                    failures.push(format!("round {round}: {e}"));
+                }
+            }
+            assert_eq!(std::fs::read_to_string(dir.join("bash/litty.bash")).unwrap(), BASH, "round {round}: corrupt final script");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(failures.is_empty(), "{} writer failures, e.g. {:?}", failures.len(), &failures[..failures.len().min(3)]);
+    }
+
+    #[test]
+    fn write_scripts_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("litty-si-tmp-{}", std::process::id()));
+        write_scripts(&dir).unwrap();
+        let mut stack = vec![dir.clone()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    assert!(p.extension().is_none_or(|e| e != "tmp"), "leftover temp file {}", p.display());
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
