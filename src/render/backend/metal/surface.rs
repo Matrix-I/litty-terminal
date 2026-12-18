@@ -232,6 +232,7 @@ mod tests {
     /// no help from the platform layer: two Retina drawables are ~15 MB each.
     #[test]
     fn a_configured_surface_keeps_two_drawables() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
         let (device, _queue) = crate::render::backend::shared_device_and_queue();
         unsafe {
             let rect = NSRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 };
