@@ -41,24 +41,26 @@ enum Entry {
     Face(u16),
 }
 
-/// The system font matcher and loader: `resolve` maps a codepoint to a font
-/// file path, `load` opens it, `has_glyph` checks the opened face.
-pub(super) struct Resolver<F> {
-    pub resolve: fn(char) -> Option<String>,
-    pub load: fn(&str) -> Option<F>,
+/// The system font matcher and loader: `resolve` maps a codepoint to a match
+/// (`M`, a font file path on Linux), `key` names the face it denotes, `load`
+/// opens it unless a face with that key is open, `has_glyph` checks the face.
+pub(super) struct Resolver<F, M> {
+    pub resolve: fn(char) -> Option<M>,
+    pub key: fn(&M) -> &str,
+    pub load: fn(M) -> Option<F>,
     pub has_glyph: fn(&F, char) -> bool,
 }
 
-pub(super) struct FallbackFaces<F> {
-    resolver: Resolver<F>,
+pub(super) struct FallbackFaces<F, M> {
+    resolver: Resolver<F, M>,
     chars: HashMap<char, Entry>,
     faces: Vec<(Box<str>, F)>,
     /// Codepoints queued by `lookup`, each once (its entry is `Pending`).
     pending: Vec<char>,
 }
 
-impl<F> FallbackFaces<F> {
-    pub(super) fn new(resolver: Resolver<F>) -> Self {
+impl<F, M> FallbackFaces<F, M> {
+    pub(super) fn new(resolver: Resolver<F, M>) -> Self {
         Self { resolver, chars: HashMap::new(), faces: Vec::new(), pending: Vec::new() }
     }
 
@@ -107,12 +109,14 @@ impl<F> FallbackFaces<F> {
     }
 
     fn resolve_one(&mut self, ch: char) -> Entry {
-        let Some(path) = (self.resolver.resolve)(ch) else { return Entry::NoFace };
-        let index = match self.faces.iter().position(|(p, _)| **p == *path) {
+        let Some(found) = (self.resolver.resolve)(ch) else { return Entry::NoFace };
+        let key = (self.resolver.key)(&found);
+        let index = match self.faces.iter().position(|(k, _)| **k == *key) {
             Some(i) => i,
             None => {
-                let Some(face) = (self.resolver.load)(&path) else { return Entry::NoFace };
-                self.faces.push((path.into(), face));
+                let key: Box<str> = key.into();
+                let Some(face) = (self.resolver.load)(found) else { return Entry::NoFace };
+                self.faces.push((key, face));
                 self.faces.len() - 1
             }
         };
@@ -196,19 +200,19 @@ mod tests {
         char::from_u32(0x1D400 + i as u32).unwrap()
     }
 
-    fn load(path: &str) -> Option<String> {
-        OPENED.with(|o| o.borrow_mut().push(path.into()));
-        Some(path.into())
+    fn load(path: String) -> Option<String> {
+        OPENED.with(|o| o.borrow_mut().push(path.clone()));
+        Some(path)
     }
 
     fn has_glyph(_face: &String, ch: char) -> bool {
         ch != '龘'
     }
 
-    fn faces() -> FallbackFaces<String> {
+    fn faces() -> FallbackFaces<String, String> {
         RESOLVED.with(|r| r.borrow_mut().clear());
         OPENED.with(|o| o.borrow_mut().clear());
-        FallbackFaces::new(Resolver { resolve, load, has_glyph })
+        FallbackFaces::new(Resolver { resolve, key: String::as_str, load, has_glyph })
     }
 
     fn resolved() -> Vec<char> {
@@ -219,7 +223,7 @@ mod tests {
         OPENED.with(|o| o.borrow().clone())
     }
 
-    fn face_of(faces: &mut FallbackFaces<String>, ch: char) -> Option<String> {
+    fn face_of(faces: &mut FallbackFaces<String, String>, ch: char) -> Option<String> {
         match faces.lookup(ch) {
             Lookup::Face(f) => Some(f.clone()),
             Lookup::NoFace | Lookup::Pending => None,

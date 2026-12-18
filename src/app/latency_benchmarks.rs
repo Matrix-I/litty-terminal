@@ -298,6 +298,9 @@ fn benchmark_before_vs_after() {
     // -------------------------------------------------------------
     #[cfg(target_os = "macos")]
     {
+        // Resolving the shared fallback faces would race the exact counts the
+        // atlas and CoreText tests assert while holding this lock.
+        let _gpu = crate::render::backend::TEST_GPU.lock();
         use std::ffi::c_void;
         #[link(name = "CoreFoundation", kind = "framework")]
         unsafe extern "C" {
@@ -316,8 +319,12 @@ fn benchmark_before_vs_after() {
         let mut right_slot = vec![0u8; (cw * ch_px) as usize];
         let menlo_u16: Vec<u16> = "Menlo".encode_utf16().collect();
 
-        // Warm up CoreText cascade once
-        let _ = crate::render::atlas::macos_coretext_rasterize(&mut wide_buf, 2 * cw, ch_px, 26, 28.0, '中');
+        // Warm up CoreText cascade once: the fallback font of each codepoint
+        // is matched outside the (grid lock) rasterization.
+        for &ch in &cjk_chars {
+            let _ = crate::render::atlas::macos_coretext_rasterize(&mut wide_buf, 2 * cw, ch_px, 26, 28.0, ch);
+        }
+        crate::render::atlas::resolve_deferred_fallbacks();
 
         // Before: uncached CTFontCreateWithName("Menlo") + rasterize 2*cw twice (once for WIDE_LEFT, once for WIDE_RIGHT)
         let t_cjk_old = Instant::now();
@@ -344,7 +351,7 @@ fn benchmark_before_vs_after() {
         }
         let old_cjk_dur = t_cjk_old.elapsed();
 
-        // After: cached base CTFontRef + single-pass rasterize_wide (2*cw once, split into left & right slots)
+        // After: fallback face already matched (memory lookup + sized copy) + single-pass rasterize_wide (2*cw once, split into left & right slots)
         let t_cjk_new = Instant::now();
         for &ch in &cjk_chars {
             wide_buf.fill(0);
@@ -360,7 +367,7 @@ fn benchmark_before_vs_after() {
         let speedup_cjk = old_cjk_dur.as_secs_f64() / new_cjk_dur.as_secs_f64().max(1e-9);
         println!("\n[8] Wide CJK CoreText Rasterization ({} double-width glyphs):", cjk_chars.len());
         println!("    - Trước (2x rasterize + uncached CTFont): {:>8.2?} (guard {})", old_cjk_dur, left_slot[0]);
-        println!("    - Sau   (1x rasterize_wide + cached font):{:>8.2?} (guard {})", new_cjk_dur, right_slot[0]);
+        println!("    - Sau   (1x rasterize_wide + matched face):{:>8.2?} (guard {})", new_cjk_dur, right_slot[0]);
         println!("    --> Tốc độ tăng: {:.2}x (giảm {:.1}% thời gian rasterize CJK)", speedup_cjk, (1.0 - 1.0 / speedup_cjk) * 100.0);
     }
 

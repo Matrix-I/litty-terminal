@@ -253,8 +253,13 @@ fn powerline_right_arrow_touches_left_edge_seamlessly() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_coretext_fallback_renders_missing_menlo_glyphs() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
     let mut buf = vec![0u8; 16 * 32];
-    // U+279C (➜) or CJK '中' is handled via CoreText fallback on macOS
+    // U+279C (➜) or CJK '中' is handled via CoreText fallback on macOS, once
+    // its fallback font is matched outside the grid lock.
+    let _ = macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, '中');
+    super::system::resolve_deferred_fallbacks();
+    buf.fill(0);
     assert!(macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, '中'));
     assert!(buf.iter().any(|&b| b > 0));
 }
@@ -654,6 +659,26 @@ fn deferred_glyphs_are_redrawn_in_their_slots() {
     assert_eq!(atlas.glyph_slots(&queue, '😀' as u32, 2, GlyphStyle::default()), (left, right), "same slots");
     assert_eq!(atlas.next_free, next_free, "no slot allocated for the key that holds none");
     assert!(atlas.deferred.is_empty());
+}
+
+/// A codepoint only the system font cascade has is drawn blank under the grid
+/// lock, then redrawn in the slot it holds once `resolve_deferred` runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_system_fallback_glyph_is_redrawn_in_its_slot_after_resolution() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    // Khmer KA: in no default primary font and drawn by no other test.
+    let cp = 0x1780;
+    let s = atlas.slot(&queue, cp);
+    assert!(atlas.scratch.iter().all(|&v| v == 0), "nothing drawn under the lock");
+    assert_eq!(atlas.deferred, [cp], "the atlas records the glyph for a redraw");
+    let next_free = atlas.next_free;
+    atlas.resolve_deferred(&queue);
+    assert!(atlas.scratch.iter().any(|&v| v != 0), "redrawn from the resolved fallback face");
+    assert!(atlas.deferred.is_empty());
+    assert_eq!(atlas.slot(&queue, cp), s, "same slot");
+    assert_eq!(atlas.next_free, next_free, "redrawn in place, no slot allocated");
 }
 
 #[test]

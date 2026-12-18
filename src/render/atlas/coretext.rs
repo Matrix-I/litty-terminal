@@ -6,9 +6,12 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::cell::Cell;
+use std::sync::LazyLock;
 
 use parking_lot::Mutex;
 
+use super::fallback::{FallbackFaces, Lookup, Resolver};
 use super::shaper::{FontFeature, ShapedGlyph, FONT_FEATURES};
 use super::{synthesized_line_metrics, LineMetrics};
 use crate::render::cg::{CGPoint, CGRect, CGSize};
@@ -114,6 +117,7 @@ unsafe extern "C" {
         range: CFRange,
     ) -> *const c_void;
     fn CTFontCopyFamilyName(font: *const c_void) -> *const c_void;
+    fn CTFontCopyPostScriptName(font: *const c_void) -> *const c_void;
     fn CTFontGetAscent(font: *const c_void) -> f64;
     fn CTFontGetDescent(font: *const c_void) -> f64;
     fn CTFontGetLeading(font: *const c_void) -> f64;
@@ -797,6 +801,126 @@ unsafe fn cached_ct_base_font(is_emoji: bool, size: f64) -> *const c_void {
     }
 }
 
+/// A retained `CTFontRef`, released on drop.
+struct CtFont(*const c_void);
+
+// SAFETY: CoreText font objects are immutable and documented as thread-safe.
+unsafe impl Send for CtFont {}
+unsafe impl Sync for CtFont {}
+
+impl Drop for CtFont {
+    fn drop(&mut self) {
+        // SAFETY: `CtFont` owns one retain on a non-null font.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// A system fallback match: the font's PostScript name (the face key) and the font.
+type FontMatch = (String, CtFont);
+
+/// System fallback faces (CoreText cascade), matched by
+/// [`resolve_deferred_fallbacks`] outside the grid lock.
+static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<CtFont, FontMatch>>> = LazyLock::new(|| {
+    Mutex::new(FallbackFaces::new(Resolver {
+        resolve: coretext_match,
+        key: match_name,
+        load: match_font,
+        has_glyph: |font, ch| unsafe { glyph_for(font.0, ch) } != 0,
+    }))
+});
+thread_local! {
+    /// Lookups answered `Pending` on this thread. The atlas compares it around
+    /// a rasterization, a synchronous call on its own thread, so only the
+    /// lookups that call deferred change it: a lookup deferred meanwhile on
+    /// another thread (another window's renderer, a test) is never misread as
+    /// the glyph's own.
+    static DEFERRED_LOOKUPS: Cell<u32> = const { Cell::new(0) };
+}
+
+// Per-thread record of the fallback calls, so a test sees only its own.
+#[cfg(test)]
+thread_local! {
+    /// Codepoints passed to `CTFontCreateForString`.
+    static FONT_MATCHES: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The font CoreText's cascade picks for `ch` after Menlo, unless it is
+/// `.LastResort` (whose boxes are never drawn). May hit the disk or the font
+/// server, so it runs only in [`resolve_deferred_fallbacks`].
+fn coretext_match(ch: char) -> Option<FontMatch> {
+    #[cfg(test)]
+    FONT_MATCHES.with(|m| m.borrow_mut().push(ch));
+    let mut u16_buf = [0u16; 2];
+    let utf16 = ch.encode_utf16(&mut u16_buf);
+    unsafe {
+        let cf_str = CFStringCreateWithCharacters(ptr::null(), utf16.as_ptr(), utf16.len() as isize);
+        if cf_str.is_null() {
+            return None;
+        }
+        // Not `cached_ct_base_font`: a size other than the atlas's would evict
+        // the font it caches for drawing, which is then recreated under the lock.
+        let menlo: Vec<u16> = "Menlo".encode_utf16().collect();
+        let name = CFStringCreateWithCharacters(ptr::null(), menlo.as_ptr(), menlo.len() as isize);
+        if name.is_null() {
+            CFRelease(cf_str);
+            return None;
+        }
+        let base_font = CTFontCreateWithName(name, f64::from(LOOKUP_PX), ptr::null());
+        CFRelease(name);
+        if base_font.is_null() {
+            CFRelease(cf_str);
+            return None;
+        }
+        let fb_font = CTFontCreateForString(base_font, cf_str, CFRange { location: 0, length: utf16.len() as isize });
+        CFRelease(base_font);
+        CFRelease(cf_str);
+        if fb_font.is_null() {
+            return None;
+        }
+        let font = CtFont(fb_font);
+        if cf_string(CTFontCopyFamilyName(fb_font)).is_some_and(|family| family.contains("LastResort")) {
+            return None;
+        }
+        Some((cf_string(CTFontCopyPostScriptName(fb_font))?, font))
+    }
+}
+
+fn match_name(m: &FontMatch) -> &str {
+    &m.0
+}
+
+/// The matched font is already open: no file to load.
+fn match_font(m: FontMatch) -> Option<CtFont> {
+    Some(m.1)
+}
+
+/// The contents of a retained `CFString`, which this releases; `None` for null.
+unsafe fn cf_string(s: *const c_void) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    unsafe {
+        let len = CFStringGetLength(s);
+        let mut units = vec![0u16; len.max(0) as usize];
+        CFStringGetCharacters(s, CFRange { location: 0, length: len }, units.as_mut_ptr());
+        CFRelease(s);
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// The glyph `font` has for `ch`, 0 for none.
+unsafe fn glyph_for(font: *const c_void, ch: char) -> u16 {
+    let mut u16_buf = [0u16; 2];
+    let utf16 = ch.encode_utf16(&mut u16_buf);
+    let mut glyphs = [0u16; 2];
+    let ok = unsafe { CTFontGetGlyphsForCharacters(font, utf16.as_ptr(), glyphs.as_mut_ptr(), utf16.len() as isize) };
+    if ok { glyphs[0] } else { 0 }
+}
+
+/// System fallback when a codepoint is missing from the configured primary and
+/// fallback fonts, from already matched faces only: this runs under the grid
+/// lock, so a codepoint not resolved yet draws nothing and is queued for
+/// [`resolve_deferred_fallbacks`] (see [`deferred_fallbacks`]).
 pub(crate) fn macos_coretext_rasterize(
     buf: &mut [u8],
     cw: u32,
@@ -805,54 +929,35 @@ pub(crate) fn macos_coretext_rasterize(
     px: f32,
     ch: char,
 ) -> bool {
+    match FALLBACK_FACES.lock().lookup(ch) {
+        Lookup::Face(face) => unsafe { draw_fallback_glyph(face.0, buf, cw, ch_px, baseline, px, ch) },
+        Lookup::NoFace => false,
+        Lookup::Pending => {
+            DEFERRED_LOOKUPS.with(|n| n.set(n.get().wrapping_add(1)));
+            false
+        }
+    }
+}
+
+/// Draw `ch` from the matched fallback `face`, centered in a `cw × ch_px` cell
+/// and scaled down to fit when wider. Sized copies of an open font involve no
+/// font lookup.
+unsafe fn draw_fallback_glyph(
+    face: *const c_void,
+    buf: &mut [u8],
+    cw: u32,
+    ch_px: u32,
+    baseline: i32,
+    px: f32,
+    ch: char,
+) -> bool {
     unsafe {
-        let mut u16_buf = [0u16; 2];
-        let utf16 = ch.encode_utf16(&mut u16_buf);
-        let cf_str = CFStringCreateWithCharacters(ptr::null(), utf16.as_ptr(), utf16.len() as isize);
-        if cf_str.is_null() {
-            return false;
-        }
-
-        let base_font = cached_ct_base_font(false, px as f64);
-        if base_font.is_null() {
-            CFRelease(cf_str);
-            return false;
-        }
-
-        let fb_font = CTFontCreateForString(
-            base_font,
-            cf_str,
-            CFRange { location: 0, length: utf16.len() as isize },
-        );
-        CFRelease(base_font);
-        CFRelease(cf_str);
+        let fb_font = CTFontCreateCopyWithAttributes(face, px as f64, ptr::null(), ptr::null());
         if fb_font.is_null() {
             return false;
         }
-
-        // Ignore macOS ".LastResort" fallback font so we never draw LastResort boxes.
-        let fam = CTFontCopyFamilyName(fb_font);
-        if !fam.is_null() {
-            let len = CFStringGetLength(fam);
-            let mut fbuf = [0u16; 32];
-            let n = len.min(32);
-            CFStringGetCharacters(fam, CFRange { location: 0, length: n }, fbuf.as_mut_ptr());
-            CFRelease(fam);
-            let fam_str = String::from_utf16_lossy(&fbuf[..n as usize]);
-            if fam_str.contains("LastResort") {
-                CFRelease(fb_font);
-                return false;
-            }
-        }
-
-        let mut glyphs = [0u16; 2];
-        let ok = CTFontGetGlyphsForCharacters(
-            fb_font,
-            utf16.as_ptr(),
-            glyphs.as_mut_ptr(),
-            utf16.len() as isize,
-        );
-        if !ok || glyphs[0] == 0 {
+        let mut glyphs = [glyph_for(fb_font, ch)];
+        if glyphs[0] == 0 {
             CFRelease(fb_font);
             return false;
         }
@@ -860,30 +965,20 @@ pub(crate) fn macos_coretext_rasterize(
         let mut bbox = CGRect::default();
         CTFontGetBoundingRectsForGlyphs(fb_font, 0, &glyphs[0], &mut bbox, 1);
 
-        // If the fallback glyph is wider than a single cell, create a scaled font so it fits.
+        // If the fallback glyph is wider than a single cell, use a smaller copy so it fits.
         let mut draw_font = fb_font;
         if bbox.size.width > cw as f64 * 1.02 && bbox.size.width > 1.0 {
             let scale = (cw as f64 / bbox.size.width) * 0.92;
-            let fam = CTFontCopyFamilyName(fb_font);
-            if !fam.is_null() {
-                let scaled = CTFontCreateWithName(fam, px as f64 * scale, ptr::null());
-                CFRelease(fam);
-                if !scaled.is_null() {
-                    let mut g2 = [0u16; 2];
-                    if CTFontGetGlyphsForCharacters(
-                        scaled,
-                        utf16.as_ptr(),
-                        g2.as_mut_ptr(),
-                        utf16.len() as isize,
-                    ) && g2[0] != 0
-                    {
-                        CFRelease(fb_font);
-                        draw_font = scaled;
-                        glyphs[0] = g2[0];
-                        CTFontGetBoundingRectsForGlyphs(draw_font, 0, &glyphs[0], &mut bbox, 1);
-                    } else {
-                        CFRelease(scaled);
-                    }
+            let scaled = CTFontCreateCopyWithAttributes(face, px as f64 * scale, ptr::null(), ptr::null());
+            if !scaled.is_null() {
+                let g2 = glyph_for(scaled, ch);
+                if g2 != 0 {
+                    CFRelease(fb_font);
+                    draw_font = scaled;
+                    glyphs[0] = g2;
+                    CTFontGetBoundingRectsForGlyphs(draw_font, 0, &glyphs[0], &mut bbox, 1);
+                } else {
+                    CFRelease(scaled);
                 }
             }
         }
@@ -921,14 +1016,21 @@ pub(crate) fn macos_coretext_rasterize(
     }
 }
 
-/// CoreText resolves its fallback inline, so no lookup is ever deferred
-/// (Linux counterpart: `linux::deferred_fallbacks`).
+/// Count of fallback lookups deferred so far on this thread: a glyph
+/// rasterized while it changed must be redrawn after
+/// [`resolve_deferred_fallbacks`].
 pub(super) fn deferred_fallbacks() -> u32 {
-    0
+    DEFERRED_LOOKUPS.with(Cell::get)
 }
 
-/// Nothing to resolve: see [`deferred_fallbacks`].
-pub(super) fn resolve_deferred_fallbacks() {}
+/// Match the fallback fonts for every deferred codepoint (CoreText's cascade,
+/// which may hit the disk or the font server): call it without any grid lock held.
+pub(crate) fn resolve_deferred_fallbacks() {
+    let mut faces = FALLBACK_FACES.lock();
+    if faces.has_pending() {
+        faces.resolve_pending();
+    }
+}
 
 /// Rasterize `text` (one emoji, possibly a ZWJ / flag / skin tone sequence)
 /// from the color emoji font into `buf`, a zeroed `w × h` premultiplied RGBA
@@ -1026,5 +1128,75 @@ fn coretext_line(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str, baseline: 
     match baseline {
         None => buf.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
         Some(_) => buf.iter().any(|&v| v != 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deferred_fallbacks, macos_coretext_rasterize, resolve_deferred_fallbacks, FALLBACK_FACES, FONT_MATCHES};
+    use crate::render::atlas::fallback::Lookup;
+
+    /// Matches of this test's codepoints on this thread: a resolution here
+    /// also matches whatever a test not holding `TEST_GPU` queued meanwhile.
+    fn font_matches() -> usize {
+        FONT_MATCHES.with(|m| m.borrow().iter().filter(|&&ch| [THAI_KO_KAI, ETHIOPIC_HA].contains(&ch)).count())
+    }
+
+    // Codepoints no other test draws and Menlo lacks. The call records are per
+    // thread. Every test that calls `resolve_deferred_fallbacks` (directly or
+    // through `Atlas::resolve_deferred`) holds `TEST_GPU`, as this one does,
+    // so no other thread resolves them meanwhile.
+    const THAI_KO_KAI: char = '\u{0E01}';
+    const ETHIOPIC_HA: char = '\u{1200}';
+    const CHEROKEE_A: char = '\u{13A0}';
+
+    #[test]
+    fn fallback_fonts_are_matched_only_outside_the_grid_lock() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let mut buf = vec![0u8; 16 * 32];
+        let before = font_matches();
+        for ch in [THAI_KO_KAI, ETHIOPIC_HA] {
+            let deferred = deferred_fallbacks();
+            // What the renderer calls under the grid lock: memory only.
+            let drawn = macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, ch);
+            assert_eq!(font_matches(), before, "no CTFontCreateForString while the grid lock may be held");
+            assert!(!drawn, "nothing drawn before resolution");
+            assert!(deferred_fallbacks() != deferred, "the atlas learns the glyph must be redrawn");
+        }
+        resolve_deferred_fallbacks();
+        assert_eq!(font_matches(), before + 2, "each codepoint matched once, after the lock");
+        for ch in [THAI_KO_KAI, ETHIOPIC_HA] {
+            buf.fill(0);
+            assert!(macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, ch), "drawn from the resolved face");
+            assert!(buf.iter().any(|&v| v != 0));
+        }
+        resolve_deferred_fallbacks();
+        assert_eq!(font_matches(), before + 2, "repeat misses hit memory");
+        let allocations = crate::test_alloc::allocations(|| {
+            for _ in 0..64 {
+                assert!(matches!(FALLBACK_FACES.lock().lookup(THAI_KO_KAI), Lookup::Face(_)));
+            }
+        });
+        assert_eq!(allocations, 0, "a resolved lookup allocates nothing");
+    }
+
+    /// The atlas compares the count around a rasterization on its own thread,
+    /// so a lookup deferred meanwhile on another thread must not change it, or
+    /// the glyph being drawn is recorded as deferred for nothing.
+    #[test]
+    fn a_lookup_deferred_on_another_thread_is_not_counted_on_this_one() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let before = deferred_fallbacks();
+        std::thread::spawn(|| {
+            let deferred = deferred_fallbacks();
+            let mut buf = vec![0u8; 16 * 32];
+            assert!(!macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, CHEROKEE_A));
+            assert!(deferred_fallbacks() != deferred, "counted on the thread that deferred it");
+        })
+        .join()
+        .unwrap();
+        assert_eq!(deferred_fallbacks(), before, "not counted on this thread");
+        // Leave nothing queued for the exact counts of the other tests.
+        resolve_deferred_fallbacks();
     }
 }
