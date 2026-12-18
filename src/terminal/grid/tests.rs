@@ -199,6 +199,43 @@ fn ai_execution_reads_full_edited_wrapped_input_and_exit() {
     assert_eq!(g.ai.command.as_deref(),Some("printf hello_world"));assert_eq!(g.last_exit,Some(7));assert_eq!(g.prompt_epoch,2);
 }
 
+/// Feed 30 lines of output, then scroll the view 5 lines back.
+fn scrolled_back_grid() -> Grid {
+    let mut g = Grid::new(20, 5);
+    for i in 0..30 {
+        feed(&mut g, &format!("old{i}\r\n"));
+    }
+    assert!(g.history > 5);
+    g.scroll_display(5);
+    assert_eq!(g.display_offset, 5);
+    g
+}
+
+#[test]
+fn osc133b_while_scrolled_back_marks_cursor_line() {
+    // The prompt arrives while the user reads scrollback: the input mark must
+    // still be the cursor's line, or 133;C sends old scrollback as the command.
+    let mut g = scrolled_back_grid();
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07");
+    let mark = g.prompt_input_mark.expect("133;B sets a mark");
+    let (mark_line, cursor_line) = (mark.0, g.cursor_line());
+    feed(&mut g, "ls");
+    g.ai.track = true;
+    feed(&mut g, "\x1b]133;C\x07");
+    assert_eq!(g.ai.command.as_deref(), Some("ls"), "mark line {mark_line} vs cursor line {cursor_line}");
+    assert_eq!(mark_line, cursor_line);
+}
+
+#[test]
+fn osc133b_while_scrolled_back_keeps_prompt_command_range() {
+    // A prompt the heuristics cannot parse: only the 133;B mark finds the input.
+    let mut g = scrolled_back_grid();
+    feed(&mut g, "\x1b]133;A\x07host:\x1b]133;B\x07ls -la");
+    g.reset_display();
+    assert_eq!(g.prompt_command_range().0, 5);
+    assert_eq!(g.current_prompt_input(), "ls -la");
+}
+
 #[test]
 fn combining_marks_compose_into_precomposed_chars() {
     let mut g = Grid::new(20, 3);
