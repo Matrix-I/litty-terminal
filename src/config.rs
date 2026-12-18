@@ -183,6 +183,7 @@ impl Default for Config {
         let font_size = std::env::var("LITTY_FONT_SIZE")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
+            .filter(|f| f.is_finite())
             .unwrap_or(DEFAULT_FONT_PT)
             .clamp(6.0, 72.0);
         Config {
@@ -367,8 +368,7 @@ impl Config {
                 self.background_opacity = if empty {
                     d.background_opacity
                 } else {
-                    let v: f32 = value.parse().map_err(|_| format!("invalid number `{value}`"))?;
-                    v.clamp(0.0, 1.0)
+                    parse_f32(value)?.clamp(0.0, 1.0)
                 }
             }
             "background-blur" | "background-blur-radius" => {
@@ -888,7 +888,7 @@ fn parse_keybind(v: &str) -> Result<(crate::keymap::Trigger, crate::keymap::Bind
 /// `window-padding-x = 8` or Ghostty's `left,right` form (`4,12`); Litty pads both
 /// sides equally, so a pair is averaged.
 fn parse_padding(v: &str) -> Result<f32, String> {
-    let num = |s: &str| s.trim().parse::<f32>().map_err(|_| format!("invalid number `{s}`"));
+    let num = |s: &str| parse_f32(s.trim());
     let pt = match v.split_once(',') {
         Some((a, b)) => (num(a)? + num(b)?) / 2.0,
         None => num(v)?,
@@ -1279,6 +1279,36 @@ mod tests {
         assert_eq!((cfg.window_padding_x, cfg.window_padding_y, cfg.window_padding_balance), (10.0, 4.0, true));
         let (_, errors) = Config::parse("window-padding-x = wide\n");
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn non_finite_padding_is_rejected_and_keeps_the_default() {
+        let d = Config::default();
+        for text in ["nan", "NaN", "inf", "-inf", "infinity", "nan,4", "inf,-inf"] {
+            let (cfg, errs) = Config::parse(&format!("window-padding-x = {text}\nwindow-padding-y = {text}\n"));
+            assert_eq!(errs.len(), 2, "padding {text:?} must be reported (errors: {errs:?})");
+            assert_eq!((cfg.window_padding_x, cfg.window_padding_y), (d.window_padding_x, d.window_padding_y), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_background_opacity_is_rejected_and_keeps_the_default() {
+        let d = Config::default();
+        for text in ["nan", "inf", "-inf", "infinity"] {
+            let (cfg, errs) = Config::parse(&format!("background-opacity = {text}\n"));
+            assert_eq!(errs.len(), 1, "opacity {text:?} must be reported (errors: {errs:?})");
+            assert_eq!(cfg.background_opacity, d.background_opacity, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_are_rejected_for_other_float_keys() {
+        for key in ["font-size", "unfocused-split-opacity", "minimum-contrast", "bell-audio-volume", "mouse-scroll-multiplier"] {
+            for text in ["nan", "inf", "-inf"] {
+                let (_, errs) = Config::parse(&format!("{key} = {text}\n"));
+                assert_eq!(errs.len(), 1, "{key} = {text} must be reported (errors: {errs:?})");
+            }
+        }
     }
 
     #[test]
