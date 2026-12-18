@@ -174,6 +174,9 @@ impl Renderer {
 
         let overlays = OverlayInputs { preedit, search, history_search, inspector };
         let cursor = self.collect_overlays(&ctx, active.cursor, &overlays, &mut dirty);
+        // Every grid lock is released: open the fallback fonts glyphs drawn
+        // above were waiting for and redraw those glyphs in place.
+        self.atlas.resolve_deferred(&self.queue);
         self.upload_instances(&layout, dirty);
         let effective_cursor_visible = if is_search_open { false } else { effective_visible };
         self.last_cursor_visible = effective_cursor_visible;

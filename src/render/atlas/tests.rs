@@ -488,6 +488,68 @@ fn an_emoji_creates_the_color_texture() {
     assert_eq!(color_side(&atlas), atlas.size);
 }
 
+thread_local! {
+    /// Codepoint whose rasterization acts as a deferred system fallback lookup.
+    pub(super) static DEFER_CP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Deferrals by that stand-in, added to `deferred_fallbacks()`.
+    pub(super) static DEFERRALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keys whose rasterization hit a deferred fallback lookup are recorded by the
+/// atlas itself (narrow, styled and double-width), redrawn in their slots by
+/// `resolve_deferred`, and kept for the next frame while still unresolved.
+#[test]
+fn glyphs_drawn_during_a_deferred_lookup_are_recorded_and_redrawn() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    // In every default primary font, so once the stand-in is off no real
+    // system fallback lookup is involved on any platform.
+    let cp = 'é' as u32;
+    DEFER_CP.with(|d| d.set(Some(cp)));
+    let narrow = atlas.slot(&queue, cp);
+    let bold = atlas.glyph_slots(&queue, cp, 1, GlyphStyle { bold: true, italic: false }).0;
+    let wide = atlas.glyph_slots(&queue, cp, 2, GlyphStyle::default());
+    assert_eq!(atlas.slot(&queue, 'a' as u32), atlas.ascii['a' as usize], "an unaffected glyph");
+    assert_eq!(atlas.deferred, [cp, cp | STYLE_BOLD, cp | WIDE_LEFT | WIDE_RIGHT]);
+
+    // Still unresolved at resolve time: redrawn, deferred again, kept for the next frame.
+    let next_free = atlas.next_free;
+    atlas.resolve_deferred(&queue);
+    assert_eq!(atlas.deferred, [cp, cp | STYLE_BOLD, cp | WIDE_LEFT | WIDE_RIGHT]);
+
+    DEFER_CP.with(|d| d.set(None));
+    atlas.resolve_deferred(&queue);
+    assert!(atlas.deferred.is_empty(), "resolved glyphs are not recorded again");
+    assert_eq!(atlas.next_free, next_free, "redrawn in place, no slot allocated");
+    assert_eq!(atlas.slot(&queue, cp), narrow);
+    assert_eq!(atlas.glyph_slots(&queue, cp, 1, GlyphStyle { bold: true, italic: false }).0, bold);
+    assert_eq!(atlas.glyph_slots(&queue, cp, 2, GlyphStyle::default()), wide);
+}
+
+/// A glyph drawn while its system fallback lookup was deferred is redrawn in
+/// the slots it already holds once `resolve_deferred` runs, so the rows built
+/// under the grid lock stay valid; a key whose slot was recycled is skipped.
+#[cfg(target_os = "macos")]
+#[test]
+fn deferred_glyphs_are_redrawn_in_their_slots() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    let (left, right) = atlas.glyph_slots(&queue, '😀' as u32, 2, GlyphStyle::default());
+    let narrow = atlas.slot(&queue, '✂' as u32);
+    // As if the fallback had drawn nothing: blank, non-color slots awaiting a redraw.
+    for s in [left, right] {
+        atlas.slot_color[s as usize] = false;
+    }
+    atlas.deferred.extend(['😀' as u32 | WIDE_LEFT | WIDE_RIGHT, '✂' as u32, 'ꙮ' as u32]);
+    let next_free = atlas.next_free;
+    atlas.resolve_deferred(&queue);
+    assert!(atlas.is_color(left) && atlas.is_color(right), "both halves redrawn in place");
+    assert_eq!(atlas.slot(&queue, '✂' as u32), narrow, "a narrow key keeps its slot");
+    assert_eq!(atlas.glyph_slots(&queue, '😀' as u32, 2, GlyphStyle::default()), (left, right), "same slots");
+    assert_eq!(atlas.next_free, next_free, "no slot allocated for the key that holds none");
+    assert!(atlas.deferred.is_empty());
+}
+
 #[test]
 fn slot_key_hasher_spreads_style_and_width_flags() {
     use std::hash::{BuildHasher, BuildHasherDefault};

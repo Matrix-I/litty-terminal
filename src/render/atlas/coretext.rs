@@ -921,6 +921,15 @@ pub(crate) fn macos_coretext_rasterize(
     }
 }
 
+/// CoreText resolves its fallback inline, so no lookup is ever deferred
+/// (Linux counterpart: `linux::deferred_fallbacks`).
+pub(super) fn deferred_fallbacks() -> u32 {
+    0
+}
+
+/// Nothing to resolve: see [`deferred_fallbacks`].
+pub(super) fn resolve_deferred_fallbacks() {}
+
 /// Rasterize `text` (one emoji, possibly a ZWJ / flag / skin tone sequence)
 /// from the color emoji font into `buf`, a zeroed `w × h` premultiplied RGBA
 /// canvas, scaled to fit and centered.

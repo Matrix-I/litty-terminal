@@ -6,11 +6,13 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 use parking_lot::Mutex;
 
 use super::blit_fit;
+use super::fallback::{FallbackFaces, Lookup, Resolver};
 use super::shaper::{FontFeature, ShapedGlyph, FONT_FEATURES};
 use super::{synthesized_line_metrics, LineMetrics};
 
@@ -678,8 +680,22 @@ pub(super) fn line_metrics(font: &NativeFont, px: f32) -> LineMetrics {
     font.horizontal_line_metrics(px).unwrap_or_else(|| synthesized_line_metrics(px))
 }
 
-/// System fallback via Fontconfig (`libfontconfig.so.1`) + FreeType when a
-/// codepoint is missing from the configured primary and fallback fonts.
+/// System fallback faces (Fontconfig + FreeType), resolved by
+/// [`resolve_deferred_fallbacks`] outside the grid lock.
+static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<NativeFont>>> = LazyLock::new(|| {
+    Mutex::new(FallbackFaces::new(Resolver {
+        resolve: fontconfig_match,
+        load: open_fallback,
+        has_glyph: |font, ch| font.lookup_glyph_index(ch) != 0,
+    }))
+});
+/// Lookups answered `Pending`; the atlas compares it around a rasterization.
+static DEFERRED_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+
+/// System fallback when a codepoint is missing from the configured primary and
+/// fallback fonts, from already open faces only: this runs under the grid lock,
+/// so a codepoint not resolved yet draws nothing and is queued for
+/// [`resolve_deferred_fallbacks`] (see [`deferred_fallbacks`]).
 pub(super) fn macos_coretext_rasterize(
     buf: &mut [u8],
     cw: u32,
@@ -688,16 +704,67 @@ pub(super) fn macos_coretext_rasterize(
     px: f32,
     ch: char,
 ) -> bool {
-    let Some(fc) = fc_api() else { return false };
+    match FALLBACK_FACES.lock().lookup(ch) {
+        Lookup::Face(font) => {
+            font.rasterize_char(buf, cw as i32, ch_px as i32, baseline, px, ch, true);
+            buf.iter().any(|&v| v != 0)
+        }
+        Lookup::NoFace => false,
+        Lookup::Pending => {
+            #[cfg(test)]
+            DEFERRED_HERE.with(|n| n.set(n.get() + 1));
+            DEFERRED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Count of fallback lookups deferred so far: a glyph rasterized while it
+/// changed must be redrawn after [`resolve_deferred_fallbacks`].
+pub(super) fn deferred_fallbacks() -> u32 {
+    DEFERRED_LOOKUPS.load(Ordering::Relaxed)
+}
+
+/// Match and open the fallback fonts for every deferred codepoint (blocking
+/// Fontconfig and file I/O): call it without any grid lock held.
+pub(super) fn resolve_deferred_fallbacks() {
+    let mut faces = FALLBACK_FACES.lock();
+    if faces.has_pending() {
+        faces.resolve_pending();
+    }
+}
+
+// Per-thread records of the fallback calls, so a test sees only its own.
+#[cfg(test)]
+thread_local! {
+    /// Fallback font files opened, in order.
+    static FALLBACK_OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Codepoints passed to Fontconfig, in order.
+    static FC_MATCHED: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Lookups answered `Pending`.
+    static DEFERRED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn open_fallback(path: &str) -> Option<NativeFont> {
+    #[cfg(test)]
+    FALLBACK_OPENED.with(|o| o.borrow_mut().push(path.into()));
+    parse_font(path, 0, false)
+}
+
+/// The font file Fontconfig picks for `ch` (a monospace face when one has it).
+fn fontconfig_match(ch: char) -> Option<String> {
+    #[cfg(test)]
+    FC_MATCHED.with(|m| m.borrow_mut().push(ch));
+    let fc = fc_api()?;
     unsafe {
         let pat = (fc.pattern_create)();
         if pat.is_null() {
-            return false;
+            return None;
         }
         let cs = (fc.charset_create)();
         if cs.is_null() {
             (fc.pattern_destroy)(pat);
-            return false;
+            return None;
         }
         (fc.charset_add_char)(cs, ch as u32);
         (fc.pattern_add_char_set)(pat, c"charset".as_ptr(), cs);
@@ -709,23 +776,17 @@ pub(super) fn macos_coretext_rasterize(
         (fc.charset_destroy)(cs);
         (fc.pattern_destroy)(pat);
         if matched.is_null() {
-            return false;
+            return None;
         }
         let mut file_ptr: *const u8 = ptr::null();
         let ok = (fc.pattern_get_string)(matched, c"file".as_ptr(), 0, &mut file_ptr) == 0 && !file_ptr.is_null();
-        let path_opt = if ok {
+        let path = if ok {
             std::ffi::CStr::from_ptr(file_ptr as *const c_char).to_str().ok().map(String::from)
         } else {
             None
         };
         (fc.pattern_destroy)(matched);
-        let Some(path) = path_opt else { return false };
-        let Some(font) = parse_font(&path, 0, false) else { return false };
-        if font.lookup_glyph_index(ch) == 0 {
-            return false;
-        }
-        font.rasterize_char(buf, cw as i32, ch_px as i32, baseline, px, ch, true);
-        buf.iter().any(|&v| v != 0)
+        path
     }
 }
 
@@ -825,7 +886,54 @@ fn bgra_to_straight_rgba(src: &[u8], width: u32, rows: u32, pitch: i32) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::{bgra_to_straight_rgba, parse_font, LIVE_LIBS};
+    use super::{
+        bgra_to_straight_rgba, macos_coretext_rasterize, parse_font, resolve_deferred_fallbacks, DEFERRED_HERE,
+        FALLBACK_FACES, FALLBACK_OPENED, FC_MATCHED, LIVE_LIBS,
+    };
+    use crate::render::atlas::fallback::Lookup;
+
+    fn fc_matches(ch: char) -> usize {
+        FC_MATCHED.with(|m| m.borrow().iter().filter(|&&c| c == ch).count())
+    }
+
+    fn deferred_fallbacks() -> u32 {
+        DEFERRED_HERE.with(std::cell::Cell::get)
+    }
+
+    // Codepoints no other test draws. The call records are per thread, and
+    // `TEST_GPU` keeps the renderer and atlas tests (the only other callers of
+    // `resolve_deferred_fallbacks`) from resolving them meanwhile.
+    const CYRILLIC_MULTIOCULAR_O: char = '\u{A66E}';
+    const VAI_SYLLABLE_EE: char = '\u{A500}';
+
+    #[test]
+    fn fallback_fonts_are_matched_and_opened_only_outside_the_grid_lock() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let mut buf = vec![0u8; 16 * 32];
+        for ch in [CYRILLIC_MULTIOCULAR_O, VAI_SYLLABLE_EE] {
+            let deferred = deferred_fallbacks();
+            // What the renderer calls under the grid lock: memory only.
+            assert!(!macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, ch), "nothing drawn before resolution");
+            assert!(deferred_fallbacks() != deferred, "the atlas learns the glyph must be redrawn");
+            assert_eq!(fc_matches(ch), 0, "no Fontconfig call while the grid lock may be held");
+        }
+        resolve_deferred_fallbacks();
+        for ch in [CYRILLIC_MULTIOCULAR_O, VAI_SYLLABLE_EE] {
+            assert_eq!(fc_matches(ch), 1, "matched once, after the lock");
+            assert!(!matches!(FALLBACK_FACES.lock().lookup(ch), Lookup::Pending), "resolved");
+            buf.fill(0);
+            let deferred = deferred_fallbacks();
+            let _ = macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, ch);
+            assert_eq!(deferred_fallbacks(), deferred, "a resolved codepoint is not deferred again");
+        }
+        resolve_deferred_fallbacks();
+        assert_eq!(fc_matches(CYRILLIC_MULTIOCULAR_O), 1, "repeat misses hit memory");
+        let opened = FALLBACK_OPENED.with(|o| o.borrow().clone());
+        let mut unique = opened.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(opened.len(), unique.len(), "no fallback file opened twice: {opened:?}");
+    }
 
     // Two 1-px rows with 4 bytes of row padding: top row opaque blue, bottom row opaque red (BGRA).
     const TOP_BLUE: [u8; 4] = [255, 0, 0, 255];

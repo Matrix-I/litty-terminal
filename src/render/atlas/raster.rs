@@ -183,6 +183,12 @@ impl Atlas {
     /// Rasterize `cp` into `buf`, a zeroed `cw × cell_h` canvas.
     fn rasterize_into(&self, buf: &mut [u8], cw: u32, cp: u32) {
         let Some(ch) = char::from_u32(cp) else { return };
+        // Platform-neutral stand-in for a system fallback lookup that is not resolved yet.
+        #[cfg(test)]
+        if super::tests::DEFER_CP.with(std::cell::Cell::get) == Some(cp) {
+            super::tests::DEFERRALS.with(|n| n.set(n.get() + 1));
+            return;
+        }
 
         // 1. Ghostty-style built-in cell-exact sprite glyphs:
         //    Powerline, Box Drawing, Block Elements, Geometric triangles, Braille.
