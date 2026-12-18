@@ -684,11 +684,11 @@ impl NativeWindow {
     pub fn set_ime_cursor_area(&self, _position: PhysicalPosition<f64>, _size: PhysicalSize<f64>) {}
 
     pub fn request_attention(&self, requested: bool) {
+        let Some(kind) = attention_request_kind(requested) else { return };
         // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread; class/app lookups are checked before use.
         unsafe {
-            if let Some(app) = shared_application()
-                && requested {
-                msg_send!(app, c"requestUserAttention:", 0usize => usize); // NSInformationalRequest
+            if let Some(app) = shared_application() {
+                msg_send!(app, c"requestUserAttention:", kind => usize);
             }
         }
     }
@@ -765,6 +765,16 @@ fn centered_origin(visible: NSRect, w: f64, h: f64) -> NSPoint {
     NSPoint { x, y }
 }
 
+/// `NSRequestUserAttentionType`: critical bounces the Dock icon until the app
+/// is activated, informational bounces it once.
+const NS_INFORMATIONAL_REQUEST: usize = 10;
+
+/// The request type to send, or `None` when nothing is requested. An
+/// informational request ends on its own, so `false` has nothing to cancel.
+fn attention_request_kind(requested: bool) -> Option<usize> {
+    requested.then_some(NS_INFORMATIONAL_REQUEST)
+}
+
 pub fn allocate_window_id() -> WindowId {
     WindowId::from_raw(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
 }
@@ -787,6 +797,14 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn attention_requests_are_informational_not_critical() {
+        // NSApplication.h: NSCriticalRequest = 0 (bounces until activated),
+        // NSInformationalRequest = 10 (bounces once). Cannot observe the Dock here.
+        assert_eq!(attention_request_kind(true), Some(10));
+        assert_eq!(attention_request_kind(false), None);
     }
 
     #[test]
