@@ -99,6 +99,23 @@ pub(super) enum Effect {
 struct Tracker {
     sent: VecDeque<Sent>,
     live: VecDeque<Live>,
+    /// Unique bus name (`:1.N`) the last accepted `Notify` reply came from.
+    /// Signals are trusted only from it: unicast signals bypass the match
+    /// rule, so any client on the session bus could otherwise forge a click.
+    /// Complete only where the bus drops replies nobody asked for
+    /// (dbus-broker always does; dbus-daemon depending on its policy, and
+    /// stock `session.conf` allows eavesdropping). Elsewhere a forger needs
+    /// our pending `Notify` serial and must beat the real reply, a window of
+    /// well under a millisecond.
+    server: Option<String>,
+}
+
+/// Whether a notification signal sent by `sender` comes from the server that
+/// answered our `Notify` calls. With no reply seen yet (`server` is `None`)
+/// nothing is accepted: a genuine signal names an id that only a reply
+/// hands out, and the server sends the reply first.
+fn from_server(server: Option<&str>, sender: Option<&str>) -> bool {
+    matches!((server, sender), (Some(server), Some(sender)) if server == sender)
 }
 
 impl Tracker {
@@ -134,6 +151,27 @@ impl Tracker {
     fn take_live(&mut self, id: u32) -> Option<Live> {
         let at = self.live.iter().position(|l| l.id == id)?;
         self.live.remove(at)
+    }
+
+    /// `on`, for a message `sender` put on the bus: signals from anyone but
+    /// the notification server are dropped. The server is the sender of the
+    /// reply to a `Notify` call we made; see `server` for when a bus lets
+    /// a forged reply through.
+    fn on_from(&mut self, incoming: Incoming, sender: Option<&str>) -> Option<Effect> {
+        match &incoming {
+            Incoming::Shown { serial, .. } => {
+                if self.sent.iter().any(|s| s.serial == *serial) {
+                    self.server = sender.map(str::to_owned);
+                }
+            }
+            Incoming::Token { .. } | Incoming::Invoked { .. } | Incoming::Closed { .. } => {
+                if !from_server(self.server.as_deref(), sender) {
+                    return None;
+                }
+            }
+            Incoming::Failed { .. } | Incoming::Other => {}
+        }
+        self.on(incoming)
     }
 
     fn on(&mut self, incoming: Incoming) -> Option<Effect> {
@@ -299,6 +337,17 @@ impl DBusLib {
         }
     }
 
+    /// The unique bus name that sent `msg`, if it has one.
+    ///
+    /// # Safety
+    /// `msg` must be a live message.
+    unsafe fn sender_of(&self, msg: *mut Msg) -> Option<String> {
+        unsafe {
+            let sender = (self.dbus_message_get_sender)(msg);
+            (!sender.is_null()).then(|| CStr::from_ptr(sender).to_string_lossy().into_owned())
+        }
+    }
+
     /// `ActionInvoked(u, s)`, `ActivationToken(u, s)` or `NotificationClosed(u, u)`.
     ///
     /// # Safety
@@ -399,8 +448,9 @@ impl Bus {
                 break;
             }
             let incoming = unsafe { self.lib.notification_incoming(msg) };
+            let sender = unsafe { self.lib.sender_of(msg) };
             unsafe { (self.lib.dbus_message_unref)(msg) };
-            effects.extend(self.tracker.on(incoming));
+            effects.extend(self.tracker.on_from(incoming, sender.as_deref()));
         }
         if !self.connected() {
             return Err(Disconnected);
@@ -757,6 +807,77 @@ mod tests {
             tracker.on(Incoming::Invoked { id: 77, action: "default".into() }),
             Some(Effect::Click { origin: ORIGIN.into(), pane: 9, token: None })
         );
+    }
+
+    #[test]
+    fn signals_are_accepted_only_from_the_notification_server() {
+        assert!(from_server(Some(":1.5"), Some(":1.5")));
+        assert!(!from_server(Some(":1.5"), Some(":1.9")), "another client");
+        assert!(!from_server(Some(":1.5"), None), "no sender");
+        assert!(!from_server(None, Some(":1.9")), "no reply seen yet");
+        assert!(!from_server(None, None));
+    }
+
+    #[test]
+    fn a_signal_from_another_sender_changes_nothing() {
+        let mut tracker = Tracker::default();
+        tracker.sent(5, route(1), "title".into(), "body".into());
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5")), None);
+        let forged = [
+            Incoming::Token { id: 77, token: "evil".into() },
+            Incoming::Invoked { id: 77, action: "default".into() },
+            Incoming::Closed { id: 77 },
+        ];
+        for incoming in forged {
+            assert_eq!(tracker.on_from(incoming, Some(":1.9")), None);
+        }
+        assert_eq!(tracker.on_from(Incoming::Closed { id: 77 }, None), None, "no sender");
+        // Still live and untouched: the real server's click selects the pane, with no forged token.
+        assert_eq!(
+            tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5")),
+            Some(Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }),
+        );
+    }
+
+    #[test]
+    fn a_failed_reply_never_names_the_server() {
+        let mut tracker = Tracker::default();
+        tracker.sent(5, route(1), "title".into(), "body".into());
+        assert_eq!(
+            tracker.on_from(Incoming::Failed { serial: 5 }, Some(":1.9")),
+            Some(Effect::Fallback { title: "title".into(), body: "body".into() }),
+        );
+        tracker.sent(6, route(1), "title".into(), "body".into());
+        tracker.on_from(Incoming::Shown { serial: 6, id: 77 }, Some(":1.5"));
+        tracker.sent(7, route(1), "title".into(), "body".into());
+        tracker.on_from(Incoming::Failed { serial: 7 }, Some(":1.9"));
+        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None, "the error's sender stays untrusted");
+        assert!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.5")).is_some());
+    }
+
+    #[test]
+    fn a_restarted_server_replaces_the_trusted_name() {
+        let mut tracker = Tracker::default();
+        tracker.sent(5, route(1), "title".into(), "body".into());
+        tracker.on_from(Incoming::Shown { serial: 5, id: 77 }, Some(":1.5"));
+        tracker.sent(6, route(2), "title".into(), "body".into());
+        tracker.on_from(Incoming::Shown { serial: 6, id: 78 }, Some(":1.8"));
+        assert_eq!(tracker.on_from(Incoming::Invoked { id: 78, action: "default".into() }, Some(":1.5")), None, "the old name is no longer trusted");
+        assert_eq!(
+            tracker.on_from(Incoming::Invoked { id: 78, action: "default".into() }, Some(":1.8")),
+            Some(Effect::Click { origin: ORIGIN.into(), pane: 2, token: None }),
+        );
+    }
+
+    #[test]
+    fn signals_before_any_reply_are_rejected() {
+        let mut tracker = Tracker::default();
+        tracker.sent(5, route(1), "title".into(), "body".into());
+        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None);
+        // A reply for a call we never made does not name the server.
+        assert_eq!(tracker.on_from(Incoming::Shown { serial: 99, id: 77 }, Some(":1.9")), None);
+        tracker.on(Incoming::Shown { serial: 5, id: 77 });
+        assert_eq!(tracker.on_from(Incoming::Invoked { id: 77, action: "default".into() }, Some(":1.9")), None);
     }
 
     #[test]
@@ -1370,6 +1491,104 @@ mod tests {
         let took = started.elapsed();
         assert!(matches!(state, State::Closed));
         Some((server.join().expect("fake server"), took))
+    }
+
+    /// A unicast signal to `client` from `conn`, flushed.
+    unsafe fn send_signal(lib: &DBusLib, conn: *mut Conn, client: &CStr, member: &CStr, id: u32, text: Option<&CStr>) {
+        unsafe {
+            let msg = signal(lib, member, id, text);
+            assert!((lib.dbus_message_set_destination)(msg, client.as_ptr()) != 0);
+            assert!((lib.dbus_connection_send)(conn, msg, std::ptr::null_mut()) != 0);
+            (lib.dbus_message_unref)(msg);
+            (lib.dbus_connection_flush)(conn);
+        }
+    }
+
+    /// Through a real bus, a click is routed when the notification server
+    /// sends it and ignored when another client unicasts the same signal:
+    /// the sender comes from the message header, not from its content.
+    #[test]
+    fn a_click_forged_by_another_client_is_ignored_on_a_real_bus() {
+        if lib().is_none() {
+            return;
+        }
+        let Some(daemon) = PrivateBus::start() else { return };
+        let mut bus = Bus::open_at(&daemon.address).expect("private bus");
+        let lib = DBusLib::load().expect("libdbus-1");
+        unsafe {
+            let client = CStr::from_ptr((bus.lib.dbus_bus_get_unique_name)(bus.conn)).to_owned();
+            let (server, _) = dbus::open_session(&lib, &daemon.address).expect("server connection");
+            const DO_NOT_QUEUE: u32 = 4;
+            const PRIMARY_OWNER: std::ffi::c_int = 1;
+            let owned = (lib.dbus_bus_request_name)(server, NOTIFY_DEST.as_ptr(), DO_NOT_QUEUE, std::ptr::null_mut());
+            assert_eq!(owned, PRIMARY_OWNER, "fake server owns the name");
+            let (attacker, _) = dbus::open_session(&lib, &daemon.address).expect("attacker connection");
+            let attacker_name = CStr::from_ptr((lib.dbus_bus_get_unique_name)(attacker)).to_owned();
+            // The attacker leaving is the barrier: the daemon delivers its
+            // messages before announcing that its name is gone.
+            let rule = CString::new(format!(
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
+                attacker_name.to_str().unwrap(),
+            )).unwrap();
+            (bus.lib.dbus_bus_add_match)(bus.conn, rule.as_ptr(), std::ptr::null_mut());
+
+            bus.send(route(1), "t", "b", c"t", c"b").expect("notify sent");
+            let deadline = Instant::now() + TEST_DEADLINE;
+            loop {
+                let msg = next_message(&lib, server, deadline).expect("Notify reaches the server");
+                let is_notify = CStr::from_ptr((lib.dbus_message_get_member)(msg)) == c"Notify";
+                if is_notify {
+                    let answer = (lib.dbus_message_new_method_return)(msg);
+                    let mut iter = DBusMessageIter::new();
+                    (lib.dbus_message_iter_init_append)(answer, &mut iter);
+                    assert!(lib.append_u32(&mut iter, SHOWN_ID));
+                    assert!((lib.dbus_connection_send)(server, answer, std::ptr::null_mut()) != 0);
+                    (lib.dbus_message_unref)(answer);
+                    (lib.dbus_connection_flush)(server);
+                }
+                (lib.dbus_message_unref)(msg);
+                if is_notify {
+                    break;
+                }
+            }
+            let mut effects = Vec::new();
+            while bus.tracker.has_unanswered() {
+                let left = deadline.checked_duration_since(Instant::now()).expect("Notify answered in time");
+                bus.dispatch_within(left, &mut effects).expect("bus stays up");
+            }
+
+            send_signal(&lib, attacker, &client, c"ActivationToken", SHOWN_ID, Some(c"evil"));
+            send_signal(&lib, attacker, &client, c"ActionInvoked", SHOWN_ID, Some(c"default"));
+            (lib.dbus_connection_close)(attacker);
+            (lib.dbus_connection_unref)(attacker);
+            // `dispatch_within` read as `dispatch_within` does, but stops at the barrier.
+            let mut barrier = false;
+            while !barrier {
+                let left = deadline.checked_duration_since(Instant::now()).expect("attacker's messages delivered in time");
+                (bus.lib.dbus_connection_read_write)(bus.conn, read_write_millis(left));
+                loop {
+                    let msg = (bus.lib.dbus_connection_pop_message)(bus.conn);
+                    if msg.is_null() {
+                        break;
+                    }
+                    barrier |= (bus.lib.dbus_message_is_signal)(msg, c"org.freedesktop.DBus".as_ptr(), c"NameOwnerChanged".as_ptr()) != 0;
+                    let incoming = bus.lib.notification_incoming(msg);
+                    let sender = bus.lib.sender_of(msg);
+                    (bus.lib.dbus_message_unref)(msg);
+                    effects.extend(bus.tracker.on_from(incoming, sender.as_deref()));
+                }
+            }
+            assert!(effects.is_empty(), "forged signals produced {effects:?}");
+
+            send_signal(&lib, server, &client, c"ActionInvoked", SHOWN_ID, Some(c"default"));
+            while effects.is_empty() {
+                let left = deadline.checked_duration_since(Instant::now()).expect("server's click delivered in time");
+                bus.dispatch_within(left, &mut effects).expect("bus stays up");
+            }
+            assert_eq!(effects, [Effect::Click { origin: ORIGIN.into(), pane: 1, token: None }]);
+            (lib.dbus_connection_close)(server);
+            (lib.dbus_connection_unref)(server);
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub(super) struct DBusLib {
     pub(super) dbus_message_is_signal: unsafe extern "C" fn(*mut Msg, *const c_char, *const c_char) -> u32,
     pub(super) dbus_message_get_type: unsafe extern "C" fn(*mut Msg) -> c_int,
     pub(super) dbus_message_get_reply_serial: unsafe extern "C" fn(*mut Msg) -> u32,
+    pub(super) dbus_message_get_sender: unsafe extern "C" fn(*mut Msg) -> *const c_char,
     pub(super) dbus_message_iter_init: unsafe extern "C" fn(*mut Msg, *mut DBusMessageIter) -> u32,
     pub(super) dbus_message_iter_init_append: unsafe extern "C" fn(*mut Msg, *mut DBusMessageIter),
     pub(super) dbus_message_iter_append_basic: unsafe extern "C" fn(*mut DBusMessageIter, c_int, *const c_void) -> u32,
@@ -84,6 +85,8 @@ pub(super) struct DBusLib {
     pub(super) dbus_message_new_method_return: unsafe extern "C" fn(*mut Msg) -> *mut Msg,
     #[cfg(test)]
     pub(super) dbus_message_new_error: unsafe extern "C" fn(*mut Msg, *const c_char, *const c_char) -> *mut Msg,
+    #[cfg(test)]
+    pub(super) dbus_message_set_destination: unsafe extern "C" fn(*mut Msg, *const c_char) -> u32,
     #[cfg(test)]
     pub(super) dbus_message_set_serial: unsafe extern "C" fn(*mut Msg, u32),
     #[cfg(test)]
@@ -127,6 +130,7 @@ impl DBusLib {
                 dbus_message_is_signal: sym(handle, c"dbus_message_is_signal")?,
                 dbus_message_get_type: sym(handle, c"dbus_message_get_type")?,
                 dbus_message_get_reply_serial: sym(handle, c"dbus_message_get_reply_serial")?,
+                dbus_message_get_sender: sym(handle, c"dbus_message_get_sender")?,
                 dbus_message_iter_init: sym(handle, c"dbus_message_iter_init")?,
                 dbus_message_iter_init_append: sym(handle, c"dbus_message_iter_init_append")?,
                 dbus_message_iter_append_basic: sym(handle, c"dbus_message_iter_append_basic")?,
@@ -140,6 +144,8 @@ impl DBusLib {
                 dbus_message_new_method_return: sym(handle, c"dbus_message_new_method_return")?,
                 #[cfg(test)]
                 dbus_message_new_error: sym(handle, c"dbus_message_new_error")?,
+                #[cfg(test)]
+                dbus_message_set_destination: sym(handle, c"dbus_message_set_destination")?,
                 #[cfg(test)]
                 dbus_message_set_serial: sym(handle, c"dbus_message_set_serial")?,
                 #[cfg(test)]
