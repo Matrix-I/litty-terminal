@@ -34,8 +34,8 @@ unsafe extern "C" {
     pub(super) fn objc_msgSend_stret();
     pub(super) fn class_addMethod(cls: Id, name: Id, imp: *const (), types: *const std::ffi::c_char) -> bool;
     pub(super) fn class_getInstanceMethod(cls: Id, name: Id) -> Id;
+    pub(super) fn class_getMethodImplementation(cls: Id, name: Id) -> *const ();
     pub(super) fn method_setImplementation(m: Id, imp: *const ()) -> *const ();
-    pub(super) fn method_getImplementation(m: Id) -> *const ();
     pub(super) fn objc_allocateClassPair(superclass: Id, name: *const std::ffi::c_char, extra: usize) -> Id;
     pub(super) fn objc_registerClassPair(cls: Id);
     pub(super) fn objc_setAssociatedObject(object: Id, key: *const c_void, value: Id, policy: usize);

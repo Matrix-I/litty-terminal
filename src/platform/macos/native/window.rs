@@ -356,10 +356,11 @@ impl NativeWindow {
     pub fn create(spec: &WindowSpec) -> Result<Self, std::io::Error> {
         ensure_litty_view_class();
         ensure_window_delegate_class();
+        crate::platform::macos::window::ensure_litty_window_class();
 
         let id = allocate_window_id();
 
-        // SAFETY: main thread (window creation runs in the event loop); ns_window is checked non-nil and owned by OwnedId; SHARED_DELEGATE is written only inside ensure_window_delegate_class's Once (called just above), whose call_once orders that write before this read; other objects are created inside this block, and a message to a nil one (e.g. an unchecked initWithFrame: result) is a no-op.
+        // SAFETY: main thread (window creation runs in the event loop); ns_window is checked non-nil and owned by OwnedId; LittyWindow is registered by ensure_litty_window_class (called just above); SHARED_DELEGATE is written only inside ensure_window_delegate_class's Once (called just above), whose call_once orders that write before this read; other objects are created inside this block, and a message to a nil one (e.g. an unchecked initWithFrame: result) is a no-op.
         unsafe {
             let width = spec.inner_size.width;
             let height = spec.inner_size.height;
@@ -378,7 +379,8 @@ impl NativeWindow {
                 0
             };
 
-            let win_cls = class(c"NSWindow").ok_or_else(|| std::io::Error::other("no NSWindow class"))?;
+            // LittyWindow (an NSWindow subclass) carries the title-bar zoom behavior.
+            let win_cls = class(c"LittyWindow").ok_or_else(|| std::io::Error::other("no LittyWindow class"))?;
             let ns_window = msg_send!(
                 win_cls,
                 c"alloc" ; -> Id
