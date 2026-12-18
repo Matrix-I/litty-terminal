@@ -624,8 +624,10 @@ pub(super) fn render_active(s: &mut State) {
         &s.ime.preedit,
         inspector.as_deref(),
     );
-    // Tabs are still sliding: ask for the next frame (vsync paces it); idle stops here.
-    if animating {
+    // Tabs are still sliding, or glyphs drawn before their font was open
+    // need their rows rebuilt: ask for the next frame (vsync paces it); idle
+    // stops here.
+    if s.renderer.take_glyph_redraw() || animating {
         s.window.request_redraw();
     }
 

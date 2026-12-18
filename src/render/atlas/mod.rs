@@ -741,42 +741,57 @@ impl Atlas {
     /// Resolve the system fallback fonts glyphs drawn this frame were waiting
     /// for, and redraw those glyphs in their slots. This is the only place the
     /// fallback fonts are matched and opened (blocking I/O), so call it with
-    /// no grid lock held. Instances keep their slots, so no row is rebuilt.
-    pub fn resolve_deferred(&mut self, queue: &crate::render::backend::Queue) {
+    /// no grid lock held. Instances keep their slots, so no row is rebuilt for
+    /// a glyph that is only redrawn.
+    ///
+    /// Returns true when the frame's instances are stale and another frame is
+    /// needed: a redrawn glyph switched between color and mono (instances
+    /// carry that flag), or a key was deferred again during its redraw (its
+    /// text glyph needs a system fallback font of its own, or another thread
+    /// queued meanwhile) and waits for the next frame's resolution.
+    pub fn resolve_deferred(&mut self, queue: &crate::render::backend::Queue) -> bool {
         if self.deferred.is_empty() {
-            return;
+            return false;
         }
         system::resolve_deferred_fallbacks();
         let mut keys = std::mem::take(&mut self.deferred);
+        let mut recolored = false;
         for &key in &keys {
             if key & (WIDE_LEFT | WIDE_RIGHT) == WIDE_LEFT | WIDE_RIGHT {
-                self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
+                recolored |= self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
             } else if let Some(s) = self.cached_slot(key) {
+                let was_color = self.slot_color[s as usize];
                 self.store(queue, s, key);
+                recolored |= self.slot_color[s as usize] != was_color;
             }
         }
         keys.clear();
-        // Keys deferred again (another thread queued meanwhile) wait for the next frame.
-        if self.deferred.is_empty() {
+        let deferred_again = !self.deferred.is_empty();
+        if !deferred_again {
             self.deferred = keys;
         }
+        recolored || deferred_again
     }
 
-    /// Redraw both halves of a double-width key in the slots they still hold.
-    fn restore_wide(&mut self, queue: &crate::render::backend::Queue, base_key: u32) {
+    /// Redraw both halves of a double-width key in the slots they still hold;
+    /// true when a half switched between color and mono.
+    fn restore_wide(&mut self, queue: &crate::render::backend::Queue, base_key: u32) -> bool {
         let left = self.cached_slot(base_key | WIDE_LEFT);
         let right = self.cached_slot(base_key | WIDE_RIGHT);
         if left.is_none() && right.is_none() {
-            return;
+            return false;
         }
         let (wide_r8, wide_rgba, color) = self.rasterize_wide_tracked(base_key);
+        let mut recolored = false;
         for (s, is_right) in [(left, false), (right, true)] {
             if let Some(s) = s {
+                recolored |= self.slot_color[s as usize] != color;
                 self.store_wide_half(queue, s, is_right, color, &wide_r8, &wide_rgba);
             }
         }
         self.wide_r8_scratch = wide_r8;
         self.wide_rgba_scratch = wide_rgba;
+        recolored
     }
 
     /// Atlas slots for a grapheme cluster (see [`Atlas::glyph_slots`]).

@@ -176,7 +176,13 @@ impl Renderer {
         let cursor = self.collect_overlays(&ctx, active.cursor, &overlays, &mut dirty);
         // Every grid lock is released: open the fallback fonts glyphs drawn
         // above were waiting for and redraw those glyphs in place.
-        self.atlas.resolve_deferred(&self.queue);
+        if self.atlas.resolve_deferred(&self.queue) {
+            // The rows built above are stale (a glyph turned color or mono)
+            // or a glyph still waits for its font: rebuild them all next
+            // frame. Rare, at most a few frames per newly needed font.
+            self.force_full = true;
+            self.redraw_glyphs = true;
+        }
         self.upload_instances(&layout, dirty);
         let effective_cursor_visible = if is_search_open { false } else { effective_visible };
         self.last_cursor_visible = effective_cursor_visible;

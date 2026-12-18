@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 use super::coretext::{rasterize_color, rasterize_text_cluster};
 use super::fonts::parse_font;
+use super::raster::Emoji;
 use super::run_cache;
 use super::shaper::{GlyphPiece, Shaper};
 use super::sprites::draw_builtin_sprite;
@@ -493,6 +494,77 @@ thread_local! {
     pub(super) static DEFER_CP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Deferrals by that stand-in, added to `deferred_fallbacks()`.
     pub(super) static DEFERRALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Stand-in for the color emoji font, what it does for every emoji:
+    /// `Deferred` while it is not open yet (as on Linux before the first
+    /// frame resolves it), `Missing` when there is none, `Drawn` (an opaque
+    /// white glyph) when it has one; `None` uses the real font.
+    pub(super) static EMOJI_FONT_STANDIN: std::cell::Cell<Option<Emoji>> = const { std::cell::Cell::new(None) };
+}
+
+fn emoji_font(standin: Option<Emoji>) {
+    EMOJI_FONT_STANDIN.with(|e| e.set(standin));
+}
+
+/// An emoji drawn under the grid lock before the emoji font is open is a
+/// blank mono glyph, so no color texture is made for it. When the font turns
+/// out to be missing, the redraw draws its text glyph in the same slots,
+/// still mono, so the rows built under the lock stay valid.
+#[test]
+fn an_emoji_drawn_before_its_font_is_open_stays_mono_when_there_is_none() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    emoji_font(Some(Emoji::Deferred));
+    // A text-presentation base forced to emoji: its text glyph comes from the
+    // primary font, so the redraw needs no system fallback lookup.
+    let (left, right) = atlas.cluster_slots(&queue, "b\u{FE0F}", 2, GlyphStyle::default());
+    let single = atlas.cluster_slots(&queue, "c\u{FE0F}", 1, GlyphStyle::default()).0;
+    assert_eq!(atlas.deferred.len(), 2, "both recorded for a redraw");
+    for s in [left, right, single] {
+        assert!(!atlas.is_color(s), "a blank mono glyph meanwhile, not a blank color one");
+    }
+    assert_eq!(color_side(&atlas), 1, "no color texture for a glyph that is not drawn");
+
+    emoji_font(Some(Emoji::Missing));
+    let rebuild = atlas.resolve_deferred(&queue);
+    emoji_font(None);
+    assert!(atlas.deferred.is_empty());
+    assert!(!rebuild, "still mono: the rows built under the lock stay valid");
+    for s in [left, right, single] {
+        assert!(!atlas.is_color(s));
+    }
+    assert!(atlas.scratch.iter().any(|&v| v != 0), "the text glyph is drawn in its slot");
+    assert_eq!(color_side(&atlas), 1);
+}
+
+/// When the emoji font opens with a glyph for it, the redraw turns the blank
+/// mono slots into color ones, so the rows built under the lock (which carry
+/// the color flag per instance) are stale: the atlas asks for a rebuild, and
+/// the rebuilt rows find the same slots, now color.
+#[test]
+fn an_emoji_drawn_before_its_font_is_open_asks_for_a_rebuild_once_it_is_color() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    emoji_font(Some(Emoji::Deferred));
+    let (left, right) = atlas.cluster_slots(&queue, "d\u{FE0F}", 2, GlyphStyle::default());
+    let single = atlas.cluster_slots(&queue, "e\u{FE0F}", 1, GlyphStyle::default()).0;
+    assert_eq!(color_side(&atlas), 1, "no color texture before a color glyph is drawn");
+
+    emoji_font(Some(Emoji::Drawn));
+    let rebuild = atlas.resolve_deferred(&queue);
+    emoji_font(None);
+    assert!(rebuild, "mono became color: the rows must be rebuilt");
+    assert!(atlas.deferred.is_empty());
+    assert_eq!(color_side(&atlas), atlas.size, "the color texture comes with the first color glyph");
+    // The follow-up frame rebuilds the rows: same slots, flagged color.
+    atlas.begin_frame();
+    let next_free = atlas.next_free;
+    assert_eq!(atlas.cluster_slots(&queue, "d\u{FE0F}", 2, GlyphStyle::default()), (left, right));
+    assert_eq!(atlas.cluster_slots(&queue, "e\u{FE0F}", 1, GlyphStyle::default()).0, single);
+    assert_eq!(atlas.next_free, next_free, "nothing redrawn or allocated");
+    for s in [left, right, single] {
+        assert!(atlas.is_color(s));
+    }
+    assert!(!atlas.resolve_deferred(&queue), "nothing left: no further frame");
 }
 
 /// Keys whose rasterization hit a deferred fallback lookup are recorded by the
@@ -524,6 +596,40 @@ fn glyphs_drawn_during_a_deferred_lookup_are_recorded_and_redrawn() {
     assert_eq!(atlas.slot(&queue, cp), narrow);
     assert_eq!(atlas.glyph_slots(&queue, cp, 1, GlyphStyle { bold: true, italic: false }).0, bold);
     assert_eq!(atlas.glyph_slots(&queue, cp, 2, GlyphStyle::default()), wide);
+}
+
+/// `resolve_deferred` asks for a rebuild and another frame exactly when the
+/// rows built under the grid lock went stale: a redrawn slot switched between
+/// color and mono (narrow or either half of a wide glyph), or a key was
+/// deferred again and waits for the next frame's resolution.
+#[test]
+fn resolving_deferred_glyphs_asks_for_a_rebuild_only_when_rows_went_stale() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    let cp = 'é' as u32;
+    assert!(!atlas.resolve_deferred(&queue), "nothing deferred");
+    DEFER_CP.with(|d| d.set(Some(cp)));
+    let narrow = atlas.slot(&queue, cp);
+    let (left, right) = atlas.glyph_slots(&queue, cp, 2, GlyphStyle::default());
+    assert!(atlas.resolve_deferred(&queue), "still deferred: another frame must resolve it");
+    DEFER_CP.with(|d| d.set(None));
+    assert!(!atlas.resolve_deferred(&queue), "mono redrawn over mono: the rows stay valid");
+    assert!(!atlas.resolve_deferred(&queue), "nothing left");
+
+    // As if each had been drawn as a (blank) color glyph while deferred.
+    for (key, slots) in [(cp, vec![narrow]), (cp | WIDE_LEFT | WIDE_RIGHT, vec![left, right])] {
+        for &s in &slots {
+            atlas.slot_color[s as usize] = true;
+        }
+        atlas.deferred.push(key);
+        assert!(atlas.resolve_deferred(&queue), "color became mono: the rows must be rebuilt");
+        for &s in &slots {
+            assert!(!atlas.is_color(s));
+        }
+    }
+    atlas.slot_color[right as usize] = true;
+    atlas.deferred.push(cp | WIDE_LEFT | WIDE_RIGHT);
+    assert!(atlas.resolve_deferred(&queue), "one half changing is enough");
 }
 
 /// A glyph drawn while its system fallback lookup was deferred is redrawn in

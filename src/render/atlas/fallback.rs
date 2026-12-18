@@ -9,6 +9,8 @@
 //! opened once however many codepoints resolve to it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Hard cap on remembered codepoints. When the map is full, resolved entries
 /// are forgotten (faces stay open, so re-resolving opens no file) as long as at
@@ -124,6 +126,44 @@ impl<F> FallbackFaces<F> {
     }
 }
 
+/// One font face opened on first use, outside the grid lock: like
+/// [`FallbackFaces`] but for a single fixed font (the color emoji font).
+/// Only the Linux backend has one (CoreText draws color emoji itself).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) struct DeferredFace<F> {
+    face: OnceLock<Option<F>>,
+    wanted: AtomicBool,
+    load: fn() -> Option<F>,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl<F> DeferredFace<F> {
+    pub(super) const fn new(load: fn() -> Option<F>) -> Self {
+        Self { face: OnceLock::new(), wanted: AtomicBool::new(false), load }
+    }
+
+    /// The face, from memory only: never opens a file. Before the face is
+    /// opened this reports `Pending` and asks [`Self::resolve`] to open it.
+    pub(super) fn lookup(&self) -> Lookup<'_, F> {
+        match self.face.get() {
+            Some(Some(face)) => Lookup::Face(face),
+            Some(None) => Lookup::NoFace,
+            None => {
+                self.wanted.store(true, Ordering::Relaxed);
+                Lookup::Pending
+            }
+        }
+    }
+
+    /// Open the face once a lookup asked for it (blocking file I/O), so call
+    /// it without the grid lock. A face that fails to open is not retried.
+    pub(super) fn resolve(&self) {
+        if self.wanted.load(Ordering::Relaxed) {
+            self.face.get_or_init(self.load);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -184,6 +224,42 @@ mod tests {
             Lookup::Face(f) => Some(f.clone()),
             Lookup::NoFace | Lookup::Pending => None,
         }
+    }
+
+    thread_local! {
+        static SINGLE_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn load_single() -> Option<String> {
+        SINGLE_LOADS.with(|n| n.set(n.get() + 1));
+        Some("/fonts/emoji.ttf".into())
+    }
+
+    fn single_loads() -> u32 {
+        SINGLE_LOADS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_deferred_face_opens_only_when_resolved_and_only_once() {
+        SINGLE_LOADS.with(|n| n.set(0));
+        let face = DeferredFace::new(load_single);
+        face.resolve();
+        assert_eq!(single_loads(), 0, "nothing opened before it is wanted");
+        assert!(matches!(face.lookup(), Lookup::Pending));
+        assert!(matches!(face.lookup(), Lookup::Pending));
+        assert_eq!(single_loads(), 0, "no font file opened while the grid lock may be held");
+        face.resolve();
+        assert!(matches!(face.lookup(), Lookup::Face(f) if f == "/fonts/emoji.ttf"));
+        face.resolve();
+        assert_eq!(single_loads(), 1, "opened once");
+    }
+
+    #[test]
+    fn a_deferred_face_that_fails_to_open_is_not_retried() {
+        let face = DeferredFace::<String>::new(|| None);
+        assert!(matches!(face.lookup(), Lookup::Pending));
+        face.resolve();
+        assert!(matches!(face.lookup(), Lookup::NoFace));
     }
 
     #[test]

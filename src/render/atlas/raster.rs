@@ -43,8 +43,11 @@ impl Atlas {
                 Some(t) => t,
                 None => char::from_u32(cp).unwrap_or(' ').encode_utf8(&mut units),
             };
-            if rasterize_color(wide_rgba, 2 * self.cell_w, self.cell_h, self.px, text) {
-                return true;
+            match color_emoji(wide_rgba, 2 * self.cell_w, self.cell_h, self.px, text) {
+                Emoji::Drawn => return true,
+                // Blank until the redraw (`wide_r8` is zeroed by the caller).
+                Emoji::Deferred => return false,
+                Emoji::Missing => {}
             }
         }
         let style = GlyphStyle { bold: base_key & STYLE_BOLD != 0, italic: base_key & STYLE_ITALIC != 0 };
@@ -81,11 +84,11 @@ impl Atlas {
             let text = cluster.as_deref().unwrap_or_default();
             let mut buf = std::mem::take(&mut self.color_scratch);
             buf.fill(0);
-            let drawn = rasterize_color(&mut buf, self.cell_w, self.cell_h, self.px, text);
+            let drawn = color_emoji(&mut buf, self.cell_w, self.cell_h, self.px, text);
             self.color_scratch = buf;
-            if drawn {
+            if drawn != Emoji::Missing {
                 self.scratch.fill(0);
-                return true;
+                return drawn == Emoji::Drawn;
             }
         }
         if half != 0 && emoji {
@@ -96,7 +99,12 @@ impl Atlas {
                 Some(t) => t,
                 None => char::from_u32(cp).unwrap_or(' ').encode_utf8(&mut units),
             };
-            if rasterize_color(&mut wide, 2 * self.cell_w, self.cell_h, self.px, text) {
+            let drawn = color_emoji(&mut wide, 2 * self.cell_w, self.cell_h, self.px, text);
+            if drawn == Emoji::Deferred {
+                self.scratch.fill(0);
+                return false;
+            }
+            if drawn == Emoji::Drawn {
                 let x0 = if half == WIDE_RIGHT { cw * 4 } else { 0 };
                 for y in 0..ch {
                     let row = &wide[y * 2 * cw * 4 + x0..][..cw * 4];
@@ -269,6 +277,44 @@ impl Atlas {
             &self.scratch,
             self.cell_w,
         );
+    }
+}
+
+/// What [`color_emoji`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Emoji {
+    /// A color glyph is in the buffer.
+    Drawn,
+    /// The emoji font is not open yet (Linux opens it outside the grid lock):
+    /// nothing drawn. The caller draws a blank mono glyph rather than its text
+    /// glyph, which would queue a system fallback lookup for nothing, and the
+    /// atlas redraws it once the font is resolved.
+    Deferred,
+    /// No color glyph for it: draw its text glyph.
+    Missing,
+}
+
+/// [`rasterize_color`], telling a deferred emoji font apart from a missing
+/// glyph by the deferred-lookup count.
+fn color_emoji(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str) -> Emoji {
+    let deferred = super::deferred_fallbacks();
+    #[cfg(test)]
+    if let Some(standin) = super::tests::EMOJI_FONT_STANDIN.with(std::cell::Cell::get) {
+        match standin {
+            Emoji::Drawn => buf.fill(255),
+            Emoji::Deferred => super::tests::DEFERRALS.with(|n| n.set(n.get() + 1)),
+            Emoji::Missing => {}
+        }
+        return standin;
+    }
+    if rasterize_color(buf, w, h, px, text) {
+        Emoji::Drawn
+    } else if super::deferred_fallbacks() != deferred {
+        // Also when another thread deferred a lookup meanwhile: the key is
+        // then recorded and redrawn all the same, so a blank glyph heals.
+        Emoji::Deferred
+    } else {
+        Emoji::Missing
     }
 }
 
