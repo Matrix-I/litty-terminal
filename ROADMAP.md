@@ -10,6 +10,7 @@ optimization candidates are identified separately from reproduced failures.
 | Version | Record |
 | --- | --- |
 | [v0.16.0](./docs/plans/0.16.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.15.1](./docs/plans/0.15.1.md) | Prepared (2026-12-19) — PATCH: fixes from the 2026-12-18 full-codebase review (history search crash, macOS dialog hooks, paste control characters, Kitty file media refused, font work off the grid lock) |
 | [v0.15.0](./docs/plans/0.15.0.md) | Release record (2026-12-13) — `litty -e`, window border and `paste-confirm` keys, full test run fixes |
 | [v0.14.1](./docs/plans/0.14.1.md) | Release record (2026-11-21) — PATCH: `background-opacity` on X11 and default cells, premultiplied translucent frames, macOS cursor blink, lone-tab first-row clicks |
 | [v0.14.0](./docs/plans/0.14.0.md) | Release record (2026-11-18) — macOS reliability (covered-window benchmark, render/platform edge removal, activation acceptance), Linux `+reuse` and notification click-through over D-Bus, Kitty shared-memory and emoji fixes |
