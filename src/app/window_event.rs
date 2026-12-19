@@ -19,7 +19,7 @@ use super::terminal_io::write_pane_input;
 use super::terminal_io::write_pty;
 use super::window::apply_system_appearance;
 use super::window::refresh_tab_titles;
-use super::window::sync_size;
+use super::window::{sync_size, sync_size_after_user_resize};
 use super::App;
 use super::ime::handle_ime;
 use super::keyboard::handle_key;
@@ -68,7 +68,7 @@ impl App {
                 if size.width > 0 && size.height > 0 {
                     s.renderer.resize(size.width, size.height);
                     update_corner_radius(s);
-                    sync_size(s);
+                    sync_size_after_user_resize(s);
                     s.window.request_redraw();
                 }
             }

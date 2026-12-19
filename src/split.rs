@@ -28,8 +28,33 @@ pub struct Rect {
 
 pub use crate::render::PaneRect;
 
-/// Share of a split that one resize keypress moves its divider by.
-const RESIZE_STEP: f32 = 0.05;
+/// Bounds of a split ratio that a resize keypress can reach.
+const MIN_RATIO: f32 = 0.15;
+const MAX_RATIO: f32 = 0.85;
+
+/// Cells of `total` given to a split's first child. `compute_rects` and
+/// `adjust_ratio` must round the same way, or a press would move the divider
+/// by zero or two cells.
+fn first_cells(total: usize, ratio: f32) -> usize {
+    let max = (total.saturating_sub(1) as f32).max(1.0);
+    ((total as f32) * ratio).round().clamp(1.0, max) as usize
+}
+
+/// The areas of a split's two children, tiling `area` along `direction`.
+fn child_areas(direction: SplitDirection, ratio: f32, area: Rect) -> (Rect, Rect) {
+    match direction {
+        SplitDirection::Vertical => {
+            let first = first_cells(area.cols, ratio);
+            let second = area.cols.saturating_sub(first).max(1);
+            (Rect { cols: first, ..area }, Rect { col: area.col + first, cols: second, ..area })
+        }
+        SplitDirection::Horizontal => {
+            let first = first_cells(area.rows, ratio);
+            let second = area.rows.saturating_sub(first).max(1);
+            (Rect { rows: first, ..area }, Rect { row: area.row + first, rows: second, ..area })
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SplitNode {
@@ -66,74 +91,24 @@ impl SplitNode {
                 ratio,
                 first,
                 second,
-            } => match direction {
-                SplitDirection::Vertical => {
-                    let max_cols = (area.cols.saturating_sub(1) as f32).max(1.0);
-                    let first_cols = ((area.cols as f32) * ratio)
-                        .round()
-                        .clamp(1.0, max_cols)
-                        as usize;
-                    let second_cols = area.cols.saturating_sub(first_cols).max(1);
-
-                    let first_area = Rect {
-                        col: area.col,
-                        row: area.row,
-                        cols: first_cols,
-                        rows: area.rows,
-                    };
-                    let second_area = Rect {
-                        col: area.col + first_cols,
-                        row: area.row,
-                        cols: second_cols,
-                        rows: area.rows,
-                    };
-
-                    let start_first = out.len();
-                    first.compute_rects(first_area, out);
-                    let end_first = out.len();
-                    // Mark right border for leaves on the boundary between first and second
-                    for p in &mut out[start_first..end_first] {
-                        if p.col + p.cols == area.col + first_cols {
+            } => {
+                let (first_area, second_area) = child_areas(*direction, *ratio, area);
+                let start_first = out.len();
+                first.compute_rects(first_area, out);
+                // Mark the divider on the leaves along the boundary between the children.
+                for p in &mut out[start_first..] {
+                    match direction {
+                        SplitDirection::Vertical if p.col + p.cols == first_area.col + first_area.cols => {
                             p.has_border_right = true;
                         }
-                    }
-
-                    second.compute_rects(second_area, out);
-                }
-                SplitDirection::Horizontal => {
-                    let max_rows = (area.rows.saturating_sub(1) as f32).max(1.0);
-                    let first_rows = ((area.rows as f32) * ratio)
-                        .round()
-                        .clamp(1.0, max_rows)
-                        as usize;
-                    let second_rows = area.rows.saturating_sub(first_rows).max(1);
-
-                    let first_area = Rect {
-                        col: area.col,
-                        row: area.row,
-                        cols: area.cols,
-                        rows: first_rows,
-                    };
-                    let second_area = Rect {
-                        col: area.col,
-                        row: area.row + first_rows,
-                        cols: area.cols,
-                        rows: second_rows,
-                    };
-
-                    let start_first = out.len();
-                    first.compute_rects(first_area, out);
-                    let end_first = out.len();
-                    // Mark bottom border for leaves on the boundary between first and second
-                    for p in &mut out[start_first..end_first] {
-                        if p.row + p.rows == area.row + first_rows {
+                        SplitDirection::Horizontal if p.row + p.rows == first_area.row + first_area.rows => {
                             p.has_border_bottom = true;
                         }
+                        _ => {}
                     }
-
-                    second.compute_rects(second_area, out);
                 }
-            },
+                second.compute_rects(second_area, out);
+            }
         }
     }
 
@@ -221,10 +196,11 @@ impl SplitNode {
         }
     }
 
-    /// Move a divider of `target_id` towards `arrow`: that of the innermost
-    /// enclosing split on the arrow's axis, whichever side the pane is on.
-    /// Returns false if no enclosing split has that axis.
-    pub fn adjust_ratio(&mut self, target_id: u64, arrow: Direction) -> bool {
+    /// Move the divider of the innermost split that encloses `target_id` on
+    /// the arrow's axis one cell in the arrow's direction, whichever side the
+    /// pane is on. `area` is the cell area this node is laid out in, as passed
+    /// to `compute_rects`. Returns false if no enclosing split has that axis.
+    pub fn adjust_ratio(&mut self, target_id: u64, arrow: Direction, area: Rect) -> bool {
         let SplitNode::Split {
             direction,
             ratio,
@@ -234,19 +210,32 @@ impl SplitNode {
         else {
             return false;
         };
-        if first.adjust_ratio(target_id, arrow) || second.adjust_ratio(target_id, arrow) {
+        let (first_area, second_area) = child_areas(*direction, *ratio, area);
+        if first.adjust_ratio(target_id, arrow, first_area) || second.adjust_ratio(target_id, arrow, second_area) {
             return true;
         }
-        let (axis, step) = match arrow {
-            Direction::Left => (SplitDirection::Vertical, -RESIZE_STEP),
-            Direction::Right => (SplitDirection::Vertical, RESIZE_STEP),
-            Direction::Up => (SplitDirection::Horizontal, -RESIZE_STEP),
-            Direction::Down => (SplitDirection::Horizontal, RESIZE_STEP),
+        let (axis, forward) = match arrow {
+            Direction::Left => (SplitDirection::Vertical, false),
+            Direction::Right => (SplitDirection::Vertical, true),
+            Direction::Up => (SplitDirection::Horizontal, false),
+            Direction::Down => (SplitDirection::Horizontal, true),
         };
         if *direction != axis || !(first.contains(target_id) || second.contains(target_id)) {
             return false;
         }
-        *ratio = (*ratio + step).clamp(0.15, 0.85);
+        let span = match axis {
+            SplitDirection::Vertical => area.cols,
+            SplitDirection::Horizontal => area.rows,
+        };
+        if span < 2 {
+            return true; // no cell boundary to move to
+        }
+        // `first_cells` keeps the current position in 1..span, so this never underflows.
+        let current = first_cells(span, *ratio);
+        let next = if forward { current + 1 } else { current - 1 };
+        // On the cell boundary: the next press moves exactly one more cell,
+        // and a window resize keeps the proportion.
+        *ratio = (next as f32 / span as f32).clamp(MIN_RATIO, MAX_RATIO);
         true
     }
 }
@@ -445,12 +434,12 @@ mod tests {
         node.split_pane(1, 2, SplitDirection::Vertical);
         node.split_pane(2, 3, SplitDirection::Horizontal);
 
-        // Adjusting pane 2 should adjust the inner split between 2 and 3, not root
-        assert!(node.adjust_ratio(2, Direction::Down));
+        // 100x50: pane 1 | (2 / 3); the inner split spans 50 rows.
+        assert!(node.adjust_ratio(2, Direction::Down, AREA));
         if let SplitNode::Split { ratio: root_ratio, second, .. } = &node {
             assert_eq!(*root_ratio, 0.5, "root ratio untouched when adjusting nested split");
             if let SplitNode::Split { ratio: inner_ratio, .. } = second.as_ref() {
-                assert!((*inner_ratio - 0.55).abs() < 1e-4, "inner ratio adjusted to 0.55");
+                assert!((*inner_ratio - 26.0 / 50.0).abs() < 1e-6, "inner divider one row down: 26 of 50 rows");
             } else {
                 panic!("second child should be Split");
             }
@@ -459,10 +448,21 @@ mod tests {
         }
 
         // Adjusting pane 1 should adjust the root split
-        assert!(node.adjust_ratio(1, Direction::Right));
+        assert!(node.adjust_ratio(1, Direction::Right, AREA));
         if let SplitNode::Split { ratio: root_ratio, .. } = &node {
-            assert!((*root_ratio - 0.55).abs() < 1e-4, "root ratio adjusted to 0.55");
+            assert!((*root_ratio - 51.0 / 100.0).abs() < 1e-6, "root divider one column right: 51 of 100");
         }
+    }
+
+    /// The layout area the resize tests use.
+    const AREA: Rect = Rect { col: 0, row: 0, cols: 100, rows: 50 };
+
+    /// `(col, row)` origin of pane `probe` laid out in `area`.
+    fn origin_in(node: &SplitNode, area: Rect, probe: u64) -> (usize, usize) {
+        let mut rects = Vec::new();
+        node.compute_rects(area, &mut rects);
+        let pane = rects.iter().find(|p| p.id == probe).expect("probe pane exists");
+        (pane.col, pane.row)
     }
 
     /// Press Cmd+Ctrl+arrow with `focused` active, as the macOS shortcut does,
@@ -474,19 +474,15 @@ mod tests {
         let Some(Action::ResizeSplit(dir)) = resolve(Platform::MacOs, &crate::input::Key::Named(arrow), mods, false) else {
             panic!("Cmd+Ctrl+arrow should resize a split");
         };
-        node.adjust_ratio(focused, dir);
-
-        let mut rects = Vec::new();
-        node.compute_rects(Rect { col: 0, row: 0, cols: 100, rows: 50 }, &mut rects);
-        let pane = rects.iter().find(|p| p.id == probe).expect("probe pane exists");
-        (pane.col, pane.row)
+        node.adjust_ratio(focused, dir, AREA);
+        origin_in(node, AREA, probe)
     }
 
     #[test]
     fn test_resize_arrow_moves_divider_that_way_from_either_side() {
         use crate::input::NamedKey::{ArrowLeft, ArrowRight};
 
-        for (focused, arrow, divider_col) in [(1, ArrowRight, 55), (1, ArrowLeft, 45), (2, ArrowRight, 55), (2, ArrowLeft, 45)] {
+        for (focused, arrow, divider_col) in [(1, ArrowRight, 51), (1, ArrowLeft, 49), (2, ArrowRight, 51), (2, ArrowLeft, 49)] {
             let mut node = SplitNode::new_leaf(1);
             node.split_pane(1, 2, SplitDirection::Vertical);
             let (col, _) = origin_after_resize(&mut node, focused, arrow, 2);
@@ -510,7 +506,7 @@ mod tests {
     fn test_resize_left_right_in_stacked_split_moves_outer_divider() {
         use crate::input::NamedKey::{ArrowLeft, ArrowRight};
 
-        for (focused, arrow, divider_col) in [(2, ArrowRight, 55), (2, ArrowLeft, 45), (3, ArrowRight, 55), (3, ArrowLeft, 45)] {
+        for (focused, arrow, divider_col) in [(2, ArrowRight, 51), (2, ArrowLeft, 49), (3, ArrowRight, 51), (3, ArrowLeft, 49)] {
             // 1 | (2 / 3)
             let mut node = SplitNode::new_leaf(1);
             node.split_pane(1, 2, SplitDirection::Vertical);
@@ -524,8 +520,8 @@ mod tests {
     fn test_resize_up_down_moves_stacked_divider_from_either_side() {
         use crate::input::NamedKey::{ArrowDown, ArrowUp};
 
-        // 50 rows: 0.45 and 0.55 round to 23 and 28.
-        for (focused, arrow, divider_row) in [(1, ArrowUp, 23), (1, ArrowDown, 28), (2, ArrowUp, 23), (2, ArrowDown, 28)] {
+        // 50 rows: the divider at row 25 moves one row.
+        for (focused, arrow, divider_row) in [(1, ArrowUp, 24), (1, ArrowDown, 26), (2, ArrowUp, 24), (2, ArrowDown, 26)] {
             let mut node = SplitNode::new_leaf(1);
             node.split_pane(1, 2, SplitDirection::Horizontal);
             let (_, row) = origin_after_resize(&mut node, focused, arrow, 2);
@@ -568,6 +564,68 @@ mod tests {
                  ({} cells apart)",
                 divider_col.abs_diff(tab_boundary_col)
             );
+        }
+    }
+
+    #[test]
+    fn resize_moves_the_divider_one_cell_per_press_at_any_width() {
+        for cols in [80usize, 81, 100, 121, 200] {
+            let area = Rect { col: 0, row: 0, cols, rows: 24 };
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Vertical);
+            let (start, _) = origin_in(&node, area, 2);
+            for press in 1..=5 {
+                assert!(node.adjust_ratio(1, Direction::Right, area));
+                assert_eq!(origin_in(&node, area, 2).0, start + press, "{cols} cols, right press {press}");
+            }
+            for press in 1..=10 {
+                assert!(node.adjust_ratio(2, Direction::Left, area));
+                assert_eq!(origin_in(&node, area, 2).0, start + 5 - press, "{cols} cols, left press {press}");
+            }
+        }
+    }
+
+    #[test]
+    fn resize_steps_a_nested_split_by_one_of_its_own_cells() {
+        // 100 cols: pane 1 | (2 | 3); the inner split spans 50 columns from col 50.
+        let mut node = SplitNode::new_leaf(1);
+        node.split_pane(1, 2, SplitDirection::Vertical);
+        node.split_pane(2, 3, SplitDirection::Vertical);
+        assert_eq!(origin_in(&node, AREA, 3), (75, 0));
+        for _ in 0..10 {
+            assert!(node.adjust_ratio(3, Direction::Right, AREA));
+        }
+        assert_eq!(origin_in(&node, AREA, 3), (85, 0), "ten presses move the inner divider ten columns");
+        assert_eq!(origin_in(&node, AREA, 2), (50, 0), "the outer divider stays");
+    }
+
+    #[test]
+    fn resize_stops_at_the_ratio_bounds() {
+        let mut node = SplitNode::new_leaf(1);
+        node.split_pane(1, 2, SplitDirection::Vertical);
+        for _ in 0..60 {
+            assert!(node.adjust_ratio(1, Direction::Left, AREA), "an enclosing split still exists");
+        }
+        assert_eq!(origin_in(&node, AREA, 2).0, 15, "stops at 15% of 100 columns");
+        for _ in 0..100 {
+            assert!(node.adjust_ratio(1, Direction::Right, AREA));
+        }
+        assert_eq!(origin_in(&node, AREA, 2).0, 85, "stops at 85% of 100 columns");
+    }
+
+    #[test]
+    fn resize_in_a_tiny_area_does_not_panic() {
+        for cols in [0usize, 1, 2] {
+            let area = Rect { col: 0, row: 0, cols, rows: cols };
+            let mut node = SplitNode::new_leaf(1);
+            node.split_pane(1, 2, SplitDirection::Vertical);
+            node.split_pane(2, 3, SplitDirection::Horizontal);
+            for dir in [Direction::Left, Direction::Right, Direction::Up, Direction::Down] {
+                assert!(node.adjust_ratio(2, dir, area), "{cols} cells, {dir:?}");
+            }
+            let mut rects = Vec::new();
+            node.compute_rects(area, &mut rects);
+            assert_eq!(rects.len(), 3);
         }
     }
 }

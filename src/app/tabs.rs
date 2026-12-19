@@ -3,7 +3,7 @@
 use super::state::State;
 use super::window::refresh_tab_titles;
 use super::window::spawn_pane;
-use super::window::sync_size;
+use super::window::{sync_size, sync_size_after_user_resize};
 use super::window::tab_title;
 use super::tab_tearoff::{follow_torn_window, tear_off_while_dragging};
 use crate::render::renderer::{tab_span, tab_strip_end};
@@ -429,12 +429,15 @@ pub(super) fn resize_active_split(s: &mut State, dir: Direction) {
     if s.tabs.is_empty() {
         return;
     }
+    // The area `sync_size` lays the tab out in, so one press is one cell.
+    let (cols, rows) = s.renderer.grid_size_for_tabs(s.bands());
+    let area = split::Rect { col: 0, row: 0, cols, rows };
     let tab = &mut s.tabs[s.active];
     if tab.panes.len() <= 1 {
         return;
     }
-    if tab.layout.adjust_ratio(tab.active_pane_id, dir) {
-        sync_size(s);
+    if tab.layout.adjust_ratio(tab.active_pane_id, dir, area) {
+        sync_size_after_user_resize(s);
         s.renderer.invalidate();
         s.window.request_redraw();
     }

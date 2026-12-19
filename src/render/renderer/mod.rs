@@ -27,7 +27,6 @@ use crate::render::HistoryView;
 use crate::render::PaneRect;
 
 pub struct RenderPane {
-    #[allow(dead_code)]
     pub id: u64,
     pub grid: std::sync::Arc<Mutex<Grid>>,
     pub rect: PaneRect,

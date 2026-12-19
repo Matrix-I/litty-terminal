@@ -10,6 +10,7 @@ pub(super) mod history_popup;
 pub(super) mod inspector;
 pub(super) mod link_preview;
 pub(super) mod preedit;
+pub(super) mod resize_label;
 pub(super) mod scrollbar;
 pub(super) mod search_box;
 pub(super) mod tab_bar;
@@ -231,6 +232,43 @@ fn warm_overlay_builders_do_not_allocate() {
         assert_eq!((cell.fg, cell.bg), expected, "col {col}");
         assert_eq!(cell.glyph == SENTINEL.glyph, !drawn, "col {col}");
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU adapter; run explicitly on macOS and Linux"]
+fn resize_label_draws_the_size_centred_in_its_pane() {
+    use crate::render::atlas::{load_font, Atlas, GlyphStyle};
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (device, queue) = crate::render::backend::shared_device_and_queue();
+    let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+    const SENTINEL: Instance = Instance { glyph: 7, fg: 0x1111_1180, bg: 0x2222_2280 };
+    let mut instances = vec![SENTINEL; 160 * 40];
+    let mut dirty = DirtyRows::NONE;
+    let mut cells = Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols: 160 };
+    let rect = crate::render::PaneRect { id: 1, col: 10, row: 0, cols: 80, rows: 24, has_border_right: false, has_border_bottom: false };
+    let label = resize_label::text(&rect);
+    let text_cols = label.as_str().chars().map(|c| char_width(c).max(1)).sum();
+    let (x0, y0, w) = resize_label::geometry(&rect, 1, text_cols).expect("an 80x24 pane holds the label");
+
+    for _ in 0..3 {
+        resize_label::build(&mut cells, 1, 40, &rect, &mut dirty);
+    }
+    assert_eq!(crate::test_alloc::allocations(|| resize_label::build(&mut cells, 1, 40, &rect, &mut dirty)), 0);
+
+    let glyph = |cells: &mut Cells, ch: char| u32::from(cells.atlas.glyph_slots(cells.queue, ch as u32, 1, GlyphStyle::default()).0);
+    let at = |cells: &Cells, x: usize, y: usize| { let i = cells.instances[y * 160 + x]; (i.glyph, i.fg, i.bg) };
+    let pad = (glyph(&mut cells, ' '), 0xF2F2_F780, 0x1819_2490);
+    assert_eq!(at(&cells, x0, y0), pad, "left padding");
+    assert_eq!(at(&cells, x0 + 1, y0), (glyph(&mut cells, '8'), 0xF2F2_F780, 0x1819_2490));
+    assert_eq!(at(&cells, x0 + 2, y0).0, glyph(&mut cells, '0'));
+    assert_eq!(at(&cells, x0 + w - 1, y0), pad, "right padding");
+    let untouched = (SENTINEL.glyph, SENTINEL.fg, SENTINEL.bg);
+    assert_eq!(at(&cells, x0 - 1, y0), untouched, "left of the label");
+    assert_eq!(at(&cells, x0 + w, y0), untouched, "right of the label");
+    assert_eq!(at(&cells, x0, y0 - 1), untouched, "above the label");
+    assert_eq!(at(&cells, x0, y0 + 1), untouched, "below the label");
+    assert_eq!(dirty, DirtyRows { lo: y0, hi: y0 });
 }
 
 /// Bounded decimal counters and static labels used by overlay builders.
