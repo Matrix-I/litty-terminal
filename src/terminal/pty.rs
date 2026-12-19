@@ -517,9 +517,9 @@ impl LoginWrapper {
         if !is_executable_file(login) || !is_executable_file(bash) {
             return None;
         }
-        // Looked up once: the passwd lookup (NSS, maybe LDAP) must not run per pane.
-        static USER: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
-        let user = USER.get_or_init(passwd_user_name).clone()?;
+        // Cached once found: the passwd lookup (NSS, maybe LDAP) must not run per pane.
+        static USER: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+        let user = cached_user(&USER, passwd_user_name)?;
         Some(Self { login: login.into(), bash: bash.into(), user })
     }
 
@@ -538,6 +538,17 @@ impl LoginWrapper {
         argv.extend(args.iter().skip(1).cloned());
         argv
     }
+}
+
+/// The cached user name, or the result of `lookup`, cached when it succeeds:
+/// a failed lookup (directory services briefly down) is retried by the next pane.
+#[cfg(target_os = "macos")]
+fn cached_user(cache: &std::sync::OnceLock<OsString>, lookup: impl FnOnce() -> Option<OsString>) -> Option<OsString> {
+    if let Some(user) = cache.get() {
+        return Some(user.clone());
+    }
+    let user = lookup()?;
+    Some(cache.get_or_init(|| user).clone())
 }
 
 /// The current user's name from the passwd database.
@@ -725,6 +736,12 @@ fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
 #[cfg(not(target_os = "macos"))]
 fn process_identity(_pid: libc::pid_t) -> Option<ProcessIdentity> {
     None
+}
+
+/// Whether a pane started under `login` has no identity for it, which turns the
+/// orphan-kill safety net off.
+fn login_identity_missing(wrapped: bool, identity: Option<ProcessIdentity>) -> bool {
+    wrapped && identity.is_none()
 }
 
 /// The shells running under `login`, if it is still that same process.
@@ -1178,6 +1195,12 @@ impl Pty {
             libc::close(slave);
             // `login` right after the fork: a reaped and reused PID never matches.
             let login_identity = login.and_then(|_| process_identity(pid));
+            if login_identity_missing(login.is_some(), login_identity) {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    eprintln!("litty: cannot identify the login process of a new pane; a shell that ignores SIGHUP may outlive it");
+                });
+            }
             if let Some(setup) = setup {
                 let StrictSetup { directory, read, write } = setup;
                 drop(directory);
@@ -1732,6 +1755,28 @@ pub(crate) fn pid_cwd(pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_user_caches_only_a_successful_lookup() {
+        let cache = std::sync::OnceLock::new();
+        assert_eq!(cached_user(&cache, || None), None);
+        assert!(cache.get().is_none(), "a failed lookup must not be cached");
+        assert_eq!(cached_user(&cache, || Some("ann".into())), Some("ann".into()));
+        assert_eq!(cache.get(), Some(&OsString::from("ann")));
+        let ran = std::cell::Cell::new(false);
+        let user = cached_user(&cache, || { ran.set(true); Some("bob".into()) });
+        assert!(!ran.get(), "a cached name must not run the lookup again");
+        assert_eq!(user, Some("ann".into()));
+    }
+
+    #[test]
+    fn login_identity_missing_only_when_wrapped_without_identity() {
+        let id = Some(ProcessIdentity { pid: 1, unique_id: 2 });
+        assert!(login_identity_missing(true, None));
+        assert!(!login_identity_missing(true, id));
+        assert!(!login_identity_missing(false, None));
+    }
 
     #[test]
     fn env_fallback_skips_empty_and_lock_shells() {
