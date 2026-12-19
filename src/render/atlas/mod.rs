@@ -338,6 +338,7 @@ impl Atlas {
             deferred: Vec::new(),
         };
         atlas.preload_ascii(queue);
+        atlas.fonts.primary.warm_line_typesetting(px);
         atlas
     }
 

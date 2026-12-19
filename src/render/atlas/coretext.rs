@@ -518,6 +518,19 @@ impl NativeFont {
         }
     }
 
+    /// Typeset and draw one short ligature line into a scratch canvas, so the
+    /// first `CTLineCreateWithAttributedString` and `CTLineDraw` in the process
+    /// (0.3-0.7 ms once) are paid by `Atlas::new`, which holds no grid lock,
+    /// rather than by the first ligature or cluster row built under it.
+    pub(super) fn warm_line_typesetting(&self, px: f32) {
+        const CANVAS: (u32, u32) = (16, 32);
+        let mut canvas = [0u8; (CANVAS.0 * CANVAS.1) as usize];
+        let run = ['=', '>'].map(|c| crate::terminal::grid::Cell { codepoint: c as u32, fg: 0, bg: 0 });
+        let mut shaped = Vec::with_capacity(run.len());
+        self.shape_ascii_run(px, &run, &mut shaped);
+        self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, "=>");
+    }
+
     /// Shape and draw a grapheme cluster (`text`) using the primary font if all
     /// codepoints are supported by the primary font; returns `false` if any
     /// character falls back to a different font.
@@ -1405,6 +1418,19 @@ mod tests {
         assert!(menlo.shape_ascii_run(27.25, &run, &mut out), "a run the primary covers is shaped");
         assert_eq!(out.len(), run.len());
         assert_eq!(typeset(), before + 1);
+    }
+
+    /// The first CTLine typeset and drawn in a process costs ~0.3-0.7 ms, so
+    /// `Atlas::new`, which holds no grid lock, pays it for the rows built under
+    /// the lock. The count is per thread, so this shows the warm-up ran, not
+    /// that it was the process's first.
+    #[test]
+    fn a_new_atlas_typesets_a_line_before_any_row_is_built() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, queue) = crate::render::backend::shared_device_and_queue();
+        let before = RUNS_TYPESET.with(std::cell::Cell::get);
+        let _atlas = crate::render::atlas::Atlas::new(&device, &queue, crate::render::atlas::load_font(&[]), 16.0);
+        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > before, "Atlas::new typeset a warm-up line");
     }
 
     /// The atlas compares the count around a rasterization on its own thread,
