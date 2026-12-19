@@ -74,6 +74,11 @@ project's platform compatibility and verification rules.
 
 ## Verification debt
 
+- [ ] **Linux: regenerate `shader.spv` for the full-width tab slots**
+  - Found 2026-12-19 while aligning the two-tab boundary with the 50/50 split divider (`fix/tab-split-alignment`): `shader.metal` and `shader.wgsl` now place tab pills with `tab_start`/`tab_end` over the full grid width, but `src/render/shaders/shader.spv` (loaded at `src/render/backend/linux_gpu/device.rs:9`) was not rebuilt (no WGSL-to-SPIR-V toolchain on the machine) and still splits `cols - 2` by floor.
+  - Until it is rebuilt, Linux draws the pills one or two columns off the titles, hit test and drag, which use the new math. The edited WGSL is also unvalidated: nothing in the build parses it.
+  - Fix: compile `shader.wgsl` to SPIR-V (validating it), replace `shader.spv`, then check two tabs plus a vertical split on Linux.
+
 - [ ] **macOS event loop may starve window events while a pane floods output (ISSUE-043 variant)**
   - Found 2026-11-26 while fixing ISSUE-043 on Linux: `run_handlers_unpooled` in `src/platform/macos/native/app.rs` drains user events with `while let Ok(..) = rx.try_recv()`, the pattern that starved X11 input (each `WakeUp` re-arms the waker and renders; output arriving during the render queues the next `WakeUp`, so the drain never ends while output streams).
   - Not reproduced on macOS: whether a render there blocks long enough to re-queue a `WakeUp` is unknown. Verify first (V-04 on macOS: flood one pane, type into another, Ctrl+C in the flooding one), then apply the Linux fix (deliver only the events queued when the cycle starts) with its regression test.
