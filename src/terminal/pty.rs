@@ -79,7 +79,9 @@ fn queue_reply_buffer(tx: &mpsc::SyncSender<WritePayload>, reply: &mut Vec<u8>, 
 /// Dropping a `Pty` closes the master side and wakes both I/O threads through the
 /// shutdown pipe; once their duplicated descriptors are closed the kernel hangs up
 /// the terminal (SIGHUP to the shell and its foreground job) and the reader thread
-/// reaps the child, so no zombie is left behind.
+/// reaps the child, so no zombie is left behind. Under `login` the child is login,
+/// which exits on hangup and can orphan a shell that ignores SIGHUP; that shell is
+/// killed through `LoginReap`.
 pub struct Pty {
     master: OwnedFd,
     pub pid: libc::pid_t,
@@ -94,6 +96,9 @@ pub struct Pty {
     resized: Arc<std::sync::atomic::AtomicBool>,
     /// A `litty -e` program: the pane exists to run it, so it counts as running.
     runs_command: bool,
+    /// The shell runs under `login` (`LoginWrapper`): `pid` is login's, and
+    /// the shell is its direct child.
+    under_login: bool,
     /// Must stay the last field: fields drop in declaration order, so the master,
     /// the writer's channel and the shutdown pipe are released before it waits.
     reaper: ReapOnDrop,
@@ -107,6 +112,8 @@ struct ReapOnDrop {
     pid: libc::pid_t,
     reader_spawned: std::sync::atomic::AtomicBool,
     reader_failed: std::sync::atomic::AtomicBool,
+    /// Set when the shell runs under `login`, which can orphan it on hangup.
+    login: Option<LoginReap>,
     #[cfg(test)]
     failure_reaped: Mutex<Option<mpsc::Sender<std::thread::ThreadId>>>,
 }
@@ -115,15 +122,23 @@ impl Drop for ReapOnDrop {
     fn drop(&mut self) {
         if !self.reader_spawned.load(std::sync::atomic::Ordering::SeqCst) {
             if self.reader_failed.load(std::sync::atomic::Ordering::SeqCst) {
+                kill_if_alive(&self.login_shells());
                 reap_failed_reader(FailedReap {
                     pid: self.pid,
                     #[cfg(test)]
                     done: self.failure_reaped.get_mut().take(),
                 });
             } else {
-                reap_child(self.pid);
+                let identity = self.login.as_ref().and_then(|login| login.identity);
+                reap_login(self.pid, identity, self.login_shells());
             }
         }
+    }
+}
+
+impl ReapOnDrop {
+    fn login_shells(&self) -> Vec<ProcessIdentity> {
+        self.login.as_ref().map(|login| std::mem::take(&mut *login.shells.lock())).unwrap_or_default()
     }
 }
 
@@ -474,6 +489,287 @@ pub(super) fn passwd_shell() -> Option<String> {
     unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }.to_str().ok().map(String::from)
 }
 
+/// The script bash runs under `login`: exec the shell (`$1`, then its
+/// arguments) with `$0` as its argv[0], so no command is built from a path.
+const LOGIN_EXEC_SCRIPT: &str = r#"exec -a "$0" "$@""#;
+
+/// `login(1)` starting a pane's shell (macOS), so the pane prints "Last
+/// login" and records the session as Terminal.app does: `login -flp <user>
+/// <bash> --noprofile --norc -c 'exec -a "$0" "$@"' <argv0> <shell> <args>`.
+/// `-f` skips authentication for the invoking user, `-l` keeps the working
+/// directory, `-p` the environment (login still resets HOME, SHELL, USER and
+/// LOGNAME from passwd). `login` stays the shell's parent, so `Pty.pid` is
+/// login's, and it is setuid root. `~/.hushlogin` silences the line.
+// Only macOS constructs one; elsewhere `for_current_user` is `None`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoginWrapper {
+    login: PathBuf,
+    bash: PathBuf,
+    user: OsString,
+}
+
+impl LoginWrapper {
+    /// `/usr/bin/login` for the current user, when it and `/bin/bash` can run.
+    #[cfg(target_os = "macos")]
+    fn for_current_user() -> Option<Self> {
+        let (login, bash) = ("/usr/bin/login", "/bin/bash");
+        if !is_executable_file(login) || !is_executable_file(bash) {
+            return None;
+        }
+        // Looked up once: the passwd lookup (NSS, maybe LDAP) must not run per pane.
+        static USER: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
+        let user = USER.get_or_init(passwd_user_name).clone()?;
+        Some(Self { login: login.into(), bash: bash.into(), user })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn for_current_user() -> Option<Self> {
+        None
+    }
+
+    /// The argv that runs `shell` (with `args`, `args[0]` its argv[0]) under login.
+    fn argv(&self, shell: &OsStr, args: &[CString]) -> Vec<CString> {
+        let fixed = [self.login.as_os_str(), OsStr::new("-flp"), self.user.as_os_str(), self.bash.as_os_str(),
+            OsStr::new("--noprofile"), OsStr::new("--norc"), OsStr::new("-c"), OsStr::new(LOGIN_EXEC_SCRIPT)];
+        let mut argv: Vec<CString> = fixed.iter().map(|s| cstr(s.as_bytes())).collect();
+        argv.extend(args.first().cloned());
+        argv.push(cstr(shell.as_bytes()));
+        argv.extend(args.iter().skip(1).cloned());
+        argv
+    }
+}
+
+/// The current user's name from the passwd database.
+#[cfg(target_os = "macos")]
+fn passwd_user_name() -> Option<OsString> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = [0 as libc::c_char; 4096];
+    let mut out = std::ptr::null_mut();
+    // SAFETY: valid buffers; the name is copied out before `buf` goes away.
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_bytes();
+    (!name.is_empty()).then(|| OsString::from_vec(name.to_vec()))
+}
+
+/// Mach-O `cputype` of this host's CPU; `None` where no macOS runs.
+#[cfg(target_arch = "aarch64")]
+const HOST_CPU_TYPE: Option<u32> = Some(0x0100_000C); // CPU_TYPE_ARM64
+#[cfg(target_arch = "x86_64")]
+const HOST_CPU_TYPE: Option<u32> = Some(0x0100_0007); // CPU_TYPE_X86_64
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const HOST_CPU_TYPE: Option<u32> = None;
+
+/// Most slices a universal header may list. Real binaries carry a few; a
+/// Java `.class` file shares `FAT_MAGIC` and its version bytes make a large
+/// count, so a larger one is not a Mach-O.
+const MAX_FAT_ARCHS: usize = 32;
+/// The universal header (magic, `nfat_arch`) and the largest entries
+/// (`fat_arch_64`, 32 bytes) for `MAX_FAT_ARCHS` slices.
+const MACH_O_HEADER_LIMIT: usize = 8 + 32 * MAX_FAT_ARCHS;
+
+/// Whether the kernel will exec `path` directly on this host: a Mach-O with
+/// a slice for the host CPU, on a volume not mounted `noexec`. Only such
+/// shells start under `login`, where a failed exec cannot be reported for
+/// the fallback.
+fn runs_natively(path: &str) -> bool {
+    use std::io::Read;
+    let Some(host) = HOST_CPU_TYPE else { return false };
+    let mut header = Vec::with_capacity(MACH_O_HEADER_LIMIT);
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(MACH_O_HEADER_LIMIT as u64).read_to_end(&mut header));
+    read.is_ok() && has_slice_for(&header, host) && !on_noexec_volume(path)
+}
+
+/// Whether the Mach-O `header` (thin or universal) has a slice for `cpu`.
+fn has_slice_for(header: &[u8], cpu: u32) -> bool {
+    let word = |offset: usize| -> Option<[u8; 4]> { header.get(offset..offset + 4)?.try_into().ok() };
+    let fat = |entry_size: usize| {
+        let Some(count) = word(4).map(u32::from_be_bytes) else { return false };
+        let count = count as usize;
+        count <= MAX_FAT_ARCHS
+            && (0..count)
+                .map(|index| 8 + index * entry_size)
+                // Only entries that were read in full.
+                .take_while(|start| start + entry_size <= header.len())
+                .any(|start| word(start).map(u32::from_be_bytes) == Some(cpu))
+    };
+    match word(0) {
+        // MH_MAGIC_64, MH_MAGIC: `cputype` follows, in the file's (little-endian) order.
+        Some([0xcf, 0xfa, 0xed, 0xfe] | [0xce, 0xfa, 0xed, 0xfe]) => word(4).map(u32::from_le_bytes) == Some(cpu),
+        // FAT_MAGIC: big-endian `fat_arch` entries of 20 bytes.
+        Some([0xca, 0xfe, 0xba, 0xbe]) => fat(20),
+        // FAT_MAGIC_64: big-endian `fat_arch_64` entries of 32 bytes.
+        Some([0xca, 0xfe, 0xba, 0xbf]) => fat(32),
+        _ => false,
+    }
+}
+
+/// Whether `path` is on a volume mounted `noexec`, or cannot be checked.
+#[cfg(target_os = "macos")]
+fn on_noexec_volume(path: &str) -> bool {
+    let Ok(path) = CString::new(path) else { return true };
+    // SAFETY: a zeroed plain-data struct the kernel fills.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a writable `statfs`.
+    if unsafe { libc::statfs(path.as_ptr(), &mut stats) } != 0 {
+        return true;
+    }
+    (stats.f_flags as libc::c_int) & libc::MNT_NOEXEC != 0
+}
+
+/// Only the macOS `login` wrapper is gated on this; elsewhere it never runs.
+#[cfg(not(target_os = "macos"))]
+fn on_noexec_volume(_path: &str) -> bool {
+    false
+}
+
+/// `login` when `shell` may start under it (see `runs_natively`).
+fn login_for<'a>(login: Option<&'a LoginWrapper>, shell: &str) -> Option<&'a LoginWrapper> {
+    login.filter(|_| runs_natively(shell))
+}
+
+/// The parent of `pid`, `None` once it is gone. The short info also works
+/// on root-owned processes such as the setuid `login`.
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: a zeroed plain-data struct the kernel fills.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: `info` is a writable buffer of `size` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut libc::proc_bsdshortinfo).cast::<libc::c_void>(), size)
+    };
+    (ret == size).then_some(info.pbsi_ppid as libc::pid_t)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parent_pid(_pid: libc::pid_t) -> Option<libc::pid_t> {
+    None
+}
+
+/// The direct children of `parent` (also of the setuid `login`).
+#[cfg(target_os = "macos")]
+fn child_pids(parent: libc::pid_t) -> Vec<libc::pid_t> {
+    // A pane's `login` has one child; the cap only bounds the buffer.
+    const MAX_CHILDREN: usize = 64;
+    if parent <= 0 {
+        return Vec::new();
+    }
+    let mut pids = [0 as libc::pid_t; MAX_CHILDREN];
+    let bytes = std::mem::size_of_val(&pids) as libc::c_int;
+    // SAFETY: `pids` is a writable buffer of `bytes` bytes.
+    let count = unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    // Unused slots stay 0, so this is right whether `count` counts PIDs or bytes.
+    pids.iter().take(usize::try_from(count).unwrap_or(0).min(MAX_CHILDREN)).copied().filter(|&pid| pid > 0).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn child_pids(_parent: libc::pid_t) -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
+/// `struct proc_uniqidentifierinfo` from `<sys/proc_info.h>` (flavor
+/// `PROC_PIDUNIQIDENTIFIERINFO`), which libc does not bind. Unlike
+/// `PROC_PIDTBSDINFO`, the kernel answers it for the setuid `login`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcUniqIdentifierInfo {
+    p_uuid: [u8; 16],
+    p_uniqueid: u64,
+    p_puniqueid: u64,
+    p_idversion: i32,
+    p_orig_ppidversion: i32,
+    p_reserve2: u64,
+    p_reserve3: u64,
+}
+
+// The size the kernel accepts for this flavor.
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<ProcUniqIdentifierInfo>() == 56);
+
+#[cfg(target_os = "macos")]
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+/// A process told apart from a later one that reuses its PID by the kernel's
+/// per-boot unique ID.
+// Only macOS creates one (`process_identity` is `None` elsewhere).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessIdentity {
+    pid: libc::pid_t,
+    unique_id: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: a zeroed plain-data struct the kernel fills.
+    let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<ProcUniqIdentifierInfo>() as libc::c_int;
+    // SAFETY: `info` is a writable buffer of `size` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, (&mut info as *mut ProcUniqIdentifierInfo).cast::<libc::c_void>(), size)
+    };
+    (ret == size).then_some(ProcessIdentity { pid, unique_id: info.p_uniqueid })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_identity(_pid: libc::pid_t) -> Option<ProcessIdentity> {
+    None
+}
+
+/// The shells running under `login`, if it is still that same process.
+fn shells_under(login: ProcessIdentity) -> Vec<ProcessIdentity> {
+    if process_identity(login.pid) != Some(login) {
+        return Vec::new();
+    }
+    child_pids(login.pid).into_iter().filter_map(process_identity).collect()
+}
+
+/// SIGKILL each of `shells` that is still the same process; returns how
+/// many were signalled.
+fn kill_if_alive(shells: &[ProcessIdentity]) -> usize {
+    shells.iter()
+        .filter(|shell| process_identity(shell.pid) == Some(**shell))
+        // SAFETY: plain FFI. The unique-ID check above means a PID reused in
+        // between would need a full wrap of the PID space.
+        .filter(|shell| unsafe { libc::kill(shell.pid, libc::SIGKILL) } == 0)
+        .count()
+}
+
+/// `reap_child`'s grace for shells `login` left behind: `login` exits on
+/// hangup and orphans a shell that ignores SIGHUP. Wait up to 2 s for them,
+/// then SIGKILL the rest.
+fn kill_orphaned_shells(shells: &[ProcessIdentity]) {
+    for _ in 0..40 {
+        if !shells.iter().any(|shell| process_identity(shell.pid) == Some(*shell)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    kill_if_alive(shells);
+}
+
+/// The shells under `login` that `Pty::drop` records before the hangup.
+type RecordedShells = Arc<Mutex<Vec<ProcessIdentity>>>;
+
+/// What reaping needs to finish off shells that `login` leaves behind.
+struct LoginReap {
+    /// `login` right after it was forked; a reaped and reused PID never matches.
+    identity: Option<ProcessIdentity>,
+    /// Recorded by `Pty::drop` before the hangup, taken by whoever reaps.
+    shells: RecordedShells,
+}
+
 impl Pty {
     /// A requested activation directory must not silently fall back to home.
     pub(crate) fn spawn_in_checked(
@@ -499,7 +795,10 @@ impl Pty {
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
     ) -> io::Result<Pty> {
         let env_shell = std::env::var("SHELL").ok();
-        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, &[], (cols, rows), (cell_w, cell_h), cwd, integration, strict, |warning| {
+        // Unit tests never run the real setuid `login`: it resets HOME and
+        // records a session. Fake-login tests call `spawn_first_shell`.
+        let login = if cfg!(test) { None } else { LoginWrapper::for_current_user() };
+        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, &[], (cols, rows), (cell_w, cell_h), cwd, integration, strict, login.as_ref(), |warning| {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("{warning}"));
         })?;
@@ -509,13 +808,14 @@ impl Pty {
 
     /// `spawn_shell` with `$SHELL`, the passwd lookup, extra environment for
     /// the shell (tests) and the warning sink passed in; also returns the shell
-    /// that was started.
+    /// that was started. `login`, when given, starts a shell that
+    /// `runs_natively` under it (see `LoginWrapper`).
     #[allow(clippy::too_many_arguments)]
     fn spawn_first_shell(
         env_shell: Option<&str>, passwd: impl Fn() -> Option<String>, env: &[(&str, &str)],
         (cols, rows): (u16, u16), (cell_w, cell_h): (u32, u32), cwd: Option<&str>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, strict: bool,
-        warn: impl FnOnce(String),
+        login: Option<&LoginWrapper>, warn: impl FnOnce(String),
     ) -> io::Result<(Pty, String)> {
         let env_shell = env_shell.filter(|s| !s.is_empty());
         // The passwd lookup (NSS, maybe LDAP) only runs when it can matter.
@@ -528,6 +828,7 @@ impl Pty {
         let mut failed: Vec<String> = Vec::new();
         let mut env_exec_error = None;
         let mut last_error = None;
+        let mut login = login;
         loop {
             let choice = resolve_shell(env_shell, passwd_shell.as_ref().and_then(|p| p.as_deref()),
                 |p| !failed.iter().any(|f| f == p) && is_executable_file(p));
@@ -547,13 +848,16 @@ impl Pty {
                 None if strict => return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing activation directory")),
                 None => StrictSetup::exec_status()?,
             };
-            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup), false) {
+            let wrap = login_for(login, shell);
+            match Self::spawn_prepared_command(OsStr::new(shell), None, &extra_env, cols, rows, cell_w, cell_h, cwd.map(Path::new), integration.clone(), Some(setup), false, wrap) {
                 Ok(pty) => {
                     if let Some(bad) = &choice.rejected {
                         warn(rejected_shell_warning(bad, shell, env_exec_error.as_deref()));
                     }
                     return Ok((pty, choice.path));
                 }
+                // `login` itself could not run: start shells directly from now on.
+                Err(error) if wrap.is_some() && is_exec_failure(&error) => login = None,
                 Err(error) if is_exec_failure(&error) => {
                     if env_shell == Some(shell) { env_exec_error = Some(error.to_string()); }
                     failed.push(choice.path);
@@ -594,7 +898,7 @@ impl Pty {
     ) -> io::Result<Pty> {
         let args: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         let setup = StrictSetup::exec_status()?;
-        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup), true)
+        let mut pty = Self::spawn_prepared_command(program.as_os_str(), Some(&args), &[], cols, rows, cell_w, cell_h, cwd, None, Some(setup), true, None)
             .map_err(|error| if is_exec_failure(&error) { io::Error::new(error.kind(), ProgramExecFailed(error)) } else { error })?;
         pty.runs_command = true;
         Ok(pty)
@@ -618,17 +922,19 @@ impl Pty {
         } else { None };
         let argv_override: Option<Vec<&OsStr>> = argv_override.map(|args| args.iter().map(OsStr::new).collect());
         Self::spawn_prepared_command(OsStr::new(shell), argv_override.as_deref(), extra_env, cols, rows, cell_w, cell_h,
-            cwd.map(Path::new), integration, setup, false)
+            cwd.map(Path::new), integration, setup, false, None)
     }
 
     /// `sh_on_enoexec`: when `execve` fails with ENOEXEC, retry as
     /// `/bin/sh shell argv[1..]` (glibc `execvp`); only `spawn_exec` sets it.
+    /// `login`: run the shell under `LoginWrapper`; only `spawn_first_shell`
+    /// passes one.
     #[allow(clippy::too_many_arguments)]
     fn spawn_prepared_command(
         shell: &OsStr, argv_override: Option<&[&OsStr]>, extra_env: &[(&str, &str)],
         cols: u16, rows: u16, cell_w: u32, cell_h: u32, cwd: Option<&Path>,
         integration: Option<crate::terminal::shell_integration::ShellSetup>, setup: Option<StrictSetup>,
-        sh_on_enoexec: bool,
+        sh_on_enoexec: bool, login: Option<&LoginWrapper>,
     ) -> io::Result<Pty> {
         let strict = setup.as_ref().is_some_and(|s| s.directory.is_some());
         let setup_write = setup.as_ref().map_or(-1, |s| s.write.as_raw_fd());
@@ -645,6 +951,11 @@ impl Pty {
             (Some(a), _) => a.iter().map(|s| cstr(s.as_bytes())).collect(),
             (None, Some(a)) => a.iter().map(|s| cstr(s.as_str())).collect(),
             (None, None) => vec![cstr(format!("-{shell_name}"))],
+        };
+        // Under `login`, the shell's own argv follows the wrapper's.
+        let (path, args) = match login {
+            Some(login) => (cstr(login.login.as_os_str().as_bytes()), login.argv(shell, &args)),
+            None => (path, args),
         };
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
@@ -865,6 +1176,8 @@ impl Pty {
 
             // ---- parent ----
             libc::close(slave);
+            // `login` right after the fork: a reaped and reused PID never matches.
+            let login_identity = login.and_then(|_| process_identity(pid));
             if let Some(setup) = setup {
                 let StrictSetup { directory, read, write } = setup;
                 drop(directory);
@@ -887,8 +1200,10 @@ impl Pty {
             let mut pipe_fds = [-1; 2];
             if libc::pipe(pipe_fds.as_mut_ptr()) != 0 {
                 let e = io::Error::last_os_error();
+                // Listed before the hangup ends `login` (see `reap_login`).
+                let shells = login_identity.map(shells_under).unwrap_or_default();
                 drop(master);
-                reap_child(pid);
+                reap_login(pid, None, shells);
                 return Err(e);
             }
             let shutdown_rx = Arc::new(OwnedFd::from_raw_fd(pipe_fds[0]));
@@ -900,8 +1215,10 @@ impl Pty {
             let writer_fd = match dup_cloexec(master.as_raw_fd()) {
                 Ok(fd) => fd,
                 Err(e) => {
+                    // Listed before the hangup ends `login` (see `reap_login`).
+                    let shells = login_identity.map(shells_under).unwrap_or_default();
                     drop(master);
-                    reap_child(pid);
+                    reap_login(pid, None, shells);
                     return Err(e);
                 }
             };
@@ -917,8 +1234,10 @@ impl Pty {
                     }
                 })
             {
+                // Listed before the hangup ends `login` (see `reap_login`).
+                let shells = login_identity.map(shells_under).unwrap_or_default();
                 drop(master);
-                reap_child(pid);
+                reap_login(pid, None, shells);
                 return Err(e);
             }
 
@@ -930,7 +1249,10 @@ impl Pty {
                 _shutdown_tx: shutdown_tx,
                 resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 runs_command: false,
-                reaper: ReapOnDrop { pid, reader_spawned: std::sync::atomic::AtomicBool::new(false), reader_failed: std::sync::atomic::AtomicBool::new(false), #[cfg(test)] failure_reaped: Mutex::new(None) },
+                under_login: login.is_some(),
+                reaper: ReapOnDrop { pid, reader_spawned: std::sync::atomic::AtomicBool::new(false), reader_failed: std::sync::atomic::AtomicBool::new(false),
+                    login: login.map(|_| LoginReap { identity: login_identity, shells: Arc::default() }),
+                    #[cfg(test)] failure_reaped: Mutex::new(None) },
             })
         }
     }
@@ -942,7 +1264,7 @@ impl Pty {
     pub fn has_running_process(&self) -> bool {
         // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        pgrp > 0 && (self.runs_command || pgrp != self.pid)
+        pgrp > 0 && (self.runs_command || !self.leads_foreground(pgrp))
     }
 
     pub fn cwd(&self) -> Option<String> {
@@ -951,7 +1273,28 @@ impl Pty {
             && let Some(dir) = pid_cwd(pgrp) {
                 return Some(dir);
             }
-        pid_cwd(self.pid)
+        self.fallback_cwd()
+    }
+
+    /// The pane's own process leads the foreground group `pgrp`: the shell,
+    /// or under `login` the shell login started (its direct child; an
+    /// interactive shell makes its own group).
+    fn leads_foreground(&self, pgrp: libc::pid_t) -> bool {
+        pgrp == self.pid || (self.under_login && parent_pid(pgrp) == Some(self.pid))
+    }
+
+    /// The shell's PID: under `login` its direct child (login's own PID until
+    /// it has forked), else the pane's process.
+    fn shell_pid(&self) -> libc::pid_t {
+        if !self.under_login {
+            return self.pid;
+        }
+        child_pids(self.pid).first().copied().unwrap_or(self.pid)
+    }
+
+    /// The shell's directory, for when the foreground program's cannot be read.
+    fn fallback_cwd(&self) -> Option<String> {
+        pid_cwd(self.shell_pid())
     }
 
     /// Send SIGWINCH to the foreground job again, as `TIOCSWINSZ` does on a size
@@ -1026,23 +1369,30 @@ impl Pty {
         let tx = self.tx.clone();
         let resized = self.resized.clone();
         let pid = self.pid;
-        /// Reaps the child when the thread ends, even by a panic; `finish` reaps
-        /// it on the normal path and returns its status.
-        struct ChildReaper(Option<libc::pid_t>);
+        let identity = self.reaper.login.as_ref().and_then(|login| login.identity);
+        let login_shells = self.reaper.login.as_ref().map(|login| login.shells.clone());
+        /// Reaps the child, and the shells a `login` child leaves behind
+        /// (`reap_login`), when the thread ends, even by a panic; `finish`
+        /// reaps on the normal path and returns the child's status.
+        struct ChildReaper(Option<(libc::pid_t, Option<ProcessIdentity>, Option<RecordedShells>)>);
         impl ChildReaper {
             fn finish(mut self) -> Option<libc::c_int> {
-                self.0.take().and_then(reap_child)
+                self.0.take().and_then(|(pid, identity, shells)| reap_login(pid, identity, take_recorded(shells)))
             }
         }
         impl Drop for ChildReaper {
             fn drop(&mut self) {
-                if let Some(pid) = self.0.take() {
-                    reap_child(pid);
+                if let Some((pid, identity, shells)) = self.0.take() {
+                    reap_login(pid, identity, take_recorded(shells));
                 }
             }
         }
+        /// The `Pty::drop` snapshot, if any.
+        fn take_recorded(shells: Option<RecordedShells>) -> Vec<ProcessIdentity> {
+            shells.map(|shells| std::mem::take(&mut *shells.lock())).unwrap_or_default()
+        }
         let result = spawn(Box::new(move || {
-                let reaper = ChildReaper(Some(pid));
+                let reaper = ChildReaper(Some((pid, identity, login_shells)));
                 // Whether the child hung up on its own (EOF/EIO), so its status is its own.
                 let mut child_ended = false;
                 let raw = fd.as_raw_fd();
@@ -1138,6 +1488,16 @@ impl Pty {
         }
         self.reaper.reader_spawned.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // Runs before any field drops: the master is still open, so there is
+        // no hangup yet and `login` still has its shell as a child.
+        if let Some(LoginReap { identity: Some(login), shells }) = &self.reaper.login {
+            *shells.lock() = shells_under(*login);
+        }
     }
 }
 
@@ -1276,7 +1636,8 @@ fn wait_killed_child(job: FailedReap) {
 /// be reused until it has been waited for, and this is the only place that waits.
 /// Returns the raw wait status, including the SIGKILL of a child that had to be
 /// killed (it let go of the tty but kept running); `None` when `waitpid` failed
-/// (not our child).
+/// (not our child). Shells under `login` are not its children: see
+/// `reap_login`.
 fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status = 0;
     for _ in 0..40 {
@@ -1296,6 +1657,25 @@ fn reap_child(pid: libc::pid_t) -> Option<libc::c_int> {
         libc::waitpid(pid, &mut status, 0)
     };
     (r == pid).then_some(status)
+}
+
+/// `reap_child` for a pane whose `pid` may be `login`, then the
+/// `kill_orphaned_shells` grace for the shells it leaves behind. They are
+/// listed while `login` can still be alive, so a shell it orphans when it is
+/// killed or hung up is still found; `recorded` is the `Pty::drop` snapshot
+/// taken before the hangup.
+fn reap_login(pid: libc::pid_t, login: Option<ProcessIdentity>, recorded: Vec<ProcessIdentity>) -> Option<libc::c_int> {
+    let mut shells = login.map(shells_under).unwrap_or_default();
+    let status = reap_child(pid);
+    for shell in recorded {
+        if !shells.contains(&shell) {
+            shells.push(shell);
+        }
+    }
+    if !shells.is_empty() {
+        kill_orphaned_shells(&shells);
+    }
+    status
 }
 
 /// A shell's `$?` for a raw wait status: the exit code, or 128 + the signal
@@ -1866,7 +2246,7 @@ mod tests {
         let login = login.to_str().unwrap().to_string();
         let mut warning = None;
         let (pty, shell) = Pty::spawn_first_shell(Some(&lock), || Some(login.clone()), &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
-            None, None, false, |w| warning = Some(w)).expect("spawn a shell");
+            None, None, false, None, |w| warning = Some(w)).expect("spawn a shell");
         pty.write(b"exit\r").ok();
         assert_eq!(shell, login, "the passwd shell must be consulted");
         assert_eq!(warning.as_deref(), Some(format!("litty: SHELL={lock} locks the account; starting {login}").as_str()));
@@ -1875,7 +2255,7 @@ mod tests {
     /// A pane running a login `/bin/sh` through the production spawn path,
     /// without the host's `$SHELL` or startup files.
     fn spawn_hermetic_login_shell() -> Pty {
-        Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, |_| {})
+        Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, None, |_| {})
             .expect("spawn /bin/sh").0
     }
 
@@ -1885,7 +2265,7 @@ mod tests {
         assert!(is_executable_file(script.path()), "the pre-check must pass so only exec fails");
         let mut warning = None;
         let (pty, _) = Pty::spawn_first_shell(Some(script.path()), || Some("/bin/sh".into()), &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
-            None, None, false, |w| warning = Some(w)).expect("spawn a shell");
+            None, None, false, None, |w| warning = Some(w)).expect("spawn a shell");
         // `%s` keeps the marker out of the echoed command line.
         pty.write(b"printf 'ran%s:%s\\n' '' \"$SHELL\"\r").ok();
         let found = pty_output_contains(&pty, b"ran:/bin/sh");
@@ -1901,7 +2281,7 @@ mod tests {
         let start = |env_shell: Option<&str>| {
             lookups.set(0);
             let (pty, shell) = Pty::spawn_first_shell(env_shell, || { lookups.set(lookups.get() + 1); Some("/bin/sh".into()) },
-                &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, |_| {}).expect("spawn a shell");
+                &HERMETIC_LOGIN_ENV, (80, 24), (8, 16), None, None, false, None, |_| {}).expect("spawn a shell");
             pty.write(b"exit\r").ok();
             (shell, lookups.get())
         };
@@ -2144,7 +2524,7 @@ mod tests {
         let setup = StrictSetup::open(original.to_str().unwrap()).unwrap();
         std::fs::rename(&original, &renamed).unwrap();
         let pty = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
-            Some(&original), None, Some(setup), false).unwrap();
+            Some(&original), None, Some(setup), false, None).unwrap();
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
         let (done, received) = mpsc::sync_channel(1);
         pty.spawn_reader(grid.clone(), || {}, move |_| { done.send(()).unwrap(); }).unwrap();
@@ -2158,7 +2538,7 @@ mod tests {
         let setup = StrictSetup::open(removed.to_str().unwrap()).unwrap();
         std::fs::remove_dir(&removed).unwrap();
         let result = Pty::spawn_prepared_command(OsStr::new("/bin/pwd"), Some(&[OsStr::new("pwd"), OsStr::new("-P")]), &[], 80, 24, 8, 16,
-            Some(&removed), None, Some(setup), false);
+            Some(&removed), None, Some(setup), false, None);
         let rejected = result.is_err();
         drop(result);
         std::fs::remove_dir(&renamed).unwrap();
@@ -2486,5 +2866,380 @@ mod tests {
         pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
             .expect("spawn reader");
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(128 + libc::SIGKILL));
+    }
+
+    /// A stand-in for `login(1)`: reports its first two arguments, then runs
+    /// the rest as a child and stays its parent, as the real one does. As a
+    /// non-interactive `sh` it dies on hangup, also like the real one.
+    /// `exit $?` keeps `"$@"` from being the last command, which an `sh`
+    /// could exec in place instead of staying the parent.
+    #[cfg(target_os = "macos")]
+    const FAKE_LOGIN: &str = "#!/bin/sh\nprintf 'fake%s:%s:%s\\n' '-login' \"$1\" \"$2\"\nshift 2\n\"$@\"\nexit $?\n";
+
+    #[cfg(target_os = "macos")]
+    fn fake_login_wrapper(login: &std::path::Path) -> LoginWrapper {
+        LoginWrapper { login: login.to_path_buf(), bash: "/bin/bash".into(), user: "litty-test-user".into() }
+    }
+
+    /// A hermetic login `/bin/sh` pane started under the fake `login`.
+    #[cfg(target_os = "macos")]
+    fn spawn_under_fake_login(login: &std::path::Path) -> Pty {
+        let wrapper = fake_login_wrapper(login);
+        let (pty, shell) = Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
+            None, None, false, Some(&wrapper), |_| {}).expect("spawn /bin/sh under login");
+        assert_eq!(shell, "/bin/sh");
+        pty
+    }
+
+    /// Polls `done` for up to 10 s.
+    #[cfg(target_os = "macos")]
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if done() { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        done()
+    }
+
+    #[test]
+    fn login_argv_runs_the_shell_through_bash_exec_a() {
+        let wrapper = LoginWrapper { login: "/usr/bin/login".into(), bash: "/bin/bash".into(), user: "alice".into() };
+        let text = |argv: Vec<CString>| argv.into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>();
+        let prefix = ["/usr/bin/login", "-flp", "alice", "/bin/bash", "--noprofile", "--norc", "-c", r#"exec -a "$0" "$@""#];
+        let login_shell = text(wrapper.argv(OsStr::new("/bin/zsh"), &[cstr("-zsh")]));
+        assert_eq!(login_shell, [&prefix[..], &["-zsh", "/bin/zsh"]].concat());
+        // Injected bash keeps its own argv[0] and its arguments after the path.
+        let injected = text(wrapper.argv(OsStr::new("/bin/bash"), &[cstr("bash"), cstr("--rcfile"), cstr("/x/litty.bash")]));
+        assert_eq!(injected, [&prefix[..], &["bash", "/bin/bash", "--rcfile", "/x/litty.bash"]].concat());
+    }
+
+    const CPU_ARM64: u32 = 0x0100_000C;
+    const CPU_X86_64: u32 = 0x0100_0007;
+    /// A CPU type this host cannot run natively.
+    const FOREIGN_CPU: u32 = if cfg!(target_arch = "aarch64") { CPU_X86_64 } else { CPU_ARM64 };
+    /// This host's CPU type (only meaningful on aarch64 and x86_64 hosts).
+    const HOST_CPU: u32 = if cfg!(target_arch = "aarch64") { CPU_ARM64 } else { CPU_X86_64 };
+
+    /// A thin 64-bit Mach-O header for `cpu`: magic, cputype, cpusubtype.
+    fn thin_header(cpu: u32) -> Vec<u8> {
+        let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+        bytes.extend_from_slice(&cpu.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes
+    }
+
+    /// A universal header with `count` in `nfat_arch` and one entry per `cpus`
+    /// (`entry` bytes each: 20 for `fat_arch`, 32 for `fat_arch_64`).
+    fn fat_header(magic: [u8; 4], entry: usize, count: u32, cpus: &[u32]) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for cpu in cpus {
+            let mut arch = vec![0u8; entry];
+            arch[..4].copy_from_slice(&cpu.to_be_bytes());
+            bytes.extend_from_slice(&arch);
+        }
+        bytes
+    }
+
+    /// A file with `bytes` next to the test binary; never executed.
+    fn header_fixture(tag: &str, bytes: &[u8]) -> (String, RemoveOnDrop) {
+        let path = std::env::current_exe().unwrap().parent().unwrap().join(format!("litty-native-{tag}-{}", std::process::id()));
+        let cleanup = RemoveOnDrop(path.clone());
+        std::fs::write(&path, bytes).unwrap();
+        (path.to_str().unwrap().to_owned(), cleanup)
+    }
+
+    const FAT: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+    const FAT_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
+
+    #[test]
+    fn only_binaries_with_a_slice_for_this_cpu_run_natively() {
+        let (script, _script_cleanup) = header_fixture("script", b"#!/bin/sh\nexit 0\n");
+        let (empty, _empty_cleanup) = header_fixture("empty", b"");
+        assert!(!runs_natively(&script), "a script");
+        assert!(!runs_natively(&empty), "an empty file");
+        assert!(!runs_natively("/nonexistent/litty-shell"), "a missing file");
+        let (foreign, _foreign_cleanup) = header_fixture("thin-foreign", &thin_header(FOREIGN_CPU));
+        assert!(!runs_natively(&foreign), "a thin binary for another CPU");
+        let (fat_foreign, _fat_foreign_cleanup) = header_fixture("fat-foreign", &fat_header(FAT, 20, 1, &[FOREIGN_CPU]));
+        assert!(!runs_natively(&fat_foreign), "a universal binary without this CPU's slice");
+        let (too_many, _too_many_cleanup) = header_fixture("fat-33", &fat_header(FAT, 20, 33, &[HOST_CPU]));
+        assert!(!runs_natively(&too_many), "a count above 32 (a Java class file) is not native");
+        let (truncated, _truncated_cleanup) = header_fixture("fat-truncated", &fat_header(FAT, 20, 2, &[FOREIGN_CPU]));
+        assert!(!runs_natively(&truncated), "a missing second entry is not read as this CPU");
+        let mut cut = fat_header(FAT, 20, 1, &[HOST_CPU]);
+        cut.truncate(8 + 19);
+        let (partial, _partial_cleanup) = header_fixture("fat-partial-entry", &cut);
+        assert!(!runs_natively(&partial), "an entry cut short is not considered");
+        if cfg!(target_os = "macos") {
+            let (host, _host_cleanup) = header_fixture("thin-host", &thin_header(HOST_CPU));
+            assert!(runs_natively(&host), "a thin binary for this CPU");
+            let (second, _second_cleanup) = header_fixture("fat-second", &fat_header(FAT, 20, 2, &[FOREIGN_CPU, HOST_CPU]));
+            assert!(runs_natively(&second), "a universal binary whose second slice is this CPU's");
+            let (fat64, _fat64_cleanup) = header_fixture("fat64-host", &fat_header(FAT_64, 32, 1, &[HOST_CPU]));
+            assert!(runs_natively(&fat64), "a 64-bit universal binary with this CPU's slice");
+            let (present, _present_cleanup) = header_fixture("fat-truncated-host", &fat_header(FAT, 20, 2, &[HOST_CPU]));
+            assert!(runs_natively(&present), "a truncated header whose present entry is this CPU's");
+            assert!(runs_natively("/bin/sh") && runs_natively("/bin/zsh"), "system shells run natively");
+        }
+    }
+
+    #[test]
+    fn only_shells_that_run_natively_start_under_login() {
+        let wrapper = LoginWrapper { login: "/usr/bin/login".into(), bash: "/bin/bash".into(), user: "alice".into() };
+        let (foreign, _foreign_cleanup) = header_fixture("login-foreign", &thin_header(FOREIGN_CPU));
+        assert!(login_for(Some(&wrapper), &foreign).is_none(), "a shell for another CPU starts directly");
+        assert!(login_for(None, "/bin/sh").is_none());
+        if cfg!(target_os = "macos") {
+            let (host, _host_cleanup) = header_fixture("login-host", &thin_header(HOST_CPU));
+            assert!(login_for(Some(&wrapper), &host).is_some(), "a shell for this CPU starts under login");
+        }
+    }
+
+    /// `login` is setuid root: the parent lookup must work on a root-owned
+    /// process, which `PROC_PIDTBSDINFO` refuses (EPERM). launchd is one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parent_and_children_are_read_for_root_owned_processes_too() {
+        assert_eq!(parent_pid(1), Some(0), "launchd (root) has parent 0");
+        // A dedicated parent: the test process's own children are shared by parallel tests.
+        // `sh` forks `sleep` (a second command keeps sh from exec'ing it).
+        let mut parent = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 30; :"]).spawn().expect("spawn sh");
+        let sh = parent.id() as libc::pid_t;
+        let listed = eventually(|| child_pids(sh).len() == 1);
+        let kids = child_pids(sh);
+        let parents: Vec<_> = kids.iter().map(|&kid| parent_pid(kid)).collect();
+        for &kid in &kids { unsafe { libc::kill(kid, libc::SIGKILL); } }
+        parent.kill().ok();
+        parent.wait().ok();
+        assert!(listed, "the child is listed under its parent");
+        assert_eq!(parents, [Some(sh)]);
+        assert!(child_pids(-1).is_empty() && parent_pid(-1).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shell_under_login_is_a_login_shell_and_login_gets_flp_and_the_user() {
+        let (login, _cleanup) = exec_fixture("fake-login-argv", FAKE_LOGIN);
+        let pty = spawn_under_fake_login(&login);
+        assert!(pty_output_contains(&pty, b"fake-login:-flp:litty-test-user"), "login ran with -flp and the user");
+        // `%s` keeps the marker out of the echoed command line.
+        pty.write(b"printf 'zero%s:%s:%s\\n' '' \"$0\" \"$PPID\"\r").ok();
+        let expected = format!("zero:-sh:{}", pty.pid);
+        assert!(pty_output_contains(&pty, expected.as_bytes()), "a login shell (argv[0] -sh) whose parent is login");
+        pty.write(b"exit\r").ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_activation_pane_under_login_starts_in_its_directory() {
+        let (login, _cleanup) = exec_fixture("fake-login-strict", FAKE_LOGIN);
+        let wrapper = fake_login_wrapper(&login);
+        let dir = std::fs::canonicalize(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let (pty, _) = Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
+            Some(dir.to_str().unwrap()), None, true, Some(&wrapper), |_| {}).expect("strict spawn under login");
+        pty.write(b"printf 'where%s:%s:%s\\n' '' \"$(pwd -P)\" \"$PPID\"\r").ok();
+        let expected = format!("where:{}:{}", dir.display(), pty.pid);
+        assert!(pty_output_contains(&pty, expected.as_bytes()), "the strict directory, under login");
+        pty.write(b"exit\r").ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_script_shell_starts_directly_even_with_login() {
+        let (login, _login_cleanup) = exec_fixture("fake-login-script", FAKE_LOGIN);
+        let (script, _script_cleanup) = exec_fixture("script-shell", "#!/bin/sh\nexec /bin/sh\n");
+        let wrapper = fake_login_wrapper(&login);
+        let (pty, shell) = Pty::spawn_first_shell(Some(script.to_str().unwrap()), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
+            None, None, false, Some(&wrapper), |_| {}).expect("spawn the script shell");
+        assert_eq!(shell, script.to_str().unwrap());
+        pty.write(b"printf 'self%s:%s\\n' '' \"$$\"\r").ok();
+        let expected = format!("self:{}", pty.pid);
+        assert!(pty_output_contains(&pty, expected.as_bytes()), "the shell is the pane's own child, not login's");
+        pty.write(b"exit\r").ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_login_that_cannot_exec_falls_back_to_the_shell_directly() {
+        // Executable but without `#!`: execve fails with ENOEXEC.
+        let (login, _cleanup) = exec_fixture("fake-login-noexec", "printf nope\n");
+        let wrapper = fake_login_wrapper(&login);
+        let mut warning = None;
+        let (pty, shell) = Pty::spawn_first_shell(Some("/bin/sh"), || None, &HERMETIC_LOGIN_ENV, (80, 24), (8, 16),
+            None, None, false, Some(&wrapper), |w| warning = Some(w)).expect("spawn /bin/sh directly");
+        assert_eq!(shell, "/bin/sh", "the same shell, not the next fallback");
+        assert_eq!(warning, None, "$SHELL itself was fine");
+        pty.write(b"printf 'self%s:%s\\n' '' \"$$\"\r").ok();
+        let expected = format!("self:{}", pty.pid);
+        assert!(pty_output_contains(&pty, expected.as_bytes()), "started directly");
+        pty.write(b"exit\r").ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shell_under_login_at_its_prompt_is_not_running() {
+        let (login, _cleanup) = exec_fixture("fake-login-running", FAKE_LOGIN);
+        let pty = spawn_under_fake_login(&login);
+        pty.write(b"printf 'ready%s:\\n' ''\r").ok();
+        assert!(pty_output_contains(&pty, b"ready:"));
+        let foreground = unsafe { libc::tcgetpgrp(pty.master.as_raw_fd()) };
+        assert_ne!(foreground, pty.pid, "precondition: the interactive shell leads its own group, not login's");
+        assert!(!pty.has_running_process(), "an idle shell under login is not a running program");
+        pty.write(b"sleep 30\r").ok();
+        assert!(eventually(|| pty.has_running_process()), "a foreground job under the shell is a running program");
+        pty.write(b"\x03exit\r").ok();
+    }
+
+    /// The cwd fallback (unreadable foreground, e.g. setuid `sudo`) reads
+    /// the shell, not `login`, whose directory never follows `cd` and which
+    /// the kernel refuses to inspect when it is the real setuid one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cwd_fallback_under_login_reads_the_shell_not_login() {
+        let (login, _cleanup) = exec_fixture("fake-login-cwd", FAKE_LOGIN);
+        let pty = spawn_under_fake_login(&login);
+        pty.write(b"cd / && printf 'moved%s:%s\\n' '' \"$$\"\r").ok();
+        let shell = eventually(|| pty_output_contains(&pty, b"moved:")).then(|| pty.shell_pid());
+        assert_ne!(shell, Some(pty.pid), "precondition: the shell is login's child");
+        assert_ne!(pid_cwd(pty.pid).as_deref(), Some("/"), "precondition: login itself did not move");
+        assert_eq!(pty.fallback_cwd().as_deref(), Some("/"));
+        assert_eq!(pty.cwd().as_deref(), Some("/"), "the foreground path agrees");
+        pty.write(b"exit\r").ok();
+    }
+
+    /// Without job control the foreground group stays login's, so `cwd()`
+    /// goes straight to its fallback: that must read the shell, not login.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cwd_of_a_pane_whose_foreground_is_login_reads_the_shell() {
+        let (login, _cleanup) = exec_fixture("fake-login-fg", FAKE_LOGIN);
+        let wrapper = fake_login_wrapper(&login);
+        let args = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new("cd / && printf 'moved:' && exec /bin/cat")];
+        let pty = Pty::spawn_prepared_command(OsStr::new("/bin/sh"), Some(&args), &[], 80, 24, 8, 16, None, None,
+            Some(StrictSetup::exec_status().unwrap()), false, Some(&wrapper)).expect("spawn sh under login");
+        assert!(pty_output_contains(&pty, b"moved:"));
+        let foreground = unsafe { libc::tcgetpgrp(pty.master.as_raw_fd()) };
+        assert_eq!(foreground, pty.pid, "precondition: without job control the foreground group is login's");
+        assert_ne!(pid_cwd(pty.pid).as_deref(), Some("/"), "precondition: login itself did not move");
+        assert_eq!(pty.cwd().as_deref(), Some("/"), "the shell's directory, not login's");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn panes_start_under_usr_bin_login_as_the_current_user() {
+        let id = std::process::Command::new("/usr/bin/id").arg("-un").output().expect("run id -un");
+        let user = OsStr::from_bytes(id.stdout.trim_ascii_end()).to_os_string();
+        assert_eq!(LoginWrapper::for_current_user(),
+            Some(LoginWrapper { login: "/usr/bin/login".into(), bash: "/bin/bash".into(), user }));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn panes_on_other_platforms_start_the_shell_directly() {
+        assert_eq!(LoginWrapper::for_current_user(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identities_work_for_root_owned_and_reaped_processes() {
+        // launchd is root-owned like the setuid `login`: PROC_PIDTBSDINFO
+        // is refused there, the unique-ID flavor is not.
+        assert!(process_identity(1).is_some(), "a root-owned process has an identity");
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let identity = process_identity(pid);
+        child.kill().ok();
+        child.wait().ok();
+        let identity = identity.expect("a running child has an identity");
+        assert_eq!(identity.pid, pid);
+        assert_ne!(identity.unique_id, 0);
+        assert_ne!(process_identity(pid), Some(identity), "a reaped child is gone, even if its PID is reused");
+        assert_eq!(process_identity(-1), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shells_under_lists_only_a_login_that_is_still_the_same_process() {
+        // `sh` forks `sleep` (a second command keeps sh from exec'ing it).
+        let mut parent = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 30; :"]).spawn().expect("spawn sh");
+        let pid = parent.id() as libc::pid_t;
+        let identity = process_identity(pid).expect("sh is running");
+        let found = eventually(|| shells_under(identity).len() == 1);
+        let stale = shells_under(ProcessIdentity { pid, unique_id: identity.unique_id.wrapping_add(1) });
+        for shell in shells_under(identity) { unsafe { libc::kill(shell.pid, libc::SIGKILL); } }
+        parent.kill().ok();
+        parent.wait().ok();
+        assert!(found, "the live login's child is listed");
+        assert!(stale.is_empty(), "a reused PID (another unique ID) lists nothing");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kill_if_alive_never_signals_a_process_with_another_unique_id() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let identity = process_identity(pid).expect("sleep is running");
+        let wrong = kill_if_alive(&[ProcessIdentity { pid, unique_id: identity.unique_id.wrapping_add(1) }]);
+        let right = kill_if_alive(&[identity]);
+        let status = child.wait().expect("wait");
+        assert_eq!(wrong, 0, "another unique ID is a different process: not signalled");
+        assert_eq!(right, 1);
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reap_login_kills_a_shell_its_login_leaves_behind() {
+        let marker = ascii_marker("reap-login-shell");
+        let _marker_cleanup = RemoveOnDrop(marker.clone());
+        // The inner shell ignores HUP and TERM and becomes `sleep`, keeping
+        // its PID; the outer `sh` (the fake login) waits for it (`; :`).
+        // `\$\$`: the outer `sh` must not expand it inside the double quotes.
+        let inner = format!("trap '' HUP TERM; echo \\$\\$ > '{}'; exec /bin/sleep 60", marker.display());
+        let child = std::process::Command::new("/bin/sh").args(["-c", &format!("/bin/sh -c \"{inner}\"; :")]).spawn().expect("spawn the fake login");
+        let login = child.id() as libc::pid_t;
+        // `reap_login` waits for it; std must not wait a second time.
+        std::mem::forget(child);
+        let read_pid = || std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<libc::pid_t>().ok());
+        let started = eventually(|| read_pid().is_some_and(|pid| parent_pid(pid) == Some(login)));
+        let shell = read_pid();
+        if !started {
+            unsafe { libc::kill(login, libc::SIGKILL); }
+            if let Some(shell) = shell { unsafe { libc::kill(shell, libc::SIGKILL); } }
+            panic!("the shell did not start under the fake login");
+        }
+        let shell = shell.unwrap();
+        // Not hung up, the fake login outlives the grace and is SIGKILLed.
+        reap_login(login, process_identity(login), Vec::new());
+        let gone = eventually(|| unsafe { libc::kill(shell, 0) } != 0);
+        if !gone { unsafe { libc::kill(shell, libc::SIGKILL); } }
+        assert!(gone, "the shell login left behind was killed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shell_under_login_that_ignores_hangup_is_killed_when_the_pane_closes() {
+        for with_reader in [false, true] {
+            let (login, _login_cleanup) = exec_fixture(&format!("fake-login-hup-{with_reader}"), FAKE_LOGIN);
+            let marker = ascii_marker(&format!("hup-shell-{with_reader}"));
+            let _marker_cleanup = RemoveOnDrop(marker.clone());
+            let pty = spawn_under_fake_login(&login);
+            if with_reader {
+                pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, |_| {}).expect("spawn reader");
+            }
+            // `exec sleep` keeps the shell's PID, inherits the ignored SIGHUP
+            // and never reads the tty, so it outlives the hangup.
+            pty.write(format!("trap '' HUP; echo $$ > '{}'; exec /bin/sleep 60\r", marker.display()).as_bytes()).ok();
+            let read_pid = || std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<libc::pid_t>().ok());
+            assert!(eventually(|| read_pid().is_some()), "the shell wrote its PID (reader: {with_reader})");
+            let shell = read_pid().unwrap();
+            assert_ne!(shell, pty.pid, "precondition: the shell runs under login");
+            drop(pty);
+            let gone = eventually(|| unsafe { libc::kill(shell, 0) } != 0);
+            if !gone { unsafe { libc::kill(shell, libc::SIGKILL); } }
+            assert!(gone, "the orphaned shell was killed (reader: {with_reader})");
+        }
     }
 }
