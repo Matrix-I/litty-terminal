@@ -23,7 +23,7 @@ when Shift is held for it (Ctrl+Shift+`=` on a US layout).
 | `toggle_minimize` / `minimize` | Minimize window |
 | `new_split:right` / `new_split:down` | Split active pane vertically (right) or horizontally (down) |
 | `goto_split:left\|right\|up\|down\|next\|previous` | Move focus spatially across split panes |
-| `resize_split:left\|right\|up\|down` | Move the active pane's split divider in the named direction |
+| `resize_split:left\|right\|up\|down` | Move the active pane's split divider one cell in the named direction (a trailing amount, as in `resize_split:left,10`, is ignored) |
 | `equalize_splits` | Reset all split divider ratios evenly |
 | `toggle_split_zoom` | Maximize active pane to fill tab (toggle) |
 | `increase_font_size` / `decrease_font_size` / `reset_font_size` | Zoom the font in / out / back to the configured size |
