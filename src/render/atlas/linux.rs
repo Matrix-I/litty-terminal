@@ -511,6 +511,9 @@ impl NativeFont {
         }
     }
 
+    /// No-op: FreeType has no first-use typesetting cost to move out of the grid lock.
+    pub(super) fn warm_line_typesetting(&self, _px: f32) {}
+
     pub(super) fn rasterize_cluster_primary(
         &self,
         buf: &mut [u8],
