@@ -97,6 +97,12 @@ pub fn set_font_tweaks(width: MetricAdjust, height: MetricAdjust, thicken: bool)
     }
 }
 
+/// Release the glyph caches the platform keeps for every window, once the
+/// last window has closed.
+pub fn release_shared_glyph_caches() {
+    system::release_typeset_lines();
+}
+
 /// Fallback lookups deferred so far (see `system::deferred_fallbacks`); a
 /// glyph rasterized while this changed is redrawn by [`Atlas::resolve_deferred`].
 fn deferred_fallbacks() -> u32 {
@@ -739,8 +745,9 @@ impl Atlas {
 
     /// Resolve the system fallback fonts glyphs drawn this frame were waiting
     /// for, and redraw those glyphs in their slots. This is the only place the
-    /// fallback fonts are matched and opened (blocking I/O), so call it with
-    /// no grid lock held. Instances keep their slots, so no row is rebuilt for
+    /// fallback fonts are matched and opened, and the CoreText lines of
+    /// clusters and emoji typeset (blocking I/O), so call it with no grid
+    /// lock held. Instances keep their slots, so no row is rebuilt for
     /// a glyph that is only redrawn.
     ///
     /// Returns true when the frame's instances are stale and another frame is
@@ -755,15 +762,17 @@ impl Atlas {
         system::resolve_deferred_fallbacks();
         let mut keys = std::mem::take(&mut self.deferred);
         let mut recolored = false;
-        for &key in &keys {
-            if key & (WIDE_LEFT | WIDE_RIGHT) == WIDE_LEFT | WIDE_RIGHT {
-                recolored |= self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
-            } else if let Some(s) = self.cached_slot(key) {
-                let was_color = self.slot_color[s as usize];
-                self.store(queue, s, key);
-                recolored |= self.slot_color[s as usize] != was_color;
+        system::unlocked(|| {
+            for &key in &keys {
+                if key & (WIDE_LEFT | WIDE_RIGHT) == WIDE_LEFT | WIDE_RIGHT {
+                    recolored |= self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
+                } else if let Some(s) = self.cached_slot(key) {
+                    let was_color = self.slot_color[s as usize];
+                    self.store(queue, s, key);
+                    recolored |= self.slot_color[s as usize] != was_color;
+                }
             }
-        }
+        });
         keys.clear();
         let deferred_again = !self.deferred.is_empty();
         if !deferred_again {
