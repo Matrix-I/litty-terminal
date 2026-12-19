@@ -16,7 +16,7 @@ use pane_row::RowScratch;
 mod ui;
 use gpu::{make_instance_buf, make_viewport_buffer};
 pub use ui::scrollbar::{scrollbar_thumb, SCROLLBAR_WIDTH};
-pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, TabBarView, WindowControl, MAX_SHIFTED_TABS};
+pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, strip_columns as tab_strip_end, TabBarView, WindowControl, MAX_SHIFTED_TABS};
 
 use crate::render::atlas::{Atlas, FontSet};
 use crate::render::backend::{
@@ -351,12 +351,11 @@ impl TabBarHit {
         if self.tabs <= 1 || y_px < self.strip_top || y_px >= self.strip_top + self.bar_h {
             return None;
         }
-        let tab_cols_total = ui::tab_bar::strip_columns(self.cols);
-        if col >= tab_cols_total {
+        if col >= ui::tab_bar::strip_columns(self.cols) {
             return Some(TabBarAction::NewTab);
         }
-        let tab_i = ui::tab_bar::slot_at(tab_cols_total, self.tabs, col);
-        let (c0, c1) = ui::tab_bar::span(tab_cols_total, self.tabs, tab_i);
+        let tab_i = ui::tab_bar::slot_at(self.cols, self.tabs, col);
+        let (c0, c1) = ui::tab_bar::span(self.cols, self.tabs, tab_i);
         let span = c1.saturating_sub(c0);
 
         // Click close button ('✕') at left corner of tab (c0..=c0+2)
@@ -384,9 +383,10 @@ impl Renderer {
         f64::from(self.atlas.cell_h) * TAB_BAR_CELLS
     }
 
-    /// Columns the tab strip shares between tabs (the rest holds the New Tab button).
-    pub fn tab_cols_total(&self) -> usize {
-        ui::tab_bar::strip_columns(self.grid_size().0)
+    /// Window width in columns, which the tab slots divide equally (`tab_span`); the last
+    /// tab gives up the New Tab button's columns, so `tab_strip_end` is where tabs stop.
+    pub fn tab_layout_cols(&self) -> usize {
+        self.grid_size().0
     }
 
     /// Height in pixels of everything drawn above the terminal: title bar band and tab strip.

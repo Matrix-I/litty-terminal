@@ -247,6 +247,25 @@ fn two_tabs_keep_their_strip_actions() {
 }
 
 #[test]
+fn the_last_tab_ends_where_the_new_tab_button_starts() {
+    use super::TabBarAction::{CloseTab, NewTab, Select};
+    // 80 columns, 3 tabs: 0..27, 27..53, 53..78, button 78..80.
+    let hit = strip_only(3);
+    assert_eq!(hit.action(26, 10.0), Some(Select(0)));
+    assert_eq!(hit.action(27, 10.0), Some(CloseTab(1)));
+    assert_eq!(hit.action(30, 10.0), Some(Select(1)));
+    assert_eq!(hit.action(53, 10.0), Some(CloseTab(2)), "close button at the last tab's left edge");
+    assert_eq!(hit.action(77, 10.0), Some(Select(2)), "last column of the shortened last tab");
+    assert_eq!(hit.action(78, 10.0), Some(NewTab), "first button column");
+    assert_eq!(hit.action(79, 10.0), Some(NewTab));
+    // Two tabs split at the window's middle, like a 50/50 pane split.
+    let hit = strip_only(2);
+    assert_eq!(hit.action(39, 10.0), Some(Select(0)));
+    assert_eq!(hit.action(43, 10.0), Some(Select(1)));
+    assert_eq!(hit.action(40, 10.0), Some(CloseTab(1)));
+}
+
+#[test]
 fn the_title_bar_band_stays_clickable_with_a_lone_tab() {
     let hit = super::TabBarHit { titlebar: true, ..strip_only(1) };
     assert_eq!(hit.action(30, 10.0), Some(super::TabBarAction::TitleBar));

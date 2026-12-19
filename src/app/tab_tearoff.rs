@@ -103,10 +103,10 @@ pub(super) fn tab_bar_hit_x(s: &State, at: LogicalPosition<f64>) -> Option<f64> 
     in_tab_bar(local, width, s.renderer.chrome_height() / scale).then_some(local.0 * scale)
 }
 
-/// Slot a tab dropped at fractional strip column `col` takes among `tabs_after` tabs.
-fn drop_index(col: f64, strip_cols: usize, tabs_after: usize) -> usize {
-    let col = col.floor().clamp(0.0, strip_cols.saturating_sub(1) as f64) as usize;
-    tab_slot_at(strip_cols, tabs_after, col)
+/// Slot a tab dropped at fractional column `col` of a `cols`-wide window takes among `tabs_after` tabs.
+fn drop_index(col: f64, cols: usize, tabs_after: usize) -> usize {
+    let col = col.floor().clamp(0.0, cols.saturating_sub(1) as f64) as usize;
+    tab_slot_at(cols, tabs_after, col)
 }
 
 /// Move the tabs of the torn-off window `from` (normally just the dragged one, but a
@@ -124,7 +124,7 @@ pub(super) fn adopt_dropped_tab(s: &mut State, from: &mut State, x: f64, held: u
             s.ai.insert(pane.id, state);
         }
     }
-    let at = drop_index(s.renderer.column_at(x), s.renderer.tab_cols_total(), s.tabs.len() + moved.len()).min(s.tabs.len());
+    let at = drop_index(s.renderer.column_at(x), s.renderer.tab_layout_cols(), s.tabs.len() + moved.len()).min(s.tabs.len());
     s.tabs.splice(at..at, moved);
     let index = s.tabs.iter().position(|tab| tab.id == held)?;
     s.active = index;
@@ -134,7 +134,7 @@ pub(super) fn adopt_dropped_tab(s: &mut State, from: &mut State, x: f64, held: u
     s.renderer.invalidate();
     s.window.focus_window();
     s.window.request_redraw();
-    let (c0, c1) = tab_span(s.renderer.tab_cols_total(), s.tabs.len(), index);
+    let (c0, c1) = tab_span(s.renderer.tab_layout_cols(), s.tabs.len(), index);
     Some((index, (c1 - c0) as f64 / 2.0))
 }
 

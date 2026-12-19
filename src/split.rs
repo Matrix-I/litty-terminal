@@ -547,4 +547,27 @@ mod tests {
             }
         }
     }
+
+    /// The pane divider of a 50/50 split must sit on the boundary between two tabs.
+    #[test]
+    fn two_tab_boundary_aligns_with_the_vertical_split_divider() {
+        for cols in [80usize, 81, 120, 121, 200, 201] {
+            let mut rects = Vec::new();
+            let node = SplitNode::Split {
+                direction: SplitDirection::Vertical,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf(1)),
+                second: Box::new(SplitNode::Leaf(2)),
+            };
+            node.compute_rects(Rect { col: 0, row: 0, cols, rows: 24 }, &mut rects);
+            let divider_col = rects[0].cols;
+            let (_, tab_boundary_col) = crate::render::renderer::tab_span(cols, 2, 0);
+            assert_eq!(
+                divider_col, tab_boundary_col,
+                "cols {cols}: divider at column {divider_col}, tab boundary at {tab_boundary_col} \
+                 ({} cells apart)",
+                divider_col.abs_diff(tab_boundary_col)
+            );
+        }
+    }
 }
