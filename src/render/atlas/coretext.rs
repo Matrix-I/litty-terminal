@@ -524,11 +524,37 @@ impl NativeFont {
     /// rather than by the first ligature or cluster row built under it.
     pub(super) fn warm_line_typesetting(&self, px: f32) {
         const CANVAS: (u32, u32) = (16, 32);
+        // Text the primary font covers: `shape_ascii_run` and
+        // `rasterize_cluster_primary` return early for anything else, which
+        // would leave the first CTLine to be paid under the grid lock.
+        let Some(bytes) = self.warm_up_text() else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
         let mut canvas = [0u8; (CANVAS.0 * CANVAS.1) as usize];
-        let run = ['=', '>'].map(|c| crate::terminal::grid::Cell { codepoint: c as u32, fg: 0, bg: 0 });
+        let run = bytes.map(|b| crate::terminal::grid::Cell { codepoint: u32::from(b), fg: 0, bg: 0 });
         let mut shaped = Vec::with_capacity(run.len());
         self.shape_ascii_run(px, &run, &mut shaped);
-        self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, "=>");
+        self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, text);
+    }
+
+    /// The first two printable ASCII characters the font maps to a glyph, or
+    /// `None` if it has fewer (no run could be shaped with it anyway).
+    fn warm_up_text(&self) -> Option<[u8; 2]> {
+        let mut found = [0u8; 2];
+        let mut n = 0;
+        for b in b'!'..=b'~' {
+            if self.lookup_glyph_index(char::from(b)) != 0 {
+                found[n] = b;
+                n += 1;
+                if n == found.len() {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Shape and draw a grapheme cluster (`text`) using the primary font if all
@@ -1437,6 +1463,36 @@ mod tests {
         let _atlas = crate::render::atlas::Atlas::new(&device, &queue, crate::render::atlas::load_font(&[]), 16.0);
         assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "Atlas::new typeset a warm-up line");
         assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "Atlas::new drew a warm-up cluster line");
+    }
+
+    /// A primary font without `=` or `>` (Keyboard.ttf has neither) must still
+    /// warm both halves: a fixed `=>` would be skipped by the coverage check in
+    /// `shape_ascii_run` and by `rasterize_cluster_primary`, leaving the first
+    /// CTLine to be paid under the grid lock.
+    #[test]
+    fn the_warm_up_uses_characters_the_primary_font_has() {
+        let font = super::parse_font("/System/Library/Fonts/Keyboard.ttf", 0, false).expect("Keyboard");
+        assert_eq!((font.lookup_glyph_index('='), font.lookup_glyph_index('>')), (0, 0), "premise: lacks '=' and '>'");
+        let bytes = font.warm_up_text().expect("Keyboard has printable ASCII glyphs");
+        assert!(bytes.iter().all(|&b| font.lookup_glyph_index(char::from(b)) != 0), "{bytes:?} are all covered");
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
+        font.warm_line_typesetting(16.0);
+        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "a ligature line was typeset");
+        assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "a cluster line was drawn");
+    }
+
+    /// A font with fewer than two printable ASCII glyphs never shapes a run, so
+    /// there is nothing to warm.
+    #[test]
+    fn the_warm_up_is_skipped_for_a_font_without_ascii() {
+        let braille = super::parse_font("/System/Library/Fonts/Apple Braille.ttf", 0, false).expect("Apple Braille");
+        assert_eq!(braille.warm_up_text(), None);
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
+        braille.warm_line_typesetting(16.0);
+        assert_eq!(RUNS_TYPESET.with(std::cell::Cell::get), typeset);
+        assert_eq!(CLUSTERS_DRAWN.with(std::cell::Cell::get), drawn);
     }
 
     /// The atlas compares the count around a rasterization on its own thread,
