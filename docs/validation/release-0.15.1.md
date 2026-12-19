@@ -1,10 +1,10 @@
 # v0.15.1 Release Validation
 
-Status: prepared 2026-12-19; not yet tagged.
+Status: published as [v0.15.1](https://github.com/Matrix-I/litty-terminal/releases/tag/v0.15.1)
+on 2026-12-19 (02:28:07 UTC).
 Source: `938b8ad` plus v0.15.1 version metadata and documentation only
 (`938b8ad` adds a plan document to `3f3de98`; the two have the same `src`).
-Release commit: `chore(release): prepare v0.15.1`; its SHA is recorded here
-after publication.
+Release commit: `a96a816` (`chore(release): prepare v0.15.1`), pushed to `main`.
 
 ## Verification
 
@@ -76,5 +76,30 @@ items are listed in [the release record](../plans/0.15.1.md).
 - The closed-window idle sample never shows fallback fonts, so it does not
   measure the fallback-font cache kept after the last window closes.
 - Ignored tests were not enabled.
-- The older-build update flow (`+check-update` / `+update` from v0.15.0) was
-  not exercised.
+- `litty +update` from v0.15.0 was not run; only `+check-update` was (below).
+
+## Final CI and published-release verification
+
+[CI run 50430723341](https://github.com/Matrix-I/litty-terminal/actions/runs/50430723341)
+on `main` at `a96a816` passed (macOS and Ubuntu) before the tag was pushed.
+[Release workflow 50431080521](https://github.com/Matrix-I/litty-terminal/actions/runs/50431080521)
+completed successfully at tag `v0.15.1`: version check, macOS aarch64, Linux
+x86_64, Debian and Fedora packages, signing and draft creation.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.15.1` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.15.1 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.15.1; the downloaded
+  `litty-macos-aarch64` prints `litty 0.15.1`.
+- CI binaries: macOS 2,421,408 bytes; Linux x86_64 4,986,744 bytes, 13,256
+  bytes below the 5,000,000-byte budget (54 KB at v0.15.0).
+
+After publication: the draft's generated notes were replaced with the prepared
+release notes; the release is the repository's latest, not a prerelease; and
+`+check-update` from installed v0.15.0 offers v0.15.1.
+
+Not checked: `litty +update` from v0.15.0, and installing the `.dmg`, `.deb`
+or `.rpm` from the release.
