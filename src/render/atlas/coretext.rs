@@ -619,6 +619,8 @@ impl NativeFont {
             let x = ((w as f64 - b.size.width) * 0.5 - b.origin.x).max(0.0);
             let y = (h as i32 - baseline) as f64;
             CGContextSetTextPosition(ctx, x, y);
+            #[cfg(test)]
+            CLUSTERS_DRAWN.with(|n| n.set(n.get() + 1));
             CTLineDraw(line, ctx);
             CGContextRelease(ctx);
             CFRelease(line);
@@ -873,6 +875,8 @@ thread_local! {
     static FONTS_BY_NAME: Cell<u32> = const { Cell::new(0) };
     /// Calls to `CTLineCreateWithAttributedString` for ligature runs.
     static RUNS_TYPESET: Cell<u32> = const { Cell::new(0) };
+    /// Calls to `CTLineDraw` in `rasterize_cluster_primary`.
+    static CLUSTERS_DRAWN: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The font CoreText's cascade picks for `ch` after Menlo, unless it is
@@ -1295,7 +1299,7 @@ mod tests {
     use super::{
         deferred_fallbacks, macos_coretext_rasterize, rasterize_color, rasterize_text_cluster, release_typeset_lines,
         resolve_deferred_fallbacks, unlocked, FALLBACK_FACES, FONTS_BY_NAME, FONT_MATCHES, LINES_TYPESET,
-        RUNS_TYPESET,
+        CLUSTERS_DRAWN, RUNS_TYPESET,
     };
     use crate::render::atlas::fallback::Lookup;
 
@@ -1428,9 +1432,11 @@ mod tests {
     fn a_new_atlas_typesets_a_line_before_any_row_is_built() {
         let _gpu = crate::render::backend::TEST_GPU.lock();
         let (device, queue) = crate::render::backend::shared_device_and_queue();
-        let before = RUNS_TYPESET.with(std::cell::Cell::get);
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
         let _atlas = crate::render::atlas::Atlas::new(&device, &queue, crate::render::atlas::load_font(&[]), 16.0);
-        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > before, "Atlas::new typeset a warm-up line");
+        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "Atlas::new typeset a warm-up line");
+        assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "Atlas::new drew a warm-up cluster line");
     }
 
     /// The atlas compares the count around a rasterization on its own thread,
