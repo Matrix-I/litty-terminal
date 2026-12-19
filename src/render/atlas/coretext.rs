@@ -431,6 +431,14 @@ impl NativeFont {
             for (idx, c) in run[..n_chars].iter().enumerate() {
                 utf16[idx] = c.codepoint as u16;
             }
+            // A character the font lacks would make CoreText typeset it with a
+            // font from its cascade, a font lookup that may hit the disk, under
+            // the grid lock: leave such a run to the per-cell fallback path.
+            let mut gids = [0u16; 256];
+            if !CTFontGetGlyphsForCharacters(f, utf16.as_ptr(), gids.as_mut_ptr(), n_chars as isize) {
+                CFRelease(f);
+                return false;
+            }
             let cf_str = CFStringCreateWithCharacters(ptr::null(), utf16.as_ptr(), n_chars as isize);
             if cf_str.is_null() {
                 CFRelease(f);
@@ -458,6 +466,8 @@ impl NativeFont {
                 CFRelease(f);
                 return false;
             }
+            #[cfg(test)]
+            RUNS_TYPESET.with(|n| n.set(n.get() + 1));
             let line = CTLineCreateWithAttributedString(attr_str);
             CFRelease(attr_str);
             if line.is_null() {
@@ -848,6 +858,8 @@ thread_local! {
     static LINES_TYPESET: Cell<u32> = const { Cell::new(0) };
     /// Calls to `CTFontCreateWithName` for the base font of those lines.
     static FONTS_BY_NAME: Cell<u32> = const { Cell::new(0) };
+    /// Calls to `CTLineCreateWithAttributedString` for ligature runs.
+    static RUNS_TYPESET: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The font CoreText's cascade picks for `ch` after Menlo, unless it is
@@ -1270,6 +1282,7 @@ mod tests {
     use super::{
         deferred_fallbacks, macos_coretext_rasterize, rasterize_color, rasterize_text_cluster, release_typeset_lines,
         resolve_deferred_fallbacks, unlocked, FALLBACK_FACES, FONTS_BY_NAME, FONT_MATCHES, LINES_TYPESET,
+        RUNS_TYPESET,
     };
     use crate::render::atlas::fallback::Lookup;
 
@@ -1368,6 +1381,30 @@ mod tests {
             }
         });
         assert_eq!(allocations, 0, "drawing from a typeset line allocates nothing");
+    }
+
+    /// A ligature run with a character the primary font lacks is left
+    /// unshaped: CoreText would typeset it with a font from its cascade (a
+    /// font lookup, which may hit the disk) while the grid lock is held.
+    #[test]
+    fn ascii_runs_the_primary_font_lacks_are_not_typeset() {
+        let cells = |s: &str| -> Vec<crate::terminal::grid::Cell> {
+            s.chars().map(|c| crate::terminal::grid::Cell { codepoint: c as u32, fg: 0, bg: 0 }).collect()
+        };
+        let typeset = || RUNS_TYPESET.with(std::cell::Cell::get);
+        let run = cells("=>!=");
+        let mut out = Vec::new();
+        // No printable ASCII: CoreText takes all of it from its cascade.
+        let braille = super::parse_font("/System/Library/Fonts/Apple Braille.ttf", 0, false).expect("Apple Braille");
+        let before = typeset();
+        assert!(!braille.shape_ascii_run(27.25, &run, &mut out), "left unshaped");
+        assert!(out.is_empty());
+        assert_eq!(typeset(), before, "no CTLine typeset with a cascade font");
+
+        let menlo = super::parse_font("/System/Library/Fonts/Menlo.ttc", 0, false).expect("Menlo");
+        assert!(menlo.shape_ascii_run(27.25, &run, &mut out), "a run the primary covers is shaped");
+        assert_eq!(out.len(), run.len());
+        assert_eq!(typeset(), before + 1);
     }
 
     /// The atlas compares the count around a rasterization on its own thread,
