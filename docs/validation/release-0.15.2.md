@@ -1,8 +1,9 @@
 # v0.15.2 Release Validation
 
-Status: prepared 2026-12-19; not yet published.
+Status: published as [v0.15.2](https://github.com/Matrix-I/litty-terminal/releases/tag/v0.15.2)
+on 2026-12-19 (16:10:38 UTC).
 Source: `8215a73` plus v0.15.2 version metadata and documentation only.
-Release commit: `chore(release): prepare v0.15.2`.
+Release commit: `bb6e8dd` (`chore(release): prepare v0.15.2`), pushed to `main`.
 
 ## Verification
 
@@ -68,10 +69,8 @@ for this PATCH: only Critical findings block; none is open.
 ## Known limitations
 
 - No Linux binary was built locally (`zig` and `cargo-zigbuild` are not
-  installed), so its size is checked on the CI build. At v0.15.1 it was
-  4,986,744 bytes, 13,256 bytes below the 5,000,000-byte budget; this release
-  adds Linux code (split resize overlay), and the release workflow does not
-  check the size.
+  installed), so its size was checked on the CI build (below). The release
+  workflow does not check the size.
 - Linux: `shader.spv` was not regenerated for the full-width tab slots, so
   Linux tab pills are drawn one or two columns off (`ROADMAP.md`).
 - Linux was not run manually; `scripts/linux/test.sh` was not run; Linux-only
@@ -80,3 +79,31 @@ for this PATCH: only Critical findings block; none is open.
   `~/.hushlogin`, the size overlay and the tab/divider alignment were not
   checked on screen by the release run (their branches recorded their own QA).
 - Ignored tests were not enabled.
+- `litty +update` from v0.15.1 was not run; only `+check-update` was (below).
+
+## Final CI and published-release verification
+
+[CI run 50508217963](https://github.com/Matrix-I/litty-terminal/actions/runs/50508217963)
+on `main` at `bb6e8dd` passed (macOS and Ubuntu) before the tag was pushed.
+[Release workflow 50508526897](https://github.com/Matrix-I/litty-terminal/actions/runs/50508526897)
+completed successfully at tag `v0.15.2`: version check, macOS aarch64, Linux
+x86_64, Debian and Fedora packages, signing and draft creation.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.15.2` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.15.2 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.15.2; the downloaded
+  `litty-macos-aarch64` prints `litty 0.15.2`.
+- CI binaries: macOS 2,438,064 bytes; Linux x86_64 4,991,912 bytes, 8,088
+  bytes below the 5,000,000-byte budget (13,256 at v0.15.1). The next release
+  that adds Linux code is likely to exceed it.
+
+After publication: the draft's generated notes were replaced with the prepared
+release notes; the release is the repository's latest, not a prerelease; and
+`+check-update` from installed v0.15.1 offers v0.15.2.
+
+Not checked: `litty +update` from v0.15.1, and installing the `.dmg`, `.deb`
+or `.rpm` from the release.
