@@ -37,11 +37,21 @@ characters in the value are escaped in either warning. A `$SHELL` that
 passes the executable check but still fails to start (for example a
 script without a `#!` line) is reported the same way, with the reason,
 and the next shell is started. The fallback shell also gets the
-corrected `SHELL` value. An unset or empty
+corrected `SHELL` value (except a shell started through `login` on macOS, see below). An unset or empty
 `$SHELL` uses `/bin/bash` (`/bin/zsh` on macOS) without a warning; if that is
 missing too, your login shell from the passwd database, then `/bin/sh`.
 History search and the `yo` assistant follow the shell that was started, not
 the unusable `$SHELL`.
+
+On macOS, a new pane starts a shell binary built for this Mac through `login(1)`
+(`/usr/bin/login -flp`), as Terminal.app and Ghostty do, so it prints
+`Last login: …` and appears in `who` / `last`. Create `~/.hushlogin` to
+hide the line. `login` sets `HOME`, `SHELL`, `USER` and `LOGNAME` from the
+passwd database, so such a shell sees your passwd `SHELL`, and the short
+`bash -c` that starts it reads `$BASH_ENV` if you export one. A shell
+script set as `$SHELL`, and programs run with `litty -e`, start directly.
+A shell binary without a slice for this Mac's CPU, or on a volume mounted
+`noexec`, also starts directly, so the usual fallback still applies.
 
 ## Run a program (`-e`)
 
