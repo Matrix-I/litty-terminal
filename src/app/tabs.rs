@@ -429,11 +429,14 @@ pub(super) fn resize_active_split(s: &mut State, dir: Direction) {
     if s.tabs.is_empty() {
         return;
     }
+    // The area `sync_size` lays the tab out in, so one press is one cell.
+    let (cols, rows) = s.renderer.grid_size_for_tabs(s.bands());
+    let area = split::Rect { col: 0, row: 0, cols, rows };
     let tab = &mut s.tabs[s.active];
     if tab.panes.len() <= 1 {
         return;
     }
-    if tab.layout.adjust_ratio(tab.active_pane_id, dir) {
+    if tab.layout.adjust_ratio(tab.active_pane_id, dir, area) {
         sync_size(s);
         s.renderer.invalidate();
         s.window.request_redraw();
