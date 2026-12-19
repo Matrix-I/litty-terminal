@@ -986,7 +986,11 @@ mod tests {
     fn a_given_up_frame_records_its_fence_as_the_last_frame() {
         let _gpu = fault::GPU.lock();
         let (device, queue) = super::super::device::shared_device_and_queue();
-        let Some(vk) = device.vk.as_ref() else { return };
+        let Some(vk) = device.vk.as_ref() else {
+            assert!(std::env::var_os("LITTY_REQUIRE_X11").is_none(), "LITTY_REQUIRE_X11 is set, but no Vulkan device");
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
         let image = Texture::new(&device, 4, 4, TextureFormat::Rgba8Unorm, false);
         image.write_rect(&queue, 0, 0, 4, 4, &RED.repeat(16), 16);
         unsafe {
