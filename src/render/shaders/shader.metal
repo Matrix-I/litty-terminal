@@ -92,6 +92,21 @@ static inline int tab_shift(constant Uniforms& u, uint i) {
     return u.tab_shifts[i / 4u][i % 4u];
 }
 
+// Tab slot edges: `count` tabs share all `cols` columns, each edge rounded half up as
+// `tab_bar::span` does (and as a 50/50 pane split rounds); the last tab ends where the
+// New Tab button starts (`strip`); no tab reaches past it or ends before it starts.
+static inline uint tab_start(uint t, uint count, uint cols) {
+    return (2u * t * cols + count) / (2u * count);
+}
+
+static inline uint tab_end(uint t, uint count, uint cols, uint strip) {
+    uint next = strip;
+    if (t + 1u < count) {
+        next = min(tab_start(t + 1u, count, cols), strip);
+    }
+    return max(next, tab_start(t, count, cols));
+}
+
 static inline float3 unpack(uint c) {
     return float3(float((c >> 24u) & 255u), float((c >> 16u) & 255u), float((c >> 8u) & 255u)) / 255.0f;
 }
@@ -473,10 +488,12 @@ fragment float4 fs_main(
         bool owned = false;
         int shift = 0;
         if (tab_count > 16u) {
-            owner = (v.col * tab_count) / tab_cols_total;
-            uint next_start = ((owner + 1u) * tab_cols_total) / tab_count;
-            if (v.col >= next_start && owner + 1u < tab_count) {
+            owner = min((v.col * tab_count) / max(u.cols, 1u), tab_count - 1u);
+            if (owner + 1u < tab_count && v.col >= tab_start(owner + 1u, tab_count, u.cols)) {
                 owner = owner + 1u;
+            }
+            if (owner > 0u && v.col < tab_start(owner, tab_count, u.cols)) {
+                owner = owner - 1u;
             }
             owned = true;
         } else {
@@ -489,8 +506,8 @@ fragment float4 fs_main(
                     continue;
                 }
                 int s = tab_shift(u, t);
-                int a = int((t * tab_cols_total) / tab_count) + s;
-                int b = int(((t + 1u) * tab_cols_total) / tab_count) + s;
+                int a = int(tab_start(t, tab_count, u.cols)) + s;
+                int b = int(tab_end(t, tab_count, u.cols, tab_cols_total)) + s;
                 if (a >= 0 && b <= int(tab_cols_total) && int(v.col) >= a && int(v.col) < b) {
                     owner = t;
                     owned = true;
@@ -500,8 +517,8 @@ fragment float4 fs_main(
         }
         if (v.col < tab_cols_total && owned) {
             uint tab_i = owner;
-            int c0 = int((tab_i * tab_cols_total) / tab_count) + shift;
-            int c1 = int(((tab_i + 1u) * tab_cols_total) / tab_count) + shift;
+            int c0 = int(tab_start(tab_i, tab_count, u.cols)) + shift;
+            int c1 = int(tab_end(tab_i, tab_count, u.cols, tab_cols_total)) + shift;
 
             float x0 = u.offset.x + float(c0) * u.cell.x + 3.0f;
             float x1 = u.offset.x + float(c1) * u.cell.x - 3.0f;

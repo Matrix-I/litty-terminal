@@ -80,6 +80,21 @@ fn tab_shift(i: u32) -> i32 {
     return u.tab_shifts[i / 4u][i % 4u];
 }
 
+// Tab slot edges: `count` tabs share all `cols` columns, each edge rounded half up as
+// `tab_bar::span` does (and as a 50/50 pane split rounds); the last tab ends where the
+// New Tab button starts (`strip`).
+fn tab_start(t: u32, count: u32, cols: u32) -> u32 {
+    return (2u * t * cols + count) / (2u * count);
+}
+
+fn tab_end(t: u32, count: u32, cols: u32, strip: u32) -> u32 {
+    var next = strip;
+    if (t + 1u < count) {
+        next = min(tab_start(t + 1u, count, cols), strip);
+    }
+    return max(next, tab_start(t, count, cols));
+}
+
 fn unpack(c: u32) -> vec3<f32> {
     return vec3<f32>(f32((c >> 24u) & 255u), f32((c >> 16u) & 255u), f32((c >> 8u) & 255u)) / 255.0;
 }
@@ -451,17 +466,19 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             return vec4<f32>(col_rgb, 1.0);
         }
 
-        // Equal-width rounded capsule pill tabs across columns 0..tab_cols_total.
+        // Equal-width rounded capsule pill tabs; the last one stops at tab_cols_total.
         // While a tab is dragged or settling, each one is moved by its column shift.
         var owner = 0u;
         var owned = false;
         var shift = 0;
         if (tab_count > 16u) {
             // Too many tabs to shift: plain equal slots.
-            owner = (v.col * tab_count) / tab_cols_total;
-            let next_start = ((owner + 1u) * tab_cols_total) / tab_count;
-            if (v.col >= next_start && owner + 1u < tab_count) {
+            owner = min((v.col * tab_count) / max(u.cols, 1u), tab_count - 1u);
+            if (owner + 1u < tab_count && v.col >= tab_start(owner + 1u, tab_count, u.cols)) {
                 owner = owner + 1u;
+            }
+            if (owner > 0u && v.col < tab_start(owner, tab_count, u.cols)) {
+                owner = owner - 1u;
             }
             owned = true;
         } else {
@@ -475,8 +492,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                     continue;
                 }
                 let s = tab_shift(t);
-                let a = i32((t * tab_cols_total) / tab_count) + s;
-                let b = i32(((t + 1u) * tab_cols_total) / tab_count) + s;
+                let a = i32(tab_start(t, tab_count, u.cols)) + s;
+                let b = i32(tab_end(t, tab_count, u.cols, tab_cols_total)) + s;
                 // A tab that would leave the strip is not drawn, as on the CPU side.
                 if (a >= 0 && b <= i32(tab_cols_total) && i32(v.col) >= a && i32(v.col) < b) {
                     owner = t;
@@ -487,8 +504,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         }
         if (v.col < tab_cols_total && owned) {
             let tab_i = owner;
-            let c0 = i32((tab_i * tab_cols_total) / tab_count) + shift;
-            let c1 = i32(((tab_i + 1u) * tab_cols_total) / tab_count) + shift;
+            let c0 = i32(tab_start(tab_i, tab_count, u.cols)) + shift;
+            let c1 = i32(tab_end(tab_i, tab_count, u.cols, tab_cols_total)) + shift;
 
             let x0 = u.offset.x + f32(c0) * u.cell.x + 3.0;
             let x1 = u.offset.x + f32(c1) * u.cell.x - 3.0;

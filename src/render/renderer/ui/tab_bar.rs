@@ -87,10 +87,9 @@ fn build_strip(cells: &mut Cells, view: TabBarView, row: usize) {
         *dst = Instance { glyph: 0, fg: INACTIVE_FG, bg: BAR_BG };
     }
 
-    let total = strip_columns(cols);
     let n = view.titles.len().max(1);
     for i in draw_order(view.titles.len(), view.dragged) {
-        draw_tab(cells, view, base, total, n, i);
+        draw_tab(cells, view, base, cols, n, i);
     }
 }
 
@@ -100,14 +99,14 @@ fn draw_order(count: usize, dragged: Option<usize>) -> impl Iterator<Item = usiz
     (0..count).filter(move |&i| Some(i) != dragged).chain(dragged)
 }
 
-fn draw_tab(cells: &mut Cells, view: TabBarView, base: usize, total: usize, n: usize, i: usize) {
+fn draw_tab(cells: &mut Cells, view: TabBarView, base: usize, cols: usize, n: usize, i: usize) {
     const ACTIVE_FG: u32 = 0xF2F2_F780;
     const ACTIVE_BADGE_FG: u32 = 0xA6A8_B380;
     const INACTIVE_FG: u32 = 0x8E90_9980;
     const INACTIVE_BADGE_FG: u32 = 0x686A_7380;
     const BAR_BG: u32 = 0x1C1D_2080;
 
-    let Some((c0, c1)) = shifted_span(total, n, i, view.shift(i)) else { return };
+    let Some((c0, c1)) = shifted_span(cols, n, i, view.shift(i)) else { return };
     // A tab drawn over a neighbour must not show the neighbour's glyphs.
     for dst in &mut cells.instances[base + c0..base + c1] {
         *dst = Instance { glyph: 0, fg: INACTIVE_FG, bg: BAR_BG };
@@ -184,7 +183,7 @@ fn tab_label(title: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw_order, shifted_span, slot_at, span, tab_label, TabBarView};
+    use super::{draw_order, shifted_span, slot_at, span, strip_columns, tab_label, TabBarView};
 
     #[test]
     fn test_tab_label_strips_user_host_prefix() {
@@ -199,9 +198,9 @@ mod tests {
 
     #[test]
     fn slot_at_matches_span_for_every_column() {
-        for total in [1, 7, 11, 80, 118] {
+        for total in [1, 7, 11, 80, 81, 118] {
             for n in 1..=9 {
-                for col in 0..total {
+                for col in 0..strip_columns(total) {
                     let i = slot_at(total, n, col);
                     let (c0, c1) = span(total, n, i);
                     assert!(i < n, "total {total} n {n} col {col}");
@@ -219,6 +218,8 @@ mod tests {
         assert_eq!(shifted_span(80, 4, 1, -20), Some((0, 20)));
         assert_eq!(shifted_span(80, 4, 1, -21), None);
         assert_eq!(shifted_span(80, 4, 3, 1), None);
+        assert_eq!(shifted_span(80, 4, 2, 18), Some((58, 78)), "up to the New Tab button");
+        assert_eq!(shifted_span(80, 4, 2, 19), None, "not over the New Tab button");
     }
 
     #[test]
@@ -243,10 +244,13 @@ mod tests {
 /// Columns taken by the window buttons at the right end of the title bar: three, two columns each.
 pub const CONTROL_COLS: usize = 6;
 
-/// Columns the tab strip shares between tabs. The two final columns are reserved for
-/// New Tab, even in narrow windows.
+/// Columns the New Tab button takes at the right end of the strip.
+pub const NEW_TAB_COLS: usize = 2;
+
+/// Column where the New Tab button starts, and where the last tab ends. The button's
+/// columns are reserved even in narrow windows.
 pub fn strip_columns(cols: usize) -> usize {
-    cols.saturating_sub(2).max(1)
+    cols.saturating_sub(NEW_TAB_COLS).max(1)
 }
 
 /// A window button in the title bar.
@@ -270,29 +274,46 @@ pub fn control_at(cols: usize, col: usize) -> Option<WindowControl> {
     })
 }
 
-/// Columns `c0..c1` of tab `index` when `count` tabs share `available` columns equally.
-pub fn span(available: usize, count: usize, index: usize) -> (usize, usize) {
+/// First column of slot `index` when `count` tabs share `cols` columns equally. The edge is
+/// rounded to the nearest column, half up, exactly as `split::SplitNode::compute_rects` rounds
+/// its divider, so with two tabs the boundary sits where a 50/50 split divider does.
+/// `shader.wgsl` and `shader.metal` repeat this formula.
+fn slot_edge(cols: usize, count: usize, index: usize) -> usize {
+    (2 * index * cols + count) / (2 * count)
+}
+
+/// Columns `c0..c1` of tab `index` when `count` tabs share the `cols` columns of the window
+/// equally and the last tab gives up the New Tab button's columns at its right end. Dividing
+/// over every column, not just those left of the button, keeps the tab boundaries where
+/// the panes' dividers are.
+pub fn span(cols: usize, count: usize, index: usize) -> (usize, usize) {
     let count = count.max(1);
-    (index * available / count, (index + 1) * available / count)
+    let c0 = slot_edge(cols, count, index);
+    let strip = strip_columns(cols);
+    let c1 = if index + 1 >= count { strip } else { slot_edge(cols, count, index + 1).min(strip) };
+    (c0, c1.max(c0))
 }
 
 /// Index of the tab whose slot holds column `col` (the last tab for columns past the strip).
-pub fn slot_at(available: usize, count: usize, col: usize) -> usize {
+pub fn slot_at(cols: usize, count: usize, col: usize) -> usize {
     let count = count.max(1);
-    let mut i = (col * count / available.max(1)).min(count - 1);
-    let (_, next_start) = span(available, count, i);
-    if col >= next_start && i + 1 < count {
+    let mut i = (col * count / cols.max(1)).min(count - 1);
+    // The rounded edges sit up to half a column from the exact ones: the estimate may be a slot off.
+    while i + 1 < count && col >= slot_edge(cols, count, i + 1) {
         i += 1;
+    }
+    while i > 0 && col < slot_edge(cols, count, i) {
+        i -= 1;
     }
     i
 }
 
 /// Slot of tab `index` moved by `shift` columns, or `None` when it would leave the strip.
-pub fn shifted_span(available: usize, count: usize, index: usize, shift: i32) -> Option<(usize, usize)> {
-    let (c0, c1) = span(available, count, index);
+pub fn shifted_span(cols: usize, count: usize, index: usize, shift: i32) -> Option<(usize, usize)> {
+    let (c0, c1) = span(cols, count, index);
     let c0 = usize::try_from(c0 as i64 + i64::from(shift)).ok()?;
     let c1 = usize::try_from(c1 as i64 + i64::from(shift)).ok()?;
-    (c1 <= available).then_some((c0, c1))
+    (c1 <= strip_columns(cols)).then_some((c0, c1))
 }
 
 pub(in crate::render::renderer) fn shows_close(width: usize) -> bool { width >= 6 }
@@ -328,9 +349,77 @@ fn title_bar_sits_above_the_strip_once_there_are_two_tabs() {
 fn shared_geometry_preserves_thresholds_and_uneven_spans() {
     assert_eq!(strip_columns(0), 1);
     assert_eq!(strip_columns(82), 80);
-    assert_eq!(span(11, 3, 0), (0, 3));
-    assert_eq!(span(11, 3, 1), (3, 7));
-    assert_eq!(span(11, 3, 2), (7, 11));
-    assert_eq!(span(10, 0, 0), (0, 10));
+    assert_eq!(span(13, 3, 0), (0, 4));
+    assert_eq!(span(13, 3, 1), (4, 9));
+    assert_eq!(span(13, 3, 2), (9, 11));
+    assert_eq!(span(10, 0, 0), (0, 8));
     for width in [0, 4, 5, 6, 9, 10] { assert_eq!(shows_close(width), width >= 6); }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{shows_close, slot_at, span, strip_columns, NEW_TAB_COLS};
+
+    #[test]
+    fn slots_divide_the_whole_width_evenly_and_the_last_tab_gives_up_the_button() {
+        assert_eq!([span(80, 2, 0), span(80, 2, 1)], [(0, 40), (40, 78)]);
+        assert_eq!([span(81, 2, 0), span(81, 2, 1)], [(0, 41), (41, 79)], "odd width rounds half up");
+        assert_eq!([span(80, 4, 0), span(80, 4, 1), span(80, 4, 2), span(80, 4, 3)], [(0, 20), (20, 40), (40, 60), (60, 78)]);
+        for cols in [40usize, 80, 81, 120, 121] {
+            for n in 1..=12 {
+                let ends: Vec<_> = (0..n).map(|i| span(cols, n, i)).collect();
+                assert_eq!(ends[0].0, 0);
+                assert_eq!(ends[n - 1].1, cols - NEW_TAB_COLS, "cols {cols} n {n}: last tab stops at the button");
+                for w in ends[..n - 1].windows(2) {
+                    assert_eq!(w[0].1, w[1].0, "cols {cols} n {n}: no gap between tabs");
+                }
+                // Every boundary is the nearest column to the exact one: the equal division.
+                for (i, (edge, _)) in ends.iter().enumerate().skip(1) {
+                    let exact = (i * cols) as f64 / n as f64;
+                    assert!((*edge as f64 - exact).abs() <= 0.5, "cols {cols} n {n} edge {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_tab_spans_everything_but_the_button() {
+        assert_eq!(span(80, 1, 0), (0, 78));
+        assert_eq!(slot_at(80, 1, 0), 0);
+        assert_eq!(slot_at(80, 1, 77), 0);
+    }
+
+    #[test]
+    fn narrow_windows_never_underflow_or_overlap_the_button() {
+        for cols in 0..=12usize {
+            for n in 1..=16 {
+                let mut prev_end = 0;
+                for i in 0..n {
+                    let (c0, c1) = span(cols, n, i);
+                    assert!(c0 <= c1, "cols {cols} n {n} tab {i}: {c0}..{c1}");
+                    assert!(c0 >= prev_end, "cols {cols} n {n} tab {i} overlaps the previous one");
+                    assert!(c1 <= strip_columns(cols).max(c0), "cols {cols} n {n} tab {i} runs into the button");
+                    prev_end = c1;
+                }
+                for col in 0..cols {
+                    assert!(slot_at(cols, n, col) < n);
+                }
+            }
+        }
+        assert_eq!(span(2, 1, 0), (0, 1));
+        assert_eq!(span(0, 3, 2), (0, 1), "no columns at all: the last tab keeps the one-column minimum");
+    }
+
+    #[test]
+    fn slot_at_agrees_with_span_at_the_last_tabs_edge_and_the_button() {
+        // 80 columns, 3 tabs: 0..27, 27..53, 53..78, button 78..80.
+        assert_eq!(slot_at(80, 3, 26), 0);
+        assert_eq!(slot_at(80, 3, 27), 1);
+        assert_eq!(slot_at(80, 3, 52), 1);
+        assert_eq!(slot_at(80, 3, 53), 2);
+        assert_eq!(slot_at(80, 3, 77), 2);
+        assert_eq!(slot_at(80, 3, 79), 2, "button columns clamp to the last tab (hit tests test for the button first)");
+        let (c0, c1) = span(80, 3, 2);
+        assert!(shows_close(c1 - c0), "the shortened last tab still has room for its close button");
+    }
 }
