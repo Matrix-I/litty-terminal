@@ -524,11 +524,37 @@ impl NativeFont {
     /// rather than by the first ligature or cluster row built under it.
     pub(super) fn warm_line_typesetting(&self, px: f32) {
         const CANVAS: (u32, u32) = (16, 32);
+        // Text the primary font covers: `shape_ascii_run` and
+        // `rasterize_cluster_primary` return early for anything else, which
+        // would leave the first CTLine to be paid under the grid lock.
+        let Some(bytes) = self.warm_up_text() else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
         let mut canvas = [0u8; (CANVAS.0 * CANVAS.1) as usize];
-        let run = ['=', '>'].map(|c| crate::terminal::grid::Cell { codepoint: c as u32, fg: 0, bg: 0 });
+        let run = bytes.map(|b| crate::terminal::grid::Cell { codepoint: u32::from(b), fg: 0, bg: 0 });
         let mut shaped = Vec::with_capacity(run.len());
         self.shape_ascii_run(px, &run, &mut shaped);
-        self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, "=>");
+        self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, text);
+    }
+
+    /// The first two printable ASCII characters the font maps to a glyph, or
+    /// `None` if it has fewer (no run could be shaped with it anyway).
+    fn warm_up_text(&self) -> Option<[u8; 2]> {
+        let mut found = [0u8; 2];
+        let mut n = 0;
+        for b in b'!'..=b'~' {
+            if self.lookup_glyph_index(char::from(b)) != 0 {
+                found[n] = b;
+                n += 1;
+                if n == found.len() {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Shape and draw a grapheme cluster (`text`) using the primary font if all
@@ -619,6 +645,8 @@ impl NativeFont {
             let x = ((w as f64 - b.size.width) * 0.5 - b.origin.x).max(0.0);
             let y = (h as i32 - baseline) as f64;
             CGContextSetTextPosition(ctx, x, y);
+            #[cfg(test)]
+            CLUSTERS_DRAWN.with(|n| n.set(n.get() + 1));
             CTLineDraw(line, ctx);
             CGContextRelease(ctx);
             CFRelease(line);
@@ -873,6 +901,8 @@ thread_local! {
     static FONTS_BY_NAME: Cell<u32> = const { Cell::new(0) };
     /// Calls to `CTLineCreateWithAttributedString` for ligature runs.
     static RUNS_TYPESET: Cell<u32> = const { Cell::new(0) };
+    /// Calls to `CTLineDraw` in `rasterize_cluster_primary`.
+    static CLUSTERS_DRAWN: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The font CoreText's cascade picks for `ch` after Menlo, unless it is
@@ -1295,7 +1325,7 @@ mod tests {
     use super::{
         deferred_fallbacks, macos_coretext_rasterize, rasterize_color, rasterize_text_cluster, release_typeset_lines,
         resolve_deferred_fallbacks, unlocked, FALLBACK_FACES, FONTS_BY_NAME, FONT_MATCHES, LINES_TYPESET,
-        RUNS_TYPESET,
+        CLUSTERS_DRAWN, RUNS_TYPESET,
     };
     use crate::render::atlas::fallback::Lookup;
 
@@ -1428,9 +1458,41 @@ mod tests {
     fn a_new_atlas_typesets_a_line_before_any_row_is_built() {
         let _gpu = crate::render::backend::TEST_GPU.lock();
         let (device, queue) = crate::render::backend::shared_device_and_queue();
-        let before = RUNS_TYPESET.with(std::cell::Cell::get);
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
         let _atlas = crate::render::atlas::Atlas::new(&device, &queue, crate::render::atlas::load_font(&[]), 16.0);
-        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > before, "Atlas::new typeset a warm-up line");
+        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "Atlas::new typeset a warm-up line");
+        assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "Atlas::new drew a warm-up cluster line");
+    }
+
+    /// A primary font without `=` or `>` (Keyboard.ttf has neither) must still
+    /// warm both halves: a fixed `=>` would be skipped by the coverage check in
+    /// `shape_ascii_run` and by `rasterize_cluster_primary`, leaving the first
+    /// CTLine to be paid under the grid lock.
+    #[test]
+    fn the_warm_up_uses_characters_the_primary_font_has() {
+        let font = super::parse_font("/System/Library/Fonts/Keyboard.ttf", 0, false).expect("Keyboard");
+        assert_eq!((font.lookup_glyph_index('='), font.lookup_glyph_index('>')), (0, 0), "premise: lacks '=' and '>'");
+        let bytes = font.warm_up_text().expect("Keyboard has printable ASCII glyphs");
+        assert!(bytes.iter().all(|&b| font.lookup_glyph_index(char::from(b)) != 0), "{bytes:?} are all covered");
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
+        font.warm_line_typesetting(16.0);
+        assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "a ligature line was typeset");
+        assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "a cluster line was drawn");
+    }
+
+    /// A font with fewer than two printable ASCII glyphs never shapes a run, so
+    /// there is nothing to warm.
+    #[test]
+    fn the_warm_up_is_skipped_for_a_font_without_ascii() {
+        let braille = super::parse_font("/System/Library/Fonts/Apple Braille.ttf", 0, false).expect("Apple Braille");
+        assert_eq!(braille.warm_up_text(), None);
+        let typeset = RUNS_TYPESET.with(std::cell::Cell::get);
+        let drawn = CLUSTERS_DRAWN.with(std::cell::Cell::get);
+        braille.warm_line_typesetting(16.0);
+        assert_eq!(RUNS_TYPESET.with(std::cell::Cell::get), typeset);
+        assert_eq!(CLUSTERS_DRAWN.with(std::cell::Cell::get), drawn);
     }
 
     /// The atlas compares the count around a rasterization on its own thread,
