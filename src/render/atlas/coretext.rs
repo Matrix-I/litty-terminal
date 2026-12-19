@@ -540,9 +540,15 @@ impl NativeFont {
         self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, text);
     }
 
-    /// The first two printable ASCII characters the font maps to a glyph, or
-    /// `None` if it has fewer (no run could be shaped with it anyway).
+    /// `=>` if the font has both glyphs, so the warm-up forms a ligature in
+    /// ligature fonts; otherwise the first two printable ASCII characters the
+    /// font maps to a glyph, or `None` if it has fewer (no run could be shaped
+    /// with it anyway).
     fn warm_up_text(&self) -> Option<[u8; 2]> {
+        const LIGATURE: [u8; 2] = *b"=>";
+        if LIGATURE.iter().all(|&b| self.lookup_glyph_index(char::from(b)) != 0) {
+            return Some(LIGATURE);
+        }
         let mut found = [0u8; 2];
         let mut n = 0;
         for b in b'!'..=b'~' {
@@ -1480,6 +1486,14 @@ mod tests {
         font.warm_line_typesetting(16.0);
         assert!(RUNS_TYPESET.with(std::cell::Cell::get) > typeset, "a ligature line was typeset");
         assert!(CLUSTERS_DRAWN.with(std::cell::Cell::get) > drawn, "a cluster line was drawn");
+    }
+
+    /// A font that has `=` and `>` warms with a real ligature candidate, so
+    /// any per-font ligature setup is paid here and not by the first `=>` row.
+    #[test]
+    fn the_warm_up_forms_a_ligature_when_the_primary_font_has_it() {
+        let menlo = super::parse_font("/System/Library/Fonts/Menlo.ttc", 0, false).expect("Menlo");
+        assert_eq!(menlo.warm_up_text(), Some(*b"=>"));
     }
 
     /// A font with fewer than two printable ASCII glyphs never shapes a run, so
