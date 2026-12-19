@@ -107,9 +107,9 @@ jobs:
       - name: X11 swapchain tests (Xvfb, lavapipe)
         if: runner.os == 'Linux'
         # LITTY_REQUIRE_X11 turns a skipped X11 test into a failure.
-        # Also runs the warm overlay builders' zero-allocation check, which
-        # needs a GPU adapter, and the given-up frame checks, which need a
-        # Vulkan device.
+        # Also runs the warm overlay builders' and the size label's
+        # zero-allocation checks, which need a GPU adapter, and the given-up
+        # frame checks, which need a Vulkan device.
         env:
           LITTY_REQUIRE_X11: "1"
         run: >-
@@ -118,6 +118,7 @@ jobs:
           render::renderer::tests::the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size
           render::renderer::tests::resizing_to_the_same_size_keeps_the_swapchain
           render::renderer::ui::warm_overlay_builders_do_not_allocate
+          render::renderer::ui::resize_label_draws_the_size_centred_in_its_pane
           platform::linux::native::x11::tests::root_position_follows_a_move_the_app_did_not_make
           platform::linux::native::x11::tests::request_inner_size_resizes_the_server_window
           platform::linux::native::x11::tests::an_unmapped_window_without_a_position_is_recentred_for_the_requested_size

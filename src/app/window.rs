@@ -203,6 +203,7 @@ fn build_window(
         sync_pending: false,
         winch: super::winch::WinchResignal::default(),
         background_resize: super::winch::BackgroundResize::default(),
+        resize_overlay: super::resize_overlay::ResizeOverlay::default(),
         titles_refreshed_at: std::time::Instant::now(),
         titled_tab: 0,
         requests: WindowRequests {
@@ -623,6 +624,7 @@ pub(super) fn render_active(s: &mut State) {
         &s.search,
         &s.ime.preedit,
         inspector.as_deref(),
+        s.resize_overlay.panes(),
     );
     // Tabs are still sliding, or glyphs drawn before their font was open
     // need their rows rebuilt: ask for the next frame (vsync paces it); idle
@@ -653,13 +655,13 @@ pub(super) fn render_active(s: &mut State) {
     }
 }
 
-/// Bring every pane of `tab` to its rect for a window of `size` cells.
-/// Returns whether a grid changed size.
+/// Bring every pane of `tab` to its rect for a window of `size` cells, labelling the panes that changed in `overlay` when given. Returns whether a grid changed size.
 fn resize_tab(
     tab: &Tab,
     size: (usize, usize),
     cell: (u32, u32),
     winch: &mut super::winch::WinchResignal,
+    mut overlay: Option<&mut super::resize_overlay::ResizeOverlay>,
     now: std::time::Instant,
 ) -> bool {
     let (cw, ch) = cell;
@@ -679,6 +681,9 @@ fn resize_tab(
         if changed {
             p.pty.resize(rect.cols as u16, rect.rows as u16, cw, ch);
             winch.resized(p.id, now);
+            if let Some(overlay) = overlay.as_deref_mut() {
+                overlay.resized(p.id, now);
+            }
             any = true;
         }
     }
@@ -688,12 +693,25 @@ fn resize_tab(
 /// Resize the visible tab now; the others follow once the burst settles
 /// (`sync_all_tabs`), so a window drag re-wraps one tab per step.
 pub(super) fn sync_size(s: &mut State) {
+    sync_visible_size(s, false);
+}
+
+/// `sync_size` for a resize the user makes (split divider keys, window
+/// edge): also label each visible pane whose size changed with its new size.
+/// Not for the window's first sizing, as Ghostty's `after-first`.
+pub(super) fn sync_size_after_user_resize(s: &mut State) {
+    let label = !s.first_frame;
+    sync_visible_size(s, label);
+}
+
+fn sync_visible_size(s: &mut State, label: bool) {
     let bands = s.bands();
     let size = s.renderer.grid_size_for_tabs(bands);
     let cell = s.renderer.cell_size();
     let now = std::time::Instant::now();
     if let Some(tab) = s.tabs.get(s.active) {
-        resize_tab(tab, size, cell, &mut s.winch, now);
+        let overlay = label.then_some(&mut s.resize_overlay);
+        resize_tab(tab, size, cell, &mut s.winch, overlay, now);
     }
     if s.tabs.len() > 1 {
         s.background_resize.schedule(now);
@@ -713,7 +731,7 @@ pub(super) fn sync_all_tabs(s: &mut State) {
     let now = std::time::Instant::now();
     let mut visible_changed = false;
     for (i, tab) in s.tabs.iter().enumerate() {
-        let changed = resize_tab(tab, size, cell, &mut s.winch, now);
+        let changed = resize_tab(tab, size, cell, &mut s.winch, None, now);
         visible_changed |= changed && i == s.active;
     }
     if visible_changed {
@@ -957,7 +975,9 @@ mod title_tests {
 #[cfg(test)]
 mod resize_tests {
     use super::resize_tab;
+    use crate::app::resize_overlay::ResizeOverlay;
     use crate::app::winch::WinchResignal;
+    use crate::split::{Direction, Rect, SplitDirection};
     use crate::terminal::grid::Grid;
     use crate::terminal::pty::Pty;
     use crate::{next_id, Pane, Tab};
@@ -979,12 +999,59 @@ mod resize_tests {
         let (shown, hidden) = (tab(80, 24), tab(80, 24));
         let mut winch = WinchResignal::default();
         let now = std::time::Instant::now();
-        assert!(resize_tab(&shown, (100, 30), (8, 16), &mut winch, now));
+        assert!(resize_tab(&shown, (100, 30), (8, 16), &mut winch, None, now));
         assert_eq!(size(&shown), (100, 30));
         assert_eq!(size(&hidden), (80, 24), "a background tab keeps its size until the burst settles");
-        assert!(!resize_tab(&shown, (100, 30), (8, 16), &mut winch, now), "already at that size");
-        assert!(resize_tab(&hidden, (100, 30), (8, 16), &mut winch, now));
+        assert!(!resize_tab(&shown, (100, 30), (8, 16), &mut winch, None, now), "already at that size");
+        assert!(resize_tab(&hidden, (100, 30), (8, 16), &mut winch, None, now));
         assert_eq!(size(&hidden), (100, 30));
+    }
+
+    fn pane(id: u64) -> Pane {
+        Pane::new(id, Arc::new(Mutex::new(Grid::new(80, 24))),
+            Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap())
+    }
+
+    fn sizes(tab: &Tab) -> Vec<(u64, usize, usize)> {
+        tab.panes.iter().map(|p| { let g = p.grid.lock(); (p.id, g.cols, g.rows) }).collect()
+    }
+
+    #[test]
+    fn resize_tab_labels_only_panes_whose_size_changed() {
+        // 1 | (2 / 3) in a 100x50 window.
+        let mut tab = Tab::new(10, pane(1));
+        tab.panes.push(pane(2));
+        tab.panes.push(pane(3));
+        tab.layout.split_pane(1, 2, SplitDirection::Vertical);
+        tab.layout.split_pane(2, 3, SplitDirection::Horizontal);
+        let now = std::time::Instant::now();
+        let (mut winch, mut overlay) = (WinchResignal::default(), ResizeOverlay::default());
+        assert!(resize_tab(&tab, (100, 50), (8, 16), &mut winch, Some(&mut overlay), now));
+        assert_eq!(sizes(&tab), [(1, 50, 50), (2, 50, 25), (3, 50, 25)]);
+        assert_eq!(overlay.panes(), [1, 2, 3], "every pane left 80x24");
+
+        // Moving the stacked divider changes only panes 2 and 3.
+        let mut overlay = ResizeOverlay::default();
+        assert!(tab.layout.adjust_ratio(3, Direction::Up, Rect { col: 0, row: 0, cols: 100, rows: 50 }));
+        assert!(resize_tab(&tab, (100, 50), (8, 16), &mut winch, Some(&mut overlay), now));
+        assert_eq!(sizes(&tab), [(1, 50, 50), (2, 50, 24), (3, 50, 26)]);
+        assert_eq!(overlay.panes(), [2, 3], "pane 1 kept its size: no label");
+
+        // Same size again: nothing changes, nothing is labelled.
+        let mut overlay = ResizeOverlay::default();
+        assert!(!resize_tab(&tab, (100, 50), (8, 16), &mut winch, Some(&mut overlay), now));
+        assert!(overlay.panes().is_empty());
+    }
+
+    #[test]
+    fn resize_tab_without_an_overlay_still_resizes() {
+        let mut tab = Tab::new(11, pane(4));
+        tab.panes.push(pane(5));
+        tab.layout.split_pane(4, 5, SplitDirection::Vertical);
+        let mut winch = WinchResignal::default();
+        assert!(resize_tab(&tab, (120, 40), (8, 16), &mut winch, None, std::time::Instant::now()));
+        assert_eq!(sizes(&tab), [(4, 60, 40), (5, 60, 40)]);
+        assert!(winch.deadline().is_some(), "the panes were still signalled");
     }
 }
 

@@ -17,6 +17,7 @@ mod keyboard;
 mod pointer;
 mod prewarm;
 mod render_window;
+mod resize_overlay;
 mod search_ui;
 mod state;
 mod tab_anim;
@@ -527,6 +528,14 @@ impl EventHandler<AppEvent> for App {
                 search_due = Some(search_due.map_or(at, |d| d.min(at)));
             }
         }
+        // Size labels hide on time even while output keeps the loop polling
+        // (the early return below skips the per-window deadlines).
+        for s in &mut self.windows {
+            if s.resize_overlay.take_due(now) {
+                s.renderer.invalidate();
+                s.window.request_redraw();
+            }
+        }
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
             return;
@@ -563,6 +572,10 @@ impl EventHandler<AppEvent> for App {
             }
             if let Some(settle) = s.winch.deadline() {
                 deadline = Some(deadline.map_or(settle, |d| d.min(settle)));
+            }
+            // Wake to hide the size labels (hidden above, before the early return).
+            if let Some(hide) = s.resize_overlay.deadline() {
+                deadline = Some(deadline.map_or(hide, |d| d.min(hide)));
             }
             if s.sync_pending {
                 let sync = now + std::time::Duration::from_millis(16);

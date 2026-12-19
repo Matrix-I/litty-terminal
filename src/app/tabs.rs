@@ -3,7 +3,7 @@
 use super::state::State;
 use super::window::refresh_tab_titles;
 use super::window::spawn_pane;
-use super::window::sync_size;
+use super::window::{sync_size, sync_size_after_user_resize};
 use super::window::tab_title;
 use super::tab_tearoff::{follow_torn_window, tear_off_while_dragging};
 use crate::render::renderer::{tab_span, tab_strip_end};
@@ -437,7 +437,7 @@ pub(super) fn resize_active_split(s: &mut State, dir: Direction) {
         return;
     }
     if tab.layout.adjust_ratio(tab.active_pane_id, dir, area) {
-        sync_size(s);
+        sync_size_after_user_resize(s);
         s.renderer.invalidate();
         s.window.request_redraw();
     }

@@ -86,6 +86,8 @@ struct OverlayInputs<'a> {
     search: &'a SearchBar,
     history_search: Option<HistoryView<'a>>,
     inspector: Option<&'a [String]>,
+    /// Panes showing their size after a user resize.
+    resize_labels: &'a [u64],
 }
 
 /// Cell-based overlays stay fixed while open; drop any fractional scroll offset.
@@ -108,6 +110,7 @@ impl Renderer {
         search: &SearchBar,
         preedit: &str,
         inspector: Option<&[String]>,
+        resize_labels: &[u64],
     ) {
         let capture_start = self.frame_capture.as_ref().map(|_| std::time::Instant::now());
         let is_search_open = history_search.is_some_and(|h| h.is_open) || search.is_open;
@@ -172,8 +175,8 @@ impl Renderer {
         self.force_full = false;
         self.last_cursor = active.cursor;
 
-        let overlays = OverlayInputs { preedit, search, history_search, inspector };
-        let cursor = self.collect_overlays(&ctx, active.cursor, &overlays, &mut dirty);
+        let overlays = OverlayInputs { preedit, search, history_search, inspector, resize_labels };
+        let cursor = self.collect_overlays(panes, &ctx, active.cursor, &overlays, &mut dirty);
         // Every grid lock is released: open the fallback fonts glyphs drawn
         // above were waiting for and redraw those glyphs in place.
         if self.atlas.resolve_deferred(&self.queue) {
@@ -434,9 +437,10 @@ impl Renderer {
             }
     }
 
-    /// Link preview, find box, history popup, IME preedit and inspector; returns the cursor to draw.
+    /// Size labels, link preview, find box, history popup, IME preedit and inspector; returns the cursor to draw.
     fn collect_overlays(
         &mut self,
+        panes: &[RenderPane],
         ctx: &FrameCtx,
         active_cur: Option<(usize, usize)>,
         overlays: &OverlayInputs,
@@ -444,7 +448,11 @@ impl Renderer {
     ) -> Option<(usize, usize)> {
         let FrameLayout { cols, top_rows, total_rows, .. } = ctx.layout;
         let hovered_link = ctx.hovered_link;
-        let OverlayInputs { preedit, search, history_search, inspector } = *overlays;
+        let OverlayInputs { preedit, search, history_search, inspector, resize_labels } = *overlays;
+        // Drawn first: the interactive overlays below cover them.
+        for rect in ui::resize_label::labelled(panes, resize_labels) {
+            ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty);
+        }
 
         if let Some((_, link)) = hovered_link
             && total_rows > 0 && cols > 0 {

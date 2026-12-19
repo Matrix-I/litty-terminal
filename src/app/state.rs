@@ -60,6 +60,8 @@ pub(super) struct State {
     pub(super) winch: super::winch::WinchResignal,
     /// Tabs not shown are resized once a resize burst settles.
     pub(super) background_resize: super::winch::BackgroundResize,
+    /// `cols × rows` labels of the panes the last user resize changed.
+    pub(super) resize_overlay: super::resize_overlay::ResizeOverlay,
     /// When tab titles were last recomputed (they also refresh on OSC 0/2/7).
     pub(super) titles_refreshed_at: std::time::Instant,
     /// The tab whose title the window title currently shows.
