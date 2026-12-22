@@ -42,6 +42,7 @@ was not checked.
 | 10 | Structure and small features | Medium | S–M | 4 | 0 |
 | 11 | Low priority | Low | S–M | 14 | 0 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
+| 13 | Improvements | — | S–M | 5 | 0 |
 
 ## Decisions
 
@@ -246,6 +247,30 @@ Take these when working nearby.
   (these benchmarks open windows).
 - [ ] **RV-49** — run the test suite on real Linux at this commit.
 
+## 13. Improvements
+
+Not defects: changes that stop the same kinds of problem from coming back, or
+that help users notice them. RV-50 and RV-51 first; they fit well next to
+group 4.
+
+- [ ] **RV-50** (S) — test the docs against the code: every key, accepted value
+  and default in `docs/guide/configuration.md`, and its example file, must
+  pass through the config parser. No test reads the docs today; this one would
+  have caught RV-12 and RV-13.
+- [ ] **RV-51** (S–M) — show config errors in the app. `Config::load`
+  (`src/config.rs:273`) reports them on stderr only, so a user who starts
+  Litty from the Dock never learns that a line was skipped.
+- [ ] **RV-52** (M) — fuzz the image, VT and regex parsers, and add tests that
+  bound their cost. Today there are a few seeded random tests and some limits
+  (regex scan time, placement count), but none for the cost of an image
+  command or for nesting depth: the class of RV-03, RV-05 and RV-30.
+- [ ] **RV-53** (S–M, Linux) — show update progress. `show_progress_dialog` is
+  empty in `src/platform/linux/dialog.rs:3`, so checking for and installing an
+  update gives no sign of progress.
+- [ ] **RV-54** (S) — `README.md:30` promises full Unicode support, while
+  ISSUE-033 records that Devanagari and some combining marks are not shaped.
+  State the limit, or link the issue.
+
 ## Ideas, not scheduled
 
 Not defects: missing `command`, `env` and config-include keys; remote control;
@@ -264,3 +289,4 @@ stack (`CSI 22/23 t`), DECSTR, DECKPAM and mode 2048.
 | 2026-12-22 | `+bench-perf`, 3 runs | Passed 1 of 3 at load 22–33, see RV-24 |
 | 2026-12-22 | Second pass over all items: code re-read, encoder and image costs re-run, macOS key layouts queried | RV-24 closed; numbers or scope corrected in RV-03, -04, -05, -07, -15, -28, -31, -36 |
 | 2026-12-22 | `+bench-perf` again, 3 runs at load 8 | Passed 3 of 3; 660k–759k lines/s |
+| 2026-12-22 | Added group 13 (RV-50 to RV-54) after checking each against the code | 5 improvements, not started |
