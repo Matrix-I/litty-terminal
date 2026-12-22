@@ -19,6 +19,9 @@ const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// Slack, in elements, below which spare capacity is not worth a realloc.
 const SPARE_CAPACITY_FLOOR: usize = 4096;
 
+/// Bytes `find` scans at a time, from the bottom up.
+const SCAN_CHUNK: usize = 64 * 1024;
+
 /// Upper bound on highlighted matches (keeps memory bounded for `.` and friends).
 pub const MAX_MATCHES: usize = 10_000;
 
@@ -207,6 +210,30 @@ pub(crate) struct HistoryMark {
     pub(crate) columns_len: usize,
 }
 
+/// How `find` can walk the text and still return the full scan's matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scan {
+    /// Chunks starting at a line start: no match contains `\n`.
+    Lines,
+    /// Chunks starting at any char: every match is one char, whatever is around it.
+    Chars,
+    /// The whole text from the top. Matches that span lines pair up from the
+    /// left (`\s\s`) or look around them (`\b\W`), so a later start can change them.
+    Full,
+}
+
+impl Scan {
+    pub(crate) fn of(re: &Regex) -> Scan {
+        if !re.can_match_newline() {
+            Scan::Lines
+        } else if re.matches_one_char() {
+            Scan::Chars
+        } else {
+            Scan::Full
+        }
+    }
+}
+
 impl SearchText {
     /// Heap bytes the three buffers hold.
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -306,10 +333,24 @@ impl SearchText {
         if self.dead.rows >= self.rows.len() || self.dead.columns >= self.columns.len() || self.dead.text >= self.text.len() {
             return Vec::new();
         }
-        if re.can_match_newline() { self.find_full(re) } else { self.find_newest(re) }
+        self.find_by(re, SCAN_CHUNK)
     }
 
-    /// `find` scanning the whole text, for patterns that can match `\n`.
+    fn find_by(&self, re: &Regex, chunk: usize) -> Vec<Selection> {
+        match Scan::of(re) {
+            Scan::Lines => self.find_newest(re, chunk, |floor| self.line_start(floor)),
+            Scan::Chars => self.find_newest(re, chunk, |floor| self.text.floor_char_boundary(floor)),
+            Scan::Full => self.find_full(re),
+        }
+    }
+
+    /// Start of the logical line holding byte `floor`, or the live start.
+    fn line_start(&self, floor: usize) -> usize {
+        let base = self.dead.text;
+        self.text.as_bytes()[base..floor].iter().rposition(|&b| b == b'\n').map_or(base, |i| base + i + 1)
+    }
+
+    /// `find` scanning the whole live text.
     fn find_full(&self, re: &Regex) -> Vec<Selection> {
         // Keep the newest matches: output streams in at the bottom and Enter
         // walks up from there, so the oldest are the ones to drop.
@@ -323,21 +364,17 @@ impl SearchText {
         spans.into_iter().map(|(start, end)| self.selection(start, end)).collect()
     }
 
-    /// `find_full` for a pattern that cannot match `\n`: scan line-aligned
-    /// chunks from the bottom and stop once `MAX_MATCHES` are held. Every chunk
-    /// starts at a line start, so its matches equal the full scan's there.
-    fn find_newest(&self, re: &Regex) -> Vec<Selection> {
-        const CHUNK: usize = 64 * 1024;
-        let bytes = self.text.as_bytes();
+    /// `find_full` for a pattern that may be scanned in parts: take chunks from
+    /// the bottom and stop once `MAX_MATCHES` are held. `cut` moves a chunk start
+    /// down to a byte where the matches equal the full scan's (see `Scan`).
+    fn find_newest(&self, re: &Regex, chunk: usize, cut: impl Fn(usize) -> usize) -> Vec<Selection> {
         let base = self.dead.text;
         let mut end = self.text.len();
         let mut chunks: Vec<std::collections::VecDeque<(usize, usize)>> = Vec::new();
         let mut held = 0;
         while end > base && held < MAX_MATCHES {
-            // Start just after the last `\n` at or before end - CHUNK (or at the live start).
-            let floor = end.saturating_sub(CHUNK).max(base);
-            // A line longer than CHUNK finds no `\n` there and is taken whole.
-            let start = bytes[base..floor].iter().rposition(|&b| b == b'\n').map_or(base, |i| base + i + 1);
+            // A line longer than the chunk has no start in it and is taken whole.
+            let start = cut(end.saturating_sub(chunk).max(base));
             // Only the newest `room` matches of this chunk can survive; a ring
             // keeps a very long line from holding every match, like `find_full`.
             let room = MAX_MATCHES - held;
@@ -354,6 +391,11 @@ impl SearchText {
         }
         let spans: Vec<(usize, usize)> = chunks.into_iter().rev().flatten().collect();
         spans.into_iter().map(|(s, e)| self.selection(s, e)).collect()
+    }
+
+    #[cfg(test)]
+    fn find_by_lines(&self, re: &Regex) -> Vec<Selection> {
+        self.find_newest(re, SCAN_CHUNK, |floor| self.line_start(floor))
     }
 
     /// Inclusive `(line, col)` range of the non-empty match at bytes `start..end`.
@@ -660,7 +702,7 @@ mod tests {
         let snapshot = g.search_text();
         assert!(snapshot.text.len() > 3 * 64 * 1024, "precondition: more than three chunks");
         let re = Regex::new("x").unwrap();
-        let found = snapshot.find_newest(&re);
+        let found = snapshot.find_by_lines(&re);
         assert_eq!(found.len(), MAX_MATCHES);
         assert_eq!(found, snapshot.find_full(&re));
     }
@@ -680,7 +722,7 @@ mod tests {
         let mut results = Vec::with_capacity(2);
         let counts: Vec<usize> = [&small, &large]
             .iter()
-            .map(|s| crate::test_alloc::allocations(|| results.push(s.find_newest(&re))))
+            .map(|s| crate::test_alloc::allocations(|| results.push(s.find_by_lines(&re))))
             .collect();
         for (s, found) in [&small, &large].iter().zip(&results) {
             assert_eq!(found.len(), MAX_MATCHES);
@@ -717,18 +759,141 @@ mod tests {
             for case_insensitive in [false, true] {
                 let re = Regex::with_options(pattern, case_insensitive, true).unwrap();
                 assert!(!re.can_match_newline(), "precondition: {pattern:?} is line-bound");
-                assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "pattern={pattern:?} ci={case_insensitive}");
+                assert_eq!(snapshot.find_by_lines(&re), snapshot.find_full(&re), "pattern={pattern:?} ci={case_insensitive}");
             }
         }
         for literal in ["ab", "tail 4"] {
             let re = Regex::with_options(literal, true, false).unwrap();
-            assert_eq!(snapshot.find_newest(&re), snapshot.find_full(&re), "literal={literal:?}");
+            assert_eq!(snapshot.find_by_lines(&re), snapshot.find_full(&re), "literal={literal:?}");
         }
         let dense = Regex::new(".").unwrap();
         assert_eq!(snapshot.find(&dense).len(), MAX_MATCHES);
         for pattern in ["\\n", "[\\s\\S]{3}", "(?s)a.b"] {
             let re = Regex::new(pattern).unwrap();
-            assert_eq!(snapshot.find(&re), snapshot.find_full(&re), "newline-capable {pattern:?} uses the full scan");
+            assert_eq!(snapshot.find(&re), snapshot.find_full(&re), "newline-capable {pattern:?}");
+        }
+    }
+
+    /// Newline-capable patterns whose matches are single, independent chars.
+    const ONE_CHAR: [&str; 6] = ["\\s", "\\W", "\\D", "[^a]", "(?s).", "\\n"];
+    /// Newline-capable patterns whose matches depend on where the scan starts.
+    const START_DEPENDENT: [&str; 6] = ["\\s\\s", "(?s)..", "[\\s\\S]{3}", "\\b\\W", "\\W$", "a\\s+b"];
+
+    #[test]
+    fn only_one_char_patterns_take_the_char_chunks() {
+        let scan = |p: &str| Scan::of(&Regex::new(p).unwrap());
+        for p in ONE_CHAR {
+            assert_eq!(scan(p), Scan::Chars, "{p:?}");
+        }
+        for p in START_DEPENDENT {
+            assert_eq!(scan(p), Scan::Full, "{p:?}");
+        }
+        for p in [".", "\\S", "x", "\\w+", "^a$"] {
+            assert_eq!(scan(p), Scan::Lines, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn chunked_find_equals_the_full_scan_on_random_text() {
+        const PIECES: [&str; 14] = ["a", "b", "a", "1", "_", "-", " ", "  ", "\r\n", "\r\n", "é", "日", "e\u{301}", "❤️"];
+        let regexes: Vec<(&str, bool, Regex)> = ONE_CHAR
+            .into_iter()
+            .chain(START_DEPENDENT)
+            .flat_map(|p| [false, true].map(|ci| (p, ci, Regex::with_options(p, ci, true).unwrap())))
+            .collect();
+        let mut found = vec![0; regexes.len()];
+        let mut dead_prefixes = 0;
+        for seed in 1..=40u64 {
+            // xorshift64: the same texts on every run.
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random_text = |pieces: usize| -> String {
+                (0..pieces)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        PIECES[(state >> 32) as usize % PIECES.len()]
+                    })
+                    .collect()
+            };
+            // Narrow, so lines soft-wrap; the second part evicts some of the first.
+            let mut g = Grid::with_small_scrollback(9, 4, 50);
+            feed(&mut g, &random_text(300));
+            let snapshot = g.search_text();
+            feed(&mut g, &random_text(60));
+            let snapshot = g.search_text_reusing(snapshot);
+            dead_prefixes += usize::from(snapshot.dead.text > 0);
+            for ((pattern, ci, re), found) in regexes.iter().zip(&mut found) {
+                let full = snapshot.find_full(re);
+                *found += full.len();
+                for chunk in [1, 2, 3, 5, 16, 61] {
+                    assert_eq!(snapshot.find_by(re, chunk), full, "seed={seed} chunk={chunk} pattern={pattern:?} ci={ci}");
+                }
+            }
+        }
+        assert!(found.iter().all(|&n| n > 0), "every pattern matched somewhere: {found:?}");
+        assert!(dead_prefixes > 0, "some snapshots carry evicted lines");
+    }
+
+    #[test]
+    fn capped_char_chunks_keep_the_newest_matches() {
+        // 14 bytes per line: `\n` reaches the cap in the third chunk, denser
+        // patterns inside an earlier one.
+        let mut g = Grid::new(20, 5);
+        let mut text = String::new();
+        for i in 0..14_500 {
+            text.push_str(&format!("é {} 日{}\r\n", i % 10, "_".repeat(5)));
+        }
+        feed(&mut g, &text);
+        let snapshot = g.search_text();
+        assert!(snapshot.text.len() > 3 * SCAN_CHUNK, "precondition: more than three chunks");
+        for pattern in ONE_CHAR {
+            let re = Regex::new(pattern).unwrap();
+            assert_eq!(Scan::of(&re), Scan::Chars);
+            let found = snapshot.find(&re);
+            assert_eq!(found.len(), MAX_MATCHES, "{pattern:?}");
+            assert_eq!(found, snapshot.find_full(&re), "{pattern:?}");
+        }
+    }
+
+    /// Newline-capable one-char patterns: the full scan against `find`'s char
+    /// chunks, on the same snapshot. The scrollback limit is process-global, so
+    /// run it alone by name.
+    #[test]
+    #[ignore = "measurement: run alone with --release --ignored --nocapture"]
+    fn benchmark_find_newline_capable_patterns() {
+        use crate::terminal::grid::set_scrollback_limit;
+        use std::time::{Duration, Instant};
+
+        fn best_of_5<T>(mut f: impl FnMut() -> T) -> Duration {
+            (0..5).map(|_| { let t = Instant::now(); std::hint::black_box(f()); t.elapsed() }).min().unwrap()
+        }
+        const COLS: usize = 160;
+        for limit in [10_000_000usize, 100_000_000] {
+            for name in ["ASCII log", "non-ASCII log", "non-ASCII, one unbroken line"] {
+                set_scrollback_limit(Some(limit));
+                let mut g = Grid::new(COLS, 50);
+                let mut parser = vte::Parser::new();
+                for i in 0..limit / (COLS * std::mem::size_of::<crate::terminal::grid::Cell>()) + 100 {
+                    let line = match name {
+                        "ASCII log" => format!("Log line {i:08} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL path=/usr/lib/libfoo.so.{}\r\n", i % 1000, i % 7),
+                        "non-ASCII log" => format!("Dòng nhật ký {i:08} thời gian 2026-10-29 mã lỗi=ERR_{:04} trạng thái=nghiêm trọng đường dẫn=/usr/lib/libfoo.so.{}\r\n", i % 1000, i % 7),
+                        // One `\s`, at the end, so the cap never stops the scan: the worst case.
+                        _ => "ơ".repeat(COLS),
+                    };
+                    parser.advance(&mut g, line.as_bytes());
+                }
+                set_scrollback_limit(None);
+                let snapshot = g.search_text();
+                eprintln!("limit {limit} B, {name}: {} B of text", snapshot.text.len());
+                for pattern in ["\\s", "\\W", "\\D", "[^a]", "(?s)."] {
+                    let re = Regex::new(pattern).unwrap();
+                    let (before, after) = (best_of_5(|| snapshot.find_full(&re)), best_of_5(|| snapshot.find(&re)));
+                    let found = snapshot.find(&re);
+                    assert_eq!(found, snapshot.find_full(&re));
+                    eprintln!("  {pattern:<6} full {before:>10.1?} | chunked {after:>10.1?} | {} matches", found.len());
+                }
+            }
         }
     }
 }

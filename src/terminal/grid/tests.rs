@@ -2861,7 +2861,7 @@ fn benchmark_search_snapshot_dense_vs_sparse() {
 #[ignore = "measurement: run with --release --ignored --nocapture"]
 fn benchmark_find_keystroke_at_large_scrollback() {
     use crate::terminal::regex_lite::Regex;
-    use crate::terminal::search::SearchText;
+    use crate::terminal::search::{Scan, SearchText};
     use std::time::{Duration, Instant};
 
     fn best_of_3<T>(mut f: impl FnMut() -> T) -> Duration {
@@ -2902,7 +2902,11 @@ fn benchmark_find_keystroke_at_large_scrollback() {
     eprintln!("reuse, 10 new lines:              {ten:?}");
     for pattern in ["e", ".", "ERR_0042", "zzqx", "\\s"] {
         let re = Regex::new(pattern).unwrap();
-        let path = if re.can_match_newline() { "full scan" } else { "bounded" };
+        let path = match Scan::of(&re) {
+            Scan::Lines => "line chunks",
+            Scan::Chars => "char chunks",
+            Scan::Full => "full scan",
+        };
         eprintln!("find {pattern:<10} ({path}): {:?} -> {} matches", best_of_3(|| snapshot.find(&re)), snapshot.find(&re).len());
     }
 

@@ -386,3 +386,18 @@ fn newline_capability_is_exact() {
     assert!(Regex::with_options("a\nb", false, false).unwrap().can_match_newline());
     assert!(!Regex::with_options("A.B", true, false).unwrap().can_match_newline());
 }
+
+#[test]
+fn one_char_patterns_are_recognized() {
+    let one = |p: &str| Regex::new(p).unwrap().matches_one_char();
+    for p in ["\\s", "\\W", "\\D", "[^a]", "(?s).", "\\n", "[\\s\\S]", "(\\s)", "\\s{1}", ".", "x", "日", "(?i)é"] {
+        assert!(one(p), "{p:?} matches exactly one char");
+    }
+    for p in [
+        "\\s\\s", "(?s)..", "[\\s\\S]{3}", "\\s+", "\\s*", "\\s?", "\\b\\W", "\\W$", "^\\s", "\\s\\z", "a\\s+b", "\\b", "\\s|ab", "ab", "日本", "e\u{301}", "()",
+    ] {
+        assert!(!one(p), "{p:?} is not proven to match one char");
+    }
+    assert!(Regex::with_options("é", true, false).unwrap().matches_one_char());
+    assert!(!Regex::with_options("\\s", true, false).unwrap().matches_one_char(), "a literal backslash and s");
+}

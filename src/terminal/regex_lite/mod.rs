@@ -130,6 +130,21 @@ impl Regex {
         }
     }
 
+    /// Whether every match is exactly one char and that char alone decides it
+    /// (no assertion, no repetition), so the matches of any part of a text are
+    /// the whole text's matches there. `false` for patterns not proven so.
+    pub fn matches_one_char(&self) -> bool {
+        match &self.engine {
+            Engine::Literal(finder) => std::str::from_utf8(finder.needle()).is_ok_and(|n| n.chars().count() == 1),
+            Engine::Nfa(prog) => match &prog.insts[prog.start] {
+                Inst::Byte { next, .. } | Inst::Char { next, .. } | Inst::Set { next, .. } | Inst::Any { next, .. } => {
+                    matches!(prog.insts[*next], Inst::Match)
+                }
+                Inst::Assert { .. } | Inst::Split { .. } | Inst::Jump { .. } | Inst::Match => false,
+            },
+        }
+    }
+
     /// Iterate over all non-overlapping matches in `text`.
     pub fn find_iter<'r, 't>(&'r self, text: &'t str) -> Matches<'r, 't> {
         Matches { re: self, text, last_end: 0, last_match_end: None, scratch: None }
