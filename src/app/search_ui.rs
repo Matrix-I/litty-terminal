@@ -41,7 +41,7 @@ enum HistoryCmd {
     /// The bar has no use for the key: only its effective shortcut runs, and
     /// nothing reaches the shell.
     Shortcut,
-    /// Not the bar's key (e.g. `Alt+X`, `Cmd+X`): normal key handling.
+    /// A chord that is not the bar's (e.g. `Alt+X`, `Cmd+X`): `history_chord` decides.
     Pass,
 }
 
@@ -52,7 +52,7 @@ pub(super) enum HistoryKey {
     Consumed,
     /// Run only the key's effective shortcut, never send it to the shell.
     Shortcut,
-    /// Normal key handling.
+    /// Normal key handling, for a chord with a `text:` binding.
     Pass,
 }
 
@@ -89,10 +89,23 @@ fn history_bar_command(key: &Key, m: keymap::Mods) -> HistoryCmd {
     }
 }
 
+/// What the bar does with a chord it has no key of its own for (`HistoryCmd::Pass`).
+/// Such a chord never reaches the shell unbound: only a bound one does anything.
+fn history_chord(platform: keymap::Platform, keybinds: &[(keymap::Trigger, keymap::Binding)], unshifted: &Key, logical: &Key, m: keymap::Mods) -> HistoryKey {
+    if matches!(keymap::user_binding(keybinds, unshifted, logical, m), Some(keymap::Binding::Text(_))) {
+        // The user asked for these bytes; normal handling writes them.
+        HistoryKey::Pass
+    } else if keymap::history_bar_action(platform, keybinds, unshifted, logical, m).is_some() {
+        HistoryKey::Shortcut
+    } else {
+        HistoryKey::Consumed
+    }
+}
+
 /// Keys while the history search popup is open (paste is handled by the caller).
-/// `Pass` for keys the popup does not use (e.g. `Cmd+1`, `Alt+X`), which then go
-/// through normal handling.
-pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mods) -> HistoryKey {
+/// Keys the popup does not use never reach the shell, apart from a `text:`
+/// binding on an `Alt` or `Cmd` chord (`Pass`). `unshifted` matches keybinds.
+pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Key, m: keymap::Mods) -> HistoryKey {
     let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
     let hs = &mut s.history_search;
     match history_bar_command(key, m) {
@@ -121,7 +134,7 @@ pub(super) fn handle_history_search_key(s: &mut State, key: &Key, m: keymap::Mod
         HistoryCmd::Type => {
             hs.type_key(key, m);
         }
-        HistoryCmd::Pass => return HistoryKey::Pass,
+        HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),
         HistoryCmd::Shortcut => return HistoryKey::Shortcut,
     }
     s.renderer.invalidate();
@@ -359,6 +372,33 @@ mod tests {
         assert_eq!(history_bar_command(&named(NamedKey::Enter), SHIFT), HistoryCmd::Accept { run: true });
         assert_eq!(history_bar_command(&named(NamedKey::Tab), SHIFT), HistoryCmd::Accept { run: false });
         assert_eq!(history_bar_command(&named(NamedKey::Backspace), CTRL), HistoryCmd::Backspace);
+    }
+
+    #[test]
+    fn history_bar_consumes_unbound_chords_and_runs_bound_ones() {
+        use keymap::Platform::{Linux, MacOs};
+        const CMD: keymap::Mods = keymap::Mods { sup: true, ..NONE };
+        let bind = |trigger: &str, action: &str| {
+            (keymap::parse_trigger(trigger).unwrap(), keymap::parse_binding(action).unwrap())
+        };
+        let chord = |p, binds: &[_], c: &str, m| history_chord(p, binds, &ch(c), &ch(c), m);
+        for p in [MacOs, Linux] {
+            assert_eq!(history_bar_command(&ch("x"), ALT), HistoryCmd::Pass);
+            assert_eq!(chord(p, &[], "x", ALT), HistoryKey::Consumed, "{p:?} Alt+x");
+            assert_eq!(chord(p, &[], "x", CMD), HistoryKey::Consumed, "{p:?} Cmd+x");
+            assert_eq!(chord(p, &[], "1", CMD), HistoryKey::Shortcut, "{p:?} Cmd+1");
+            assert_eq!(chord(p, &[bind("alt+x", "new_tab")], "x", ALT), HistoryKey::Shortcut, "{p:?}");
+            assert_eq!(chord(p, &[bind("cmd+x", "new_tab")], "x", CMD), HistoryKey::Shortcut, "{p:?}");
+            // `text:` writes its bytes through normal handling, as it always has.
+            assert_eq!(chord(p, &[bind("alt+x", "text:hi")], "x", ALT), HistoryKey::Pass, "{p:?}");
+            assert_eq!(chord(p, &[bind("alt+x", "ignore")], "x", ALT), HistoryKey::Consumed, "{p:?}");
+            // An unbound built-in would otherwise reach the shell.
+            assert_eq!(chord(p, &[bind("cmd+1", "unbind")], "1", CMD), HistoryKey::Consumed, "{p:?}");
+            assert_eq!(history_bar_command(&ch("s"), ALT), HistoryCmd::ToggleSort);
+        }
+        // Alt+1 selects a tab on Linux only.
+        assert_eq!(chord(Linux, &[], "1", ALT), HistoryKey::Shortcut);
+        assert_eq!(chord(MacOs, &[], "1", ALT), HistoryKey::Consumed);
     }
 
     #[test]

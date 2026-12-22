@@ -46,7 +46,7 @@ pub(super) fn handle_key(
             consume_key(s, ev);
             return;
         }
-        match handle_history_search_key(s, &ev.logical, m) {
+        match handle_history_search_key(s, &ev.unshifted, &ev.logical, m) {
             HistoryKey::Consumed => {
                 consume_key(s, ev);
                 return;
