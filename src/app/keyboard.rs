@@ -9,6 +9,7 @@ use super::state::State;
 use super::terminal_io::write_pane_input;
 use super::terminal_io::write_pty;
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -37,22 +38,23 @@ pub(super) fn handle_key(
         s.pointer.mouse_hidden = true;
     }
     s.cursor_blink_epoch = std::time::Instant::now();
+    let key = shortcut_key(&s.config.keybinds, ev, m);
 
     if s.history_search.is_open {
         // A key pastes here exactly when its effective binding is paste (user
         // `keybind` first).
-        if keymap::history_bar_pastes(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m) {
+        if keymap::history_bar_pastes(keymap::PLATFORM, &s.config.keybinds, &key.unshifted, &key.logical, m) {
             paste_into_history(s);
             consume_key(s, ev);
             return;
         }
-        match handle_history_search_key(s, &ev.unshifted, &ev.logical, m) {
+        match handle_history_search_key(s, &key.unshifted, &key.logical, m) {
             HistoryKey::Consumed => {
                 consume_key(s, ev);
                 return;
             }
             HistoryKey::Shortcut => {
-                if let Some(action) = keymap::history_bar_action(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m) {
+                if let Some(action) = keymap::history_bar_action(keymap::PLATFORM, &s.config.keybinds, &key.unshifted, &key.logical, m) {
                     run_action(s, action, waker);
                 }
                 consume_key(s, ev);
@@ -68,12 +70,12 @@ pub(super) fn handle_key(
         // but nothing reaches the shell. Paste and fall-through keys follow the
         // effective binding (user `keybind` first).
         consume_key(s, ev);
-        match keymap::find_box_key(keymap::PLATFORM, &s.config.keybinds, &ev.unshifted, &ev.logical, m, alt_screen) {
+        match keymap::find_box_key(keymap::PLATFORM, &s.config.keybinds, &key.unshifted, &key.logical, m, alt_screen) {
             keymap::FindBoxKey::Paste => {
                 run_action(s, keymap::Action::Paste, waker);
             }
             keymap::FindBoxKey::Box(action) => {
-                if !handle_search_key(s, &ev.logical, m)
+                if !handle_search_key(s, &key.logical, m)
                     && let Some(action) = action {
                         run_action(s, action, waker);
                     }
@@ -82,7 +84,7 @@ pub(super) fn handle_key(
         return;
     }
     // User `keybind` entries come first; the last matching one wins.
-    let user_binding = keymap::user_binding(&s.config.keybinds, &ev.unshifted, &ev.logical, m).cloned();
+    let user_binding = keymap::user_binding(&s.config.keybinds, &key.unshifted, &key.logical, m).cloned();
     let builtin = match user_binding {
         Some(keymap::Binding::Action(action)) => {
             run_action(s, action, waker);
@@ -102,7 +104,7 @@ pub(super) fn handle_key(
             return;
         }
         Some(keymap::Binding::Unbind) => None,
-        None => keymap::resolve(keymap::PLATFORM, &ev.logical, m, alt_screen),
+        None => keymap::resolve(keymap::PLATFORM, &key.logical, m, alt_screen),
     };
     if let Some(action) = builtin
         && run_action(s, action, waker) {
@@ -120,7 +122,7 @@ pub(super) fn handle_key(
     };
     let pane_id = pane.id;
     if let Some(ai) = s.ai.get_mut(&pane_id).filter(|a| a.busy) {
-        let cancel = keymap::ai_cancel(&ev.logical, m);
+        let cancel = keymap::ai_cancel(&key.logical, m);
         if cancel {
             ai.cancel_request();
             if ai.authorized.take().is_some() {
@@ -146,7 +148,7 @@ pub(super) fn handle_key(
                 (g.modes.app_cursor, g.kitty_keyboard_flags(), g.modes.modify_other_keys)
             };
             if let Some(bytes) =
-                encode_terminal_key(ev, m, s.locks, app_cursor, kitty_flags, modify_other_keys)
+                encode_terminal_key(ev, m, lock_state(s.locks, kitty_flags), app_cursor, kitty_flags, modify_other_keys)
             {
                 ai.enqueue(&bytes);
             }
@@ -190,7 +192,7 @@ pub(super) fn handle_key(
             ai.prompt_epoch = epoch;
         }
     } else if m.ctrl
-        && matches!(&ev.logical,Key::Character(ch) if ch.eq_ignore_ascii_case("c"))
+        && matches!(&key.logical,Key::Character(ch) if ch.eq_ignore_ascii_case("c"))
         && let Some(ai) = s.ai.get_mut(&pane_id)
     {
         ai.suggestion = None;
@@ -211,7 +213,7 @@ pub(super) fn handle_key(
             g.reset_display();
         }
 
-        let ctrl_u_bytes = match &ev.logical {
+        let ctrl_u_bytes = match &key.logical {
             // Ctrl+U at a prompt: delete back to the prompt only (vim keeps its half-page scroll).
             Key::Character(ch) if m == (keymap::Mods { ctrl: true, ..Default::default() }) && ch.eq_ignore_ascii_case("u") => {
                 if !g.alt_active {
@@ -246,7 +248,7 @@ pub(super) fn handle_key(
         return;
     }
 
-    let bytes=encode_terminal_key(ev,m,s.locks,app_cursor,kitty_flags,modify_other_keys);
+    let bytes=encode_terminal_key(ev,m,lock_state(s.locks, kitty_flags),app_cursor,kitty_flags,modify_other_keys);
     if let Some(bytes) = &bytes {
         write_pty(pane, bytes);
     }
@@ -254,6 +256,19 @@ pub(super) fn handle_key(
         s.inspector.last_key = describe_key(&ev.logical, m, bytes.as_deref());
         s.window.request_redraw();
     }
+}
+
+/// The key Litty's own shortcuts and bars see for a press. A user `keybind` that
+/// names the typed letter keeps it.
+fn shortcut_key<'a>(
+    keybinds: &[(keymap::Trigger, keymap::Binding)],
+    ev: &'a KeyInput,
+    m: keymap::Mods,
+) -> Cow<'a, KeyInput> {
+    if keymap::user_binding(keybinds, &ev.unshifted, &ev.logical, m).is_some() {
+        return Cow::Borrowed(ev);
+    }
+    keymap::latin_chord(ev, m).map_or(Cow::Borrowed(ev), Cow::Owned)
 }
 
 /// An Enter at a prompt that the AI bridge takes over.
@@ -310,6 +325,14 @@ pub(super) fn encode_terminal_key(
     kitty_flags: u8,
     modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
+    // A program that disambiguates keys is told the letter typed, plus the US key
+    // if it asked for alternates. Every other encoding only knows Latin chords.
+    let latin = if kitty_flags & (keymap::KITTY_DISAMBIGUATE | keymap::KITTY_REPORT_ALL) == 0 {
+        keymap::latin_chord(ev, m)
+    } else {
+        None
+    };
+    let ev = latin.as_ref().unwrap_or(ev);
     if kitty_flags != 0 {
         let kind = if ev.repeat {
             keymap::KeyKind::Repeat
@@ -408,13 +431,13 @@ pub(super) fn handle_key_release(s: &mut State, ev: &KeyInput, m: keymap::Mods) 
     if kitty_flags & keymap::KITTY_REPORT_EVENTS == 0 {
         return;
     }
-    let key = kitty_key(ev, keymap::KeyKind::Release, s.locks);
+    let key = kitty_key(ev, keymap::KeyKind::Release, lock_state(s.locks, kitty_flags));
     if let Some(bytes) = keymap::encode_kitty(keymap::PLATFORM, &key, m, kitty_flags, app_cursor) {
         write_pty(pane, &bytes);
     }
 }
 
-pub(super) fn kitty_key<'a>(ev: &'a KeyInput, kind: keymap::KeyKind, inferred: u8) -> keymap::KittyKey<'a> {
+pub(super) fn kitty_key<'a>(ev: &'a KeyInput, kind: keymap::KeyKind, locks: u8) -> keymap::KittyKey<'a> {
     keymap::KittyKey {
         key: &ev.logical,
         unshifted: &ev.unshifted,
@@ -422,13 +445,20 @@ pub(super) fn kitty_key<'a>(ev: &'a KeyInput, kind: keymap::KeyKind, inferred: u
         location: ev.location,
         text: ev.text.as_deref(),
         kind,
-        // Key events carry no lock state: macOS reads Caps Lock from AppKit (and has no
-        // Num Lock), elsewhere it is inferred from the keys typed.
-        locks: if cfg!(target_os = "macos") {
-            if platform::caps_lock() { keymap::KITTY_CAPS_LOCK } else { 0 }
-        } else {
-            inferred
-        },
+        locks,
+    }
+}
+
+/// The lock state a Kitty escape reports; other encodings do not use it. Key
+/// events carry none: macOS reads Caps Lock from AppKit (and has no Num Lock),
+/// elsewhere it is inferred from the keys typed.
+fn lock_state(inferred: u8, kitty_flags: u8) -> u8 {
+    if kitty_flags == 0 {
+        0
+    } else if cfg!(target_os = "macos") {
+        if platform::caps_lock() { keymap::KITTY_CAPS_LOCK } else { 0 }
+    } else {
+        inferred
     }
 }
 
@@ -540,5 +570,72 @@ mod tests {
         feed(&mut g, "\x1b[?1049h");
         assert_eq!(inspect_enter(&mut g, true, "yo").intercept, None);
         assert!(!g.ai.armed && g.ai.request.is_none());
+    }
+
+    fn press(physical: crate::input::KeyCode, ch: &str, unshifted: &str) -> KeyInput {
+        KeyInput {
+            logical: Key::Character(ch.into()),
+            unshifted: Key::Character(unshifted.into()),
+            physical: crate::input::PhysicalKey::Code(physical),
+            location: crate::input::KeyLocation::Standard,
+            text: Some(ch.into()),
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    /// The bytes a plain shell (no Kitty, no modifyOtherKeys) receives.
+    fn legacy_bytes(ev: &KeyInput, m: keymap::Mods) -> Option<Vec<u8>> {
+        encode_terminal_key(ev, m, 0, false, 0, 0)
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_on_a_non_latin_layout() {
+        let ctrl = keymap::Mods { ctrl: true, ..Default::default() };
+        // What the C key types on the Russian, Greek, Hebrew and Arabic layouts.
+        let sent: Vec<_> = ["\u{441}", "\u{3c8}", "\u{5d1}", "\u{630}"]
+            .map(|c| (c, legacy_bytes(&press(crate::input::KeyCode::KeyC, c, c), ctrl)))
+            .into();
+        let expected: Vec<_> = sent.iter().map(|&(c, _)| (c, Some(vec![3]))).collect();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn a_non_latin_ctrl_chord_reaches_programs_with_enhanced_keys() {
+        use crate::input::KeyCode::KeyC;
+        let ctrl = keymap::Mods { ctrl: true, ..Default::default() };
+        let es = press(KeyC, "\u{441}", "\u{441}");
+        assert_eq!(encode_terminal_key(&es, ctrl, 0, false, 0, 1).as_deref(), Some(&b"\x03"[..]), "modifyOtherKeys 1");
+        assert_eq!(encode_terminal_key(&es, ctrl, 0, false, 0, 2).as_deref(), Some(&b"\x1b[27;5;99~"[..]), "modifyOtherKeys 2");
+        // Event reporting alone keeps the legacy bytes.
+        assert_eq!(encode_terminal_key(&es, ctrl, 0, false, keymap::KITTY_REPORT_EVENTS, 0).as_deref(), Some(&b"\x03"[..]));
+        // A program that disambiguates keys gets the letter typed, as before.
+        assert_eq!(encode_terminal_key(&es, ctrl, 0, false, keymap::KITTY_DISAMBIGUATE, 0).as_deref(), Some(&b"\x1b[1089;5u"[..]));
+    }
+
+    #[test]
+    fn shortcuts_work_on_a_non_latin_layout() {
+        use crate::input::KeyCode::{KeyC, KeyV};
+        use keymap::{Action, Platform};
+        let ctrl_shift = keymap::Mods { ctrl: true, shift: true, ..Default::default() };
+        let cmd = keymap::Mods { sup: true, ..Default::default() };
+        // Linux: Ctrl+Shift+C copies instead of interrupting.
+        let ev = press(KeyC, "\u{421}", "\u{441}");
+        let key = shortcut_key(&[], &ev, ctrl_shift);
+        assert_eq!(keymap::resolve(Platform::Linux, &key.logical, ctrl_shift, false), Some(Action::Copy));
+        // macOS: Cmd already types Latin; a user keybind matches the base key.
+        let bind = [(keymap::parse_trigger("cmd+v").unwrap(), keymap::Binding::Ignore)];
+        let ev = press(KeyV, "v", "\u{43c}");
+        let key = shortcut_key(&bind, &ev, cmd);
+        assert_eq!(keymap::user_binding(&bind, &key.unshifted, &key.logical, cmd), Some(&keymap::Binding::Ignore));
+    }
+
+    #[test]
+    fn a_keybind_for_the_typed_letter_wins_over_its_us_key() {
+        let ctrl = keymap::Mods { ctrl: true, ..Default::default() };
+        let bind = [(keymap::parse_trigger("ctrl+\u{441}").unwrap(), keymap::Binding::Ignore)];
+        let ev = press(crate::input::KeyCode::KeyC, "\u{441}", "\u{441}");
+        assert_eq!(shortcut_key(&bind, &ev, ctrl).logical, Key::Character("\u{441}".into()));
+        assert_eq!(shortcut_key(&[], &ev, ctrl).logical, Key::Character("c".into()));
     }
 }

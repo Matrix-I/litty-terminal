@@ -219,6 +219,61 @@ pub(super) fn key_text(characters: Option<String>) -> Option<String> {
     characters.filter(|s| !s.chars().any(|c| APPKIT_FUNCTION_KEYS.contains(&c)))
 }
 
+/// The position of a key, from its `kVK_ANSI_*` virtual key code.
+fn physical_key(key_code: u16) -> PhysicalKey {
+    match key_code {
+        0 => PhysicalKey::Code(KeyCode::KeyA),
+        11 => PhysicalKey::Code(KeyCode::KeyB),
+        8 => PhysicalKey::Code(KeyCode::KeyC),
+        2 => PhysicalKey::Code(KeyCode::KeyD),
+        14 => PhysicalKey::Code(KeyCode::KeyE),
+        3 => PhysicalKey::Code(KeyCode::KeyF),
+        5 => PhysicalKey::Code(KeyCode::KeyG),
+        4 => PhysicalKey::Code(KeyCode::KeyH),
+        34 => PhysicalKey::Code(KeyCode::KeyI),
+        38 => PhysicalKey::Code(KeyCode::KeyJ),
+        40 => PhysicalKey::Code(KeyCode::KeyK),
+        37 => PhysicalKey::Code(KeyCode::KeyL),
+        46 => PhysicalKey::Code(KeyCode::KeyM),
+        45 => PhysicalKey::Code(KeyCode::KeyN),
+        31 => PhysicalKey::Code(KeyCode::KeyO),
+        35 => PhysicalKey::Code(KeyCode::KeyP),
+        12 => PhysicalKey::Code(KeyCode::KeyQ),
+        15 => PhysicalKey::Code(KeyCode::KeyR),
+        1 => PhysicalKey::Code(KeyCode::KeyS),
+        17 => PhysicalKey::Code(KeyCode::KeyT),
+        32 => PhysicalKey::Code(KeyCode::KeyU),
+        9 => PhysicalKey::Code(KeyCode::KeyV),
+        13 => PhysicalKey::Code(KeyCode::KeyW),
+        7 => PhysicalKey::Code(KeyCode::KeyX),
+        16 => PhysicalKey::Code(KeyCode::KeyY),
+        6 => PhysicalKey::Code(KeyCode::KeyZ),
+        18 => PhysicalKey::Code(KeyCode::Digit1),
+        19 => PhysicalKey::Code(KeyCode::Digit2),
+        20 => PhysicalKey::Code(KeyCode::Digit3),
+        21 => PhysicalKey::Code(KeyCode::Digit4),
+        23 => PhysicalKey::Code(KeyCode::Digit5),
+        22 => PhysicalKey::Code(KeyCode::Digit6),
+        26 => PhysicalKey::Code(KeyCode::Digit7),
+        28 => PhysicalKey::Code(KeyCode::Digit8),
+        25 => PhysicalKey::Code(KeyCode::Digit9),
+        29 => PhysicalKey::Code(KeyCode::Digit0),
+        24 => PhysicalKey::Code(KeyCode::Equal),
+        27 => PhysicalKey::Code(KeyCode::Minus),
+        30 => PhysicalKey::Code(KeyCode::BracketRight),
+        33 => PhysicalKey::Code(KeyCode::BracketLeft),
+        39 => PhysicalKey::Code(KeyCode::Quote),
+        41 => PhysicalKey::Code(KeyCode::Semicolon),
+        42 => PhysicalKey::Code(KeyCode::Backslash),
+        43 => PhysicalKey::Code(KeyCode::Comma),
+        44 => PhysicalKey::Code(KeyCode::Slash),
+        47 => PhysicalKey::Code(KeyCode::Period),
+        50 => PhysicalKey::Code(KeyCode::Backquote),
+        49 => PhysicalKey::Code(KeyCode::Space),
+        other => PhysicalKey::Code(KeyCode::Other(other as u32)),
+    }
+}
+
 /// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
 ///
 /// # Safety
@@ -281,46 +336,7 @@ pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
         logical.clone()
     };
 
-    let physical = match key_code {
-        0 => PhysicalKey::Code(KeyCode::KeyA),
-        11 => PhysicalKey::Code(KeyCode::KeyB),
-        8 => PhysicalKey::Code(KeyCode::KeyC),
-        2 => PhysicalKey::Code(KeyCode::KeyD),
-        14 => PhysicalKey::Code(KeyCode::KeyE),
-        3 => PhysicalKey::Code(KeyCode::KeyF),
-        5 => PhysicalKey::Code(KeyCode::KeyG),
-        4 => PhysicalKey::Code(KeyCode::KeyH),
-        34 => PhysicalKey::Code(KeyCode::KeyI),
-        38 => PhysicalKey::Code(KeyCode::KeyJ),
-        40 => PhysicalKey::Code(KeyCode::KeyK),
-        37 => PhysicalKey::Code(KeyCode::KeyL),
-        46 => PhysicalKey::Code(KeyCode::KeyM),
-        45 => PhysicalKey::Code(KeyCode::KeyN),
-        31 => PhysicalKey::Code(KeyCode::KeyO),
-        35 => PhysicalKey::Code(KeyCode::KeyP),
-        12 => PhysicalKey::Code(KeyCode::KeyQ),
-        15 => PhysicalKey::Code(KeyCode::KeyR),
-        1 => PhysicalKey::Code(KeyCode::KeyS),
-        17 => PhysicalKey::Code(KeyCode::KeyT),
-        32 => PhysicalKey::Code(KeyCode::KeyU),
-        9 => PhysicalKey::Code(KeyCode::KeyV),
-        13 => PhysicalKey::Code(KeyCode::KeyW),
-        7 => PhysicalKey::Code(KeyCode::KeyX),
-        16 => PhysicalKey::Code(KeyCode::KeyY),
-        6 => PhysicalKey::Code(KeyCode::KeyZ),
-        18 => PhysicalKey::Code(KeyCode::Digit1),
-        19 => PhysicalKey::Code(KeyCode::Digit2),
-        20 => PhysicalKey::Code(KeyCode::Digit3),
-        21 => PhysicalKey::Code(KeyCode::Digit4),
-        23 => PhysicalKey::Code(KeyCode::Digit5),
-        22 => PhysicalKey::Code(KeyCode::Digit6),
-        26 => PhysicalKey::Code(KeyCode::Digit7),
-        28 => PhysicalKey::Code(KeyCode::Digit8),
-        25 => PhysicalKey::Code(KeyCode::Digit9),
-        29 => PhysicalKey::Code(KeyCode::Digit0),
-        49 => PhysicalKey::Code(KeyCode::Space),
-        other => PhysicalKey::Code(KeyCode::Other(other as u32)),
-    };
+    let physical = physical_key(key_code);
 
         KeyInput {
             logical,
@@ -446,5 +462,15 @@ mod tests {
         assert_eq!(scroll_phase(0, PHASE_BEGAN), TouchPhase::Started, "momentum start");
         assert_eq!(scroll_phase(0, CHANGED), TouchPhase::Moved);
         assert_eq!(scroll_phase(0, PHASE_ENDED), TouchPhase::Ended);
+    }
+
+    #[test]
+    fn punctuation_keys_have_a_position() {
+        let codes = [24, 27, 30, 33, 39, 41, 42, 43, 44, 47, 50].map(|c| physical_key(c).code());
+        use KeyCode::*;
+        let expected = [Equal, Minus, BracketRight, BracketLeft, Quote, Semicolon, Backslash, Comma, Slash, Period, Backquote];
+        assert_eq!(codes, expected.map(Some));
+        assert_eq!(physical_key(8), PhysicalKey::Code(KeyC));
+        assert_eq!(physical_key(10), PhysicalKey::Code(Other(10)), "ISO section key");
     }
 }
