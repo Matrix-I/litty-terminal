@@ -70,6 +70,7 @@ working `target/` keeps its cache.
 scratch=$(mktemp -d)
 CARGO_TARGET_DIR="$scratch" cargo build --timings
 # Report: $scratch/cargo-timings/cargo-timing.html
+# Afterwards: rm -rf "$scratch"
 ```
 
 In the report, read the unit table for the slowest crates and build scripts,
