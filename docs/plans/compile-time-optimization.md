@@ -95,7 +95,7 @@ below whose payoff is shown by a before/after measurement.
 
 ## 4. Open Items
 
-### Task 1: Document which profile to use
+### Task 1: Document which profile to use — done (2026-12-22)
 * **Problem:** `release` costs 34 s while `fast-release` costs 17 s; the
   difference is not documented.
 * **Proposal:** Add a short note to `docs/development/building.md`: use `dev` for
@@ -103,12 +103,16 @@ below whose payoff is shown by a before/after measurement.
   only for shipping and for `README` badge numbers (binary size and RAM can
   differ between the two).
 * **Done when:** the note exists and links to this table.
+* **Result:** "Which Profile to Use" in
+  [building.md](../development/building.md).
 
-### Task 2: Document `cargo build --timings`
+### Task 2: Document `cargo build --timings` — done (2026-12-22)
 * **Proposal:** One paragraph in `docs/development/building.md` on running
   `cargo build --timings` with a scratch `CARGO_TARGET_DIR` (never
   `cargo clean` on the working target dir) and reading the HTML report.
 * **Done when:** documented; no helper script needed.
+* **Result:** the profiling section of
+  [building.md](../development/building.md) now uses a scratch target dir.
 
 ### Task 3: Drop the CI mold step (Linux job) — in progress
 * **Problem:** `.github/workflows/ci.yml` ran `apt-get update` and

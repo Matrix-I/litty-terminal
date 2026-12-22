@@ -24,6 +24,18 @@ cargo test
 cargo build --release
 ```
 
+## Which Profile to Use
+
+| Profile | Command | Use it for |
+|---|---|---|
+| `dev` | `cargo build` | The edit, build and test loop. |
+| `fast-release` | `cargo build --profile fast-release` | Local performance and RAM checks: thin LTO builds in about half the time of `release`. |
+| `release` | `cargo build --release` | Shipping, and the `README` badge numbers. |
+
+Do not take badge numbers from `fast-release`: binary size and RAM can differ
+from `release`. Measured build times are in the
+[compile-time baseline](../plans/compile-time-optimization.md#1-baseline-2026-11-07).
+
 ## Fast Inner-Loop Builds & Compile-Time Optimization
 
 To accelerate iterative builds and debug cycles:
@@ -50,11 +62,18 @@ export RUSTC_WRAPPER=sccache
 ```
 
 ### 3. Profiling Compile Times (`cargo build --timings`)
-To inspect pipeline bottlenecks and crate compilation graphs:
+To inspect pipeline bottlenecks and crate compilation graphs, use a scratch
+target directory: a clean build is then timed without `cargo clean`, and the
+working `target/` keeps its cache.
+
 ```bash
-cargo build --timings
-# Report generated at target/cargo-timings/cargo-timing.html
+scratch=$(mktemp -d)
+CARGO_TARGET_DIR="$scratch" cargo build --timings
+# Report: $scratch/cargo-timings/cargo-timing.html
 ```
+
+In the report, read the unit table for the slowest crates and build scripts,
+and the graph for stretches where only one unit is compiling.
 
 ## macOS Application Bundle & DMG
 
