@@ -159,6 +159,26 @@ fn install_hint() -> &'static str {
     }
 }
 
+/// The `auto-update = check` notification. A blocked install gets the
+/// blocker's advice. If the blocker check failed the normal hint stays:
+/// following it reports that error.
+fn check_notification(version: &Version, blocker: Result<Option<SelfUpdateBlocker>, String>) -> String {
+    let hint = match blocker {
+        Ok(Some(blocker)) => blocker.hint(),
+        Ok(None) | Err(_) => install_hint(),
+    };
+    format!("v{version} is available. {hint}")
+}
+
+/// What `litty +check-update` says about getting an available update; like
+/// `check_notification`, a failed blocker check keeps the normal hint.
+fn cli_install_advice(blocker: Result<Option<SelfUpdateBlocker>, String>) -> String {
+    match blocker {
+        Ok(Some(blocker)) => format!("This copy of Litty cannot update itself. {}", blocker.hint()),
+        Ok(None) | Err(_) => "Run `litty +update` to automatically download and install this update.".into(),
+    }
+}
+
 /// What `auto-update = download` does with an available update.
 enum DownloadStep {
     /// Only announce it, like `check`: this Litty cannot replace itself (ISSUE-018).
@@ -284,7 +304,7 @@ pub fn check_on_startup(mode: AutoUpdateMode, channel: AutoUpdateChannel) {
             AutoUpdateMode::Check => {
                 crate::platform::process::show_notification(
                     "Litty Update Available",
-                    &format!("v{} is available. {}", release.version, install_hint()),
+                    &check_notification(&release.version, self_update_blocker()),
                 );
             }
             AutoUpdateMode::Download => match download_step(&release.version, self_update_blocker()) {
@@ -318,7 +338,7 @@ pub fn cli_check_update() {
             if release.version > current {
                 outln!("\n⚡ An update is available: v{current} -> v{}", release.version);
                 outln!("Release URL: {}", release.html_url);
-                outln!("\nRun `litty +update` to automatically download and install this update.");
+                outln!("\n{}", cli_install_advice(self_update_blocker()));
             } else {
                 outln!("\n✓ You are running the latest version of Litty.");
             }
@@ -448,6 +468,38 @@ mod tests {
         }
         assert!(matches!(download_step(&v, Ok(None)), Ok(DownloadStep::Prefetch)));
         assert!(matches!(download_step(&v, Err("x".into())), Err(e) if e == "x"));
+    }
+
+    fn homebrew() -> SelfUpdateBlocker {
+        SelfUpdateBlocker::PackageManaged {
+            target: "/opt/homebrew/Cellar/litty/1.0/bin/litty".into(),
+            dir: "/opt/homebrew/Cellar/litty/1.0/bin".into(),
+            manager: install::PackageManager::Homebrew,
+        }
+    }
+
+    /// Both texts used to send a blocked install to an update that refuses.
+    #[test]
+    fn the_update_notification_gives_advice_that_works() {
+        let v = Version::parse("9.9.9").unwrap();
+        assert_eq!(
+            check_notification(&v, Ok(Some(homebrew()))),
+            "v9.9.9 is available. Update it with Homebrew (`brew upgrade litty`)."
+        );
+        let normal = format!("v9.9.9 is available. {}", install_hint());
+        assert_eq!(check_notification(&v, Ok(None)), normal);
+        assert_eq!(check_notification(&v, Err("x".into())), normal);
+    }
+
+    #[test]
+    fn check_update_gives_advice_that_works() {
+        assert_eq!(
+            cli_install_advice(Ok(Some(homebrew()))),
+            "This copy of Litty cannot update itself. Update it with Homebrew (`brew upgrade litty`)."
+        );
+        let normal = "Run `litty +update` to automatically download and install this update.";
+        assert_eq!(cli_install_advice(Ok(None)), normal);
+        assert_eq!(cli_install_advice(Err("x".into())), normal);
     }
 
     /// The dialog for v9.9.9 on v1.0.0, and what each of its buttons does.
