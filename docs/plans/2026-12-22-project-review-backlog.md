@@ -98,10 +98,11 @@ was not checked.
 
 ## 3. Linux shader drift
 
-- [ ] **RV-07** (Medium, S, code) — `shader.spv` is older than `shader.wgsl`,
+- [x] **RV-07** (Medium, S, code) — `shader.spv` is older than `shader.wgsl`,
   so with two or more tabs v0.15.2 draws Linux tab pills up to 3 columns off
   their titles and click targets (recomputed for 60–240 columns). Already in
   `ROADMAP.md` (Verification debt); tick both.
+  Rebuilt 2026-12-22; not drawn on Linux yet.
 - [ ] **RV-08** (Medium, S–M, code) — nothing ties the two files together:
   no build or CI step parses the WGSL or compares the outputs.
   Fix: `naga` (`wgsl-in`) as a dev-dependency and a test that validates each
@@ -173,10 +174,11 @@ was not checked.
   `vte::Parser::advance` directly (`src/bench.rs:422,626`) while the app uses
   `Grid::feed_bytes` (`src/terminal/pty.rs:157`), so the release gate and the
   published lines/s do not cover the production path. Re-baseline the limits.
-- [ ] **RV-23** (Low, S, code) — a window covered while a frame is deferred
+- [x] **RV-23** (Low, S, code) — a window covered while a frame is deferred
   keeps waking about 60 times a second until shown: the `sync_pending` timer
   is armed before the occluded check (`src/app/mod.rs:580`). May be one cause
   of ISSUE-010 (not verified).
+  Fixed 2026-12-22 while measuring ISSUE-010.
 - [x] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22 (PTY
   spawn 6.77 and 6.57 ms, limit 6; DSR in one run) at load 22–33. Closed, not
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).

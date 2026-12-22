@@ -1,7 +1,7 @@
 # Rust Compile-Time Optimization Plan
 
-**Status:** Mostly done. Local inner loop is already ~2 s; remaining items are
-small, measured-first experiments (Task 4 open). Heavy options (Cranelift,
+**Status:** Mostly done. Local inner loop is already ~2 s; the
+measured experiments are finished (§4). Heavy options (Cranelift,
 workspace split) are parked behind explicit thresholds (Task 5).
 **Scope:** Local dev build time, release build time, CI wall time.
 
@@ -158,7 +158,7 @@ below whose payoff is shown by a before/after measurement.
   61–92 s and are excluded; with them the median is 60.5 s. Later runs are
   not used because the Linux job has since gained steps (Xvfb tests).
 
-### Task 4: Evaluate dropping `bytemuck_derive`
+### Task 4: Evaluate dropping `bytemuck_derive` — dropped (2026-12-22)
 * **Problem:** `bytemuck`'s `derive` feature pulls `syn` + `proc-macro2` +
   `bytemuck_derive` (~8 s of the clean build's serial path) for 7
   `#[derive(Pod, Zeroable)]` sites.
@@ -172,13 +172,18 @@ below whose payoff is shown by a before/after measurement.
   would only lose `bytemuck_derive` itself. The build-time crates now compile
   at `opt-level = 0` (§2), so the ~8 s above overstates today's cost.
 * **Proposal:** Only if clean / CI build time matters:
-  1. Re-run `cargo tree -i syn --target all` to confirm the picture above.
+  1. Re-run `cargo tree -i syn@3.0.10 --target all` (and `syn@2.0.119`) to
+     confirm the picture above.
   2. Replace each derive with `unsafe impl` plus a
      `const _: () = assert!(size_of::<T>() == <sum of field sizes>);`
      per type to keep the no-padding guarantee.
   3. Measure clean build before/after.
 * **Done when:** measured gain ≥ 3 s on the macOS clean build, or the task is
   dropped with the numbers recorded.
+* **Result:** dropped, the derives stay. Clean `cargo build` on an Apple M6
+  (12 cores, `cargo` 1.100.1), 3 alternating runs: with the derive 4.12, 4.06
+  and 4.00 s (9.0 s of CPU time), without it 3.95, 3.90 and 4.19 s (7.5 s).
+  The median gain is 0.1 s.
 
 ### Task 5: Parked — Cranelift and workspace split
 Do **not** start these unless a trigger below is hit on the baseline

@@ -224,6 +224,8 @@ claims of successful validation. X11 remains the default.
   Focus/shortcut resets and missing-keymap cancellation remain tested.
 - [ ] Slow/GPU-stall behavior, hardware GPU validation and macOS closed-window
   memory measurements; Linux RSS does not establish macOS footprint budgets.
+  macOS part measured 2026-12-22 (release build, all windows closed, blink off):
+  footprint 29 MB, budget 50 MB. The GPU parts stay open.
 - [x] Complete platform API/no-op coverage audit against the acceptance rule:
   every window function must be implemented or explicitly explain its no-op.
   Done 2026-11-16; see [v0.14.0](./0.14.0.md#wayland-acceptance-and-app-integration)

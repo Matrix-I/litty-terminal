@@ -38,13 +38,16 @@ behavior, docs/guide/ai-assistant.md:3).
 
 | Batch | Branch | Bugs | Route | Status |
 |---|---|---|---|---|
-| B1 | `fix/history-unicode-match` | 1 | bugfix-strict | in progress |
-| B2 | `fix/macos-window-hooks` | 2, 11 | own plan (subclass instead of swizzle; headless IMP test) | todo |
-| B3 | `fix/grid-correctness` | 3, 5, 9, 12 | bugfix-strict per bug (9: allocate on resize, keep hot path alloc-free) | todo |
-| B5 | `fix/escape-hardening` | 6, 7 | blocked on decisions D1, D2 | todo |
-| B4 | `fix/linux-atlas-fallback` | 4, 14 | design choice first (resolve outside lock vs background thread) | todo |
-| B6 | `fix/linux-platform` | 8, 13, 16, 17 | bugfix-strict | todo |
-| B7 | `fix/small-robustness` | 10, 15 | bugfix-strict | todo |
+| B1 | `fix/history-unicode-match` | 1 | bugfix-strict | done |
+| B2 | `fix/macos-window-hooks` | 2, 11 | own plan (subclass instead of swizzle; headless IMP test) | done |
+| B3 | `fix/grid-correctness` | 3, 5, 9, 12 | bugfix-strict per bug (9: allocate on resize, keep hot path alloc-free) | done |
+| B5 | `fix/escape-hardening` | 6, 7 | blocked on decisions D1, D2 | done |
+| B4 | `fix/linux-atlas-fallback` | 4, 14 | design choice first (resolve outside lock vs background thread) | done |
+| B6 | `fix/linux-platform` | 8, 13, 16, 17 | bugfix-strict | done |
+| B7 | `fix/small-robustness` | 10, 15 | bugfix-strict | done |
+
+All batches shipped as one PR per issue: #163-#179, all merged (checked
+2026-12-22). Details are under Progress.
 
 Order: B1 → B2 → B3 → B5 → B4 → B6 → B7.
 
@@ -65,7 +68,7 @@ Order: B1 → B2 → B3 → B5 → B4 → B6 → B7.
 
 ## Progress (2026-12-19)
 All 17 ranked issues have a PR (PTY CLOEXEC, outside the 17-issue ranking, was dropped: not reproducible).
-Merged: #163-#178. Open: #179 (issue #4, atlas fallback off the grid lock).
+Merged: #163-#179 (#179 is issue #4, atlas fallback off the grid lock).
 Follow-ups (not fixed): portal.rs:272 blocking bus open at startup; GetNameOwner to close the
 residual D-Bus reply race; drag-and-drop bypasses paste confirmation; macOS CTFontCreateForString
 and Linux EMOJI_FONT lookup under the grid lock; C1 chars invisible in paste preview.

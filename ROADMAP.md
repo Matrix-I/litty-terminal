@@ -75,20 +75,23 @@ project's platform compatibility and verification rules.
 
 ## Verification debt
 
-- [ ] **Linux: regenerate `shader.spv` for the full-width tab slots**
+- [x] **Linux: regenerate `shader.spv` for the full-width tab slots**
   - Found 2026-12-19 while aligning the two-tab boundary with the 50/50 split divider (`fix/tab-split-alignment`): `shader.metal` and `shader.wgsl` now place tab pills with `tab_start`/`tab_end` over the full grid width, but `src/render/shaders/shader.spv` (loaded at `src/render/backend/linux_gpu/device.rs:9`) was not rebuilt (no WGSL-to-SPIR-V toolchain on the machine) and still splits `cols - 2` by floor.
   - Until it is rebuilt, Linux draws the pills one or two columns off the titles, hit test and drag, which use the new math. The edited WGSL is also unvalidated: nothing in the build parses it.
   - Fix: compile `shader.wgsl` to SPIR-V (validating it), replace `shader.spv`, then check two tabs plus a vertical split on Linux.
+  - Rebuilt 2026-12-22 (naga 30.0.2, SPIR-V 1.0; 48,808 bytes against 47,208, inside the Linux binary budget). The WGSL translated to Metal passes the offscreen tab tests, and the interface matches the old module. **Not drawn on Linux yet**: check two tabs plus a vertical split there before the next Linux release.
 
-- [ ] **Tab strip follow-ups from the full-width tab slots review (2026-12-19, #195)**
+- [x] **Tab strip follow-ups from the full-width tab slots review (2026-12-19, #195)**
   - Narrow last tab: the last tab gives up the New Tab button's two columns, so with many tabs it drops its title first (80 cols, 16 tabs: 3 columns against 5), and in very narrow windows it can reach zero width and stop being clickable (10 cols, 4 tabs: `(8, 8)` from `tab_bar::span`). Consider a minimum width for the last tab.
   - Possible one-frame blank tab while dragging: when a tab is dropped into the last slot, the displaced tab moves to slot n-2 with its full width, so `tab_bar::shifted_span` returns `None` until its shift decays about two columns (`src/app/tab_anim.rs`). Not reproduced; settle it with a `TabAnim` test (move n-2 to n-1, one 8 ms tick, then `shifted_span(..).is_some()`), and if that fails, clip the span to the strip end instead of rejecting it, in Rust and both shaders.
   - Naming: `strip_columns` is re-exported as `tab_strip_end`, and `Renderer::tab_layout_cols()` only returns `grid_size().0`; keep one name and drop the pass-through.
+  - Fixed 2026-12-22: below 8 columns per tab the tabs share the strip evenly (widths differ by at most one); the blank tab was reproduced (80 columns, 10 tabs) and a sliding tab is now clipped in Rust and both shaders; `strip_columns` is the only name. Tabs were not dragged in the running app.
 
-- [ ] **macOS event loop may starve window events while a pane floods output (ISSUE-043 variant)**
+- [x] **macOS event loop may starve window events while a pane floods output (ISSUE-043 variant)**
   - Found 2026-11-26 while fixing ISSUE-043 on Linux: `run_handlers_unpooled` in `src/platform/macos/native/app.rs` drains user events with `while let Ok(..) = rx.try_recv()`, the pattern that starved X11 input (each `WakeUp` re-arms the waker and renders; output arriving during the render queues the next `WakeUp`, so the drain never ends while output streams).
   - Not reproduced on macOS: whether a render there blocks long enough to re-queue a `WakeUp` is unknown. Verify first (V-04 on macOS: flood one pane, type into another, Ctrl+C in the flooding one), then apply the Linux fix (deliver only the events queued when the cycle starts) with its regression test.
   - Manual run on macOS (2026-12-13, v0.15.0 acceptance): with `yes` flooding one split, typing in the other and Ctrl+C responded. One run; not reproduced, so no fix was made and the item stays open.
+  - Reproduced and fixed 2026-12-22: under output one cycle delivered up to 86 events queued after it started (longest drain 1446 ms); a cycle now delivers only what was queued when it began (34 ms, 0 late events), as on Linux.
 
 - [x] Manually test Kitty keys in the real app: letters, `Ctrl`/`Alt`+letter, `Esc`, `Tab` vs `Ctrl+I`, key repeat (verify `key_without_modifiers()` on macOS)
 - [x] Manually test OSC 8 hover (`Cmd`/`Ctrl` + mouse move underlines the link, preview pill shows the URI)

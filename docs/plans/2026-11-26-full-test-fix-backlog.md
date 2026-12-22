@@ -257,9 +257,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fixed in #141 (52eb3d8): `litty -e PROGRAM [ARGS...]`
   runs the argv directly in the first pane; not found exits 127, found but
   not executable by `execve` exits 126, `-e` alone exits 2.
-- [ ] **Follow-up** (S4, L) — macOS: an exiting `-e` program leaves the app
+- [x] **Follow-up** (S4, L) — macOS: an exiting `-e` program leaves the app
   in the Dock with no window; quit instead when the `-e` window was the
   last (macOS deferred). Found in the feat/exec-arg plan.
+  Fixed 2026-12-22: an `-e` run exits with its last window; a normal run
+  still stays in the Dock.
 - [ ] **Follow-up** (S4, L) — `+reuse -e PROGRAM`: `ActivationAction`
   carries only a cwd; forwarding a program needs a message format change.
   Found in the feat/exec-arg plan.
@@ -311,10 +313,14 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   feat/exec-followups review.
   Fixed in #147 (04e26ff): env built from
   `vars_os`.
-- [ ] **Follow-up** (S4, L) — macOS: `run_exec` reads the -e exit code
+- [x] **Follow-up** (S4, L) — macOS: `run_exec` reads the -e exit code
   after the event loop returns, but a `terminate:` path may exit without
   returning (`src/platform/macos/app.rs:48-50`). Unverified; macOS
   deferred. Found in the feat/exec-followups review.
+  Fixed 2026-12-22: confirmed (AppKit exits inside `terminate:`); a
+  recorded non-zero status now ends the process in
+  `applicationWillTerminate:`. Tested with `terminate:` in a child process;
+  a real Dock Quit and logout were not driven.
 - [ ] **Follow-up** (S4, L) — every `current_dir()` error is worded "the
   launch directory is gone", including EACCES from getcwd. Found in the
   feat/exec-followups review.
@@ -354,10 +360,13 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   wait only delays a shell whose `execve` blocks (hung NFS/FUSE mount),
   keeps that shell on timeout, and is what lets an unusable `$SHELL` fall
   back (ISSUE-017). The macOS part moves to its own item below.
-- [ ] **Follow-up** (S4, L, macOS) — the exec-status `pipe()` in
+- [x] **Follow-up** (S4, L, macOS) — the exec-status `pipe()` in
   `src/terminal/pty.rs` is not atomically close-on-exec on macOS, so a
   concurrent helper fork can hold its write end and make a spawn wait
   the full 2 s. Split from the `wait_exec` item above.
+  Fixed 2026-12-22: reproduced (1 full 2 s wait in 12,081 spawns against
+  concurrent spawns); the parent also watches the child with kqueue
+  (`NOTE_EXEC`/`NOTE_EXIT`).
 - [x] **Follow-up** (S4, L) — the `ShellScript` test fixture in
   `src/terminal/pty.rs` writes to `/tmp`; on a `noexec` `/tmp` the
   exec-fallback tests fail on their precondition. Use
@@ -429,9 +438,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   pruned on next start like a crash's); the second `is_executable_file`
   on `$SHELL` (one extra stat and access per pane, off the hot path).
   The macOS part moves to its own item below.
-- [ ] **Follow-up** (S4, L, macOS) — no macOS test of the
+- [x] **Follow-up** (S4, L, macOS) — no macOS test of the
   `register_signal_cleanup` wiring. Split from the
   `fix/lifecycle-config` polish item above; macOS deferred.
+  Done 2026-12-22: a child process starts the service and raises SIGTERM;
+  the test fails without the registration.
 - [x] **Follow-up** (S4, L) — the clipboard helper waits in
   `src/platform/clipboard.rs` (write, exit and read loops) truncate the
   time left with `as_millis`, so under 1 ms before the deadline they
@@ -451,26 +462,32 @@ reopen on a real user report: ISSUE-014, host heap corruption in
 - [x] **ISSUE-018** (S4, M) — `+update` on a package install downloads,
   then fails; detect a package-managed binary before downloading.
   (#109, e3e05db)
-- [ ] **Follow-up** (S4, L) — `auto-update = check` notification and
+- [x] **Follow-up** (S4, L) — `auto-update = check` notification and
   `litty +check-update` could carry the same package-manager hint as
   `auto-update = download`.
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, L) — the macOS Check for Updates dialog does not
+  Fixed 2026-12-22: both texts give the advice that works for this install.
+- [x] **Follow-up** (S4, L) — the macOS Check for Updates dialog does not
   warn before offering Update Now when the install folder is not
   writable (the install itself now refuses before downloading).
+  Fixed 2026-12-22: the dialog says why this copy cannot update itself and
+  offers only View Release and Cancel.
 - [x] **Follow-up** (S4, M) — a root-run `litty +update` on a package
   install is not detected as package-managed (root can write `/usr/bin`)
   and would overwrite the package's file.
   Fixed in #124 (e0474f2): a binary under `/usr`
   outside `/usr/local` is refused even when writable (user decision
   2026-12-02: by path, no dpkg/rpm query).
-- [ ] **Follow-up** (S4, M, macOS) — user-writable package installs (for
+- [x] **Follow-up** (S4, M, macOS) — user-writable package installs (for
   example a Homebrew Cellar) pass the write check and are still replaced
   in place.
   Not reproducible on Linux (2026-12-02): Litty ships only `.deb`/`.rpm`
   (under `/usr`, refused since #124) and the tarball, and no Linuxbrew,
   Nix, Flatpak or Snap package. Deferred with the macOS work (user
   decision 2026-12-02).
+  Fixed 2026-12-22: refused by path after resolving links (`Cellar`,
+  `Caskroom`, `/nix/store`, MacPorts). A Homebrew cask in `/Applications`
+  cannot be told apart and still updates itself.
 
 ## 5. Search, links, text, render — `fix/search-links-render`
 
@@ -658,8 +675,11 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   input parameter" when `XDG_RUNTIME_DIR` is a long path; investigate
   whether it is a path-length limit.
   Parked until a user reports it (user decision 2026-12-03).
-- [ ] **Follow-up** (S4, L) — bash 3.2 (macOS DEBUG-trap) title path not
+- [x] **Follow-up** (S4, L) — bash 3.2 (macOS DEBUG-trap) title path not
   verified at runtime (ISSUE-037).
+  Verified 2026-12-22 on `/bin/bash` 3.2.57: `command_title_bash` passes and
+  fails with that path disabled. The test takes `bash` from `PATH`, so a
+  newer Homebrew bash first in `PATH` would replace this coverage.
 - [ ] **Follow-up** (S4, M) — bash < 4.4: the DEBUG trap also fires for
   Litty's own key hooks (`bind -x` Enter on 4.0–4.3, the AI repaint chord
   on all < 4.4) and disarms early, so `133;C` comes too soon and on
@@ -844,9 +864,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   host).
   Accepted on macOS arm64 (2026-12-13): `cargo clippy --all-targets -- -D
   warnings` and `cargo test` clean.
-- [ ] **Follow-up** (S4, L, macOS) — macOS `confirm`
+- [x] **Follow-up** (S4, L, macOS) — macOS `confirm`
   (`src/platform/macos/dialog.rs`) is only used by
   `confirm_if_available`; make it private.
+  Done 2026-12-22.
 - [x] **Follow-up** (S4, L) — zenity reads `ZENITY_*`/`DIALOG_*`
   environment variables that change its exit codes (e.g.
   `DIALOG_CANCEL=255`); inherited by the dialog, a Cancel then reads as
@@ -986,12 +1007,19 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `seq 1 400000` shows 117/117 = `grep -c` of the kept tail, Enter walks up
   (115/117 after two), `12345` shows no matches (`grep -c` 0 in the kept
   tail), regex `.` shows `1/10000+`. No WM, no Wayland, no macOS.
-- [ ] **Follow-up** (S4, M) — find: newline-capable patterns (`\s`, `\W`,
+- [x] **Follow-up** (S4, M) — find: newline-capable patterns (`\s`, `\W`,
   `\D`, `[^...]`, `(?s).`) still scan the whole scrollback on every
   keystroke (`SearchText::find_full`). Measured `\s` (dense matches): 11.2 ms
   at 100 MB, 2.1 ms at 10 MB; a sparse newline-capable pattern costs the
   whole-text scan (not measured). Needs a chunked scan that carries a
   match across a chunk boundary. Found in `perf/find-incremental-scan`.
+  Fixed 2026-12-22 for patterns that match exactly one char without an
+  assertion, which can be scanned in chunks from the bottom. Release build,
+  best of 5, before -> after at a 100 MB limit: ASCII `\s` 3.9 -> 0.59 ms,
+  `(?s).` 22.4 -> 0.77 ms; non-ASCII `\s` 11.4 -> 0.83 ms. No gain while
+  matches stay under the cap (53 ms for one match in an unbroken non-ASCII
+  line). Patterns such as `\s\s` or `\b\W` depend on where the scan starts
+  and keep the full scan.
 - [x] **Follow-up** (S4, M) — find: with find open and scrollback full,
   every live refresh drains and re-offsets the retained snapshot under the
   grid lock (O(retained bytes)); keep a base offset and compact lazily.
@@ -1031,7 +1059,7 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Also a one-off 3 ms reallocation under the lock at 100 MB ASCII.
   Status: fixed on `refactor/find-lazy-compaction` (078db02): compaction
   before the cap check plus headroom reserved outside the lock.
-- [ ] **Follow-up** (S4, L) — find: `reserve_headroom` sizes its target
+- [x] **Follow-up** (S4, L) — find: `reserve_headroom` sizes its target
   from the buffer length including the dead prefix, so with a dead prefix
   nearly every `keep_snapshot` reallocates (outside the grid lock) and
   capacity creeps to ~2.25x live before `release_spare_capacity` shrinks
@@ -1039,12 +1067,16 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Fix: target `len + live / 2`; test: count allocations in
   `keep_snapshot` across evictions. Found in the
   `refactor/find-lazy-compaction` review.
-- [ ] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
+  Fixed 2026-12-22 with that target: 0 reallocations in 2900 steady-state
+  keeps (3100 in 3000 before).
+- [x] **Follow-up** (S4, L) — find snapshot cap tests: no case sizes
   `rows` past the 64 MiB cap (dropping the `rows` term from
   `SearchText::retained_bytes` survives), and the shrink test checks the
   2x factor and the 4096 floor only loosely (a boundary case, capacity
   2*len+4097 shrinks and 2*len+4096 stays, would pin it). Found in the
   `perf/find-incremental-scan` branch review.
+  Done 2026-12-22: both cases added, each shown failing with the guarded
+  code broken.
 - [x] **Follow-up** (S4, L, macOS) — macOS pass for
   perf/find-incremental-scan: the find e2e (find over a full 100 MB
   scrollback, Enter, regex `.` cap) was run on Linux only (macOS deferred).
@@ -1072,21 +1104,65 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   Home/End in the history bar now do nothing on both platforms.
   Accepted on macOS arm64 (2026-12-13): `Cmd+Up/Down` and
   `Alt+Up/Down/Home/End` in the history bar checked by hand.
-- [ ] **Follow-up** (S4, L) — history bar: an unbound Alt+<char> falls
+- [x] **Follow-up** (S4, L) — history bar: an unbound Alt+<char> falls
   through to the shell as ESC+char while the bar is open
   (`keyboard.rs` `HistoryKey::Pass`; pre-existing).
-- [ ] **Follow-up** (S4, L) — `search_ui.rs` `HistoryCmd::Type` repeats
+  Fixed 2026-12-22: unbound chords are consumed; bound actions and `text:`
+  bindings still work. On macOS this also drops characters composed with
+  Option (such as `@` on a German layout), which never reached the query.
+- [x] **Follow-up** (S4, L) — `search_ui.rs` `HistoryCmd::Type` repeats
   `HistorySearch::type_key`'s condition and ignores its result; share one
   predicate.
-- [ ] **Follow-up** (S4, L) — bar preedit pixels and the
+  Done 2026-12-22 (`history_ui::typed_text`).
+- [x] **Follow-up** (S4, L) — bar preedit pixels and the
   `window.rs:640` IME-area wiring have no automated e2e (the X11 smoke
   checks the Telex commit only).
+  Done 2026-12-22 with unit and offscreen drawing tests, not an e2e: they
+  cover the decision and the pixels, not the candidate window on screen.
 - [ ] **Follow-up** (S4, L) — `render::renderer::tests::rounded_corners_fade_a_premultiplied_frame` fails inside the Linux test container (lavapipe) on origin/main too, while it passes on the host; `scripts/linux/run.sh` stops there, so the Wayland smokes do not run in the container. Found 2026-12-04 on fix/linux-bar-followups.
 
 ## 8. Performance — `perf/<topic>`
 
-- [ ] **ISSUE-010** (S4, M) — idle CPU time grows with cursor blink off
+- [x] **ISSUE-010** (S4, M) — idle CPU time grows with cursor blink off
   (macOS; check focus state first).
+  Closed 2026-12-22: no steady growth on a plain prompt (12 runs of 60 s with
+  blink off: 0.8-3.6 ms in 10, 19 and 65 ms in 2, in single steps when the
+  frontmost app changed). One real source was found and fixed: a window
+  covered while a synchronized update held its frame woke about 60 times a
+  second (20-137 ms per 15-20 s, now 0.2-1.1 ms; RV-23). Not shown to be the
+  original cause. A window that stays focused for the full 60 s was not
+  measured.
+- [ ] **Follow-up** (S4, L, macOS) — with blink on, a window used 168 ms per
+  60 s while another app was in front (one run); it should blink only while
+  focused. Probable cause, not proven: `State` starts with `focused: true`
+  (`src/app/window.rs`), and a window that never becomes key gets no event
+  that clears it. Found 2026-12-22 while measuring ISSUE-010.
+- [ ] **Follow-up** (S4, L, unconfirmed) — held-frame and shader timers
+  (`about_to_wait` in `src/app/mod.rs`) are set to now + 16 ms again on
+  every loop cycle, so events arriving faster than that (mouse motion on a
+  120 Hz display) keep pushing them back: a frame held by an unfinished
+  DECSET 2026 can stay stale past its 150 ms cap, and a custom shader can
+  stall. Traced, not reproduced. Fix: keep the deadline from when the hold
+  starts. Found in the 2026-12-22 review.
+- [ ] **Follow-up** (S4, L, macOS, unconfirmed) — `event_wait` ignores window
+  events and redraws still pending after an alert's nested loop, so they
+  may wait for the next input event. Fix: treat them like leftover user
+  events. Found in the 2026-12-22 review.
+- [ ] **Follow-up** (S4, L, macOS) — on a failed or aborted alert,
+  `alert_choice` (`src/platform/macos/dialog.rs`) returns the first button,
+  which is Update Now in the update dialog; Linux falls back to Cancel.
+- [ ] **Follow-up** (S4, L, macOS) — characters composed with Option (such as
+  `@` or `|` on a German layout) cannot be typed into the history bar, and
+  its `Alt+S` and find's `Alt+R` never match, since Option composes another
+  character. Related to RV-02.
+- [ ] **Follow-up** (S4, L) — review polish, 2026-12-22:
+  `every_attached_screen_reports_its_refresh_rate` fails where a screen
+  reports 0 Hz (possible on a CI VM); the child processes in
+  `native_activation` may take 60 s in all under a 45 s watchdog; no test
+  covers the live-resize pump waking for leftover events or the shell cursor
+  staying put while a bar has a preedit; the doc comment of
+  `handle_history_search_key` overlooks bound actions that write to the
+  shell (`Cmd+K`).
 - [x] **ISSUE-001** (S3, M) — benchmark worst frame stall sometimes > 3 ms
   (macOS; re-run on an idle Mac before treating as a bug). Not reproduced
   on Linux 2026-12-02 (idle, 12 of 12 `+bench-perf`, 3 of 3
@@ -1095,13 +1171,21 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   the benchmark and pre-release runs, under 3 ms.
 - [ ] **ISSUE-003** (S3, M–H) — macOS reports no refresh rate, scroll at
   60 fps. Needs decision D8.
+  2026-12-22: the refresh rate is reported (`monitor_millihz`). Scrolling is
+  still open: the only display at hand was a 60 Hz TV, where 60.0 fps is the
+  vsync limit. Next: `+bench-scroll-fps` on a ProMotion display. 120000 and
+  about 120 fps, or 60000 (display setting), closes this; 120000 and about
+  60 fps means trying 3 drawables and a preferred frame rate range. D8
+  default: follow the display's rate.
 - [x] **ISSUE-016** (S3, H) — native Wayland scroll misses every fifth
   frame on 60 Hz (frame pacing). Not reproduced 2026-12-01 on eDP or HDMI,
   scale 1.0 and 1.25, old and new builds; closed (see issue note).
 - [x] **ISSUE-015** (S3, H) — Linux misses several `+bench-perf` /
   `+bench-stress` limits. (#115, bda838f; branch 3684fb7, 768e40d)
-- [ ] **Follow-up** (S4, L) — macOS: print the Low Power Mode state with the
+- [x] **Follow-up** (S4, L) — macOS: print the Low Power Mode state with the
   benchmark limits (the Linux power setting note has a no-op on macOS).
+  Done 2026-12-22 (`low-power` / `performance`, macOS advice). Checked with
+  the mode off only.
 - [x] **Follow-up** (S4, L) — macOS pass for #115 (`perf/linux-bench-limits`):
   build and run `cargo clippy --all-targets -- -D warnings` and
   `cargo test bench::tests` on a Mac (`src/platform/macos/power.rs` and
