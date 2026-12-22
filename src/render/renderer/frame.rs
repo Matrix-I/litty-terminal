@@ -12,13 +12,13 @@ use crate::render::PaneRect;
 
 /// Where the IME preedit goes: an open bar's query caret, else the shell cursor.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-struct PreeditAnchor {
+pub(super) struct PreeditAnchor {
     /// Frame cell `(col, row)` the composition starts at.
-    at: (usize, usize),
+    pub(super) at: (usize, usize),
     /// Exclusive column bound for the composition.
     limit: usize,
     /// In the find box or history bar rather than the shell.
-    in_bar: bool,
+    pub(super) in_bar: bool,
 }
 
 /// The IME bar anchor at the start of a frame: the last drawn one while a bar
@@ -30,7 +30,7 @@ fn bar_anchor_at_frame_start(prev: Option<(usize, usize)>, bar_open: bool) -> Op
 
 /// History bar first (it draws over the find box), then the find box, then the
 /// shell cursor; each bar is `(caret, limit)`.
-fn preedit_anchor(
+pub(super) fn preedit_anchor(
     shell: Option<(usize, usize)>,
     history: Option<((usize, usize), usize)>,
     find: Option<((usize, usize), usize)>,
@@ -40,6 +40,28 @@ fn preedit_anchor(
         .or(find)
         .map(|(at, limit)| PreeditAnchor { at, limit, in_bar: true })
         .or(shell.map(|at| PreeditAnchor { at, limit: cols, in_bar: false }))
+}
+
+/// The bar's caret as `(col, grid row)` for the IME candidate window; `None`
+/// when the composition is at the shell cursor.
+fn bar_anchor(anchor: Option<PreeditAnchor>, top_rows: usize) -> Option<(usize, usize)> {
+    anchor
+        .filter(|a| a.in_bar)
+        .and_then(|a| Some((a.at.0, a.at.1.checked_sub(top_rows)?)))
+}
+
+/// Draws the composition at `anchor`; returns the cell after it, or `None` when
+/// there is nothing to draw or no room for it.
+pub(super) fn draw_preedit(
+    cells: &mut ui::Cells,
+    preedit: &str,
+    anchor: Option<PreeditAnchor>,
+    total_rows: usize,
+    dirty: &mut DirtyRows,
+) -> Option<(usize, usize)> {
+    let a = anchor.filter(|a| !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit)?;
+    let (fg, bg) = ui::preedit::colours(a.in_bar);
+    Some(ui::preedit::build(cells, preedit, a.at, a.limit, fg, bg, dirty))
 }
 
 /// Instance-buffer layout of one frame.
@@ -479,18 +501,9 @@ impl Renderer {
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
         // bar's query caret, else at the shell cursor, which then moves to its end.
         let anchor = preedit_anchor(active_cur, history_caret, find_caret, cols);
-        self.ime_bar_anchor = anchor
-            .filter(|a| a.in_bar)
-            .and_then(|a| Some((a.at.0, a.at.1.checked_sub(top_rows)?)));
-        let mut cursor = active_cur;
-        if let Some(a) = anchor
-            && !preedit.is_empty() && a.at.1 < total_rows && a.at.0 < a.limit {
-                let (fg, bg) = ui::preedit::colours(a.in_bar);
-                let end = ui::preedit::build(&mut self.cells(cols), preedit, a.at, a.limit, fg, bg, dirty);
-                if !a.in_bar {
-                    cursor = Some(end);
-                }
-            }
+        self.ime_bar_anchor = bar_anchor(anchor, top_rows);
+        let end = draw_preedit(&mut self.cells(cols), preedit, anchor, total_rows, dirty);
+        let cursor = end.filter(|_| anchor.is_some_and(|a| !a.in_bar)).or(active_cur);
 
         if let Some(lines) = inspector {
             ui::inspector::build(&mut self.cells(cols), top_rows, total_rows, lines, dirty);
@@ -705,7 +718,16 @@ mod tests {
         assert_eq!(bar_anchor_at_frame_start(None, true), None);
     }
 
-    use super::{preedit_anchor, PreeditAnchor};
+    use super::{bar_anchor, preedit_anchor, PreeditAnchor};
+
+    #[test]
+    fn only_an_open_bar_gives_the_ime_an_anchor_in_grid_rows() {
+        let shell = Some((1, 5));
+        let history = Some(((10, 8), 60));
+        assert_eq!(bar_anchor(preedit_anchor(shell, history, None, 80), 2), Some((10, 6)));
+        assert_eq!(bar_anchor(preedit_anchor(shell, None, Some(((40, 2), 70)), 80), 2), Some((40, 0)));
+        assert_eq!(bar_anchor(preedit_anchor(shell, None, None, 80), 2), None);
+    }
 
     #[test]
     fn preedit_goes_to_the_shell_without_a_bar() {

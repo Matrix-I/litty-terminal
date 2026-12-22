@@ -35,6 +35,12 @@ fn commit_target(history_open: bool, search_open: bool, text: &str) -> CommitTar
     }
 }
 
+/// Grid cell `(row, col)` for the IME candidate window: the open bar's query
+/// caret `bar`, given as `(col, row)`, else the terminal cursor.
+pub(super) fn ime_area_cell(bar: Option<(usize, usize)>, cursor: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    bar.map(|(col, row)| (row, col)).or(cursor)
+}
+
 pub(super) fn handle_ime(s: &mut State, ime: Ime) {
     match ime {
         Ime::Preedit(text) => {
@@ -83,7 +89,17 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitTarget as T, commit_target};
+    use super::{CommitTarget as T, commit_target, ime_area_cell};
+
+    #[test]
+    fn the_ime_area_follows_the_open_bar_else_the_terminal_cursor() {
+        let cursor = Some((3, 1));
+        assert_eq!(ime_area_cell(Some((10, 6)), cursor), Some((6, 10)));
+        assert_eq!(ime_area_cell(None, cursor), cursor);
+        // A scrolled-back pane has no cursor, but the bar still has a caret.
+        assert_eq!(ime_area_cell(Some((10, 6)), None), Some((6, 10)));
+        assert_eq!(ime_area_cell(None, None), None);
+    }
 
     #[test]
     fn open_bars_take_every_commit_first() {

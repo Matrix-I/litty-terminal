@@ -371,3 +371,92 @@ fn a_surface_left_at_a_size_the_drag_passed_through_is_rebuilt() {
     // the drag ends back at the size last requested.
     assert!(swapchain_outdated((1720, 1040), (1600, 1000)));
 }
+
+/// An IME composition in the history bar: it changes the pixels of its cells at
+/// the query caret and nothing else, and a frame without it restores them.
+/// Builds the popup and composition as `collect_overlays` does.
+#[test]
+fn a_preedit_in_the_history_bar_is_drawn_and_cleared() {
+    use super::*;
+    use crate::render::atlas::{load_font, Atlas};
+    use crate::terminal::history::SortMode;
+    const COLS: usize = 60;
+    const ROWS: usize = 16;
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (device, queue) = backend::shared_device_and_queue();
+    if !device.has_gpu() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+    let (cw, ch) = (atlas.cell_w as usize, atlas.cell_h as usize);
+    let (width, height) = (COLS * cw, ROWS * ch);
+    let format = TextureFormat::Rgba8Unorm;
+    let pipelines = backend::shared_pipelines(&device, format);
+    let texture = Texture::new(&device, width as u32, height as u32, format, true);
+    let items = std::collections::VecDeque::new();
+    let view = crate::render::HistoryView {
+        is_open: true,
+        query: "ls",
+        selected: 0,
+        scroll_offset: 0,
+        sort_mode: SortMode::Relevance,
+        items: &items,
+        filtered: &[],
+    };
+    let geometry = ui::history_popup::geometry(COLS, ROWS).unwrap();
+    let mut instances = vec![Instance::default(); COLS * ROWS];
+    let mut render = |preedit: &str| {
+        let mut dirty = ui::DirtyRows::NONE;
+        let mut cells = ui::Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols: COLS };
+        let preedit_cells = ui::preedit::display_cells(preedit);
+        let caret = ui::history_popup::build(&mut cells, geometry, ROWS, &view, preedit_cells, &mut dirty);
+        let anchor = frame::preedit_anchor(Some((0, 0)), caret, None, COLS);
+        frame::draw_preedit(&mut cells, preedit, anchor, ROWS, &mut dirty);
+        let (underline_y, strike_y) = atlas.decoration_offsets();
+        let uniforms = Uniforms {
+            screen: [width as f32, height as f32],
+            cell: [cw as f32, ch as f32],
+            atlas_size: [atlas.size as f32; 2],
+            cols: COLS as u32,
+            slots_per_row: atlas.slots_per_row,
+            bg_opacity: 1.0,
+            underline_y,
+            strike_y,
+            pane_count: 1,
+            ..Default::default()
+        };
+        let viewports = [Viewport { cols: COLS as u32, rows: ROWS as u32, extra_start: (COLS * ROWS) as u32, bottom: height as f32, ..Default::default() }];
+        let viewport_buf = HostBuffer::from_slice(&device, &viewports);
+        let instance_buf = HostBuffer::from_slice(&device, &instances);
+        let mut encoder = CommandEncoder::new(&queue);
+        {
+            let mut pass = encoder.begin_render_pass(texture.raw_ptr(), Some([0.0, 0.0, 0.0, 1.0]));
+            pass.draw_cells(&pipelines.cells, &instance_buf, &uniforms, &viewport_buf, &atlas.texture, &atlas.color_texture, device.nearest_sampler(), (COLS * ROWS) as u32);
+        }
+        encoder.submit_and_wait();
+        let mut pixels = vec![0u8; width * height * 4];
+        texture.read_pixels(&mut pixels, (width * 4) as u32);
+        (pixels, anchor.unwrap())
+    };
+
+    let (before, _) = render("");
+    let (composing, anchor) = render("xy");
+    let (after, _) = render("");
+    assert!(anchor.in_bar, "the composition belongs to the bar");
+    let (x0, y0, ..) = geometry;
+    // The popup's second row, after the border, prompt and the query "ls".
+    assert_eq!(anchor.at, (x0 + 6, y0 + 1));
+    let cell = |frame: &[u8], col: usize, row: usize| -> Vec<u8> {
+        (row * ch..(row + 1) * ch)
+            .flat_map(|y| frame[(y * width + col * cw) * 4..][..cw * 4].to_vec())
+            .collect()
+    };
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let composed = row == anchor.at.1 && (anchor.at.0..anchor.at.0 + 2).contains(&col);
+            assert_eq!(cell(&before, col, row) != cell(&composing, col, row), composed, "cell ({col}, {row})");
+        }
+    }
+    assert!(before == after, "clearing the composition restores the frame");
+}
