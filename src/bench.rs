@@ -33,8 +33,14 @@ fn stress_throughput_ok(lines_per_sec: f64) -> bool {
     lines_per_sec >= STRESS_MIN_LINES_PER_SEC
 }
 
+/// How to get the `performance` setting on this platform.
+#[cfg(target_os = "macos")]
+const CPU_POWER_ADVICE: &str = ": turn off Low Power Mode in System Settings > Battery";
+#[cfg(not(target_os = "macos"))]
+const CPU_POWER_ADVICE: &str = ", for example `powerprofilesctl set performance`";
+
 /// The line the CLI benchmarks print before their first section: the CPU
-/// power setting they ran under, with a warning when it is not
+/// power setting they ran under, with a warning and what to do when it is not
 /// `performance`, which their limits assume (ISSUE-015, decision D8). The
 /// warning does not change the verdict.
 fn cpu_power_note(setting: Option<&str>) -> Option<String> {
@@ -42,7 +48,7 @@ fn cpu_power_note(setting: Option<&str>) -> Option<String> {
     Some(if setting == "performance" {
         format!("CPU power setting: {setting}")
     } else {
-        format!("CPU power setting: {setting} (WARNING: the limits assume 'performance', for example `powerprofilesctl set performance`)")
+        format!("CPU power setting: {setting} (WARNING: the limits assume 'performance'{CPU_POWER_ADVICE})")
     })
 }
 
@@ -881,6 +887,16 @@ mod tests {
         assert_eq!(cpu_power_note(Some("performance")).as_deref(), Some("CPU power setting: performance"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn low_power_mode_is_shown_with_macos_advice() {
+        assert_eq!(
+            cpu_power_note(Some("low-power")).as_deref(),
+            Some("CPU power setting: low-power (WARNING: the limits assume 'performance': turn off Low Power Mode in System Settings > Battery)")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn any_other_setting_is_shown_with_a_warning() {
         for setting in ["balance_performance", "power", "powersave"] {
