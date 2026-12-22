@@ -233,24 +233,25 @@ impl SearchText {
             || self.retained_bytes() > MAX_RETAINED_BYTES
     }
 
-    /// Grow each buffer to 1.5x its length, unless the three together would
-    /// then exceed the retention cap. The dead prefix stays below that reserve,
-    /// so steady-state refreshes do not reallocate under the grid lock.
+    /// Give each buffer spare room for half its live part, unless the three
+    /// together would then exceed the retention cap. The dead prefix stays below
+    /// that reserve, so steady-state refreshes do not reallocate under the grid
+    /// lock. Sizing it from the live part, not the length, lets the capacity
+    /// settle instead of growing with every evicted line.
     fn reserve_headroom(&mut self) {
-        fn target(len: usize, capacity: usize) -> usize {
-            capacity.max(len + len / 2)
+        fn target(len: usize, dead: usize, capacity: usize) -> usize {
+            capacity.max(len + (len - dead) / 2)
         }
-        let row = std::mem::size_of::<(usize, usize)>();
-        let column = std::mem::size_of::<(usize, usize, usize)>();
-        let total = target(self.text.len(), self.text.capacity())
-            + target(self.rows.len(), self.rows.capacity()) * row
-            + target(self.columns.len(), self.columns.capacity()) * column;
+        let text = target(self.text.len(), self.dead.text, self.text.capacity());
+        let rows = target(self.rows.len(), self.dead.rows, self.rows.capacity());
+        let columns = target(self.columns.len(), self.dead.columns, self.columns.capacity());
+        let total = text + rows * std::mem::size_of::<(usize, usize)>() + columns * std::mem::size_of::<(usize, usize, usize)>();
         if total > MAX_RETAINED_BYTES {
             return;
         }
-        self.text.reserve_exact(target(self.text.len(), self.text.capacity()) - self.text.len());
-        self.rows.reserve_exact(target(self.rows.len(), self.rows.capacity()) - self.rows.len());
-        self.columns.reserve_exact(target(self.columns.len(), self.columns.capacity()) - self.columns.len());
+        self.text.reserve_exact(text - self.text.len());
+        self.rows.reserve_exact(rows - self.rows.len());
+        self.columns.reserve_exact(columns - self.columns.len());
     }
 
     /// Remove the dead prefix and rebase the offsets, keeping the buffers.
@@ -1015,4 +1016,47 @@ fn find_on_a_snapshot_with_a_dead_prefix_matches_a_fresh_build() {
         let re = Regex::new(pattern).unwrap();
         assert_eq!(snapshot.find(&re), fresh.find(&re), "pattern={pattern:?}");
     }
+}
+
+/// With a snapshot well past `SPARE_CAPACITY_FLOOR`, the capacity must settle:
+/// a target that grows with the dead prefix reallocates on nearly every keep
+/// and is trimmed again after each compaction.
+#[cfg(test)]
+#[test]
+fn keep_snapshot_does_not_reallocate_once_capacity_has_settled() {
+    // Long lines: ~54 KB live in the 60 rows the ring holds.
+    let mut g = crate::terminal::grid::Grid::with_small_scrollback(1000, 3, 57);
+    let mut p = vte::Parser::new();
+    let mut n = 0;
+    let mut feed_line = |g: &mut crate::terminal::grid::Grid| {
+        p.advance(g, format!("line {n:06} {}\r\n", "x".repeat(900)).as_bytes());
+        n += 1;
+    };
+    while g.history_rows() < 57 {
+        feed_line(&mut g);
+    }
+    let mut bar = SearchBar::new();
+    bar.open();
+    bar.keep_snapshot(g.search_text());
+    // Two compactions let every buffer reach its settled capacity; the next
+    // hundred are the steady state.
+    let (mut keeps, mut compactions) = ([0usize; 2], 0);
+    let (mut keep_allocations, mut refresh_allocations) = ([0usize; 2], [0usize; 2]);
+    while compactions < 102 {
+        let phase = usize::from(compactions >= 2);
+        feed_line(&mut g);
+        let snapshot = bar.snapshot.take().unwrap();
+        let mut reused = None;
+        refresh_allocations[phase] += crate::test_alloc::allocations(|| reused = Some(g.search_text_reusing(snapshot)));
+        let reused = reused.unwrap();
+        let was_dead = reused.dead != DeadPrefix::default();
+        keep_allocations[phase] += crate::test_alloc::allocations(|| bar.keep_snapshot(reused));
+        keeps[phase] += 1;
+        assert!(keeps[phase] < 10_000, "never compacted");
+        compactions += usize::from(was_dead && bar.snapshot.as_ref().unwrap().dead == DeadPrefix::default());
+    }
+    let live = bar.snapshot.as_ref().unwrap().text.len();
+    assert!(live > 4 * SPARE_CAPACITY_FLOOR, "precondition: large enough to be trimmed, live {live}");
+    assert_eq!(keep_allocations[1], 0, "steady state, {} keeps", keeps[1]);
+    assert_eq!(refresh_allocations[1], 0, "steady state, under the grid lock");
 }
