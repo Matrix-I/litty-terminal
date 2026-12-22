@@ -190,15 +190,43 @@ fn registry() -> PathBuf {
 
 /// Set in the processes `assert_terminate_keeps_the_exec_status` starts.
 const TERMINATE_CHILD: &str = "LITTY_TERMINATE_CHILD_STATUS";
+/// Set in the process `assert_an_exec_run_ends_with_its_program` starts.
+const EXEC_CHILD: &str = "LITTY_EXEC_CHILD";
+
+/// Run this executable again with `var` set to `value` and return its status.
+/// A child that does not end by itself is killed, and fails the test.
+fn child_status(var: &str, value: &str) -> std::process::ExitStatus {
+    const LIMIT: Duration = Duration::from_secs(15);
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .env(var, value)
+        .spawn()
+        .expect("start the child");
+    let pid = child.id();
+    let (ended, end) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        // SAFETY: `info` is valid for the call. WNOWAIT leaves the child for
+        // `child` to reap, so its pid cannot be reused before the kill below.
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        let _ = ended.send(result);
+    });
+    let in_time = end.recv_timeout(LIMIT);
+    if in_time.is_err() {
+        child.kill().expect("kill the child");
+    }
+    let status = child.wait().expect("reap the child");
+    waiter.join().expect("waiter");
+    assert_eq!(in_time, Ok(0), "{var}={value}: the child did not end by itself within {LIMIT:?}");
+    status
+}
 
 /// A Dock Quit or logout ends the process inside `terminate:`, which never
 /// returns to `run_exec`: the recorded `-e` status must still be the result.
 fn assert_terminate_keeps_the_exec_status() {
     for (recorded, expected) in [("none", 0), ("0", 0), ("3", 3)] {
-        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .env(TERMINATE_CHILD, recorded)
-            .status()
-            .expect("start the terminate child");
+        let status = child_status(TERMINATE_CHILD, recorded);
         assert_eq!(status.code(), Some(expected), "recorded status {recorded}: {status:?}");
     }
 }
@@ -211,9 +239,28 @@ fn terminate_with_status(recorded: &str) -> ! {
     panic!("terminate: returned");
 }
 
+/// `litty -e` ends with its program although a normal run would stay in the
+/// Dock: nothing but the program's end may be needed, and its status is the result.
+fn assert_an_exec_run_ends_with_its_program() {
+    let status = child_status(EXEC_CHILD, "1");
+    assert_eq!(status.code(), Some(3), "status of `-e /bin/sh -c 'exit 3'`: {status:?}");
+}
+
+/// The child: the real `-e` entry point and event loop, as `main` runs them.
+fn exec_child() -> ! {
+    platform::capture_startup_activation();
+    // A notification start skips the update check and its network request.
+    platform::macos::set_notification_startup_for_test(Some(true));
+    let argv = ["sh", "-c", "exit 3"].map(Into::into).to_vec();
+    std::process::exit(super::run_exec("/bin/sh".into(), argv, None))
+}
+
 pub(crate) fn run() {
     if let Ok(recorded) = std::env::var(TERMINATE_CHILD) {
         terminate_with_status(&recorded);
+    }
+    if std::env::var_os(EXEC_CHILD).is_some() {
+        exec_child();
     }
     // Short enough for a Unix socket path; 0700 and owned by this user.
     let private = PathBuf::from(format!("/tmp/la-native-{}", std::process::id()));
@@ -236,6 +283,7 @@ pub(crate) fn run() {
         }
     });
     assert_terminate_keeps_the_exec_status();
+    assert_an_exec_run_ends_with_its_program();
     platform::capture_startup_activation();
     platform::macos::set_notification_startup_for_test(Some(true));
     platform::gui::run(|proxy| Lifecycle {
@@ -251,5 +299,5 @@ pub(crate) fn run() {
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program");
 }
