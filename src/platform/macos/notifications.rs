@@ -12,6 +12,12 @@ unsafe extern "C" {
     fn litty_notification_test_authorization_fallback() -> bool;
     fn litty_notification_startup() -> bool;
     #[cfg(test)]
+    fn litty_notification_test_authorization_requests_sound() -> bool;
+    #[cfg(test)]
+    fn litty_notification_test_content_has_sound() -> bool;
+    #[cfg(test)]
+    fn litty_notification_test_presentation_has_sound() -> bool;
+    #[cfg(test)]
     fn litty_notification_test_reopen_provenance() -> bool;
     fn litty_notifications_shutdown();
     #[cfg(test)]
@@ -87,6 +93,18 @@ mod tests {
     #[test]
     fn notification_reopen_is_classified_by_event_source_not_queue_timing() {
         assert!(unsafe { litty_notification_test_reopen_provenance() });
+    }
+    #[test]
+    fn notification_authorization_requests_sound() {
+        assert!(unsafe { litty_notification_test_authorization_requests_sound() }, "authorization does not request sound");
+    }
+    #[test]
+    fn notification_content_has_a_sound() {
+        assert!(unsafe { litty_notification_test_content_has_sound() }, "notification content has no sound");
+    }
+    #[test]
+    fn foreground_notification_is_presented_with_sound() {
+        assert!(unsafe { litty_notification_test_presentation_has_sound() }, "foreground presentation omits sound");
     }
     #[test]
     fn denied_authorization_falls_back_to_the_helper_once() {

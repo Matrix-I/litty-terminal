@@ -46,18 +46,23 @@ pub(crate) fn show_notification(title: &str, body: &str) {
     let title = title.trim_start_matches('-');
     let body = body.trim_start_matches('-');
     #[cfg(target_os = "macos")]
-    let res = spawn_detached(
-        std::process::Command::new(system_bin("osascript"))
-            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)"])
-            .args(["-e", "end run"])
-            .arg(title)
-            .arg(body),
-    );
+    let res = spawn_detached(&mut osascript_notification(title, body));
     #[cfg(not(target_os = "macos"))]
     let res = spawn_detached(std::process::Command::new(system_bin("notify-send")).arg("--").arg(title).arg(body));
     if let Err(e) = res {
         eprintln!("litty: failed to show notification: {e}");
     }
+}
+
+/// The `osascript` helper that shows a notification on macOS.
+#[cfg(target_os = "macos")]
+fn osascript_notification(title: &str, body: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(system_bin("osascript"));
+    cmd.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\""])
+        .args(["-e", "end run"])
+        .arg(title)
+        .arg(body);
+    cmd
 }
 
 static IN_FLIGHT_DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -334,6 +339,18 @@ mod tests {
         let mut wanted = wanted.to_vec();
         wanted.sort();
         assert_eq!(seen, wanted, "executable/script paths must open their containing directory");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_notification_has_a_sound() {
+        // Built, never spawned: the test shows nothing and plays nothing.
+        let cmd = super::osascript_notification("Build", "done");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(
+            args.iter().any(|a| a.starts_with("display notification ") && a.contains(" sound name ")),
+            "osascript notification names no sound: {args:?}"
+        );
     }
 
     #[test]

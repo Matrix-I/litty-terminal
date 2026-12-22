@@ -30,6 +30,20 @@ Checked with Claude Code 2.1.335 on Linux (2026-12-03): with
 `TERM_PROGRAM=litty`, the `ghostty` channel emitted
 `ESC ] 777;notify;Claude Code;Claude is waiting for your input`.
 
+## Sound
+
+On macOS, notifications play a sound: the default notification sound from the
+packaged app, and Glass through the standalone helper. To turn it off, open
+System Settings ▸ Notifications and switch off "Play sound for notification"
+for Litty, or for the helper (Script Editor). Litty's own notices, such as
+"Litty Update Available", always use the helper, also in the packaged app, so
+the Script Editor setting controls their sound. If you allowed notifications in
+an earlier version and they stay silent, check that this setting is on for
+Litty.
+
+On Linux, the notification server decides whether a notification makes a
+sound.
+
 ## macOS app builds
 
 Run the packaged `Litty.app` for native notifications under Litty's identity.
