@@ -5,6 +5,20 @@
 use crate::render::HistoryView;
 use crate::terminal::history::{HistoryStore, MatchResult, SortMode};
 
+/// The text `key` types into the query: a character key or Space without
+/// Ctrl, Cmd or Alt.
+pub(super) fn typed_text(key: &crate::input::Key, m: crate::keymap::Mods) -> Option<&str> {
+    use crate::input::{Key, NamedKey};
+    if m.ctrl || m.sup || m.alt {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::Space) => Some(" "),
+        Key::Character(ch) => Some(ch),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct HistorySearch {
     pub(super) is_open: bool,
@@ -138,17 +152,11 @@ impl HistorySearch {
         self.refilter();
     }
 
-    /// Type `key` into the query when it is text: a character key or Space
-    /// without Ctrl, Cmd or Alt. Returns whether it was typed.
-    pub(super) fn type_key(&mut self, key: &crate::input::Key, m: crate::keymap::Mods) -> bool {
-        use crate::input::Key;
-        let text = match key {
-            Key::Named(crate::input::NamedKey::Space) if !m.ctrl && !m.sup && !m.alt => " ",
-            Key::Character(ch) if !m.ctrl && !m.sup && !m.alt => ch.as_str(),
-            _ => return false,
-        };
-        text.chars().for_each(|c| self.append_char(c));
-        true
+    /// Type `key` into the query when it is text (see `typed_text`).
+    pub(super) fn type_key(&mut self, key: &crate::input::Key, m: crate::keymap::Mods) {
+        if let Some(text) = typed_text(key, m) {
+            text.chars().for_each(|c| self.append_char(c));
+        }
     }
 
     /// Remove the last character of the search query.
@@ -267,17 +275,37 @@ mod tests {
         let mut s = search(&["zeta neg", "zeta ok"]);
         for c in "zeta !neg".chars() {
             let key = if c == ' ' { Key::Named(NamedKey::Space) } else { Key::Character(c.to_string()) };
-            assert!(s.type_key(&key, crate::keymap::Mods::default()), "{c:?} not typed");
+            s.type_key(&key, crate::keymap::Mods::default());
         }
         assert_eq!(s.query, "zeta !neg");
         assert_eq!(s.view().match_count(), 1);
         assert_eq!(s.selected_command(), Some("zeta ok"));
         // Shortcuts are not text.
         let cmd = crate::keymap::Mods { sup: true, ..Default::default() };
-        assert!(!s.type_key(&Key::Character("v".into()), cmd));
+        s.type_key(&Key::Character("v".into()), cmd);
         let ctrl = crate::keymap::Mods { ctrl: true, ..Default::default() };
-        assert!(!s.type_key(&Key::Named(NamedKey::Space), ctrl));
+        s.type_key(&Key::Named(NamedKey::Space), ctrl);
         assert_eq!(s.query, "zeta !neg");
+    }
+
+    #[test]
+    fn only_unmodified_characters_and_space_type_text() {
+        use crate::input::{Key, NamedKey};
+        use crate::keymap::Mods;
+        let a = Key::Character("a".into());
+        let space = Key::Named(NamedKey::Space);
+        assert_eq!(typed_text(&a, Mods::default()), Some("a"));
+        assert_eq!(typed_text(&space, Mods::default()), Some(" "));
+        assert_eq!(typed_text(&a, Mods { shift: true, ..Default::default() }), Some("a"));
+        for m in [
+            Mods { ctrl: true, ..Default::default() },
+            Mods { alt: true, ..Default::default() },
+            Mods { sup: true, ..Default::default() },
+        ] {
+            assert_eq!(typed_text(&a, m), None, "{m:?}");
+            assert_eq!(typed_text(&space, m), None, "{m:?}");
+        }
+        assert_eq!(typed_text(&Key::Named(NamedKey::Enter), Mods::default()), None);
     }
 
     #[test]

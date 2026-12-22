@@ -1,5 +1,6 @@
 //! Find box and history search popup key handling.
 
+use super::history_ui::typed_text;
 use super::state::State;
 use super::terminal_io::write_pane_input;
 
@@ -83,7 +84,7 @@ fn history_bar_command(key: &Key, m: keymap::Mods) -> HistoryCmd {
             _ => HistoryCmd::Shortcut,
         },
         Key::Character(ch) if m.alt && ch.eq_ignore_ascii_case("s") => HistoryCmd::ToggleSort,
-        Key::Character(_) | Key::Named(NamedKey::Space) if !m.ctrl && !m.sup && !m.alt => HistoryCmd::Type,
+        _ if typed_text(key, m).is_some() => HistoryCmd::Type,
         Key::Character(_) => HistoryCmd::Pass,
         _ => HistoryCmd::Shortcut,
     }
@@ -131,9 +132,7 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
         HistoryCmd::Backspace => hs.backspace(),
         HistoryCmd::ToggleSort => hs.toggle_sort(),
         HistoryCmd::ClearQuery => hs.clear_query(),
-        HistoryCmd::Type => {
-            hs.type_key(key, m);
-        }
+        HistoryCmd::Type => hs.type_key(key, m),
         HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),
         HistoryCmd::Shortcut => return HistoryKey::Shortcut,
     }
