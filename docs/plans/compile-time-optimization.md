@@ -165,10 +165,12 @@ below whose payoff is shown by a before/after measurement.
 * **Trade-off:** replacing derives with `unsafe impl Pod/Zeroable` removes
   the compile-time padding checks the derive performs. A wrong manual impl
   is undefined behaviour in GPU upload paths.
-* **Scope of gain:** macOS only. On Linux `syn` is still pulled by
-  `smithay-clipboard → smithay-client-toolkit → thiserror`
-  (`cargo tree -i syn --target all`), so the Linux build would only lose
-  `bytemuck_derive` itself.
+* **Scope of gain:** macOS only (`cargo tree -i syn@3.0.10 --target <triple>`,
+  re-checked 2026-12-22). There `bytemuck_derive` is the only user of `syn`.
+  On Linux `syn` 3 is also pulled by `thiserror-impl` (through `naga` and
+  `smithay-client-toolkit`) and `syn` 2 by `zerocopy-derive`, so that build
+  would only lose `bytemuck_derive` itself. The build-time crates now compile
+  at `opt-level = 0` (§2), so the ~8 s above overstates today's cost.
 * **Proposal:** Only if clean / CI build time matters:
   1. Re-run `cargo tree -i syn --target all` to confirm the picture above.
   2. Replace each derive with `unsafe impl` plus a
