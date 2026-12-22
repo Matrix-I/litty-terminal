@@ -2,11 +2,13 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent};
 use crate::platform::input::{Key, KeyCode, KeyInput, KeyLocation, Mods, NamedKey, PhysicalKey};
 use crate::platform::macos::objc::*;
+use crate::platform::OptionAsAlt;
 
 /// Where `event` happened, in the coordinates of `view` (flipped: (0, 0) is its
 /// top-left corner), so it lines up with the terminal grid, tab bar and scrollbars.
@@ -135,6 +137,43 @@ fn scroll_phase(phase: usize, momentum: usize) -> TouchPhase {
 
 /// `NSEventModifierFlagCommand`.
 pub(super) const MODIFIER_COMMAND: usize = 1 << 20;
+/// `NSEventModifierFlagControl` and `NSEventModifierFlagOption`.
+const MODIFIER_CONTROL: usize = 1 << 18;
+const MODIFIER_OPTION: usize = 1 << 19;
+/// Device-dependent bits naming the Option key held (`NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`).
+const LEFT_OPTION: usize = 0x20;
+const RIGHT_OPTION: usize = 0x40;
+
+thread_local! {
+    /// `macos-option-as-alt`, set and read on the main thread.
+    static OPTION_AS_ALT: Cell<OptionAsAlt> = const { Cell::new(OptionAsAlt::Off) };
+}
+
+pub fn set_option_as_alt(setting: OptionAsAlt) {
+    OPTION_AS_ALT.set(setting);
+}
+
+pub(super) fn option_as_alt() -> OptionAsAlt {
+    OPTION_AS_ALT.get()
+}
+
+/// Whether the Option key held in `flags` acts as Alt.
+fn option_is_alt(flags: usize, setting: OptionAsAlt) -> bool {
+    flags & MODIFIER_OPTION != 0
+        && match setting {
+            OptionAsAlt::Off => false,
+            OptionAsAlt::Both => true,
+            OptionAsAlt::Left => flags & LEFT_OPTION != 0,
+            OptionAsAlt::Right => flags & RIGHT_OPTION != 0,
+        }
+}
+
+/// Whether a key press is never text, so the input method must not see it: Cmd
+/// shortcuts (the menu has already had its chance), and Option as Alt, which would
+/// start a dead key (US Option+E). A composition in progress keeps getting keys.
+pub(super) fn skips_input_method(flags: usize, setting: OptionAsAlt, composing: bool) -> bool {
+    flags & MODIFIER_COMMAND != 0 || (option_is_alt(flags, setting) && !composing)
+}
 
 /// What a key press becomes once the input method has seen it.
 #[derive(Debug, PartialEq, Eq)]
@@ -274,27 +313,19 @@ fn physical_key(key_code: u16) -> PhysicalKey {
     }
 }
 
-/// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
-///
-/// # Safety
-/// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
-pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
-    // SAFETY: event is a live key event per this fn's contract, so keyCode, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
-    unsafe {
-        let key_code = msg_send!(event, c"keyCode"; -> u16);
-        let is_repeat = if pressed {
-            msg_send!(event, c"isARepeat"; -> bool)
-        } else {
-            false
-        };
-
-        let characters_obj = msg_send!(event, c"characters"; -> Id);
-        let text = ns_string_to_string(characters_obj);
-
-        let characters_ignoring_modifiers_obj = msg_send!(event, c"charactersIgnoringModifiers"; -> Id);
-        let unshifted_text = ns_string_to_string(characters_ignoring_modifiers_obj);
-
-        let (logical, named) = match key_code {
+/// The key press an `NSEvent` describes; the caller fills in `pressed` and `repeat`.
+fn key_input(
+    key_code: u16,
+    flags: usize,
+    characters: Option<String>,
+    unshifted_text: Option<String>,
+    setting: OptionAsAlt,
+) -> KeyInput {
+    // With Ctrl or Cmd, Option is one more modifier of a chord either way.
+    let option_only = flags & MODIFIER_OPTION != 0 && flags & (MODIFIER_CONTROL | MODIFIER_COMMAND) == 0;
+    let is_alt = option_is_alt(flags, setting);
+    let text = if option_only && is_alt { unshifted_text.clone() } else { characters };
+    let (logical, named) = match key_code {
         36 => (Key::Named(NamedKey::Enter), Some(NamedKey::Enter)),
         48 => (Key::Named(NamedKey::Tab), Some(NamedKey::Tab)),
         49 => (Key::Named(NamedKey::Space), Some(NamedKey::Space)),
@@ -336,17 +367,41 @@ pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
         logical.clone()
     };
 
-    let physical = physical_key(key_code);
+    let text = key_text(text);
+    KeyInput {
+        composed: option_only && !is_alt && named.is_none() && text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)),
+        logical,
+        unshifted,
+        physical: physical_key(key_code),
+        location: KeyLocation::Standard,
+        text,
+        pressed: true,
+        repeat: false,
+    }
+}
 
-        KeyInput {
-            logical,
-            unshifted,
-            physical,
-            location: KeyLocation::Standard,
-            text: key_text(text),
-            pressed,
-            repeat: is_repeat,
-        }
+/// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
+///
+/// # Safety
+/// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
+pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
+    // SAFETY: event is a live key event per this fn's contract, so keyCode, modifierFlags, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
+    unsafe {
+        let key_code = msg_send!(event, c"keyCode"; -> u16);
+        let flags = msg_send!(event, c"modifierFlags"; -> usize);
+        let is_repeat = if pressed {
+            msg_send!(event, c"isARepeat"; -> bool)
+        } else {
+            false
+        };
+
+        let characters_obj = msg_send!(event, c"characters"; -> Id);
+        let text = ns_string_to_string(characters_obj);
+
+        let characters_ignoring_modifiers_obj = msg_send!(event, c"charactersIgnoringModifiers"; -> Id);
+        let unshifted_text = ns_string_to_string(characters_ignoring_modifiers_obj);
+
+        KeyInput { pressed, repeat: is_repeat, ..key_input(key_code, flags, text, unshifted_text, option_as_alt()) }
     }
 }
 
@@ -472,5 +527,50 @@ mod tests {
         assert_eq!(codes, expected.map(Some));
         assert_eq!(physical_key(8), PhysicalKey::Code(KeyC));
         assert_eq!(physical_key(10), PhysicalKey::Code(Other(10)), "ISO section key");
+    }
+
+    const OPTION: usize = MODIFIER_OPTION;
+
+    #[test]
+    fn option_is_alt_on_the_configured_side() {
+        use OptionAsAlt::{Both, Left, Off, Right};
+        let sides = |flags| [Off, Both, Left, Right].map(|s| option_is_alt(flags, s));
+        assert_eq!(sides(OPTION | LEFT_OPTION), [false, true, true, false]);
+        assert_eq!(sides(OPTION | RIGHT_OPTION), [false, true, false, true]);
+        assert_eq!(sides(OPTION | LEFT_OPTION | RIGHT_OPTION), [false, true, true, true]);
+        assert_eq!(sides(OPTION), [false, true, false, false], "no side reported");
+        assert_eq!(sides(0), [false; 4]);
+    }
+
+    #[test]
+    fn option_as_alt_skips_the_input_method_outside_a_composition() {
+        let skips = |flags, composing| skips_input_method(flags, OptionAsAlt::Both, composing);
+        assert!(skips(OPTION, false), "US Option+E must not start a dead key");
+        assert!(!skips(OPTION, true));
+        assert!(!skips(0, false));
+        assert!(skips(MODIFIER_COMMAND, false) && skips(MODIFIER_COMMAND, true));
+        assert!(!skips_input_method(OPTION, OptionAsAlt::Off, false));
+    }
+
+    #[test]
+    fn option_composes_text_or_acts_as_alt() {
+        let key = |code, flags, chars: &str, base: &str, setting| {
+            let k = key_input(code, flags, Some(chars.into()), Some(base.into()), setting);
+            (k.logical, k.text, k.composed)
+        };
+        let typed = |s: &str, composed| (Key::Character(s.into()), Some(s.to_string()), composed);
+        const CONTROL: usize = 1 << 18;
+        assert_eq!(key(11, OPTION, "\u{222b}", "b", OptionAsAlt::Off), typed("\u{222b}", true));
+        assert_eq!(key(11, OPTION, "\u{222b}", "b", OptionAsAlt::Both), typed("b", false));
+        assert_eq!(key(14, OPTION, "", "e", OptionAsAlt::Both), typed("e", false), "dead key");
+        assert_eq!(key(11, 0, "b", "b", OptionAsAlt::Both), typed("b", false), "no Option");
+        // Ctrl and Cmd make a chord whatever the setting.
+        assert!(!key(11, OPTION | CONTROL, "\u{2}", "b", OptionAsAlt::Off).2);
+        assert_eq!(key(11, OPTION | CONTROL, "\u{2}", "b", OptionAsAlt::Off).0, Key::Character("b".into()));
+        assert!(!key(11, OPTION | MODIFIER_COMMAND, "\u{222b}", "b", OptionAsAlt::Off).2);
+        assert!(!key(76, OPTION, "\u{3}", "\u{3}", OptionAsAlt::Off).2, "Option+Keypad Enter types no text");
+        // Named keys keep Alt: Option+Space and Option+Left.
+        assert!(!key(49, OPTION, "\u{a0}", " ", OptionAsAlt::Off).2);
+        assert!(!key(123, OPTION, "\u{f702}", "\u{f702}", OptionAsAlt::Off).2);
     }
 }

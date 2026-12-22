@@ -9,7 +9,7 @@ use std::sync::{Once, OnceLock};
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{Ime, WindowEvent, WindowId};
-use super::events::{convert_key_event, key_down_outcome, KeyDownOutcome, MODIFIER_COMMAND};
+use super::events::{convert_key_event, key_down_outcome, option_as_alt, skips_input_method, KeyDownOutcome};
 
 static CLASS_REGISTERED: Once = Once::new();
 static TAG_KEY: u8 = 0;
@@ -198,12 +198,11 @@ fn register_litty_view_class() {
             unsafe {
                 let id = view_window_id(this);
                 let flags = msg_send!(event, c"modifierFlags"; -> usize);
-                // Cmd shortcuts are never text: the menu has already had its chance.
-                if flags & MODIFIER_COMMAND != 0 {
+                let composing_before = marked_len(this) > 0;
+                if skips_input_method(flags, option_as_alt(), composing_before) {
                     emit_event(id, WindowEvent::Key(convert_key_event(event, true)));
                     return;
                 }
-                let composing_before = marked_len(this) > 0;
                 KEY_DOWN.with(|k| {
                     *k.borrow_mut() = KeyDownState { active: true, composing_before, ..KeyDownState::default() };
                 });

@@ -204,6 +204,7 @@ fn keypad_key(evdev: u32, state: u32, pressed: bool, repeat: bool) -> Option<Key
         text,
         pressed,
         repeat,
+        composed: false,
     })
 }
 
@@ -391,6 +392,7 @@ pub fn convert_linux_key(keycode: u32, state: u32, pressed: bool, repeat: bool) 
         text,
         pressed,
         repeat,
+        composed: false,
     }
 }
 

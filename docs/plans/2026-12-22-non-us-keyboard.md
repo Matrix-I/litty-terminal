@@ -301,7 +301,7 @@ Type: feature · Test level: unit; the glue in `keyDown:`, `reload_config` and `
 Files: `src/platform/types.rs`, `src/platform/mod.rs`, `src/platform/input.rs`, `src/platform/macos/window.rs`, `src/platform/linux/window.rs`, `src/platform/macos/native/{events,view}.rs`, `src/platform/linux/native/{events,wayland_input}.rs`, `src/config.rs`, `src/keymap.rs`, `src/app/{keyboard,window,gui_bench}.rs`
 Interfaces — Consumes: `shortcut_key`, `latin_chord`, `physical_key` (Task 1). Produces: `platform::OptionAsAlt { Off, Both, Left, Right }`; `platform::set_option_as_alt(OptionAsAlt)`; `Config::macos_option_as_alt`; `KeyInput::composed`; `keymap::typed_mods(ev: &KeyInput, m: Mods) -> Mods`; `shortcut_key` now returns `(Cow<'a, KeyInput>, Mods)`; `app::keyboard::encode_release(ev, m, locks, app_cursor, kitty_flags) -> Option<Vec<u8>>`.
 
-- [ ] `src/app/keyboard.rs` tests: give `press` a `composed: false` field, replace the captured Option test (the platform now marks composed text) and add the others. Update Task 1's `shortcut_key(..)` calls to `.0`.
+- [x] `src/app/keyboard.rs` tests: give `press` a `composed: false` field, replace the captured Option test (the platform now marks composed text) and add the others. Update Task 1's `shortcut_key(..)` calls to `.0`.
 
 ```rust
     fn option_press(physical: crate::input::KeyCode, ch: &str, unshifted: &str) -> KeyInput {
@@ -351,7 +351,7 @@ Interfaces — Consumes: `shortcut_key`, `latin_chord`, `physical_key` (Task 1).
     }
 ```
 
-- [ ] `src/config.rs` tests:
+- [x] `src/config.rs` tests:
 
 ```rust
     #[test]
@@ -372,7 +372,7 @@ Interfaces — Consumes: `shortcut_key`, `latin_chord`, `physical_key` (Task 1).
     }
 ```
 
-- [ ] `src/platform/macos/native/events.rs` tests:
+- [x] `src/platform/macos/native/events.rs` tests:
 
 ```rust
     const OPTION: usize = MODIFIER_OPTION;
@@ -421,8 +421,8 @@ Interfaces — Consumes: `shortcut_key`, `latin_chord`, `physical_key` (Task 1).
     }
 ```
 
-- [ ] Run `cargo test --bin litty -- keymap:: keyboard::tests events::tests config::tests`; record the compile errors for the missing items and the assertion failure of the captured test before this task's changes (`left: (Some([27, 226, 136, 171]), Some([27, 64]))`).
-- [ ] `src/platform/types.rs` (export it in the `pub(crate) use types::{..}` line of `mod.rs`, and in `config.rs` next to `ColorSpace`):
+- [x] Run `cargo test --bin litty -- keymap:: keyboard::tests events::tests config::tests`; record the compile errors for the missing items and the assertion failure of the captured test before this task's changes (`left: (Some([27, 226, 136, 171]), Some([27, 64]))`).
+- [x] `src/platform/types.rs` (export it in the `pub(crate) use types::{..}` line of `mod.rs`, and in `config.rs` next to `ColorSpace`):
 
 ```rust
 /// `macos-option-as-alt`: which Option key acts as Alt instead of typing the
@@ -436,7 +436,7 @@ pub enum OptionAsAlt {
 }
 ```
 
-- [ ] `src/platform/input.rs`, last field of `KeyInput`:
+- [x] `src/platform/input.rs`, last field of `KeyInput`:
 
 ```rust
     /// macOS: Option composed `text` (US Option+B types `∫`), so for whatever
@@ -446,7 +446,7 @@ pub enum OptionAsAlt {
 
   Set `composed: false` in the constructors in `app/gui_bench.rs`, `platform/linux/native/events.rs` (two), `platform/linux/native/wayland_input.rs` (test) and Task 1's `typed` helper in `keymap.rs`.
 
-- [ ] `src/platform/macos/native/events.rs`: import `std::cell::Cell` and `crate::platform::OptionAsAlt`; keep `convert_key_event` as the unsafe reader (key code, `modifierFlags`, repeat, both character strings) and build the result in a pure function:
+- [x] `src/platform/macos/native/events.rs`: import `std::cell::Cell` and `crate::platform::OptionAsAlt`; keep `convert_key_event` as the unsafe reader (key code, `modifierFlags`, repeat, both character strings) and build the result in a pure function:
 
 ```rust
 /// `NSEventModifierFlagControl` and `NSEventModifierFlagOption`.
@@ -516,8 +516,8 @@ fn key_input(
 
   `convert_key_event` ends with `KeyInput { pressed, repeat: is_repeat, ..key_input(key_code, flags, text, unshifted_text, option_as_alt()) }`. Its SAFETY comment also names `modifierFlags`.
 
-- [ ] `src/platform/macos/native/view.rs`, `key_down`: compute `composing_before` first, then replace the Cmd check with `if skips_input_method(flags, option_as_alt(), composing_before) { emit_event(id, WindowEvent::Key(convert_key_event(event, true))); return; }`. Import `option_as_alt` and `skips_input_method`; drop imports this leaves unused.
-- [ ] `set_option_as_alt` in both `platform/{macos,linux}/window.rs`, listed by name in `mod.rs` after `set_dock_icon`:
+- [x] `src/platform/macos/native/view.rs`, `key_down`: compute `composing_before` first, then replace the Cmd check with `if skips_input_method(flags, option_as_alt(), composing_before) { emit_event(id, WindowEvent::Key(convert_key_event(event, true))); return; }`. Import `option_as_alt` and `skips_input_method`; drop imports this leaves unused.
+- [x] `set_option_as_alt` in both `platform/{macos,linux}/window.rs`, listed by name in `mod.rs` after `set_dock_icon`:
 
 ```rust
 // macos
@@ -530,7 +530,7 @@ pub fn set_option_as_alt(setting: OptionAsAlt) {
 pub fn set_option_as_alt(_setting: crate::platform::OptionAsAlt) {}
 ```
 
-- [ ] `src/config.rs`: field after `macos_native_tabs` (`/// macOS: which Option key acts as Alt instead of typing the layout's character.` / `pub macos_option_as_alt: OptionAsAlt,`), default `OptionAsAlt::Off`, and after the `macos-native-tabs` arm:
+- [x] `src/config.rs`: field after `macos_native_tabs` (`/// macOS: which Option key acts as Alt instead of typing the layout's character.` / `pub macos_option_as_alt: OptionAsAlt,`), default `OptionAsAlt::Off`, and after the `macos-native-tabs` arm:
 
 ```rust
             "macos-option-as-alt" => {
@@ -556,8 +556,8 @@ pub fn set_option_as_alt(_setting: crate::platform::OptionAsAlt) {}
 # macos-option-as-alt = false
 ```
 
-- [ ] `src/app/window.rs`: after both `platform::apply_window_config(..)` calls, `platform::set_option_as_alt(cfg.macos_option_as_alt);` (window creation) and `platform::set_option_as_alt(new.macos_option_as_alt);` (`reload_config`).
-- [ ] `src/keymap.rs`, below `latin_chord`:
+- [x] `src/app/window.rs`: after both `platform::apply_window_config(..)` calls, `platform::set_option_as_alt(cfg.macos_option_as_alt);` (window creation) and `platform::set_option_as_alt(new.macos_option_as_alt);` (`reload_config`).
+- [x] `src/keymap.rs`, below `latin_chord`:
 
 ```rust
 /// The modifiers that apply to the text a key types: Option that composed it is spent.
@@ -566,7 +566,7 @@ pub fn typed_mods(ev: &KeyInput, m: Mods) -> Mods {
 }
 ```
 
-- [ ] `src/app/keyboard.rs`: `shortcut_key` returns `(Cow<'a, KeyInput>, keymap::Mods)`; extend its doc: "and the modifiers the bars type it with". Its body:
+- [x] `src/app/keyboard.rs`: `shortcut_key` returns `(Cow<'a, KeyInput>, keymap::Mods)`; extend its doc: "and the modifiers the bars type it with". Its body:
 
 ```rust
     let bound = keymap::user_binding(keybinds, &ev.unshifted, &ev.logical, m);
@@ -584,8 +584,8 @@ fn encode_release(ev: &KeyInput, m: keymap::Mods, locks: u8, app_cursor: bool, k
     keymap::encode_kitty(keymap::PLATFORM, &key, keymap::typed_mods(ev, m), kitty_flags, app_cursor)
 }
 ```
-- [ ] Run the test command, the Linux check and clippy: all pass.
-- [ ] Ready to commit: the files above — `fix(macos): let option type the layout's characters`
+- [x] Run the test command, the Linux check and clippy: all pass.
+- [x] Ready to commit: the files above — `fix(macos): let option type the layout's characters`
 
 ### Task 3: Verification & Docs
 

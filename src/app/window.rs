@@ -111,6 +111,7 @@ fn build_window(
     };
 
     platform::apply_window_config(&window, &(&cfg).into());
+    platform::set_option_as_alt(cfg.macos_option_as_alt);
 
     let mut renderer = Renderer::new(
         window.clone(),
@@ -517,6 +518,7 @@ pub(super) fn reload_config(s: &mut State) {
     grid::set_palette(&new.palette);
 
     platform::apply_window_config(&s.window, &(&new).into());
+    platform::set_option_as_alt(new.macos_option_as_alt);
 
     s.renderer.set_bg_opacity(new.background_opacity);
     s.renderer.set_cursor_style(new.cursor_style.shader_id());

@@ -6,7 +6,7 @@ use std::sync::Once;
 
 use crate::platform::gui::Window;
 
-use crate::platform::{ColorSpace, WindowBorderStyle, WindowLook};
+use crate::platform::{ColorSpace, OptionAsAlt, WindowBorderStyle, WindowLook};
 
 use super::objc::*;
 
@@ -58,6 +58,11 @@ pub fn apply_window_config(window: &Window, look: &WindowLook) {
 
         apply_border(ns_window, look);
     }
+}
+
+/// Apply `macos-option-as-alt` to the key presses that follow.
+pub fn set_option_as_alt(setting: OptionAsAlt) {
+    super::native::events::set_option_as_alt(setting);
 }
 
 /// Corner radius (points) of the border overlay, matched to the window shape.

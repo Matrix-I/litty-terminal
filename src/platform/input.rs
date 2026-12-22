@@ -188,6 +188,9 @@ pub struct KeyInput {
     pub text: Option<String>,
     pub pressed: bool,
     pub repeat: bool,
+    /// macOS: Option composed `text` (US Option+B types `∫`), so for whatever
+    /// receives the text Alt is not held. Always `false` elsewhere.
+    pub composed: bool,
 }
 
 #[cfg(test)]

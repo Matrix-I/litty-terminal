@@ -10,6 +10,16 @@ pub enum ColorSpace {
     DisplayP3,
 }
 
+/// `macos-option-as-alt`: which Option key acts as Alt instead of typing the
+/// layout's character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionAsAlt {
+    Off,
+    Both,
+    Left,
+    Right,
+}
+
 /// What the OS needs to know to style a window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLook {

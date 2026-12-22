@@ -1054,6 +1054,11 @@ pub fn latin_chord(ev: &KeyInput, m: Mods) -> Option<KeyInput> {
     Some(key)
 }
 
+/// The modifiers that apply to the text a key types: Option that composed it is spent.
+pub fn typed_mods(ev: &KeyInput, m: Mods) -> Mods {
+    Mods { alt: m.alt && !ev.composed, ..m }
+}
+
 /// The character a key produces on a US layout, for the Kitty "base layout key".
 fn us_layout_char(code: KeyCode) -> Option<char> {
     let c = match code {
@@ -1121,6 +1126,7 @@ mod tests {
             text: Some(logical.into()),
             pressed: true,
             repeat: false,
+            composed: false,
         }
     }
 

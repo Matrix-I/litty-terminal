@@ -38,7 +38,7 @@ pub(super) fn handle_key(
         s.pointer.mouse_hidden = true;
     }
     s.cursor_blink_epoch = std::time::Instant::now();
-    let key = shortcut_key(&s.config.keybinds, ev, m);
+    let (key, typed) = shortcut_key(&s.config.keybinds, ev, m);
 
     if s.history_search.is_open {
         // A key pastes here exactly when its effective binding is paste (user
@@ -48,7 +48,7 @@ pub(super) fn handle_key(
             consume_key(s, ev);
             return;
         }
-        match handle_history_search_key(s, &key.unshifted, &key.logical, m) {
+        match handle_history_search_key(s, &key.unshifted, &key.logical, typed) {
             HistoryKey::Consumed => {
                 consume_key(s, ev);
                 return;
@@ -75,7 +75,7 @@ pub(super) fn handle_key(
                 run_action(s, keymap::Action::Paste, waker);
             }
             keymap::FindBoxKey::Box(action) => {
-                if !handle_search_key(s, &key.logical, m)
+                if !handle_search_key(s, &key.logical, typed)
                     && let Some(action) = action {
                         run_action(s, action, waker);
                     }
@@ -258,17 +258,17 @@ pub(super) fn handle_key(
     }
 }
 
-/// The key Litty's own shortcuts and bars see for a press. A user `keybind` that
-/// names the typed letter keeps it.
+/// The key Litty's own shortcuts and bars see for a press, and the modifiers the
+/// bars type it with. A user `keybind` that names the typed letter keeps it.
 fn shortcut_key<'a>(
     keybinds: &[(keymap::Trigger, keymap::Binding)],
     ev: &'a KeyInput,
     m: keymap::Mods,
-) -> Cow<'a, KeyInput> {
-    if keymap::user_binding(keybinds, &ev.unshifted, &ev.logical, m).is_some() {
-        return Cow::Borrowed(ev);
-    }
-    keymap::latin_chord(ev, m).map_or(Cow::Borrowed(ev), Cow::Owned)
+) -> (Cow<'a, KeyInput>, keymap::Mods) {
+    let bound = keymap::user_binding(keybinds, &ev.unshifted, &ev.logical, m);
+    let typed = if matches!(bound, None | Some(keymap::Binding::Unbind)) { keymap::typed_mods(ev, m) } else { m };
+    let latin = if bound.is_none() { keymap::latin_chord(ev, m) } else { None };
+    (latin.map_or(Cow::Borrowed(ev), Cow::Owned), typed)
 }
 
 /// An Enter at a prompt that the AI bridge takes over.
@@ -325,6 +325,7 @@ pub(super) fn encode_terminal_key(
     kitty_flags: u8,
     modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
+    let m = keymap::typed_mods(ev, m);
     // A program that disambiguates keys is told the letter typed, plus the US key
     // if it asked for alternates. Every other encoding only knows Latin chords.
     let latin = if kitty_flags & (keymap::KITTY_DISAMBIGUATE | keymap::KITTY_REPORT_ALL) == 0 {
@@ -431,10 +432,15 @@ pub(super) fn handle_key_release(s: &mut State, ev: &KeyInput, m: keymap::Mods) 
     if kitty_flags & keymap::KITTY_REPORT_EVENTS == 0 {
         return;
     }
-    let key = kitty_key(ev, keymap::KeyKind::Release, lock_state(s.locks, kitty_flags));
-    if let Some(bytes) = keymap::encode_kitty(keymap::PLATFORM, &key, m, kitty_flags, app_cursor) {
+    if let Some(bytes) = encode_release(ev, m, lock_state(s.locks, kitty_flags), app_cursor, kitty_flags) {
         write_pty(pane, &bytes);
     }
+}
+
+/// A key release for a program that asked for Kitty event reporting.
+fn encode_release(ev: &KeyInput, m: keymap::Mods, locks: u8, app_cursor: bool, kitty_flags: u8) -> Option<Vec<u8>> {
+    let key = kitty_key(ev, keymap::KeyKind::Release, locks);
+    keymap::encode_kitty(keymap::PLATFORM, &key, keymap::typed_mods(ev, m), kitty_flags, app_cursor)
 }
 
 pub(super) fn kitty_key<'a>(ev: &'a KeyInput, kind: keymap::KeyKind, locks: u8) -> keymap::KittyKey<'a> {
@@ -581,6 +587,7 @@ mod tests {
             text: Some(ch.into()),
             pressed: true,
             repeat: false,
+            composed: false,
         }
     }
 
@@ -621,12 +628,12 @@ mod tests {
         let cmd = keymap::Mods { sup: true, ..Default::default() };
         // Linux: Ctrl+Shift+C copies instead of interrupting.
         let ev = press(KeyC, "\u{421}", "\u{441}");
-        let key = shortcut_key(&[], &ev, ctrl_shift);
+        let key = shortcut_key(&[], &ev, ctrl_shift).0;
         assert_eq!(keymap::resolve(Platform::Linux, &key.logical, ctrl_shift, false), Some(Action::Copy));
         // macOS: Cmd already types Latin; a user keybind matches the base key.
         let bind = [(keymap::parse_trigger("cmd+v").unwrap(), keymap::Binding::Ignore)];
         let ev = press(KeyV, "v", "\u{43c}");
-        let key = shortcut_key(&bind, &ev, cmd);
+        let key = shortcut_key(&bind, &ev, cmd).0;
         assert_eq!(keymap::user_binding(&bind, &key.unshifted, &key.logical, cmd), Some(&keymap::Binding::Ignore));
     }
 
@@ -635,7 +642,53 @@ mod tests {
         let ctrl = keymap::Mods { ctrl: true, ..Default::default() };
         let bind = [(keymap::parse_trigger("ctrl+\u{441}").unwrap(), keymap::Binding::Ignore)];
         let ev = press(crate::input::KeyCode::KeyC, "\u{441}", "\u{441}");
-        assert_eq!(shortcut_key(&bind, &ev, ctrl).logical, Key::Character("\u{441}".into()));
-        assert_eq!(shortcut_key(&[], &ev, ctrl).logical, Key::Character("c".into()));
+        assert_eq!(shortcut_key(&bind, &ev, ctrl).0.logical, Key::Character("\u{441}".into()));
+        assert_eq!(shortcut_key(&[], &ev, ctrl).0.logical, Key::Character("c".into()));
+    }
+
+    fn option_press(physical: crate::input::KeyCode, ch: &str, unshifted: &str) -> KeyInput {
+        KeyInput { composed: true, ..press(physical, ch, unshifted) }
+    }
+
+    #[test]
+    fn option_types_the_layout_character_by_default() {
+        let option = keymap::Mods { alt: true, ..Default::default() };
+        // US Option+B and German Option+L.
+        let us = option_press(crate::input::KeyCode::KeyB, "\u{222b}", "b");
+        let german = option_press(crate::input::KeyCode::KeyL, "@", "l");
+        assert_eq!((legacy_bytes(&us, option), legacy_bytes(&german, option)), (Some("\u{222b}".into()), Some(b"@".to_vec())));
+        for level in [1, 2] {
+            assert_eq!(encode_terminal_key(&german, option, 0, false, 0, level), Some(b"@".to_vec()), "modifyOtherKeys {level}");
+        }
+        assert_eq!(encode_terminal_key(&us, option, 0, false, keymap::KITTY_DISAMBIGUATE, 0), Some("\u{222b}".into()));
+        let all = keymap::KITTY_REPORT_ALL | keymap::KITTY_REPORT_TEXT;
+        assert_eq!(encode_terminal_key(&us, option, 0, false, all, 0).as_deref(), Some(&b"\x1b[98;;8747u"[..]));
+    }
+
+    #[test]
+    fn a_composed_release_has_no_alt() {
+        let option = keymap::Mods { alt: true, ..Default::default() };
+        let flags = keymap::KITTY_DISAMBIGUATE | keymap::KITTY_REPORT_EVENTS;
+        let release = |ev: KeyInput| encode_release(&KeyInput { pressed: false, ..ev }, option, 0, false, flags);
+        let composed = option_press(crate::input::KeyCode::KeyB, "\u{222b}", "b");
+        assert_eq!(release(composed).as_deref(), Some(&b"\x1b[98;1:3u"[..]));
+        assert_eq!(release(press(crate::input::KeyCode::KeyB, "b", "b")).as_deref(), Some(&b"\x1b[98;3:3u"[..]));
+    }
+
+    #[test]
+    fn option_as_alt_sends_meta() {
+        let option = keymap::Mods { alt: true, ..Default::default() };
+        assert_eq!(legacy_bytes(&press(crate::input::KeyCode::KeyB, "b", "b"), option), Some(b"\x1bb".to_vec()));
+    }
+
+    #[test]
+    fn composed_text_is_typed_into_the_bars_unless_bound() {
+        let option = keymap::Mods { alt: true, ..Default::default() };
+        let at = option_press(crate::input::KeyCode::KeyL, "@", "l");
+        let (key, mods) = shortcut_key(&[], &at, option);
+        assert_eq!(super::super::history_ui::typed_text(&key.logical, mods), Some("@"));
+        let bind = |b| [(keymap::parse_trigger("alt+l").unwrap(), b)];
+        assert_eq!(shortcut_key(&bind(keymap::Binding::Ignore), &at, option).1, option, "the keybind still sees Alt");
+        assert!(!shortcut_key(&bind(keymap::Binding::Unbind), &at, option).1.alt, "unbind leaves the text");
     }
 }

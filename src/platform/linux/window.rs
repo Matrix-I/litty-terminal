@@ -5,6 +5,9 @@
 
 pub fn apply_window_config(_window: &crate::platform::gui::Window, _look: &crate::platform::WindowLook) {}
 
+/// macOS only: Linux layouts have AltGr for composed characters.
+pub fn set_option_as_alt(_setting: crate::platform::OptionAsAlt) {}
+
 /// Nothing to release: no native window state is attached on Linux.
 pub fn cleanup_window(_window: &crate::platform::gui::Window) {}
 
