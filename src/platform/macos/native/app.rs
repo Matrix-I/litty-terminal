@@ -77,7 +77,7 @@ fn pump_live<H>(handler: &RefCell<H>, f: impl FnOnce(&mut H)) -> bool {
 struct LivePump<'a, 'b, T, H> {
     handler: &'a RefCell<H>,
     loop_ctx: &'a LoopCtx<'b>,
-    rx: &'a Receiver<T>,
+    events: &'a UserEvents<T>,
 }
 
 unsafe extern "C" fn live_pump_callout<T: 'static, H: EventHandler<T>>(_observer: *mut c_void, _activity: usize, info: *mut c_void) {
@@ -85,7 +85,12 @@ unsafe extern "C" fn live_pump_callout<T: 'static, H: EventHandler<T>>(_observer
     // which outlives the observer.
     let pump = unsafe { &*(info as *const LivePump<'_, '_, T, H>) };
     // AppKit's resize tracking loop, not our wait, woke this cycle.
-    pump_live(pump.handler, |h| run_handlers(h, pump.loop_ctx, pump.rx, false));
+    pump_live(pump.handler, |h| {
+        if run_handlers(h, pump.loop_ctx, pump.events, false) {
+            // The tracking loop is about to sleep: have it cycle again.
+            wakeup_main_loop();
+        }
+    });
 }
 
 /// The registered live-resize observer; invalidated and released on drop.
@@ -334,20 +339,59 @@ unsafe fn dispatch_event<T: 'static, H: EventHandler<T>>(app: Id, event: Id, han
     }
 }
 
+/// The user events sent through the `EventProxy`.
+struct UserEvents<T> {
+    rx: Receiver<T>,
+    /// Taken from `rx` but not delivered yet; its buffer is reused, so a
+    /// cycle does not allocate. Borrowed only while the handler is, which
+    /// keeps the live-resize pump out.
+    queued: RefCell<Vec<T>>,
+}
+
+impl<T> UserEvents<T> {
+    fn new(rx: Receiver<T>) -> Self {
+        Self { rx, queued: RefCell::new(Vec::new()) }
+    }
+
+    /// Deliver the user events queued when the cycle starts; ones sent while
+    /// they run wait for the next cycle. A PTY wake-up re-arms its waker
+    /// before rendering, and output during the render queues another:
+    /// draining until the channel was empty rendered back to back while a
+    /// pane streamed output, and AppKit's events (keys, Ctrl+C) waited.
+    fn deliver_queued(&self, mut deliver: impl FnMut(T)) {
+        let mut queued = self.queued.borrow_mut();
+        queued.extend(self.rx.try_iter());
+        for event in queued.drain(..) {
+            deliver(event);
+        }
+    }
+
+    /// Whether events were sent since the last `deliver_queued`.
+    fn has_queued(&self) -> bool {
+        let mut queued = self.queued.borrow_mut();
+        queued.extend(self.rx.try_iter());
+        !queued.is_empty()
+    }
+}
+
 /// One loop cycle's handler work, before the loop waits for the next event.
 /// It has a pool of its own: what it autoreleases (a closed window's view and
 /// layer, which pin its last full-size drawable) would otherwise live in the
 /// cycle pool until the next event, and with no window left that may never come.
 /// `timer_fired` when the wait before this cycle reached its deadline.
-fn run_handlers<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, rx: &Receiver<T>, timer_fired: bool) {
-    autoreleasepool(|| run_handlers_unpooled(handler, loop_ctx, rx, timer_fired));
+/// Returns whether user events sent meanwhile are left for the next cycle,
+/// which must then start without waiting: a handler that ran a nested AppKit
+/// loop (an alert) may have consumed their wake-up event there.
+#[must_use]
+fn run_handlers<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, events: &UserEvents<T>, timer_fired: bool) -> bool {
+    let mut more = false;
+    autoreleasepool(|| more = run_handlers_unpooled(handler, loop_ctx, events, timer_fired));
+    more
 }
 
-fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, rx: &Receiver<T>, timer_fired: bool) {
+fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, events: &UserEvents<T>, timer_fired: bool) -> bool {
     // 1. Process user events from proxy
-    while let Ok(user_ev) = rx.try_recv() {
-        handler.user_event(loop_ctx, user_ev);
-    }
+    events.deliver_queued(|user_ev| handler.user_event(loop_ctx, user_ev));
 
     // 2. Deliver pending view/window events
     deliver_pending_events(handler, loop_ctx);
@@ -364,6 +408,8 @@ fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_c
     }
 
     handler.about_to_wait(loop_ctx);
+
+    events.has_queued()
 }
 
 pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T>) -> H) {
@@ -380,6 +426,7 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
 
         let (tx, rx): (Sender<T>, Receiver<T>) = channel();
         let proxy = EventProxy::from_native(tx);
+        let events = UserEvents::new(rx);
         let handler = RefCell::new(make(proxy));
         msg_send!(app, c"finishLaunching");
 
@@ -402,7 +449,7 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
         let date_cls = class(c"NSDate").expect("NSDate");
         let default_run_loop_mode = ns_string("kCFRunLoopDefaultMode").expect("NSDefaultRunLoopMode");
 
-        let live_pump = LivePump { handler: &handler, loop_ctx: &loop_ctx, rx: &rx };
+        let live_pump = LivePump { handler: &handler, loop_ctx: &loop_ctx, events: &events };
         // Declared after `live_pump` so it is removed before the pump is dropped.
         let _live_resize_observer = LiveResizeObserver::add(&live_pump);
 
@@ -410,12 +457,13 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
         while !native_ctx.exit_flag.load(Ordering::SeqCst) {
             let pool = msg_send!(class(c"NSAutoreleasePool").unwrap(), c"new"; -> Id);
 
-            run_handlers(&mut *handler.borrow_mut(), &loop_ctx, &rx, timer_fired);
+            let more = run_handlers(&mut *handler.borrow_mut(), &loop_ctx, &events, timer_fired);
 
             // 4. Wait / poll for Cocoa events
             let flow_mode = native_ctx.flow_mode.load(Ordering::SeqCst);
             let deadline = *native_ctx.until_instant.lock();
             let until_date = match flow_mode {
+                _ if more => msg_send!(date_cls, c"distantPast"; -> Id),
                 FLOW_WAIT => {
                     // Wait: block until event arrives
                     msg_send!(date_cls, c"distantFuture"; -> Id)
@@ -520,8 +568,8 @@ mod tests {
         autoreleasepool(|| {
             let native_ctx = NativeLoopCtx::new();
             let loop_ctx = LoopCtx::from_native(&native_ctx);
-            let (_tx, rx) = channel::<()>();
-            let run = |weak: &mut Id| run_handlers(&mut AutoreleasesOnWait(weak), &loop_ctx, &rx, false);
+            let events = UserEvents::new(channel::<()>().1);
+            let run = |weak: &mut Id| assert!(!run_handlers(&mut AutoreleasesOnWait(weak), &loop_ctx, &events, false));
             assert!(!survives(run), "freed when the handlers return");
         });
     }
@@ -564,11 +612,53 @@ mod tests {
     fn a_cycle_after_a_reached_deadline_reports_the_timer() {
         let native_ctx = NativeLoopCtx::new();
         let loop_ctx = LoopCtx::from_native(&native_ctx);
-        let (_tx, rx) = channel::<()>();
+        let events = UserEvents::new(channel::<()>().1);
         let mut handler = RecordsCycles::default();
-        run_handlers(&mut handler, &loop_ctx, &rx, true);
-        run_handlers(&mut handler, &loop_ctx, &rx, false);
+        assert!(!run_handlers(&mut handler, &loop_ctx, &events, true));
+        assert!(!run_handlers(&mut handler, &loop_ctx, &events, false));
         assert_eq!(handler.0, [true, false]);
+    }
+
+    /// Sends another event for each one it gets, as a PTY wake-up does when
+    /// output arrives during its render. Raw sends wake nothing, like ones
+    /// whose wake-up event a nested AppKit loop consumed.
+    struct Resends {
+        tx: Sender<u32>,
+        delivered: Vec<u32>,
+    }
+
+    impl EventHandler<u32> for Resends {
+        fn cycle_started(&mut self, _timer_fired: bool) {}
+        fn resumed(&mut self, _ctx: &LoopCtx) {}
+        fn user_event(&mut self, _ctx: &LoopCtx, n: u32) {
+            self.delivered.push(n);
+            // Bounded, so the drain-until-empty bug fails instead of hanging.
+            if n < 4 {
+                self.tx.send(n + 2).unwrap();
+            }
+        }
+        fn window_event(&mut self, _ctx: &LoopCtx, _id: WindowId, _event: WindowEvent) {}
+        fn about_to_wait(&mut self, _ctx: &LoopCtx) {}
+    }
+
+    /// Draining until the channel was empty rendered back to back while a
+    /// pane streamed output; AppKit events waited for over a second. What is
+    /// left over must start the next cycle by itself.
+    #[test]
+    fn events_sent_while_delivering_start_the_next_cycle_without_waiting() {
+        let native_ctx = NativeLoopCtx::new();
+        let loop_ctx = LoopCtx::from_native(&native_ctx);
+        let (tx, rx) = channel();
+        tx.send(0).unwrap();
+        tx.send(1).unwrap();
+        let events = UserEvents::new(rx);
+        let mut handler = Resends { tx, delivered: Vec::new() };
+        assert!(run_handlers(&mut handler, &loop_ctx, &events, false), "events are left: do not wait");
+        assert_eq!(handler.delivered, [0, 1], "events sent during delivery ran in the same cycle");
+        assert!(run_handlers(&mut handler, &loop_ctx, &events, false));
+        assert_eq!(handler.delivered, [0, 1, 2, 3], "kept for the next cycle, in order");
+        assert!(!run_handlers(&mut handler, &loop_ctx, &events, false), "nothing left: wait");
+        assert_eq!(handler.delivered, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
