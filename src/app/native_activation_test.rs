@@ -54,6 +54,32 @@ impl Lifecycle {
         result.try_recv().expect("activation acknowledgement")
     }
 
+    /// Output while a `WakeUp` is queued is that one's to render. A redraw in
+    /// between must not let a second one queue: each adds a render per loop
+    /// cycle, so keys lag while a pane streams output.
+    fn assert_a_redraw_leaves_the_queued_wake_up_alone(&mut self, ctx: &LoopCtx) {
+        let (tx, sent) = mpsc::channel();
+        let probe = Waker::new(platform::gui::EventProxy::from_native(tx));
+        let real = std::mem::replace(&mut self.app.waker, probe);
+        let wake_ups = || sent.try_iter().filter(|event| matches!(event, AppEvent::WakeUp)).count();
+        let s = &mut self.app.windows[0];
+        s.occluded = false;
+        assert!(s.window.may_redraw(), "the redraw would be refused");
+        let id = s.window.id();
+
+        self.app.waker.wake();
+        for _ in 0..3 {
+            self.app.window_event(ctx, id, WindowEvent::RedrawRequested);
+            self.app.waker.wake();
+        }
+        assert_eq!(wake_ups(), 1, "redraws let more wake-ups queue");
+
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        self.app.waker.wake();
+        assert_eq!(wake_ups(), 1, "output after a handled wake-up queues the next");
+        self.app.waker = real;
+    }
+
     /// A click on a pane in a hidden tab selects that tab and pane, clears a
     /// zoom on another pane and the bell, and refreshes the window title.
     fn assert_pane_activation_reveals_hidden_tab(&mut self, ctx: &LoopCtx) {
@@ -82,6 +108,8 @@ impl Lifecycle {
         assert_eq!(s.tabs[0].zoomed_pane_id, None, "zoom on another pane hides the clicked pane");
         assert!(!s.tabs[0].bell, "bell marker survived selecting the tab");
         assert_eq!(s.titled_tab, 0, "window title still names the previously active tab");
+
+        self.assert_a_redraw_leaves_the_queued_wake_up_alone(ctx);
 
         let windows = self.app.windows.len();
         let missing = format!("/tmp/litty-missing-{}", std::process::id());

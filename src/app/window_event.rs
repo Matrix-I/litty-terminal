@@ -659,14 +659,13 @@ impl App {
     }
 
     pub(super) fn on_redraw_requested(&mut self, id: WindowId) {
-        let waker = self.waker.clone();
         let Some(s) = self.windows.iter_mut().find(|s| s.window.id() == id) else { return };
         // A refused redraw is owed: the window asks again when it may draw.
         if s.occluded || !s.window.may_redraw() {
             return;
         }
-        // Re-arm before rendering so any PTY write during the draw schedules the next frame.
-        waker.rearm();
+        // The waker is left alone: output this draw misses is rendered by the
+        // `WakeUp` already queued, or queues one.
         super::gui_bench::render_observed(s, &mut self.gui_bench, &mut self.gui_bench_result);
     }
 }

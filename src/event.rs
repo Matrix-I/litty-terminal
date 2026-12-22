@@ -71,6 +71,7 @@ pub fn platform_sink(proxy: EventProxy<AppEvent>) -> crate::platform::EventSink 
 #[derive(Clone)]
 pub struct Waker {
     pub proxy: EventProxy<AppEvent>,
+    /// A `WakeUp` is queued and not yet handled.
     pub queued: Arc<AtomicBool>,
 }
 
@@ -88,7 +89,10 @@ impl Waker {
         }
     }
 
-    /// Re-arm before rendering so output arriving during the draw schedules another frame.
+    /// Call only when handling a `WakeUp`, before looking at its output, so
+    /// output arriving meanwhile queues the next one. Anywhere else the queued
+    /// one is still to come: a second would add a render to every loop cycle
+    /// while a pane streams output, and keys would wait for them.
     pub fn rearm(&self) {
         self.queued.store(false, Ordering::Release);
     }

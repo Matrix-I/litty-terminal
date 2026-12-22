@@ -699,6 +699,61 @@ pub(crate) fn run_reuse() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod wake_up_tests {
+    use super::*;
+    // `App` reaches release_free_memory, which calls mi_collect even with the
+    // test counting allocator.
+    #[cfg(target_os = "macos")]
+    use mimalloc as _;
+
+    /// An app without windows, and what is sent to its event loop.
+    fn app() -> (App, std::sync::mpsc::Receiver<AppEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(target_os = "macos")]
+        let proxy = crate::platform::gui::EventProxy::from_native(tx);
+        // No loop to wake: the write to the invalid descriptor fails.
+        #[cfg(target_os = "linux")]
+        let proxy = crate::platform::gui::EventProxy::from_native_linux(tx, -1);
+        let app = App {
+            waker: Waker::new(proxy), activation: None, _notification_router: None,
+            startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
+            scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+        };
+        (app, rx)
+    }
+
+    fn wake_ups(rx: &std::sync::mpsc::Receiver<AppEvent>) -> usize {
+        rx.try_iter().filter(|event| matches!(event, AppEvent::WakeUp)).count()
+    }
+
+    /// The redraw of a real window is covered by the `native_activation`
+    /// target (macOS); this is the part both platforms can run.
+    #[test]
+    fn only_a_handled_wake_up_lets_the_next_one_queue() {
+        #[cfg(target_os = "macos")]
+        let native = crate::platform::macos::native::app::NativeLoopCtx::new();
+        #[cfg(target_os = "macos")]
+        let ctx = LoopCtx::from_native(&native);
+        #[cfg(target_os = "linux")]
+        let native = crate::platform::linux::native::app::NativeLoopCtx::new(-1);
+        #[cfg(target_os = "linux")]
+        let ctx = LoopCtx::from_native_linux(&native);
+        let (mut app, rx) = app();
+
+        app.waker.wake();
+        app.window_event(&ctx, WindowId::from_raw(1), WindowEvent::RedrawRequested);
+        app.waker.wake();
+        assert!(app.waker.is_queued());
+        assert_eq!(wake_ups(&rx), 1, "a redraw must not let a second one queue");
+
+        app.user_event(&ctx, AppEvent::WakeUp);
+        assert!(!app.waker.is_queued());
+        app.waker.wake();
+        assert_eq!(wake_ups(&rx), 1, "output after a handled wake-up queues the next");
+    }
+}
+
+#[cfg(test)]
 mod last_window_tests {
     use super::exits_on_close;
 
