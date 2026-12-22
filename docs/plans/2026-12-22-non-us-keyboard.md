@@ -592,13 +592,13 @@ fn encode_release(ev: &KeyInput, m: keymap::Mods, locks: u8, app_cursor: bool, k
 Type: docs · RED: n/a — no executable behavior, checked by a diff review and `cargo test` (`template_is_valid_config`)
 Files: `docs/guide/configuration.md`, `docs/guide/shortcuts.md`, `README.md` (only if it lists config keys or Option behavior), `docs/plans/2026-12-22-project-review-backlog.md`, `docs/plans/2026-11-26-full-test-fix-backlog.md`, this plan
 
-- [ ] `configuration.md`: a table row in Keybindings & Actions (`macos-option-as-alt` · `true`, `false`, `left`, `right` · `false` · what it does and that Option types the layout's character by default) and an example line `# macos-option-as-alt = false   # true, left or right: Option acts as Alt`.
-- [ ] `shortcuts.md`: a short note: Ctrl and Cmd/Super shortcuts follow the key's Latin letter on non-Latin layouts; on macOS Option types characters unless `macos-option-as-alt` is set, and then `Option+B` / `Option+F` / `Option+D` reach the shell as Alt.
-- [ ] Project review backlog: tick D1 with the decision; describe RV-01 and RV-02 as fixed in the PR, not merged (the file ticks an item only once merged); add the follow-ups of the Scope Map (Kitty flag 1 without 4, Alt-only chords, ASCII keys of non-Latin layouts, rare scripts, unmapped Alt chords in the find box); update **Next up** and **State**.
-- [ ] Full test backlog: mark the Option follow-up (line ~1154) as fixed for typing into the history bar; `Alt+S` / `Alt+R` need option-as-alt.
-- [ ] Verification from `CLAUDE.md`: `cargo check`; the Linux check; `cargo test` outside the sandbox; `cargo clippy --all-targets -- -D warnings`; `git diff --check`.
+- [x] `configuration.md`: a table row in Keybindings & Actions (`macos-option-as-alt` · `true`, `false`, `left`, `right` · `false` · what it does and that Option types the layout's character by default) and an example line `# macos-option-as-alt = false   # true, left or right: Option acts as Alt`.
+- [x] `shortcuts.md`: a short note: Ctrl and Cmd/Super shortcuts follow the key's Latin letter on non-Latin layouts; on macOS Option types characters unless `macos-option-as-alt` is set, and then `Option+B` / `Option+F` / `Option+D` reach the shell as Alt.
+- [x] Project review backlog: tick D1 with the decision; describe RV-01 and RV-02 as fixed in the PR, not merged (the file ticks an item only once merged); add the follow-ups of the Scope Map (Kitty flag 1 without 4, Alt-only chords, ASCII keys of non-Latin layouts, rare scripts, unmapped Alt chords in the find box); update **Next up** and **State**.
+- [x] Full test backlog: mark the Option follow-up (line ~1154) as fixed for typing into the history bar; `Alt+S` / `Alt+R` need option-as-alt.
+- [x] Verification from `CLAUDE.md`: `cargo check`; the Linux check; `cargo test` outside the sandbox; `cargo clippy --all-targets -- -D warnings`; `git diff --check`.
 - [ ] End-to-end: start the built app once with a scratch config that sets `macos-option-as-alt = left` and see no config error. Pressing real keys on a Russian and a German layout stays a manual check, listed in the PR:
   - Russian: `Ctrl+С` interrupts `sleep 100`; `Ctrl+R` (physical) opens the history bar and toggles its sort order; `Ctrl+U` clears the prompt; `keybind = ctrl+j=new_tab` opens a tab; `Cmd+C` / `Cmd+V` still work.
   - German: `Option+L` types `@` at the prompt, in the history bar and in the find box.
   - US: change `macos-option-as-alt` from `false` to `true` and reload with `Cmd+Shift+,`: `Option+B` first types `∫`, then moves a word back, and `Option+E` starts no dead key.
-- [ ] Ready to commit: the docs and this plan — `docs: describe option and non-latin keyboard behavior`
+- [x] Ready to commit: the docs and this plan — `docs: describe option and non-latin keyboard behavior`

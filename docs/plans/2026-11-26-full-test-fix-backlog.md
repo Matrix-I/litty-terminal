@@ -1155,6 +1155,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   `@` or `|` on a German layout) cannot be typed into the history bar, and
   its `Alt+S` and find's `Alt+R` never match, since Option composes another
   character. Related to RV-02.
+  Typing into the history bar is fixed on `fix/non-us-keyboard`, not merged;
+  `Alt+S` and `Alt+R` need `macos-option-as-alt`.
 - [ ] **Follow-up** (S4, L) — review polish, 2026-12-22:
   `every_attached_screen_reports_its_refresh_rate` fails where a screen
   reports 0 Hz (possible on a CI VM); the child processes in
