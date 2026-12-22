@@ -173,6 +173,60 @@ fn download_step(version: &Version, blocker: Result<Option<SelfUpdateBlocker>, S
     })
 }
 
+/// What a button of the Update Available dialog does.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UpdateChoice {
+    Install,
+    ViewRelease,
+    Cancel,
+}
+
+/// The Update Available dialog: its text and each button with its action.
+pub struct UpdatePrompt {
+    pub message: String,
+    buttons: &'static [(&'static str, UpdateChoice)],
+}
+
+impl UpdatePrompt {
+    /// Button labels in dialog order. Cancel is last: `alert_choice` on Linux
+    /// answers with the last button when it cannot show a dialog.
+    pub fn labels(&self) -> Vec<&'static str> {
+        self.buttons.iter().map(|(label, _)| *label).collect()
+    }
+
+    /// The action of the button at `index`; an index without a button cancels.
+    pub fn choice(&self, index: usize) -> UpdateChoice {
+        self.buttons.get(index).map_or(UpdateChoice::Cancel, |(_, choice)| *choice)
+    }
+}
+
+/// The Update Available dialog for this install.
+pub fn update_prompt(version: &Version) -> UpdatePrompt {
+    update_prompt_for(version, &Version::current(), self_update_blocker())
+}
+
+fn update_prompt_for(version: &Version, current: &Version, blocker: Result<Option<SelfUpdateBlocker>, String>) -> UpdatePrompt {
+    let reason = match blocker {
+        Ok(None) => {
+            return UpdatePrompt {
+                message: format!("Litty v{version} is available (you have v{current}).\n\nWould you like to download and install this update now?"),
+                buttons: &[
+                    ("Update Now", UpdateChoice::Install),
+                    ("View Release", UpdateChoice::ViewRelease),
+                    ("Cancel", UpdateChoice::Cancel),
+                ],
+            };
+        }
+        Ok(Some(blocker)) => format!(". {}", blocker.hint()),
+        // The install would fail on the same error.
+        Err(e) => format!(": {e}"),
+    };
+    UpdatePrompt {
+        message: format!("Litty v{version} is available (you have v{current}).\n\nThis copy of Litty cannot update itself{reason}"),
+        buttons: &[("View Release", UpdateChoice::ViewRelease), ("Cancel", UpdateChoice::Cancel)],
+    }
+}
+
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
@@ -394,6 +448,63 @@ mod tests {
         }
         assert!(matches!(download_step(&v, Ok(None)), Ok(DownloadStep::Prefetch)));
         assert!(matches!(download_step(&v, Err("x".into())), Err(e) if e == "x"));
+    }
+
+    /// The dialog for v9.9.9 on v1.0.0, and what each of its buttons does.
+    fn prompt(blocker: Result<Option<SelfUpdateBlocker>, String>) -> (String, Vec<(&'static str, UpdateChoice)>) {
+        let prompt = update_prompt_for(&Version::parse("9.9.9").unwrap(), &Version::parse("1.0.0").unwrap(), blocker);
+        let labels = prompt.labels();
+        assert_eq!(prompt.choice(labels.len()), UpdateChoice::Cancel, "an unknown index must not act");
+        let buttons = labels.into_iter().enumerate().map(|(i, label)| (label, prompt.choice(i))).collect();
+        (prompt.message, buttons)
+    }
+
+    const NO_INSTALL: [(&str, UpdateChoice); 2] =
+        [("View Release", UpdateChoice::ViewRelease), ("Cancel", UpdateChoice::Cancel)];
+
+    #[test]
+    fn the_update_dialog_offers_to_install_when_litty_can_update_itself() {
+        let (message, buttons) = prompt(Ok(None));
+        assert_eq!(
+            message,
+            "Litty v9.9.9 is available (you have v1.0.0).\n\nWould you like to download and install this update now?"
+        );
+        assert_eq!(
+            buttons,
+            [("Update Now", UpdateChoice::Install), ("View Release", UpdateChoice::ViewRelease), ("Cancel", UpdateChoice::Cancel)]
+        );
+    }
+
+    #[test]
+    fn the_update_dialog_of_a_blocked_install_says_why_and_cannot_install() {
+        let blockers = [
+            SelfUpdateBlocker::DevBuild("/src/target/release/litty".into()),
+            SelfUpdateBlocker::NotWritable { target: "/opt/x/litty".into(), dir: "/opt/x".into() },
+            SelfUpdateBlocker::PackageManaged {
+                target: "/usr/bin/litty".into(),
+                dir: "/usr/bin".into(),
+                manager: install::PackageManager::System,
+            },
+        ];
+        for blocker in blockers {
+            let hint = blocker.hint();
+            let (message, buttons) = prompt(Ok(Some(blocker)));
+            assert_eq!(
+                message,
+                format!("Litty v9.9.9 is available (you have v1.0.0).\n\nThis copy of Litty cannot update itself. {hint}")
+            );
+            assert_eq!(buttons, NO_INSTALL);
+        }
+    }
+
+    #[test]
+    fn the_update_dialog_cannot_install_when_the_blocker_check_failed() {
+        let (message, buttons) = prompt(Err("cannot determine current executable: x".into()));
+        assert_eq!(
+            message,
+            "Litty v9.9.9 is available (you have v1.0.0).\n\nThis copy of Litty cannot update itself: cannot determine current executable: x"
+        );
+        assert_eq!(buttons, NO_INSTALL);
     }
 
     #[test]

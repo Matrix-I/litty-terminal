@@ -140,14 +140,10 @@ impl App {
                         &format!("You're up to date!\n\nLitty v{current} is currently the newest version available."),
                     );
                 } else {
-                    let title = "Update Available";
-                    let message = format!(
-                        "Litty v{} is available (you have v{}).\n\nWould you like to download and install this update now?",
-                        release.version, current
-                    );
-                    let choice = platform::alert_choice(title, &message, &["Update Now", "View Release", "Cancel"]);
-                    match choice {
-                        0 => {
+                    let prompt = update::update_prompt(&release.version);
+                    let index = platform::alert_choice("Update Available", &prompt.message, &prompt.labels());
+                    match prompt.choice(index) {
+                        update::UpdateChoice::Install => {
                             let text = format!("Downloading and installing Litty v{}…", release.version);
                             // The result event is handled after this one, so the dialog opens before it closes.
                             if update::start_install_update(release, self.waker.proxy.clone()) {
@@ -156,13 +152,13 @@ impl App {
                                 platform::alert("Update In Progress", "Litty is already installing an update.");
                             }
                         }
-                        1 => {
+                        update::UpdateChoice::ViewRelease => {
                             #[cfg(target_os = "macos")]
                             let _ = spawn_detached(std::process::Command::new("/usr/bin/open").arg("--").arg(&release.html_url));
                             #[cfg(not(target_os = "macos"))]
                             let _ = spawn_detached(&mut linux_open_command(&release.html_url));
                         }
-                        _ => {}
+                        update::UpdateChoice::Cancel => {}
                     }
                 }
             }

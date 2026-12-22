@@ -404,6 +404,15 @@ mod tests {
     }
 
     #[test]
+    fn a_two_button_choice_offers_no_extra_button_and_falls_back_to_cancel() {
+        let buttons = ["View Release", "Cancel"];
+        assert_eq!(zenity_args("t", "x", &buttons)[6..], ["--ok-label", "View Release", "--cancel-label", "Cancel"]);
+        let calls = Calls::default();
+        assert_eq!(alert_choice_with("/nonexistent/zenity", "T", "x", &buttons, record(&calls)), 1);
+        assert_eq!(*calls.borrow(), [choice_report()]);
+    }
+
+    #[test]
     fn a_dialog_tool_that_cannot_start_is_reported_as_missing() {
         assert_eq!(run_choice("/nonexistent/zenity", "t", "x", &["Paste", "Cancel"]), None);
     }
