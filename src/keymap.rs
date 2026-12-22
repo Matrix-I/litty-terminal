@@ -1016,13 +1016,25 @@ fn kitty_code(k: &KittyKey) -> Option<KittyCode> {
 /// Arabic, Thai ...), its marks and punctuation included: Devanagari `D` types a
 /// virama, Bangla `Z` a modifier apostrophe. The gaps are Latin Extended
 /// Additional and, from U+2000, symbols such as `€` that Latin layouts type too.
-/// A control character counts: AppKit reports one with Ctrl for a key that types
-/// nothing by itself (Devanagari `Z`).
 fn is_non_latin(key: &Key) -> bool {
     let other_script = |c: char| {
-        matches!(c, '\0'..='\x1f' | '\u{2bc}' | '\u{370}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}') || (c >= '\u{2c00}' && c.is_alphabetic())
+        matches!(c, '\u{2bc}' | '\u{370}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}') || (c >= '\u{2c00}' && c.is_alphabetic())
     };
     matches!(key, Key::Character(s) if !s.is_empty() && s.chars().all(other_script))
+}
+
+/// The letter a Ctrl press means when its key types ASCII punctuation or nothing
+/// (Greek `Q` types `;`): AppKit leaves the layout's own control code in `text`.
+/// The key's US position must agree, because some layouts give a real punctuation
+/// key a letter's code (Turkish `/` has Ctrl+X's, and means 0x1f).
+fn ctrl_letter(ev: &KeyInput) -> Option<char> {
+    let Key::Character(typed) = &ev.logical else { return None };
+    if typed.is_empty() || !typed.chars().all(|c| c.is_ascii_punctuation() || c.is_ascii_control()) {
+        return None;
+    }
+    let code = single_char(ev.text.as_deref()?).filter(|c| ('\u{1}'..='\u{1a}').contains(c))?;
+    let letter = char::from(b'a' + code as u8 - 1);
+    (us_layout_char(ev.physical.code()?) == Some(letter)).then_some(letter)
 }
 
 /// The key a Ctrl or Cmd/Super chord means on a layout that types no Latin
@@ -1032,11 +1044,13 @@ fn is_non_latin(key: &Key) -> bool {
 /// The event's own Latin character wins (Linux reports the first layout's, AppKit
 /// a letter with Cmd held), so a Dvorak user keeps their letters; else the US
 /// position. Punctuation the layout types with Shift says nothing about the key.
+/// With Ctrl, the layout's control code comes first (see `ctrl_letter`).
 pub fn latin_chord(ev: &KeyInput, m: Mods) -> Option<KeyInput> {
     if !m.ctrl && !m.sup {
         return None;
     }
-    let (logical, unshifted) = (is_non_latin(&ev.logical), is_non_latin(&ev.unshifted));
+    let letter = if m.ctrl { ctrl_letter(ev) } else { None };
+    let (logical, unshifted) = (is_non_latin(&ev.logical), letter.is_some() || is_non_latin(&ev.unshifted));
     if !logical && !unshifted {
         return None;
     }
@@ -1045,7 +1059,7 @@ pub fn latin_chord(ev: &KeyInput, m: Mods) -> Option<KeyInput> {
         (_, Key::Character(s)) if !unshifted => single_char(s).filter(char::is_ascii_graphic),
         _ => None,
     };
-    let latin = own.or_else(|| ev.physical.code().and_then(us_layout_char))?.to_ascii_lowercase();
+    let latin = letter.or(own).or_else(|| ev.physical.code().and_then(us_layout_char))?.to_ascii_lowercase();
     let mut key = ev.clone();
     key.logical = Key::Character(if m.shift { latin.to_ascii_uppercase() } else { latin }.into());
     if unshifted {
@@ -1149,7 +1163,7 @@ mod tests {
             ("Thai tone mark", KeyCode::KeyH, "\u{e49}", "h"),
             ("Hebrew geresh", KeyCode::KeyW, "\u{5f3}", "w"),
             ("Bangla apostrophe", KeyCode::KeyZ, "\u{2bc}", "z"),
-            // Z types nothing on a Hindi layout: AppKit leaves only the control character.
+            // Z types nothing on a Hindi layout: AppKit leaves only the control code.
             ("Devanagari Z", KeyCode::KeyZ, "\u{1a}", "z"),
         ] {
             assert_eq!(keys(&typed(code, c, c), CTRL), both(us), "{what}");
@@ -1168,6 +1182,40 @@ mod tests {
             ("no US key", typed(KeyCode::Other(10), "\u{441}", "\u{441}"), CTRL),
         ] {
             assert_eq!(keys(&ev, m), None, "{what}");
+        }
+    }
+
+    /// A Ctrl press as AppKit reports it: `text` holds the layout's control code.
+    fn ctrl_typed(code: KeyCode, key: &str, text: &str) -> KeyInput {
+        KeyInput { text: Some(text.into()), ..typed(code, key, key) }
+    }
+
+    #[test]
+    fn a_layouts_control_code_names_the_letter_of_a_punctuation_key() {
+        let keys = |ev: &KeyInput, m| latin_chord(ev, m).map(|k| (k.logical, k.unshifted));
+        for (what, code, key, text, letter) in [
+            ("Greek Q", KeyCode::KeyQ, ";", "\u{11}", "q"),
+            ("Hebrew Q", KeyCode::KeyQ, "/", "\u{11}", "q"),
+            ("Hebrew-PC W", KeyCode::KeyW, "'", "\u{17}", "w"),
+            ("Devanagari Z", KeyCode::KeyZ, "\u{1a}", "\u{1a}", "z"),
+            ("Vietnamese A", KeyCode::KeyA, "\u{1}", "\u{1}", "a"),
+        ] {
+            let ev = ctrl_typed(code, key, text);
+            assert_eq!(keys(&ev, CTRL), Some((ch(letter), ch(letter))), "{what}");
+            let sent = encode(Platform::MacOs, &latin_chord(&ev, CTRL).unwrap().logical, Some(text), CTRL, false);
+            assert_eq!(sent, Some(text.as_bytes().to_vec()), "{what}");
+        }
+        let shifted = KeyInput { text: Some("\u{11}".into()), ..typed(KeyCode::KeyQ, ":", ";") };
+        assert_eq!(keys(&shifted, CTRL_SHIFT), Some((ch("Q"), ch("q"))), "Greek Ctrl+Shift+Q");
+        for (what, code, key, text, m) in [
+            ("French ^", KeyCode::BracketLeft, "\u{1e}", "\u{1e}", CTRL),
+            ("Turkish /, the code of Ctrl+X", KeyCode::Minus, "/", "\u{18}", CTRL),
+            ("US /", KeyCode::Slash, "/", "\u{1f}", CTRL),
+            ("Keypad Enter", KeyCode::Other(76), "\u{3}", "\u{3}", CTRL),
+            ("Linux, no control code", KeyCode::KeyQ, ";", ";", CTRL),
+            ("Cmd", KeyCode::KeyQ, ";", "\u{11}", CMD),
+        ] {
+            assert_eq!(keys(&ctrl_typed(code, key, text), m), None, "{what}");
         }
     }
 

@@ -71,7 +71,7 @@ was not checked.
   check there whether Linux Ctrl+Shift shortcuts fail the same way.
   Fixed on `fix/non-us-keyboard`, not merged. Real key presses on a foreign
   layout are still a manual check.
-- [ ] **RV-02** (High, M, macOS, **needs decision D1**, code + run) —
+- [ ] **RV-02** (High, M, macOS, code + run) —
   Option+letter works neither as Meta nor as text: `encode` prefixes ESC to
   the composed character (`src/platform/macos/native/events.rs:198`,
   `src/keymap.rs:624`). US Option+B sends `ESC ∫`; German Option+L sends
@@ -248,10 +248,12 @@ Take these when working nearby.
   was.
 - [ ] **RV-56** (S, code) — Alt-only chords on a non-Latin layout send `ESC` and
   the layout's letter (`Alt+С`).
-- [ ] **RV-57** (M, code) — a key that types ASCII on a non-Latin layout with
-  and without modifiers is not mapped to its US key (Greek `Q` types `;`; macOS
-  Arabic `Shift+P` types `[`): one key event does not tell which layout is
-  active.
+- [ ] **RV-57** (M, code) — a key that types ASCII punctuation on a non-Latin
+  layout is not mapped to its Latin letter (Greek `Q` types `;`, Hebrew `Q`
+  types `/`) in Linux chords, nor in Cmd chords and Shift levels (macOS Arabic
+  `Shift+P` types `[`). With Ctrl on macOS it works: the key event carries the
+  layout's own control code. The other events carry nothing that tells such a
+  key from a real punctuation key.
 - [ ] **RV-58** (S, code) — letter keys of rare scripts that type marks from
   U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
 - [ ] **RV-59** (S, code) — the find box types the letter of an unmapped Alt

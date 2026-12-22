@@ -316,6 +316,18 @@ fn inspect_enter(g: &mut Grid, has_ai_state: bool, trigger: &str) -> EnterDecisi
     EnterDecision { input, epoch, intercept }
 }
 
+/// The key an encoding names. A program that disambiguates keys is told the letter
+/// typed, plus the US key if it asked for alternates. Every other encoding only
+/// knows Latin chords.
+fn encoded_key(ev: &KeyInput, m: keymap::Mods, kitty_flags: u8) -> Cow<'_, KeyInput> {
+    let latin = if kitty_flags & (keymap::KITTY_DISAMBIGUATE | keymap::KITTY_REPORT_ALL) == 0 {
+        keymap::latin_chord(ev, m)
+    } else {
+        None
+    };
+    latin.map_or(Cow::Borrowed(ev), Cow::Owned)
+}
+
 /// Encode queued input with the same protocol and modifiers as immediate input.
 pub(super) fn encode_terminal_key(
     ev: &KeyInput,
@@ -326,14 +338,8 @@ pub(super) fn encode_terminal_key(
     modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
     let m = keymap::typed_mods(ev, m);
-    // A program that disambiguates keys is told the letter typed, plus the US key
-    // if it asked for alternates. Every other encoding only knows Latin chords.
-    let latin = if kitty_flags & (keymap::KITTY_DISAMBIGUATE | keymap::KITTY_REPORT_ALL) == 0 {
-        keymap::latin_chord(ev, m)
-    } else {
-        None
-    };
-    let ev = latin.as_ref().unwrap_or(ev);
+    let key = encoded_key(ev, m, kitty_flags);
+    let ev = key.as_ref();
     if kitty_flags != 0 {
         let kind = if ev.repeat {
             keymap::KeyKind::Repeat
@@ -439,8 +445,9 @@ pub(super) fn handle_key_release(s: &mut State, ev: &KeyInput, m: keymap::Mods) 
 
 /// A key release for a program that asked for Kitty event reporting.
 fn encode_release(ev: &KeyInput, m: keymap::Mods, locks: u8, app_cursor: bool, kitty_flags: u8) -> Option<Vec<u8>> {
-    let key = kitty_key(ev, keymap::KeyKind::Release, locks);
-    keymap::encode_kitty(keymap::PLATFORM, &key, keymap::typed_mods(ev, m), kitty_flags, app_cursor)
+    let m = keymap::typed_mods(ev, m);
+    let key = encoded_key(ev, m, kitty_flags);
+    keymap::encode_kitty(keymap::PLATFORM, &kitty_key(&key, keymap::KeyKind::Release, locks), m, kitty_flags, app_cursor)
 }
 
 pub(super) fn kitty_key<'a>(ev: &'a KeyInput, kind: keymap::KeyKind, locks: u8) -> keymap::KittyKey<'a> {
@@ -673,6 +680,16 @@ mod tests {
         let composed = option_press(crate::input::KeyCode::KeyB, "\u{222b}", "b");
         assert_eq!(release(composed).as_deref(), Some(&b"\x1b[98;1:3u"[..]));
         assert_eq!(release(press(crate::input::KeyCode::KeyB, "b", "b")).as_deref(), Some(&b"\x1b[98;3:3u"[..]));
+    }
+
+    #[test]
+    fn a_release_names_the_same_key_as_its_press() {
+        let ctrl = keymap::Mods { ctrl: true, ..Default::default() };
+        let es = KeyInput { pressed: false, ..press(crate::input::KeyCode::KeyC, "\u{441}", "\u{441}") };
+        let release = |flags| encode_release(&es, ctrl, 0, false, flags);
+        assert_eq!(release(keymap::KITTY_REPORT_EVENTS).as_deref(), Some(&b"\x1b[99;5:3u"[..]));
+        let disambiguate = keymap::KITTY_REPORT_EVENTS | keymap::KITTY_DISAMBIGUATE;
+        assert_eq!(release(disambiguate).as_deref(), Some(&b"\x1b[1089;5:3u"[..]));
     }
 
     #[test]
