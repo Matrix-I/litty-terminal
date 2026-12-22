@@ -1,7 +1,7 @@
 # Rust Compile-Time Optimization Plan
 
 **Status:** Mostly done. Local inner loop is already ~2 s; remaining items are
-small, measured-first experiments (Task 3 in progress, Task 4 open). Heavy options (Cranelift,
+small, measured-first experiments (Task 4 open). Heavy options (Cranelift,
 workspace split) are parked behind explicit thresholds (Task 5).
 **Scope:** Local dev build time, release build time, CI wall time.
 
@@ -114,7 +114,7 @@ below whose payoff is shown by a before/after measurement.
 * **Result:** the profiling section of
   [building.md](../development/building.md) now uses a scratch target dir.
 
-### Task 3: Drop the CI mold step (Linux job) — in progress
+### Task 3: Drop the CI mold step (Linux job) — done (2026-12-22)
 * **Problem:** `.github/workflows/ci.yml` ran `apt-get update` and
   installed `mold clang` on every Linux run. On a 67-crate graph with a warm
   `rust-cache`, this may cost more than mold saves over the default
@@ -139,6 +139,24 @@ below whose payoff is shown by a before/after measurement.
 * **Done when:** ≥ 3 warm-cache runs without mold are recorded here and
   the Linux job median is not slower than 61 s. Local Linux developers can
   still opt into mold via `.cargo/config.toml.example`.
+* **Without mold** (read 2026-12-22 from the GitHub Actions API): the 10
+  successful runs from 2026-11-07 15:41 to 2026-11-08 09:06 UTC whose
+  `rust-cache` restore was an exact hit (`full match: true`, only `litty`
+  compiled):
+
+  | Run | Linux job | Run | Linux job |
+  |---|---|---|---|
+  | 42387563497 | 60 s | 42463382824 | 58 s |
+  | 42388853760 | 39 s | 42463498311 | 69 s |
+  | 42389089780 | 58 s | 42464572941 | 55 s |
+  | 42394043090 | 50 s | 42465606689 | 63 s |
+  | 42394267537 | 52 s | 42465771048 | 66 s |
+
+  Median **58 s** [39–69] against 61 s; `build tests` 7 s against 6 s. The
+  comparison is not like-for-like: `wgpu`/`winit` were removed between the
+  two sets. Four runs in the same window with a partial cache restore took
+  61–92 s and are excluded; with them the median is 60.5 s. Later runs are
+  not used because the Linux job has since gained steps (Xvfb tests).
 
 ### Task 4: Evaluate dropping `bytemuck_derive`
 * **Problem:** `bytemuck`'s `derive` feature pulls `syn` + `proc-macro2` +
