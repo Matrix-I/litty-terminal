@@ -240,6 +240,31 @@ fn deadline_reached(flow_mode: u8, deadline: Option<Instant>, now: Instant) -> b
     flow_mode == FLOW_WAIT_UNTIL && deadline.is_some_and(|t| t <= now)
 }
 
+/// How long the loop waits for the next AppKit event.
+#[derive(Debug, PartialEq)]
+enum EventWait {
+    /// Take only what is already there.
+    No,
+    Until(Instant),
+    Forever,
+}
+
+/// The wait after a cycle's handlers ran. `leftover` user events start the
+/// next cycle at once, and so does `exiting`: a nested AppKit loop (an alert)
+/// may have consumed the wake-up event either one posted, and an exit that
+/// waits leaves the caller of `litty -e` without its status.
+fn event_wait(flow_mode: u8, deadline: Option<Instant>, leftover: bool, exiting: bool, now: Instant) -> EventWait {
+    if leftover || exiting {
+        return EventWait::No;
+    }
+    match (flow_mode, deadline) {
+        (FLOW_POLL, _) => EventWait::No,
+        (FLOW_WAIT_UNTIL, Some(t)) if t <= now => EventWait::No,
+        (FLOW_WAIT_UNTIL, Some(t)) => EventWait::Until(t),
+        _ => EventWait::Forever,
+    }
+}
+
 /// NSEventType values used by the loop.
 const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
 const NS_EVENT_RIGHT_MOUSE_DRAGGED: usize = 7;
@@ -462,29 +487,14 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
             // 4. Wait / poll for Cocoa events
             let flow_mode = native_ctx.flow_mode.load(Ordering::SeqCst);
             let deadline = *native_ctx.until_instant.lock();
-            let until_date = match flow_mode {
-                _ if more => msg_send!(date_cls, c"distantPast"; -> Id),
-                FLOW_WAIT => {
-                    // Wait: block until event arrives
-                    msg_send!(date_cls, c"distantFuture"; -> Id)
-                }
-                FLOW_POLL => {
-                    // Poll: return immediately
-                    msg_send!(date_cls, c"distantPast"; -> Id)
-                }
-                _ => {
-                    // WaitUntil
-                    if let Some(target) = deadline {
-                        let now = Instant::now();
-                        if target <= now {
-                            msg_send!(date_cls, c"distantPast"; -> Id)
-                        } else {
-                            let secs = (target - now).as_secs_f64();
-                            msg_send!(date_cls, c"dateWithTimeIntervalSinceNow:", secs => f64 ; -> Id)
-                        }
-                    } else {
-                        msg_send!(date_cls, c"distantFuture"; -> Id)
-                    }
+            let exiting = native_ctx.exit_flag.load(Ordering::SeqCst);
+            let now = Instant::now();
+            let until_date = match event_wait(flow_mode, deadline, more, exiting, now) {
+                EventWait::No => msg_send!(date_cls, c"distantPast"; -> Id),
+                EventWait::Forever => msg_send!(date_cls, c"distantFuture"; -> Id),
+                EventWait::Until(t) => {
+                    let secs = (t - now).as_secs_f64();
+                    msg_send!(date_cls, c"dateWithTimeIntervalSinceNow:", secs => f64 ; -> Id)
                 }
             };
 
@@ -672,6 +682,32 @@ mod tests {
         assert!(!deadline_reached(FLOW_WAIT_UNTIL, None, now));
         assert!(!deadline_reached(FLOW_WAIT, Some(past), now), "Wait has no timer");
         assert!(!deadline_reached(FLOW_POLL, Some(past), now), "Poll has no timer");
+    }
+
+    #[test]
+    fn the_wait_follows_the_flow() {
+        let now = Instant::now();
+        let past = now - std::time::Duration::from_millis(1);
+        let later = now + std::time::Duration::from_millis(500);
+        let wait = |flow_mode, deadline| event_wait(flow_mode, deadline, false, false, now);
+        assert_eq!(wait(FLOW_WAIT, None), EventWait::Forever);
+        assert_eq!(wait(FLOW_POLL, None), EventWait::No);
+        assert_eq!(wait(FLOW_WAIT_UNTIL, Some(later)), EventWait::Until(later));
+        assert_eq!(wait(FLOW_WAIT_UNTIL, Some(now)), EventWait::No, "exactly due");
+        assert_eq!(wait(FLOW_WAIT_UNTIL, Some(past)), EventWait::No, "overdue");
+        assert_eq!(wait(FLOW_WAIT_UNTIL, None), EventWait::Forever);
+    }
+
+    /// An alert's nested loop may have consumed the wake-up event that either
+    /// one posted, so waiting could last until the user touches the app.
+    #[test]
+    fn leftover_events_and_an_exit_do_not_wait() {
+        let now = Instant::now();
+        let later = Some(now + std::time::Duration::from_secs(3600));
+        for (flow_mode, deadline) in [(FLOW_WAIT, None), (FLOW_POLL, None), (FLOW_WAIT_UNTIL, later)] {
+            assert_eq!(event_wait(flow_mode, deadline, true, false, now), EventWait::No, "leftover, flow {flow_mode}");
+            assert_eq!(event_wait(flow_mode, deadline, false, true, now), EventWait::No, "exit, flow {flow_mode}");
+        }
     }
 
     /// Wake-up events are created on PTY reader threads, which have no run
