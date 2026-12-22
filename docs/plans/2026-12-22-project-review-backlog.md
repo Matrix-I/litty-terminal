@@ -6,7 +6,8 @@ architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
 **Next up:** RV-01, then RV-02 (needs decision D1).
-**State:** nothing is fixed yet; fixing is on hold (maintainer, 2026-12-22).
+**State:** no code is fixed yet; fixing is on hold (maintainer, 2026-12-22).
+RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -37,7 +38,7 @@ was not checked.
 | 6 | macOS IME position | Medium | S–M | 1 | 0 |
 | 7 | Release gates | Medium | S | 2 | 0 |
 | 8 | Privacy: history and AI | Medium | S | 2 | 0 |
-| 9 | Performance guards | Medium | S–M | 4 | 0 |
+| 9 | Performance guards | Medium | S–M | 4 | 1 |
 | 10 | Structure and small features | Medium | S–M | 4 | 0 |
 | 11 | Low priority | Low | S–M | 14 | 0 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
@@ -60,7 +61,8 @@ was not checked.
 - [ ] **RV-01** (High, S, both platforms, code + run) — Ctrl+letter sends
   nothing on a non-Latin layout (Russian, Greek, Hebrew, Arabic), so Ctrl+C
   cannot interrupt a program. `encode` in `src/keymap.rs:611` accepts only
-  ASCII and returns `None` otherwise.
+  ASCII and returns `None` otherwise. The macOS system layouts give U+0441,
+  U+03C8, U+05D1 and U+0630 for the C key, so all four are affected.
   Fix: fall back to the key's US position (`us_layout_char`,
   `src/keymap.rs:1016`). Test-plan case C-24 covers this and was never run;
   check there whether Linux Ctrl+Shift shortcuts fail the same way.
@@ -68,23 +70,26 @@ was not checked.
   Option+letter works neither as Meta nor as text: `encode` prefixes ESC to
   the composed character (`src/platform/macos/native/events.rs:198`,
   `src/keymap.rs:624`). US Option+B sends `ESC ∫`; German Option+L sends
-  `ESC @`, so `@` cannot be typed at a prompt. Dead keys are fine.
+  `ESC @`, so `@` cannot be typed at a prompt. The system layouts confirm
+  those characters. Dead keys are fine.
 
 ## 2. Bounded image and colour work
 
 - [ ] **RV-03** (Medium, M, code + run) — Kitty `a=c` composes a whole image
   under the grid lock with no limit (`src/terminal/graphics/animation.rs:186`;
-  lock per 8 KB chunk, `src/terminal/pty.rs:154`). 100–246 ms per command for
-  a 4096x4096 image, so hostile output can freeze every window.
+  lock per 8 KB chunk, `src/terminal/pty.rs:154`). 55 ms per command for a
+  4096x4096 image (up to 246 ms on a loaded machine) and hundreds fit in one
+  chunk, so hostile output can freeze every window.
   Fix: a pixel budget, or compose off the lock through `ImageJob`.
 - [ ] **RV-04** (Medium, S–M, code + run) — every scrolled line rescans all
   images x placements while any image is in scrollback
   (`src/terminal/grid/storage.rs:246`, `src/terminal/graphics/store.rs:248`).
-  0.18 ms per line at the caps; affects normal use with many sixel plots.
+  0.12–0.18 ms per line at 1,024 images; affects normal use with many sixel
+  plots.
   Fix: prune only when the first retained line passes a placement's end.
-- [ ] **RV-05** (Medium, S, code + run) — a sixel of about 20 bytes costs
-  about 38 s of CPU: near the pixel cap the canvas grows one column at a time
-  (`src/terminal/graphics/sixel.rs:156`). Only that pane stalls.
+- [ ] **RV-05** (Medium, S, code + run) — a 20-byte sixel costs 14 s of CPU
+  (38 s on a loaded machine): near the pixel cap the canvas grows one column
+  at a time (`src/terminal/graphics/sixel.rs:156`). Only that pane stalls.
   Fix: grow geometrically up to the cap.
 - [ ] **RV-06** (Low, S–M, code) — each OSC 4 that changes a colour scans the
   whole scrollback (`src/terminal/grid/colors.rs:322`).
@@ -93,8 +98,9 @@ was not checked.
 ## 3. Linux shader drift
 
 - [ ] **RV-07** (Medium, S, code) — `shader.spv` is older than `shader.wgsl`,
-  so v0.15.2 draws Linux tab pills 1–3 columns off their titles and click
-  targets. Already in `ROADMAP.md` (Verification debt); tick both.
+  so with two or more tabs v0.15.2 draws Linux tab pills up to 3 columns off
+  their titles and click targets (recomputed for 60–240 columns). Already in
+  `ROADMAP.md` (Verification debt); tick both.
 - [ ] **RV-08** (Medium, S–M, code) — nothing ties the two files together:
   no build or CI step parses the WGSL or compares the outputs.
   Fix: `naga` (`wgsl-in`) as a dev-dependency and a test that validates each
@@ -124,9 +130,10 @@ was not checked.
 
 ## 5. Terminal protocol gaps
 
-- [ ] **RV-15** (Medium, S, code) — REP (`CSI Pn b`) is ignored although
-  `TERM=xterm-256color` advertises it, so curses programs in a C/POSIX locale
-  draw one character instead of a run.
+- [ ] **RV-15** (Medium, S, code) — REP (`CSI Pn b`) is ignored although the
+  ncurses 6 entry for `xterm-256color` advertises it, so curses programs in a
+  C/POSIX locale draw one character instead of a run. Affects Linux, SSH and
+  Homebrew programs; the terminfo macOS ships has no REP.
 - [ ] **RV-16** (Low, S, **needs decision D3**, unconfirmed) — an OSC 52 read
   is dropped silently (`src/terminal/grid/perform.rs:419`) while XTGETTCAP
   advertises `Ms`; Neovim over SSH may wait for a timeout. Neovim not run.
@@ -169,9 +176,9 @@ was not checked.
   keeps waking about 60 times a second until shown: the `sync_pending` timer
   is armed before the occluded check (`src/app/mod.rs:580`). May be one cause
   of ISSUE-010 (not verified).
-- [ ] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22: PTY
-  spawn 6.77 and 6.57 ms (limit 6), and DSR in one run. The machine was at
-  load 22–33, so this is probably noise. Re-run it on an idle machine.
+- [x] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22 (PTY
+  spawn 6.77 and 6.57 ms, limit 6; DSR in one run) at load 22–33. Closed, not
+  a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
 - [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
 
@@ -183,8 +190,9 @@ was not checked.
 - [ ] **RV-27** (Medium, S) — no bindable `toggle_fullscreen` action, and no
   way to enter full screen from Litty on Linux.
 - [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
-  are near copies (about 1,100 lines each) of security-sensitive code; a fix
-  can reach one and miss the other. Share the body, keep the OS primitives.
+  are near copies of security-sensitive code (1,001 identical lines out of
+  1,057 and 1,184); a fix can reach one and miss the other. Move the body into
+  the existing `src/platform/activation.rs`, keep the OS primitives.
 - [ ] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.
@@ -196,7 +204,8 @@ Take these when working nearby.
 - [ ] **RV-30** (S, run) — a pasted find regex nested about 20,000 deep
   overflows the stack and aborts the app (`src/terminal/regex_lite/syntax.rs:285`).
 - [ ] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
-  confirmed (`src/terminal/pty.rs:1052` to `:1218`).
+  confirmed (`src/terminal/pty.rs:1052` to `:1218`). Ordinary spawns only;
+  the strict path already sets close-on-exec.
 - [ ] **RV-32** (M, code) — opening a window after a config edit recolours the
   older windows until they are focused (`src/app/window.rs:60`).
 - [ ] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
@@ -206,7 +215,8 @@ Take these when working nearby.
 - [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
   entry from `XDG_DATA_DIRS` (`src/shell/litty-integration.fish:9`).
 - [ ] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
-  title although nothing is secured (`src/app/actions.rs:165`).
+  title although nothing is secured (`src/app/actions.rs:165`). Only if the
+  user binds it; the guide calls it a macOS action.
 - [ ] **RV-37** (S, code) — small allocations on event paths: redraw list
   (`src/platform/macos/native/app.rs:356`), pane rectangles per mouse event
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
@@ -251,4 +261,6 @@ stack (`CSI 22/23 t`), DECSTR, DECKPAM and mode 2048.
 | 2026-12-22 | `cargo test --no-fail-fast` (macOS) | 1,051 passed, 0 failed, 17 ignored; `native_activation` passed |
 | 2026-12-22 | Release build (macOS) | 2,438,048 bytes |
 | 2026-12-22 | `+bench-stress`, `+bench-features`, 3 runs each | Passed |
-| 2026-12-22 | `+bench-perf`, 3 runs | Passed 1 of 3, see RV-24 |
+| 2026-12-22 | `+bench-perf`, 3 runs | Passed 1 of 3 at load 22–33, see RV-24 |
+| 2026-12-22 | Second pass over all items: code re-read, encoder and image costs re-run, macOS key layouts queried | RV-24 closed; numbers or scope corrected in RV-03, -04, -05, -07, -15, -28, -31, -36 |
+| 2026-12-22 | `+bench-perf` again, 3 runs at load 8 | Passed 3 of 3; 660k–759k lines/s |
