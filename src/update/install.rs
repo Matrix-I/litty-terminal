@@ -252,26 +252,72 @@ pub(super) enum SelfUpdateBlocker {
     DevBuild(PathBuf),
     /// `dir` (where `target` is replaced) is not writable by this user.
     NotWritable { target: PathBuf, dir: PathBuf },
-    /// `dir` is writable (root) but belongs to the system package manager:
-    /// replacing `target` would overwrite a file dpkg/rpm owns.
-    PackageManaged { target: PathBuf, dir: PathBuf },
+    /// `dir`, where `target` lives after resolving links, belongs to `manager`:
+    /// replacing `target` would overwrite a file or link that `manager` owns.
+    PackageManaged { target: PathBuf, dir: PathBuf, manager: PackageManager },
 }
 
-impl SelfUpdateBlocker {
-    fn package_managed(&self) -> bool {
-        match self {
-            Self::NotWritable { dir, .. } => system_package_dir(dir),
-            Self::PackageManaged { .. } => true,
-            Self::DevBuild(_) => false,
+/// Who owns an install folder, decided by path alone (no package query).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PackageManager {
+    /// dpkg, rpm and the like, which own `/usr` outside `/usr/local`.
+    System,
+    Homebrew,
+    Nix,
+    MacPorts,
+}
+
+impl PackageManager {
+    /// The manager with a directory tree of its own that holds `dir`. `/usr`
+    /// is not one: there a folder that is not writable is reported as such.
+    fn with_own_tree(dir: &Path) -> Option<Self> {
+        if dir.components().any(|c| c.as_os_str() == "Cellar" || c.as_os_str() == "Caskroom") {
+            Some(Self::Homebrew)
+        } else if dir.starts_with("/nix/store") {
+            Some(Self::Nix)
+        } else if cfg!(target_os = "macos") && dir.starts_with("/opt/local") {
+            // MacPorts is macOS only; on Linux this is an ordinary folder.
+            Some(Self::MacPorts)
+        } else {
+            None
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "the system package manager",
+            Self::Homebrew => "Homebrew",
+            Self::Nix => "Nix",
+            Self::MacPorts => "MacPorts",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::System => "Update it with your package manager.",
+            Self::Homebrew => "Update it with Homebrew (`brew upgrade litty`).",
+            Self::Nix => "Update it with Nix (for example `nix profile upgrade litty`).",
+            Self::MacPorts => "Update it with MacPorts (`sudo port upgrade litty`).",
+        }
+    }
+
+    fn advice(self) -> &'static str {
+        match self {
+            Self::System => {
+                "It looks installed by a package manager; update it with that instead (for example `sudo apt upgrade litty` or `sudo dnf upgrade litty`)."
+            }
+            _ => self.hint(),
+        }
+    }
+}
+
+impl SelfUpdateBlocker {
     /// Short advice for a notification.
     pub(super) fn hint(&self) -> &'static str {
         match self {
             Self::DevBuild(_) => "Rebuild it from source.",
-            Self::PackageManaged { .. } => PACKAGE_MANAGER_HINT,
-            Self::NotWritable { dir, .. } if system_package_dir(dir) => PACKAGE_MANAGER_HINT,
+            Self::PackageManaged { manager, .. } => manager.hint(),
+            Self::NotWritable { dir, .. } if system_package_dir(dir) => PackageManager::System.hint(),
             Self::NotWritable { .. } => "Its install folder is not writable; update it manually.",
         }
     }
@@ -287,21 +333,22 @@ impl std::fmt::Display for SelfUpdateBlocker {
             ),
             Self::NotWritable { target, dir } => {
                 write!(f, "Litty at {} cannot update itself: {} is not writable by this user.", target.display(), dir.display())?;
-                if self.package_managed() {
-                    write!(f, "\n{PACKAGE_MANAGER_ADVICE}")?;
+                if system_package_dir(dir) {
+                    write!(f, "\n{}", PackageManager::System.advice())?;
                 }
                 Ok(())
             }
-            Self::PackageManaged { target, dir } => {
-                write!(f, "Litty at {} will not update itself: {} belongs to the system package manager.\n{PACKAGE_MANAGER_ADVICE}", target.display(), dir.display())
-            }
+            Self::PackageManaged { target, dir, manager } => write!(
+                f,
+                "Litty at {} will not update itself: {} belongs to {}.\n{}",
+                target.display(),
+                dir.display(),
+                manager.name(),
+                manager.advice()
+            ),
         }
     }
 }
-
-const PACKAGE_MANAGER_HINT: &str = "Update it with your package manager.";
-const PACKAGE_MANAGER_ADVICE: &str =
-    "It looks installed by a package manager; update it with that instead (for example `sudo apt upgrade litty` or `sudo dnf upgrade litty`).";
 
 /// `/usr` outside `/usr/local` belongs to the system package manager.
 fn system_package_dir(dir: &Path) -> bool {
@@ -315,23 +362,38 @@ pub(super) fn self_update_blocker() -> Result<Option<SelfUpdateBlocker>, String>
     let bundle = find_macos_app_bundle();
     #[cfg(not(target_os = "macos"))]
     let bundle: Option<PathBuf> = None;
-    Ok(self_update_blocker_for(&exe, bundle.as_deref(), dir_writable))
+    Ok(self_update_blocker_for(&exe, bundle.as_deref(), dir_writable, |p| fs::canonicalize(p)))
 }
 
 /// `bundle` is the `.app` that replaces as a whole (macOS); else `exe` is
-/// replaced through `<exe>.new` + `rename` in its own directory.
-fn self_update_blocker_for(exe: &Path, bundle: Option<&Path>, writable: impl Fn(&Path) -> bool) -> Option<SelfUpdateBlocker> {
+/// replaced through `<exe>.new` + `rename` in its own directory. `resolve`
+/// follows symlinks, for the package check only: the replacement works on the
+/// unresolved path, so that is the one that must be writable.
+fn self_update_blocker_for(
+    exe: &Path,
+    bundle: Option<&Path>,
+    writable: impl Fn(&Path) -> bool,
+    resolve: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Option<SelfUpdateBlocker> {
     let exe_str = exe.to_string_lossy();
     if exe_str.contains("/target/debug/") || exe_str.contains("/target/release/") {
         return Some(SelfUpdateBlocker::DevBuild(exe.to_path_buf()));
     }
     let target = bundle.unwrap_or(exe);
     let dir = target.parent()?;
+    // Homebrew's `bin/` and Nix profiles hold links into the package's tree. A
+    // path that does not resolve is still checked as it is.
+    let resolved = resolve(target).ok();
+    for dir in [Some(dir), resolved.as_deref().and_then(Path::parent)].into_iter().flatten() {
+        if let Some(manager) = PackageManager::with_own_tree(dir) {
+            return Some(SelfUpdateBlocker::PackageManaged { target: target.into(), dir: dir.into(), manager });
+        }
+    }
     if !writable(dir) {
         Some(SelfUpdateBlocker::NotWritable { target: target.into(), dir: dir.into() })
     } else if system_package_dir(dir) {
         // Root can write here, but the file belongs to dpkg/rpm.
-        Some(SelfUpdateBlocker::PackageManaged { target: target.into(), dir: dir.into() })
+        Some(SelfUpdateBlocker::PackageManaged { target: target.into(), dir: dir.into(), manager: PackageManager::System })
     } else {
         None
     }
@@ -530,47 +592,156 @@ mod tests {
     use crate::update::verify::sha256_digest;
     use crate::update::{release, temp_dir};
 
+    /// `self_update_blocker_for` with symlink resolution failing, so a Litty
+    /// installed on the test machine cannot change the answer.
+    fn blocker_for(exe: &Path, bundle: Option<&Path>, writable: impl Fn(&Path) -> bool) -> Option<SelfUpdateBlocker> {
+        self_update_blocker_for(exe, bundle, writable, |_| Err(std::io::ErrorKind::NotFound.into()))
+    }
+
     #[test]
     fn self_update_blocker_names_the_reason() {
         let never = |_: &Path| -> bool { panic!("dev builds are refused before any access check") };
         assert_eq!(
-            self_update_blocker_for(Path::new("/src/litty/target/release/litty"), None, never),
+            blocker_for(Path::new("/src/litty/target/release/litty"), None, never),
             Some(SelfUpdateBlocker::DevBuild("/src/litty/target/release/litty".into()))
         );
 
-        let package = self_update_blocker_for(Path::new("/usr/bin/litty"), None, |_| false).unwrap();
+        let package = blocker_for(Path::new("/usr/bin/litty"), None, |_| false).unwrap();
         assert_eq!(package, SelfUpdateBlocker::NotWritable { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() });
         let text = package.to_string();
         assert!(text.contains("/usr/bin is not writable") && text.contains("package manager") && text.contains("apt"), "{text}");
         assert_eq!(package.hint(), "Update it with your package manager.");
 
-        let local = self_update_blocker_for(Path::new("/usr/local/bin/litty"), None, |_| false).unwrap();
+        let local = blocker_for(Path::new("/usr/local/bin/litty"), None, |_| false).unwrap();
         assert!(!local.to_string().contains("package manager"), "{local}");
 
         let checked = std::cell::RefCell::new(Vec::new());
-        assert_eq!(self_update_blocker_for(Path::new("/home/u/.local/bin/litty"), None, |d| {
+        assert_eq!(blocker_for(Path::new("/home/u/.local/bin/litty"), None, |d| {
             checked.borrow_mut().push(d.to_path_buf());
             true
         }), None);
         assert_eq!(*checked.borrow(), [PathBuf::from("/home/u/.local/bin")]);
 
         let bundle = Path::new("/Applications/Litty.app");
-        let blocked = self_update_blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |d| d != Path::new("/Applications"));
+        let blocked = blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |d| d != Path::new("/Applications"));
         assert_eq!(blocked, Some(SelfUpdateBlocker::NotWritable { target: bundle.into(), dir: "/Applications".into() }));
     }
 
     #[test]
     fn a_writable_system_package_install_is_still_refused() {
         // Root can write /usr/bin, yet the file belongs to dpkg/rpm.
-        let root = self_update_blocker_for(Path::new("/usr/bin/litty"), None, |_| true).unwrap();
-        assert_eq!(root, SelfUpdateBlocker::PackageManaged { target: "/usr/bin/litty".into(), dir: "/usr/bin".into() });
+        let root = blocker_for(Path::new("/usr/bin/litty"), None, |_| true).unwrap();
+        assert_eq!(root, SelfUpdateBlocker::PackageManaged { target: "/usr/bin/litty".into(), dir: "/usr/bin".into(), manager: PackageManager::System });
         let text = root.to_string();
         assert!(!text.contains("not writable"), "{text}");
         assert!(text.contains("/usr/bin") && text.contains("package manager") && text.contains("apt"), "{text}");
         assert_eq!(root.hint(), "Update it with your package manager.");
 
-        assert_eq!(self_update_blocker_for(Path::new("/usr/local/bin/litty"), None, |_| true), None);
-        assert_eq!(self_update_blocker_for(Path::new("/usr2/bin/litty"), None, |_| true), None);
+        assert_eq!(blocker_for(Path::new("/usr/local/bin/litty"), None, |_| true), None);
+        assert_eq!(blocker_for(Path::new("/usr2/bin/litty"), None, |_| true), None);
+    }
+
+    #[test]
+    fn package_manager_paths_are_refused_even_when_writable() {
+        let mut cases = vec![
+            ("/opt/homebrew/Cellar/litty/1.0/bin/litty", None, "brew upgrade litty"),
+            ("/usr/local/Cellar/litty/1.0/bin/litty", None, "brew upgrade litty"),
+            ("/home/linuxbrew/.linuxbrew/Cellar/litty/1.0/bin/litty", None, "brew upgrade litty"),
+            (
+                "/opt/homebrew/Caskroom/litty/1.0/Litty.app/Contents/MacOS/litty",
+                Some("/opt/homebrew/Caskroom/litty/1.0/Litty.app"),
+                "brew upgrade litty",
+            ),
+            ("/nix/store/abc-litty-1.0/bin/litty", None, "nix profile upgrade litty"),
+        ];
+        if cfg!(target_os = "macos") {
+            cases.push(("/opt/local/bin/litty", None, "sudo port upgrade litty"));
+        }
+        for (exe, bundle, command) in cases {
+            // A read-only `/nix/store` gets the same advice as a writable one.
+            for writable in [true, false] {
+                let blocker = blocker_for(Path::new(exe), bundle.map(Path::new), |_| writable);
+                assert!(matches!(blocker, Some(SelfUpdateBlocker::PackageManaged { .. })), "{exe}: {blocker:?}");
+                let blocker = blocker.unwrap();
+                let text = blocker.to_string();
+                assert!(text.contains(command), "{text}");
+                assert!(!text.contains("apt") && !text.contains("dnf") && !text.contains("not writable"), "{text}");
+                assert!(blocker.hint().contains(command), "{}", blocker.hint());
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_only_resembles_a_package_path_can_update() {
+        for exe in [
+            "/usr/local/bin/litty",
+            "/opt/homebrew/bin/litty",
+            "/Users/u/MyCellar/litty",
+            "/Users/u/Caskroom2/litty",
+            "/Users/u/nix/store/litty",
+            "/nix/storeroom/litty",
+            "/opt/localish/litty",
+            // The file name itself is not a directory it lives in.
+            "/Users/u/bin/Cellar",
+        ] {
+            assert_eq!(blocker_for(Path::new(exe), None, |_| true), None, "{exe}");
+        }
+        for bundle in ["/Applications/Litty.app", "/Users/u/Applications/Litty.app"] {
+            let bundle = Path::new(bundle);
+            assert_eq!(blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |_| true), None, "{bundle:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_into_a_package_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("package-link");
+        let keg = dir.join("Cellar/litty/1.0/bin");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&keg).unwrap();
+        fs::create_dir(&bin).unwrap();
+        fs::write(keg.join("litty"), "x").unwrap();
+        let link = bin.join("litty");
+        symlink("../Cellar/litty/1.0/bin/litty", &link).unwrap();
+
+        let checked = std::cell::RefCell::new(Vec::new());
+        let blocker = self_update_blocker_for(&link, None, |d| {
+            checked.borrow_mut().push(d.to_path_buf());
+            true
+        }, |p| fs::canonicalize(p));
+        let text = blocker.expect("a link into a Cellar is Homebrew's").to_string();
+        assert!(text.contains(link.to_str().unwrap()) && text.contains("/Cellar/litty/1.0/bin belongs to Homebrew"), "{text}");
+
+        // A link to an ordinary place stays allowed, and the writable check
+        // looks at the link's own directory: that is where the file is replaced.
+        checked.borrow_mut().clear();
+        let plain = dir.join("plain");
+        fs::create_dir(&plain).unwrap();
+        fs::write(plain.join("litty"), "x").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(plain.join("litty"), &link).unwrap();
+        assert_eq!(self_update_blocker_for(&link, None, |d| {
+            checked.borrow_mut().push(d.to_path_buf());
+            true
+        }, |p| fs::canonicalize(p)), None);
+        assert_eq!(*checked.borrow(), [bin]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unresolvable_path_keeps_the_checks_on_the_path_itself() {
+        let dir = temp_dir("package-dangling");
+        let missing = dir.join("Cellar/litty/1.0/bin/litty");
+        let blocker = self_update_blocker_for(&missing, None, |_| true, |p| fs::canonicalize(p));
+        assert!(matches!(blocker, Some(SelfUpdateBlocker::PackageManaged { .. })), "{blocker:?}");
+        let link = dir.join("litty");
+        std::os::unix::fs::symlink(dir.join("gone"), &link).unwrap();
+        assert_eq!(self_update_blocker_for(&link, None, |_| true, |p| fs::canonicalize(p)), None);
+        assert_eq!(
+            self_update_blocker_for(&link, None, |_| false, |p| fs::canonicalize(p)),
+            Some(SelfUpdateBlocker::NotWritable { target: link.clone(), dir: dir.clone() })
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
