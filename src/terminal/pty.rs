@@ -317,24 +317,101 @@ unsafe fn child_setup_failure_code(fd: RawFd, errno: i32) -> ! {
     unsafe { libc::_exit(127) }
 }
 
-fn wait_exec(fd: RawFd) -> io::Result<()> {
+/// What is known about a child's exec apart from its status pipe.
+enum ExecWatch {
+    /// It has exec'd or is gone, so the pipe already holds all it ever will.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Finished,
+    /// This kqueue becomes readable when the child execs or exits.
+    #[cfg(target_os = "macos")]
+    Pending(OwnedFd),
+    /// Nothing: only the pipe tells.
+    Unknown,
+}
+
+/// Watch the exec of our unreaped child `pid`. Darwin cannot create a pipe
+/// close-on-exec atomically, so a process spawned meanwhile on another thread
+/// can inherit the write end of the status pipe and hold back its EOF.
+#[cfg(target_os = "macos")]
+fn watch_exec(pid: libc::pid_t) -> ExecWatch {
+    // SAFETY: returns a fresh descriptor or -1.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 { return ExecWatch::Unknown; }
+    // SAFETY: `kq` is a live descriptor owned by nobody else.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD,
+        fflags: libc::NOTE_EXEC | libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: one valid change, no event buffer, no timeout.
+    if unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        // The child cannot have been reaped, so ESRCH means it already exited.
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) { ExecWatch::Finished } else { ExecWatch::Unknown };
+    }
+    // An exec before the registration is not reported: look for it afterwards.
+    if has_execed(pid) { ExecWatch::Finished } else { ExecWatch::Pending(kq) }
+}
+
+/// Linux opens the status pipe close-on-exec atomically; its EOF is enough.
+#[cfg(not(target_os = "macos"))]
+fn watch_exec(_pid: libc::pid_t) -> ExecWatch {
+    ExecWatch::Unknown
+}
+
+/// Whether `pid` has exec'd since it was forked.
+#[cfg(target_os = "macos")]
+fn has_execed(pid: libc::pid_t) -> bool {
+    /// `PROC_FLAG_EXEC` in `<sys/proc_info.h>`; not exposed by libc 0.2.
+    const PROC_FLAG_EXEC: u32 = 0x4000;
+    short_bsd_info(pid).is_some_and(|info| info.pbsi_flags & PROC_FLAG_EXEC != 0)
+}
+
+/// Wait until the child exec'd (`Ok`), reported an error through its status
+/// pipe `fd`, or two seconds passed.
+fn wait_exec(fd: RawFd, watch: &ExecWatch) -> io::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut finished = matches!(watch, ExecWatch::Finished);
+    // `poll` ignores a negative descriptor.
+    let watch_fd = match watch {
+        #[cfg(target_os = "macos")]
+        ExecWatch::Pending(kq) => kq.as_raw_fd(),
+        ExecWatch::Finished | ExecWatch::Unknown => -1,
+    };
     let mut bytes = [0; 4];
     let mut filled = 0;
+    let end = |filled: usize| if filled == 0 { Ok(()) } else { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete shell setup error")) };
     loop {
-        let left = deadline.checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "shell setup timed out"))?;
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: fd is owned by the caller throughout poll/read; buffer is writable.
-        let rc = unsafe { libc::poll(&mut poll, 1, left.as_millis().max(1).min(i32::MAX as u128) as i32) };
+        let timeout = if finished { 0 } else {
+            deadline.checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "shell setup timed out"))?
+                .as_millis().max(1).min(i32::MAX as u128) as i32
+        };
+        let mut poll = [
+            libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if finished { -1 } else { watch_fd }, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: both descriptors are owned by the caller throughout poll/read; buffers are writable.
+        let rc = unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted { continue; }
             return Err(error);
         }
-        if rc == 0 { return Err(io::Error::new(io::ErrorKind::TimedOut, "shell setup timed out")); }
+        if rc == 0 {
+            // Without a pending error, a finished child has exec'd.
+            return if finished { end(filled) } else { Err(io::Error::new(io::ErrorKind::TimedOut, "shell setup timed out")) };
+        }
+        if poll[0].revents == 0 {
+            // The child exec'd or exited; an error it wrote is read next.
+            finished = true;
+            continue;
+        }
         let read = unsafe { libc::read(fd, bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled) };
-        if read == 0 { return if filled == 0 { Ok(()) } else { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete shell setup error")) }; }
+        if read == 0 { return end(filled); }
         if read < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted { continue; }
@@ -643,10 +720,10 @@ fn login_for<'a>(login: Option<&'a LoginWrapper>, shell: &str) -> Option<&'a Log
     login.filter(|_| runs_natively(shell))
 }
 
-/// The parent of `pid`, `None` once it is gone. The short info also works
+/// Basic facts about `pid`, `None` once it is gone. The short info also works
 /// on root-owned processes such as the setuid `login`.
 #[cfg(target_os = "macos")]
-fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
+fn short_bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdshortinfo> {
     if pid <= 0 {
         return None;
     }
@@ -657,7 +734,13 @@ fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
     let ret = unsafe {
         libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut libc::proc_bsdshortinfo).cast::<libc::c_void>(), size)
     };
-    (ret == size).then_some(info.pbsi_ppid as libc::pid_t)
+    (ret == size).then_some(info)
+}
+
+/// The parent of `pid`, `None` once it is gone.
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: libc::pid_t) -> Option<libc::pid_t> {
+    short_bsd_info(pid).map(|info| info.pbsi_ppid as libc::pid_t)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1205,7 +1288,7 @@ impl Pty {
                 let StrictSetup { directory, read, write } = setup;
                 drop(directory);
                 drop(write);
-                if let Err(error) = wait_exec(read.as_raw_fd())
+                if let Err(error) = wait_exec(read.as_raw_fd(), &watch_exec(pid))
                     && exec_wait_fails_spawn(&error, strict)
                 {
                     libc::close(master);
@@ -2857,6 +2940,111 @@ mod tests {
         let error = Pty::spawn_exec(&path, &[path.clone().into_os_string()], None, (80, 24), (8, 16)).err().expect("exec must fail");
         assert!(is_program_exec_failure(&error), "{error:?}");
         assert_eq!(program_exec_errno(&error), Some(libc::ENOENT));
+    }
+
+    /// The status pipe with a second write end, as a process spawned on
+    /// another thread before `FD_CLOEXEC` was set would hold it: its EOF
+    /// never comes.
+    #[cfg(target_os = "macos")]
+    fn status_pipe_without_eof() -> (OwnedFd, OwnedFd, OwnedFd) {
+        let (read, write) = exec_status_pipe().unwrap();
+        let held = dup_cloexec(write.as_raw_fd()).unwrap();
+        (read, write, held)
+    }
+
+    /// Fork a child that waits for a byte on `go`, then runs `/bin/sleep`, or
+    /// exits without an exec.
+    #[cfg(target_os = "macos")]
+    fn fork_held_child(exec: bool) -> (libc::pid_t, OwnedFd) {
+        let (wait, go) = exec_status_pipe().unwrap();
+        let argv = [c"sleep".as_ptr(), c"30".as_ptr(), std::ptr::null()];
+        // SAFETY: the child only makes async-signal-safe calls on prepared data.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::close(go.as_raw_fd());
+                let mut byte = 0u8;
+                libc::read(wait.as_raw_fd(), (&raw mut byte).cast(), 1);
+                if exec { libc::execv(c"/bin/sleep".as_ptr(), argv.as_ptr()); }
+                libc::_exit(127);
+            }
+            (pid, go)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_exec_or_exit_ends_the_wait_while_the_status_pipe_stays_open() {
+        for exec in [true, false] {
+            let (read, _write, _held) = status_pipe_without_eof();
+            let (pid, go) = fork_held_child(exec);
+            let watch = watch_exec(pid);
+            // A forked child must not look exec'd just because its parent was.
+            let pending = matches!(watch, ExecWatch::Pending(_));
+            // SAFETY: a live descriptor and a readable buffer.
+            assert_eq!(unsafe { libc::write(go.as_raw_fd(), b"x".as_ptr().cast(), 1) }, 1);
+            let waited = wait_exec(read.as_raw_fd(), &watch);
+            // SAFETY: our own unreaped child.
+            unsafe { libc::kill(pid, libc::SIGKILL); }
+            reap_child(pid);
+            assert!(pending, "exec={exec}: the watch must wait for the held child");
+            assert!(waited.is_ok(), "exec={exec}: {waited:?}");
+        }
+    }
+
+    /// `NOTE_EXEC` is not sent for an exec before the registration.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_exec_before_the_watch_starts_ends_the_wait() {
+        let (read, _write, _held) = status_pipe_without_eof();
+        // `spawn` returns once the child runs the new program.
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let waited = wait_exec(read.as_raw_fd(), &watch_exec(child.id() as libc::pid_t));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(waited.is_ok(), "{waited:?}");
+    }
+
+    /// Registering on an exited, unreaped child fails with `ESRCH`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_gone_before_the_watch_starts_ends_the_wait_with_its_error() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        // SAFETY: `info` is writable; WNOWAIT leaves the child unreaped.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT), 0);
+        }
+        let watch = watch_exec(pid as libc::pid_t);
+        let (read, write, _held) = status_pipe_without_eof();
+        let without_error = wait_exec(read.as_raw_fd(), &watch);
+        write_setup_error(-libc::ENOENT, |bytes| {
+            // SAFETY: a live descriptor and a readable buffer.
+            Ok(unsafe { libc::write(write.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) } as usize)
+        });
+        let with_error = wait_exec(read.as_raw_fd(), &watch);
+        child.wait().unwrap();
+        assert!(without_error.is_ok(), "{without_error:?}");
+        assert!(is_exec_failure(&with_error.expect_err("the reported error must win")));
+    }
+
+    /// The whole spawn path; strict, so running into the two seconds fails it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_spawn_does_not_wait_for_a_status_pipe_held_open_elsewhere() {
+        let spawn = |program: &Path| {
+            let setup = StrictSetup::open("/").unwrap();
+            let _held = dup_cloexec(setup.write.as_raw_fd()).unwrap();
+            Pty::spawn_prepared_command(program.as_os_str(), Some(&[OsStr::new("cat")]), &[], 80, 24, 8, 16,
+                Some(Path::new("/")), None, Some(setup), false, None)
+        };
+        let started = spawn(Path::new("/bin/cat"));
+        assert!(started.is_ok(), "{:?}", started.err());
+        let (path, _cleanup) = exec_fixture("held-pipe", "#!/nonexistent/interp\n");
+        let error = spawn(&path).err().expect("exec must fail");
+        assert!(is_exec_failure(&error), "{error:?}");
     }
 
     /// The raw `waitpid` status of `sh -c script`.
