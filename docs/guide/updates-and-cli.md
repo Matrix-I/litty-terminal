@@ -64,10 +64,10 @@ name with a `/` is relative to the directory Litty was started in, where the
 program also runs. It gets no shell integration.
 
 When PROGRAM exits, its pane closes; once the window has no panes left it
-closes, and when it was the last window Litty exits (macOS keeps the app
-running). New tabs and splits start your shell. Closing the pane while the
-program runs asks first, as for a running program in a shell
-(`confirm-close-surface`).
+closes, and when it was the last window Litty exits (on macOS too, where an
+app started without `-e` stays in the Dock). New tabs and splits start your
+shell. Closing the pane while the program runs asks first, as for a running
+program in a shell (`confirm-close-surface`).
 
 Litty exits with the status of the `-e` program, like a shell's `$?`: its
 exit code, or 128 plus the signal number when a signal killed it. It exits

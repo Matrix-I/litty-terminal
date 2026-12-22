@@ -60,8 +60,11 @@ struct App {
     activation: Option<platform::ActivationServer>,
     _notification_router: Option<platform::NotificationRouter>,
     startup_cwd: Option<String>,
+    /// Started with `-e`: the caller waits for the program's status.
+    exec_run: bool,
     /// One entry per window. Empty on macOS after the last window closes: the
     /// app stays in the Dock and a Dock click or menu action opens a new one.
+    /// An `-e` run exits instead.
     windows: Vec<State>,
     bench_ram_mode: bool,
     scroll_fps_run: Option<frame_metrics::ScrollRun>,
@@ -289,7 +292,7 @@ impl App {
         self.end_forwarded_drags();
 
         while let Some(pos) = self.windows.iter().position(|s| s.requests.close) {
-            if self.windows.len() == 1 && !cfg!(target_os = "macos") {
+            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos")) {
                 event_loop.exit();
                 return;
             }
@@ -308,6 +311,13 @@ impl App {
             platform::release_free_memory();
         }
     }
+}
+
+/// Whether closing one of `open` windows ends the app: only the last one, and
+/// where the app would stay in the Dock without windows only for an `-e` run,
+/// whose caller waits for the program's status.
+fn exits_on_close(open: usize, exec_run: bool, stays_in_dock: bool) -> bool {
+    open == 1 && (exec_run || !stays_in_dock)
 }
 
 impl EventHandler<AppEvent> for App {
@@ -607,7 +617,7 @@ impl EventHandler<AppEvent> for App {
 }
 
 pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
-    run_app(bench_ram_mode, scroll_fps.then(frame_metrics::ScrollRun::new), None, None);
+    run_app(bench_ram_mode, scroll_fps.then(frame_metrics::ScrollRun::new), None, None, false);
 }
 
 /// `litty -e`: a normal start whose first pane runs `program` with `argv`
@@ -616,7 +626,7 @@ pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
 /// its terminal), else 0 when the user ended it.
 pub(crate) fn run_exec(program: std::path::PathBuf, argv: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>) -> i32 {
     window::set_first_pane_command(window::FirstPaneCommand { program, argv, cwd });
-    run_app(false, None, None, None);
+    run_app(false, None, None, None, true);
     window::exec_exit_code()
 }
 
@@ -624,24 +634,24 @@ pub(crate) fn run_exec(program: std::path::PathBuf, argv: Vec<std::ffi::OsString
 /// shell; the app types `samples` keys into it and prints one JSON report line.
 pub(crate) fn run_input_latency(samples: usize, echo_child: Vec<String>) {
     gui_bench::set_pane_program(echo_child);
-    run_app(false, None, Some(gui_bench::GuiBench::InputLatency(gui_bench::InputLatencyRun::new(samples))), None);
+    run_app(false, None, Some(gui_bench::GuiBench::InputLatency(gui_bench::InputLatencyRun::new(samples))), None, false);
 }
 
 /// `+bench-pty-throughput-gui`: the first pane runs `stream_child` (argv), which
 /// writes one generated stream as fast as the app takes it.
 pub(crate) fn run_throughput_gui(stream_child: Vec<String>, find: Option<String>) {
     gui_bench::set_pane_program(stream_child);
-    run_app(false, None, Some(gui_bench::GuiBench::Throughput { find }), None);
+    run_app(false, None, Some(gui_bench::GuiBench::Throughput { find }), None, false);
 }
 
 /// `+bench-first-frame-child`: a normal startup (shell included, update check
 /// skipped) that prints its stage times once the first frame is complete.
 pub(crate) fn run_first_frame_child(spawn_ns: u64) {
-    run_app(false, None, Some(gui_bench::GuiBench::FirstFrame(gui_bench::FirstFrameRun::new(spawn_ns))), None);
+    run_app(false, None, Some(gui_bench::GuiBench::FirstFrame(gui_bench::FirstFrameRun::new(spawn_ns))), None, false);
 }
 
 /// Every GUI run: start the window-independent setup, then the event loop.
-fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun>, gui_bench: Option<gui_bench::GuiBench>, startup_cwd: Option<String>) {
+fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun>, gui_bench: Option<gui_bench::GuiBench>, startup_cwd: Option<String>, exec_run: bool) {
     prewarm::start();
     crate::platform::gui::run(|proxy| App {
         waker: Waker { proxy, queued: Arc::new(AtomicBool::new(false)) },
@@ -653,6 +663,7 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
             }
         } else { None },
         startup_cwd,
+        exec_run,
         windows: Vec::new(),
         bench_ram_mode,
         scroll_fps_run,
@@ -682,7 +693,25 @@ pub(crate) fn run_reuse() -> std::io::Result<()> {
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "reuse directory must be UTF-8"))?;
     if !platform::reuse_window(cwd)? {
-        run_app(false, None, None, Some(cwd.to_owned()));
+        run_app(false, None, None, Some(cwd.to_owned()), false);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod last_window_tests {
+    use super::exits_on_close;
+
+    #[test]
+    fn an_exec_run_ends_with_its_last_window_even_where_the_app_stays_in_the_dock() {
+        assert!(exits_on_close(1, true, true), "-e run, last window");
+        assert!(!exits_on_close(2, true, true), "-e run, another window still open");
+    }
+
+    #[test]
+    fn a_normal_run_waits_in_the_dock_where_there_is_one() {
+        assert!(!exits_on_close(1, false, true));
+        assert!(exits_on_close(1, false, false), "no Dock to wait in");
+        assert!(!exits_on_close(2, false, false));
+    }
 }
