@@ -14,6 +14,8 @@ These replace what the tasks below say:
 
 - Keys that type ASCII punctuation or nothing (Greek and Hebrew `Q`, Devanagari `Z`): with Ctrl on macOS the layout's own control code, which AppKit leaves in the event's text, names the letter when it agrees with the US position (`ctrl_letter`). A control character no longer counts as non-Latin: that sent ESC for French `Ctrl+^`.
 - Option as Alt during a composition accepts the word (`Ime::Accept`), then acts as Alt; `key_route` replaces `skips_input_method`.
+- On two Latin layouts a punctuation key now follows the layout's own control code, where it sent nothing before: Kabyle-AZERTY `Ctrl+,` sends CR, and DVORAK-QWERTYCMD `Ctrl` with `;`, `'` or `,` sends the codes of Z, Q and W. One key event does not tell these from Greek `Q`.
+- With Kitty flag 2 alone, releasing Ctrl before the letter still reports the letter typed (`CSI 1089;1:3u`): no chord is held by then.
 - Press and release choose the key through one helper (`encoded_key`), so they agree with Kitty flag 2 alone.
 - A test builds real `NSEvent`s to show that the setting reaches the key conversion. The calls at window creation and reload stay a manual check.
 
@@ -606,7 +608,7 @@ Files: `docs/guide/configuration.md`, `docs/guide/shortcuts.md`, `README.md` (on
 - [x] Project review backlog: tick D1 with the decision; describe RV-01 and RV-02 as fixed in the PR, not merged (the file ticks an item only once merged); add the follow-ups of the Scope Map (Kitty flag 1 without 4, Alt-only chords, ASCII keys of non-Latin layouts, rare scripts, unmapped Alt chords in the find box); update **Next up** and **State**.
 - [x] Full test backlog: mark the Option follow-up (line ~1154) as fixed for typing into the history bar; `Alt+S` / `Alt+R` need option-as-alt.
 - [x] Verification from `CLAUDE.md`: `cargo check`; the Linux check; `cargo test` outside the sandbox; `cargo clippy --all-targets -- -D warnings`; `git diff --check`.
-- [ ] End-to-end: start the built app once with a scratch config that sets `macos-option-as-alt = left` and see no config error. Pressing real keys on a Russian and a German layout stays a manual check, listed in the PR:
+- [x] End-to-end: start the built app once with a scratch config that sets `macos-option-as-alt = left` and see no config error. Pressing real keys on a Russian and a German layout stays a manual check, listed in the PR:
   - Russian: `Ctrl+С` interrupts `sleep 100`; `Ctrl+R` (physical) opens the history bar and toggles its sort order; `Ctrl+U` clears the prompt; `keybind = ctrl+j=new_tab` opens a tab; `Cmd+C` / `Cmd+V` still work.
   - German: `Option+L` types `@` at the prompt, in the history bar and in the find box.
   - US: change `macos-option-as-alt` from `false` to `true` and reload with `Cmd+Shift+,`: `Option+B` first types `∫`, then moves a word back, and `Option+E` starts no dead key. With `true` and Telex, `Option+B` right after a word (no space yet) types the word once and moves a word back.
