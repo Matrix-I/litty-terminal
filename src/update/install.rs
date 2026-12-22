@@ -139,7 +139,7 @@ pub(super) fn check_binary_arch(path: &Path) -> Result<(), String> {
 /// Exclusive lock over the updates directory, shared by the app's threads and by
 /// `litty +update` in another process (`flock` locks conflict across open files).
 /// Released when dropped.
-pub(super) struct UpdateLock(#[allow(dead_code)] fs::File);
+pub(super) struct UpdateLock(fs::File);
 
 impl UpdateLock {
     pub(super) fn acquire(dir: &Path) -> Result<Self, String> {
@@ -155,6 +155,16 @@ impl UpdateLock {
             return Err("another Litty update is already in progress".to_string());
         }
         Ok(Self(file))
+    }
+}
+
+impl Drop for UpdateLock {
+    /// Unlocks explicitly: closing the file is not enough while a child that
+    /// another thread is starting still holds a copy of the descriptor.
+    fn drop(&mut self) {
+        // SAFETY: flock on a file descriptor we own. A failure needs no
+        // handling: the file closes next, which releases the lock as well.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -945,6 +955,21 @@ mod tests {
         drop(first);
         assert!(UpdateLock::acquire(&dir).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dropped_update_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = temp_dir("lock-copy");
+        let lock = UpdateLock::acquire(&dir).unwrap();
+        // Stands in for a child that another thread forked and that has not reached exec yet.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(UpdateLock::acquire(&dir).is_err());
+        drop(lock);
+        let again = UpdateLock::acquire(&dir);
+        assert!(again.is_ok(), "{:?}", again.err());
+        drop(inherited);
+        assert!(UpdateLock::acquire(&dir).is_err(), "closing the old copy must not release the new lock");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
