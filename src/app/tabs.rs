@@ -154,7 +154,8 @@ fn confirm_close_with<'a>(
 
 /// The window's last tab is gone: `App` closes the window. Closing the last
 /// window keeps the app running in the Dock on macOS (at 0% CPU, with no window
-/// left), where a Dock click opens a new one; elsewhere the process exits.
+/// left), where a Dock click opens a new one; an `-e` run, and any run
+/// elsewhere, exits.
 pub(super) fn close_last_window(s: &mut State) {
     s.requests.close = true;
 }
