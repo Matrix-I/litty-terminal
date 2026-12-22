@@ -722,7 +722,7 @@ impl NativeWindow {
             Some(Monitor {
                 position: PhysicalPosition::new((frame.x * scale) as i32, (frame.y * scale) as i32),
                 size: PhysicalSize::new((frame.w * scale) as u32, (frame.h * scale) as u32),
-                refresh_rate_millihertz: None,
+                refresh_rate_millihertz: screen_refresh_rate(screen),
             })
         }
     }
@@ -730,6 +730,27 @@ impl NativeWindow {
     pub fn raw_handle(&self) -> Option<RawHandle> {
         Some(RawHandle::AppKit { ns_view: self.inner.ns_view })
     }
+}
+
+/// The highest refresh rate `screen` supports, in millihertz. `None` when the
+/// screen does not answer the selector.
+///
+/// # Safety
+/// `screen` is a live Objective-C object.
+unsafe fn screen_refresh_rate(screen: Id) -> Option<u32> {
+    // SAFETY: the caller passes a live object; the selector is sent only when it answers it.
+    unsafe {
+        if !responds_to(screen, c"maximumFramesPerSecond") {
+            return None;
+        }
+        millihertz(msg_send!(screen, c"maximumFramesPerSecond"; -> isize))
+    }
+}
+
+/// `NSScreen.maximumFramesPerSecond` as millihertz; `None` for a rate that is
+/// not positive or does not fit.
+fn millihertz(frames_per_second: isize) -> Option<u32> {
+    u32::try_from(frames_per_second).ok().filter(|&fps| fps > 0)?.checked_mul(1000)
 }
 
 /// Top-left corner of `rect` (Cocoa screen coordinates: points, origin at the
@@ -892,6 +913,36 @@ mod tests {
             matches!(events.as_slice(), [WindowEvent::ModifiersChanged(m), WindowEvent::Focused(false)] if *m == crate::platform::input::Mods::default()),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn frames_per_second_are_reported_as_millihertz() {
+        assert_eq!(millihertz(60), Some(60_000));
+        assert_eq!(millihertz(120), Some(120_000));
+        for unusable in [0, -1, isize::MIN, isize::MAX] {
+            assert_eq!(millihertz(unusable), None, "{unusable}");
+        }
+    }
+
+    #[test]
+    fn every_attached_screen_reports_its_refresh_rate() {
+        autoreleasepool(|| {
+            // SAFETY: NSScreen.screens returns an NSArray of live NSScreens, kept by the pool.
+            unsafe {
+                // No screen is attached on a headless machine: nothing to check there.
+                let screens = msg_send!(class(c"NSScreen").unwrap(), c"screens"; -> Id);
+                for_each_in_array(screens, |screen| {
+                    let rate = screen_refresh_rate(screen);
+                    assert!(rate.is_some_and(|hz| (24_000..=1_000_000).contains(&hz)), "{rate:?}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn an_object_without_the_selector_has_no_refresh_rate() {
+        // SAFETY: NSObject (a class object) is live and answers respondsToSelector:.
+        assert_eq!(unsafe { screen_refresh_rate(class(c"NSObject").unwrap()) }, None);
     }
 
     #[test]

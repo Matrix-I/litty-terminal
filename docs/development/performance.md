@@ -195,6 +195,11 @@ the `energy_performance_preference` or governor string, e.g.
 stages are up to 2–4x slower under a balanced power profile than under
 `performance`.
 
+`+bench-input-latency` and `+bench-scroll-fps` also print `monitor_millihz`,
+the refresh rate of the window's screen in millihertz (`0` when unknown). On
+macOS it is the highest rate the screen supports in its current mode, which a
+ProMotion display may run below.
+
 | Command | Measures | Notes |
 | :--- | :--- | :--- |
 | `litty +bench-input-latency [samples]` | Synthetic key press → GPU-completed frame that shows the echo, split into `input` / `echo` / `render` / `gpu` stages (default 1,000 samples after 50 warmup) | The pane runs an echo child, not a shell. Excludes the OS input stack and display scanout; `render` includes waiting for a free drawable |
