@@ -8,7 +8,7 @@ use super::objc::*;
 
 /// Ask with a modal alert; `true` when `button` (the default) is chosen.
 /// Without AppKit available, answers `true`.
-pub fn confirm(title: &str, text: &str, button: &str) -> bool {
+fn confirm(title: &str, text: &str, button: &str) -> bool {
     // SAFETY: standard NSAlert calls on an object we allocated; `runModal`
     // spins a nested run loop, during which winit queues its events.
     unsafe {
