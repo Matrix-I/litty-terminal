@@ -41,6 +41,7 @@ use tabs::drag_tab;
 use window::create_window;
 use window::create_window_for_tab;
 use window::cursor_blinks;
+use window::held_frame_deadline;
 use window::reload_config;
 use window::sync_all_tabs;
 
@@ -587,8 +588,7 @@ impl EventHandler<AppEvent> for App {
             if let Some(hide) = s.resize_overlay.deadline() {
                 deadline = Some(deadline.map_or(hide, |d| d.min(hide)));
             }
-            if s.sync_pending {
-                let sync = now + std::time::Duration::from_millis(16);
+            if let Some(sync) = held_frame_deadline(s.sync_pending, s.occluded, now) {
                 deadline = Some(deadline.map_or(sync, |d| d.min(sync)));
             }
             if s.occluded { continue; }

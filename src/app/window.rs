@@ -888,6 +888,14 @@ fn grid_defers_frame(g: &crate::terminal::grid::Grid) -> bool {
         || g.modes.sync_output && g.modes.sync_started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
 }
 
+/// When to look again at a frame held back by [`grid_defers_frame`], if one is.
+/// Never for a covered window: it does not draw, so nothing would clear the
+/// hold and the loop would wake for it until the window is shown, which asks
+/// for a frame itself.
+pub(super) fn held_frame_deadline(held: bool, occluded: bool, now: std::time::Instant) -> Option<std::time::Instant> {
+    (held && !occluded).then(|| now + std::time::Duration::from_millis(16))
+}
+
 #[cfg(test)]
 mod appearance_tests {
     use super::for_windows_showing_other;
@@ -916,7 +924,7 @@ mod appearance_tests {
 
 #[cfg(test)]
 mod frame_gate_tests {
-    use super::grid_defers_frame;
+    use super::{grid_defers_frame, held_frame_deadline};
     use crate::terminal::grid::Grid;
 
     #[test]
@@ -939,6 +947,15 @@ mod frame_gate_tests {
         assert!(grid_defers_frame(&g));
         feed(&mut g, b"\x1b[?2026l");
         assert!(!grid_defers_frame(&g));
+    }
+
+    #[test]
+    fn a_held_frame_wakes_the_loop_only_while_the_window_shows() {
+        let now = std::time::Instant::now();
+        assert!(held_frame_deadline(true, false, now).is_some_and(|at| at > now));
+        assert_eq!(held_frame_deadline(true, true, now), None, "a covered window does not draw it");
+        assert_eq!(held_frame_deadline(false, false, now), None);
+        assert_eq!(held_frame_deadline(false, true, now), None);
     }
 }
 
