@@ -198,13 +198,13 @@ mod tests {
 
     #[test]
     fn slot_at_matches_span_for_every_column() {
-        for total in [1, 7, 11, 80, 81, 118] {
-            for n in 1..=9 {
+        for total in 0..=200 {
+            for n in 1..=40 {
                 for col in 0..strip_columns(total) {
                     let i = slot_at(total, n, col);
                     let (c0, c1) = span(total, n, i);
                     assert!(i < n, "total {total} n {n} col {col}");
-                    assert!(c0 <= col && col < c1 || c0 == c1, "total {total} n {n} col {col} -> {i} {c0}..{c1}");
+                    assert!(c0 <= col && col < c1, "total {total} n {n} col {col} -> {i} {c0}..{c1}");
                 }
             }
         }
@@ -288,27 +288,44 @@ fn slot_edge(cols: usize, count: usize, index: usize) -> usize {
     (2 * index * cols + count) / (2 * count)
 }
 
-/// Columns `c0..c1` of tab `index` when `count` tabs share the `cols` columns of the window
-/// equally and the last tab gives up the New Tab button's columns at its right end. Dividing
-/// over every column, not just those left of the button, keeps the tab boundaries where
-/// the panes' dividers are.
+/// Narrowest tab that shows its close button.
+const MIN_CLOSE_COLS: usize = 6;
+
+/// Narrowest slot whose tab still shows its close button after giving up the New Tab
+/// button's columns.
+const MIN_SHORTENED_SLOT: usize = MIN_CLOSE_COLS + NEW_TAB_COLS;
+
+/// Columns `count` tabs divide among themselves: the whole window, which keeps the tab
+/// boundaries where the panes' dividers are, or the strip alone once the last tab would
+/// become too narrow by giving up the New Tab button's columns by itself.
+/// `shader.wgsl` and `shader.metal` repeat this rule.
+fn shared_columns(cols: usize, count: usize) -> usize {
+    // Not `strip_columns`: its one-column minimum would push the last tab off a window
+    // without any columns.
+    if cols < MIN_SHORTENED_SLOT * count { cols.saturating_sub(NEW_TAB_COLS) } else { cols }
+}
+
+/// Columns `c0..c1` of tab `index` when `count` tabs share `shared_columns` equally. The
+/// last tab ends where the New Tab button starts.
 pub fn span(cols: usize, count: usize, index: usize) -> (usize, usize) {
     let count = count.max(1);
-    let c0 = slot_edge(cols, count, index);
+    let shared = shared_columns(cols, count);
+    let c0 = slot_edge(shared, count, index);
     let strip = strip_columns(cols);
-    let c1 = if index + 1 >= count { strip } else { slot_edge(cols, count, index + 1).min(strip) };
+    let c1 = if index + 1 >= count { strip } else { slot_edge(shared, count, index + 1).min(strip) };
     (c0, c1.max(c0))
 }
 
 /// Index of the tab whose slot holds column `col` (the last tab for columns past the strip).
 pub fn slot_at(cols: usize, count: usize, col: usize) -> usize {
     let count = count.max(1);
-    let mut i = (col * count / cols.max(1)).min(count - 1);
+    let shared = shared_columns(cols, count);
+    let mut i = (col * count / shared.max(1)).min(count - 1);
     // The rounded edges sit up to half a column from the exact ones: the estimate may be a slot off.
-    while i + 1 < count && col >= slot_edge(cols, count, i + 1) {
+    while i + 1 < count && col >= slot_edge(shared, count, i + 1) {
         i += 1;
     }
-    while i > 0 && col < slot_edge(cols, count, i) {
+    while i > 0 && col < slot_edge(shared, count, i) {
         i -= 1;
     }
     i
@@ -325,7 +342,7 @@ pub fn shifted_span(cols: usize, count: usize, index: usize, shift: i32) -> Opti
     (c0 < c1).then_some((c0, c1))
 }
 
-pub(in crate::render::renderer) fn shows_close(width: usize) -> bool { width >= 6 }
+pub(in crate::render::renderer) fn shows_close(width: usize) -> bool { width >= MIN_CLOSE_COLS }
 
 #[cfg(test)]
 #[test]
@@ -359,8 +376,8 @@ fn shared_geometry_preserves_thresholds_and_uneven_spans() {
     assert_eq!(strip_columns(0), 1);
     assert_eq!(strip_columns(82), 80);
     assert_eq!(span(13, 3, 0), (0, 4));
-    assert_eq!(span(13, 3, 1), (4, 9));
-    assert_eq!(span(13, 3, 2), (9, 11));
+    assert_eq!(span(13, 3, 1), (4, 7));
+    assert_eq!(span(13, 3, 2), (7, 11));
     assert_eq!(span(10, 0, 0), (0, 8));
     for width in [0, 4, 5, 6, 9, 10] { assert_eq!(shows_close(width), width >= 6); }
 }
@@ -382,11 +399,41 @@ mod layout_tests {
                 for w in ends[..n - 1].windows(2) {
                     assert_eq!(w[0].1, w[1].0, "cols {cols} n {n}: no gap between tabs");
                 }
-                // Every boundary is the nearest column to the exact one: the equal division.
+                // Every boundary is the nearest column to the exact one: the equal division,
+                // of the strip alone once the tabs are too narrow to spare the button's columns.
+                let shared = if cols < 8 * n { cols - NEW_TAB_COLS } else { cols };
                 for (i, (edge, _)) in ends.iter().enumerate().skip(1) {
-                    let exact = (i * cols) as f64 / n as f64;
+                    let exact = (i * shared) as f64 / n as f64;
                     assert!((*edge as f64 - exact).abs() <= 0.5, "cols {cols} n {n} edge {i}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_tabs_share_the_strip_evenly() {
+        for cols in 3..=200usize {
+            for n in (1..=40).filter(|n| cols < 8 * n) {
+                let widths = (0..n).map(|i| span(cols, n, i)).map(|(c0, c1)| c1 - c0);
+                let (min, max) = (widths.clone().min().unwrap(), widths.max().unwrap());
+                assert!(max - min <= 1, "cols {cols} n {n}: widths {min}..={max}");
+            }
+        }
+        // 80 columns, 16 tabs: the last one used to be 3 columns wide, the others 5.
+        assert_eq!([span(80, 16, 0), span(80, 16, 15)], [(0, 5), (73, 78)]);
+        assert_eq!([0, 1, 2, 3].map(|i| span(10, 4, i)), [(0, 2), (2, 4), (4, 6), (6, 8)]);
+        for i in 0..4 {
+            assert!((0..8).any(|col| slot_at(10, 4, col) == i), "tab {i} is out of reach");
+        }
+    }
+
+    #[test]
+    fn the_last_tab_keeps_its_close_button_while_boundaries_match_the_dividers() {
+        for n in 1..=40usize {
+            for cols in 8 * n..=8 * n + 40 {
+                let (c0, c1) = span(cols, n, n - 1);
+                assert!(shows_close(c1 - c0), "cols {cols} n {n}: last tab is {} wide", c1 - c0);
+                assert_eq!(c0, ((n - 1) as f64 * cols as f64 / n as f64).round() as usize, "cols {cols} n {n}");
             }
         }
     }
@@ -540,5 +587,17 @@ mod drawn_tests {
         check(80, 4, &[-5, 0, 0, 9], None);
         check(80, 4, &[0, -40, 38, 0], None);
         check(80, 4, &[0, -39, 0, 0], Some(1));
+    }
+
+    #[test]
+    fn narrow_tabs_are_drawn_where_they_can_be_clicked() {
+        for (cols, count) in [(80, 2), (80, 10), (80, 11), (80, 16), (10, 4), (13, 3), (5, 3), (3, 1), (2, 1), (1, 1)] {
+            check(cols, count, &[], None);
+        }
+        check(80, 16, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0], None);
+        // Above 16 tabs the shaders estimate the owner instead of searching for it.
+        for (cols, count) in [(136, 17), (135, 17), (80, 17), (80, 24), (40, 20), (30, 28)] {
+            check(cols, count, &[], None);
+        }
     }
 }

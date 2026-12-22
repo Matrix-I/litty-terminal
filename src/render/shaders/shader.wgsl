@@ -1,6 +1,10 @@
 // Instanced cell renderer: one quad (triangle strip, 4 vertices) per cell,
 // the whole screen in a single draw call. Cell position comes from
 // instance_index; glyph pixels come from the R8 atlas.
+//
+// Conditions use `&` and `|` on bools on purpose: naga turns each `&&` and `||` into a branch,
+// which made shader.spv 18% larger, and that file is embedded in the Linux binary. Use `&&` or
+// `||` only where the right side must not, or is too costly to, run when the left side decides.
 
 struct Uniforms {
     screen: vec2<f32>,      // surface size in px
@@ -80,9 +84,15 @@ fn tab_shift(i: u32) -> i32 {
     return u.tab_shifts[i / 4u][i % 4u];
 }
 
-// Tab slot edges: `count` tabs share all `cols` columns, each edge rounded half up as
-// `tab_bar::span` does (and as a 50/50 pane split rounds); the last tab ends where the
-// New Tab button starts (`strip`).
+// Columns `count` tabs divide among themselves, as `tab_bar::shared_columns`: the whole window,
+// or the strip left of the New Tab button once a slot is under 8 columns.
+fn tab_shared_cols(cols: u32, count: u32) -> u32 {
+    return select(cols, max(cols, 2u) - 2u, cols < 8u * count);
+}
+
+// Tab slot edges: `count` tabs share `cols` columns (`tab_shared_cols`), each edge rounded half
+// up as `tab_bar::span` does (and as a 50/50 pane split rounds); the last tab ends where the
+// New Tab button starts (`strip`); no tab reaches past it or ends before it starts.
 fn tab_start(t: u32, count: u32, cols: u32) -> u32 {
     return (2u * t * cols + count) / (2u * count);
 }
@@ -166,10 +176,10 @@ fn underline_coverage(style: u32, px: vec2<f32>, t: f32) -> f32 {
         room = 2.0 * amp + t;
     }
     let y0 = max(0.0, min(u.underline_y, u.cell.y - room));
-    let in_line = px.y >= y0 && px.y < y0 + t;
+    let in_line = (px.y >= y0) & (px.y < y0 + t);
     if (style == 2u) {
         let y1 = y0 + t + gap;
-        return select(0.0, 1.0, in_line || (px.y >= y1 && px.y < y1 + t));
+        return select(0.0, 1.0, in_line | ((px.y >= y1) & (px.y < y1 + t)));
     }
     if (style == 3u) {
         // One sine period per cell; distance to the curve, corrected for its slope, gives AA.
@@ -190,7 +200,7 @@ fn underline_coverage(style: u32, px: vec2<f32>, t: f32) -> f32 {
     if (style == 5u) {
         // One dash per cell, centered, with a gap on either side.
         let x = px.x / u.cell.x;
-        return select(0.0, 1.0, x >= 0.2 && x < 0.8);
+        return select(0.0, 1.0, (x >= 0.2) & (x < 0.8));
     }
     return 1.0;
 }
@@ -227,7 +237,7 @@ fn vs_main(
     if (!is_preview) {
         for (var i = 0u; i < u.pane_count; i++) {
             let pane = viewports[i];
-            let extra = ii >= pane.extra_start && ii < pane.extra_start + pane.cols;
+            let extra = (ii >= pane.extra_start) & (ii < pane.extra_start + pane.cols);
             if (extra) {
                 if (pane.shift == 0.0) {
                     var hidden: VsOut;
@@ -237,10 +247,10 @@ fn vs_main(
                 col = pane.col + ii - pane.extra_start;
                 row = pane.row + pane.rows;
             }
-            if (extra || (col >= pane.col && col < pane.col + pane.cols && row >= pane.row && row < pane.row + pane.rows)) {
+            if (extra | ((col >= pane.col) & (col < pane.col + pane.cols) & (row >= pane.row) & (row < pane.row + pane.rows))) {
                 shift = pane.shift;
                 clip_y = vec2<f32>(pane.top, pane.bottom);
-                if (shift != 0.0 && (pane.divider & 1u) != 0u) {
+                if ((shift != 0.0) & ((pane.divider & 1u) != 0u)) {
                     divider = 2048u | select(0u, 64u, (pane.divider & 2u) != 0u);
                 }
                 break;
@@ -250,7 +260,7 @@ fn vs_main(
     let tab_count = u.tab_info & 0xFFFFu;
     // Bands at the top, two cell rows each: the title bar and/or the tab strip.
     var bands = (u.tab_flags >> 1u) & 3u;
-    if (bands == 0u && tab_count > 0u) {
+    if ((bands == 0u) & (tab_count > 0u)) {
         bands = 1u;
     }
     let is_tab_row = row < bands;
@@ -258,9 +268,9 @@ fn vs_main(
     var px: vec2<f32>;
     if (is_tab_row) {
         var x = (f32(col) + corner.x) * u.cell.x + u.offset.x;
-        if (col == 0u && corner.x == 0.0) {
+        if ((col == 0u) & (corner.x == 0.0)) {
             x = 0.0;
-        } else if (u.cols > 0u && col == u.cols - 1u && corner.x == 1.0) {
+        } else if ((u.cols > 0u) & (col == u.cols - 1u) & (corner.x == 1.0)) {
             x = u.screen.x;
         }
         let y0 = select(0.0, u.cell.y * 2.0 * f32(row) + u.offset.y, row > 0u);
@@ -278,15 +288,15 @@ fn vs_main(
     px.y += shift;
     let origin = px - corner * u.cell;
     // Bell border: stretch the outermost cells over the padding so it can be drawn there.
-    if (u.bell_border != 0u && !is_tab_row && !is_preview) {
-        if (col == 0u && corner.x == 0.0) {
+    if ((u.bell_border != 0u) & !is_tab_row & !is_preview) {
+        if ((col == 0u) & (corner.x == 0.0)) {
             px.x = 0.0;
-        } else if (corner.x == 1.0 && px.x + u.cell.x > u.screen.x) {
+        } else if ((corner.x == 1.0) & (px.x + u.cell.x > u.screen.x)) {
             px.x = u.screen.x;
         }
-        if (row == 0u && corner.y == 0.0) {
+        if ((row == 0u) & (corner.y == 0.0)) {
             px.y = 0.0;
-        } else if (corner.y == 1.0 && px.y + u.cell.y > u.screen.y) {
+        } else if ((corner.y == 1.0) & (px.y + u.cell.y > u.screen.y)) {
             px.y = u.screen.y;
         }
     }
@@ -308,12 +318,12 @@ fn vs_main(
     // bit 2 = color glyph.
     var f = select(unpack(fg), unpack(u.default_fg), (fg & 0x80u) == 0u);
     var b = select(unpack(bg), unpack(u.default_bg), (bg & 0x80u) == 0u);
-    let is_cursor = !is_tab_row && !is_preview && u.cursor_visible != 0u && col == u.cursor.x && row == u.cursor.y;
-    if (is_cursor && u.cursor_style == 0u) {
+    let is_cursor = !is_tab_row & !is_preview & (u.cursor_visible != 0u) & (col == u.cursor.x) & (row == u.cursor.y);
+    if (is_cursor & (u.cursor_style == 0u)) {
         f = unpack(u.default_bg);
         b = cursor_rgb();
     }
-    if (!is_tab_row && !is_preview) {
+    if (!is_tab_row & !is_preview) {
         f = ensure_contrast(f, b);
     }
     out.fg = f;
@@ -342,7 +352,7 @@ fn fs_corner(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let r = u.corner_radius;
     let half_size = u.screen * 0.5;
     let q = abs(pos.xy - half_size) - (half_size - vec2<f32>(r));
-    if (q.x <= 0.0 || q.y <= 0.0) {
+    if ((q.x <= 0.0) | (q.y <= 0.0)) {
         discard;
     }
     let cut = clamp(length(q) - r + 0.5, 0.0, 1.0);
@@ -364,12 +374,12 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
         return vec4<f32>(0.62, 0.64, 0.70, 0.75 * clamp(0.5 - distance, 0.0, 1.0));
     }
-    if (fp.y < v.clip_y.x || fp.y >= v.clip_y.y) { discard; }
+    if ((fp.y < v.clip_y.x) | (fp.y >= v.clip_y.y)) { discard; }
     // Unseen bell: an amber outline around the window.
     if (u.bell_border != 0u) {
         let w = max(2.0, floor(u.cell.y / 8.0));
         let p = fp;
-        if (p.x < w || p.y < w || p.x >= u.screen.x - w || p.y >= u.screen.y - w) {
+        if ((p.x < w) | (p.y < w) | (p.x >= u.screen.x - w) | (p.y >= u.screen.y - w)) {
             return vec4<f32>(0.96, 0.69, 0.25, 1.0);
         }
     }
@@ -385,9 +395,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let titlebar = (u.tab_flags & 1u) != 0u;
         // With a title bar the first band is the title and the second the tab strip.
         let strip_top = u.cell.y * 2.0 + u.offset.y;
-        let in_title = titlebar && fp.y < strip_top;
+        let in_title = titlebar & (fp.y < strip_top);
         // Position inside the band, so both share one set of measurements.
-        let fp = vec2<f32>(fp.x, select(fp.y, fp.y - strip_top, titlebar && !in_title));
+        let fp = vec2<f32>(fp.x, select(fp.y, fp.y - strip_top, titlebar & !in_title));
 
         // Clean breathing gap between the bottom of the band and what follows it.
         if (fp.y >= bar_h) {
@@ -397,7 +407,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         // A title bar is the terminal's own background, so window and terminal read as one surface.
         let bar_bg = select(vec3<f32>(0.110, 0.114, 0.125), term_bg, titlebar); // #1c1d20 Ghostty tab bar backdrop
         var col_rgb = bar_bg;
-        if (fp.y >= bar_h - 1.0 && !titlebar) {
+        if ((fp.y >= bar_h - 1.0) & !titlebar) {
             return vec4<f32>(vec3<f32>(0.07, 0.075, 0.085), 1.0);
         }
 
@@ -406,7 +416,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
         if (in_title) {
             // Window buttons (minimize, maximize, close) in the last six columns.
-            if (u.cols >= 6u && v.col + 6u >= u.cols) {
+            if ((u.cols >= 6u) & (v.col + 6u >= u.cols)) {
                 let slot = (v.col + 6u - u.cols) / 2u;
                 let bx = u.offset.x + (f32(u.cols - 6u + slot * 2u) + 1.0) * u.cell.x;
                 let d = fp - vec2<f32>(bx, cy);
@@ -417,11 +427,11 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                 var cov = 0.0;
                 if (slot == 0u) {
                     // Minimize: a low horizontal bar.
-                    if (abs(d.x) <= arm && abs(d.y - arm * 0.6) <= thick) { cov = 1.0; }
+                    if ((abs(d.x) <= arm) & (abs(d.y - arm * 0.6) <= thick)) { cov = 1.0; }
                 } else if (slot == 1u) {
                     // Maximize: a square outline.
                     let m = max(abs(d.x), abs(d.y));
-                    if (m <= arm && m >= arm - thick * 2.0) { cov = 1.0; }
+                    if ((m <= arm) & (m >= arm - thick * 2.0)) { cov = 1.0; }
                 } else {
                     // Close: two diagonals.
                     if (max(abs(d.x), abs(d.y)) <= arm) {
@@ -433,7 +443,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             // The title: glyphs centered vertically in the band.
             let text_y0 = floor(cy - u.cell.y * 0.5);
             let gy = fp.y - text_y0;
-            if (gy >= 0.0 && gy < u.cell.y) {
+            if ((gy >= 0.0) & (gy < u.cell.y)) {
                 let luma = dot(term_bg, vec3<f32>(0.299, 0.587, 0.114));
                 let title_fg = select(v.fg, vec3<f32>(0.12, 0.12, 0.14), luma > 0.5);
                 let slot_y = f32(v.flags >> 16u);
@@ -467,7 +477,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             let dp = abs(fp - vec2<f32>(plus_cx, cy));
             let arm = floor(u.cell.y * 0.22);
             let thick = max(1.0, round(u.cell.y / 16.0)) * 0.55;
-            if ((dp.x <= arm && dp.y <= thick) || (dp.y <= arm && dp.x <= thick)) {
+            if (((dp.x <= arm) & (dp.y <= thick)) | ((dp.y <= arm) & (dp.x <= thick))) {
                 btn_col = vec3<f32>(0.92, 0.92, 0.95);
             }
             col_rgb = mix(bar_bg, btn_col, fill_a);
@@ -476,16 +486,17 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
         // Equal-width rounded capsule pill tabs; the last one stops at tab_cols_total.
         // While a tab is dragged or settling, each one is moved by its column shift.
+        let shared_cols = tab_shared_cols(u.cols, tab_count);
         var owner = 0u;
         var owned = false;
         var shift = 0;
         if (tab_count > 16u) {
             // Too many tabs to shift: plain equal slots.
-            owner = min((v.col * tab_count) / max(u.cols, 1u), tab_count - 1u);
-            if (owner + 1u < tab_count && v.col >= tab_start(owner + 1u, tab_count, u.cols)) {
+            owner = min((v.col * tab_count) / max(shared_cols, 1u), tab_count - 1u);
+            if (owner + 1u < tab_count && v.col >= tab_start(owner + 1u, tab_count, shared_cols)) {
                 owner = owner + 1u;
             }
-            if (owner > 0u && v.col < tab_start(owner, tab_count, u.cols)) {
+            if (owner > 0u && v.col < tab_start(owner, tab_count, shared_cols)) {
                 owner = owner - 1u;
             }
             owned = true;
@@ -500,17 +511,17 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                     continue;
                 }
                 let s = tab_shift(t);
-                let span = tab_columns(t, s, tab_count, u.cols, tab_cols_total);
-                if (i32(v.col) >= span.x && i32(v.col) < span.y) {
+                let span = tab_columns(t, s, tab_count, shared_cols, tab_cols_total);
+                if ((i32(v.col) >= span.x) & (i32(v.col) < span.y)) {
                     owner = t;
                     owned = true;
                     shift = s;
                 }
             }
         }
-        if (v.col < tab_cols_total && owned) {
+        if ((v.col < tab_cols_total) & owned) {
             let tab_i = owner;
-            let span = tab_columns(tab_i, shift, tab_count, u.cols, tab_cols_total);
+            let span = tab_columns(tab_i, shift, tab_count, shared_cols, tab_cols_total);
 
             let x0 = u.offset.x + f32(span.x) * u.cell.x + 3.0;
             let x1 = u.offset.x + f32(span.y) * u.cell.x - 3.0;
@@ -544,7 +555,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             // Sample centered 1:1 glyph vertically inside the pill.
             let text_y0 = floor(cy - u.cell.y * 0.5);
             let gy = fp.y - text_y0;
-            if (gy >= 0.0 && gy < u.cell.y && d_pill < -1.5) {
+            if ((gy >= 0.0) & (gy < u.cell.y) & (d_pill < -1.5)) {
                 let slot_y = f32(v.flags >> 16u);
                 let uv = vec2<f32>(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
                 let ga = textureSampleLevel(atlas, samp, uv, 0.0).r;
@@ -564,7 +575,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
     // Position inside the cell, from the fragment itself (edge quads may be stretched).
     let local = (fp - v.origin) / u.cell;
-    if (any(local < vec2<f32>(0.0)) || any(local >= vec2<f32>(1.0))) {
+    if (any(local < vec2<f32>(0.0)) | any(local >= vec2<f32>(1.0))) {
         // Padding covered by a stretched edge cell (the clear color already fills it in layers).
         if (u.layer != 0u) {
             discard;
@@ -581,7 +592,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     }
     let px = local * u.cell;
     let thickness = max(1.0, floor(u.cell.y / 14.0));
-    if ((v.flags & 8u) != 0u && abs(px.y - u.strike_y) <= thickness * 0.5) {
+    if (((v.flags & 8u) != 0u) & (abs(px.y - u.strike_y) <= thickness * 0.5)) {
         a = 1.0;
     }
     if (u.layer == 1u) {
@@ -602,7 +613,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let cell_lin = mix(bg_lin, fg_lin, a);
         cell_color = linear_to_srgb(cell_lin);
     }
-    if (is_color && a > 0.0) {
+    if (is_color & (a > 0.0)) {
         // Premultiplied over the background; the text layer blends it itself.
         cell_color = select(emoji.rgb + base_bg * (1.0 - a), emoji.rgb / a, u.layer == 2u);
     }
@@ -636,7 +647,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             // Block hollow: outline border
             let lx = local.x * u.cell.x;
             let ly = local.y * u.cell.y;
-            if (lx <= 1.5 || lx >= u.cell.x - 1.5 || ly <= 1.5 || ly >= u.cell.y - 1.5) {
+            if ((lx <= 1.5) | (lx >= u.cell.x - 1.5) | (ly <= 1.5) | (ly >= u.cell.y - 1.5)) {
                 cell_color = cursor_color;
                 solid = true;
             }
@@ -649,7 +660,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     let is_div_b = (v.flags & 32u) != 0u;
     let fixed_bottom = (v.flags & 2048u) != 0u;
     let is_div_act = (v.flags & 64u) != 0u;
-    if (is_div_r || is_div_b || fixed_bottom) {
+    if (is_div_r | is_div_b | fixed_bottom) {
         let div_color = select(
             vec3<f32>(0.208, 0.212, 0.251), // #353640 subtle inactive divider
             vec3<f32>(0.420, 0.451, 0.549), // #6b738c active pane divider
@@ -657,11 +668,11 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         );
         let rx = local.x * u.cell.x;
         let ry = local.y * u.cell.y;
-        if (is_div_r && rx >= u.cell.x - 1.0) {
+        if (is_div_r & (rx >= u.cell.x - 1.0)) {
             cell_color = div_color;
             on_divider = true;
         }
-        if ((fixed_bottom && fp.y >= v.clip_y.y - 1.0) || (is_div_b && ry >= u.cell.y - 1.0)) {
+        if ((fixed_bottom & (fp.y >= v.clip_y.y - 1.0)) | (is_div_b & (ry >= u.cell.y - 1.0))) {
             cell_color = div_color;
             on_divider = true;
         }
@@ -669,13 +680,13 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
     // OSC 9;4 progress: a thin bar along the top of the active pane.
     let p_state = u.progress >> 8u;
-    if (p_state != 0u && (v.flags & 128u) == 0u && v.row == u.progress_row
-        && u.progress_cols > 0u
-        && v.col >= u.progress_col && v.col < u.progress_col + u.progress_cols
-        && local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0))) {
+    if ((p_state != 0u) & ((v.flags & 128u) == 0u) & (v.row == u.progress_row)
+        & (u.progress_cols > 0u)
+        & (v.col >= u.progress_col) & (v.col < u.progress_col + u.progress_cols)
+        & (local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0)))) {
         let x = (f32(v.col - u.progress_col) + local.x) / f32(max(u.progress_cols, 1u));
         // Indeterminate (3) has no percentage: a full, dimmer bar (no animation, 0% idle CPU).
-        let filled = p_state == 3u || x * 100.0 < f32(u.progress & 255u);
+        let filled = (p_state == 3u) | (x * 100.0 < f32(u.progress & 255u));
         var bar = vec3<f32>(0.36, 0.56, 0.98);
         if (p_state == 2u) {
             bar = vec3<f32>(0.93, 0.33, 0.36);
@@ -691,23 +702,23 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Unfocused splits fade toward the fill color.
-    if ((v.flags & 4096u) != 0u && u.unfocused_dim > 0.0) {
+    if (((v.flags & 4096u) != 0u) & (u.unfocused_dim > 0.0)) {
         let fill = select(unpack(u.default_bg), unpack(u.unfocused_fill), (u.unfocused_fill & 1u) != 0u);
         cell_color = mix(cell_color, fill, u.unfocused_dim);
     }
 
     var out_alpha = 1.0;
     let def_bg = unpack(u.default_bg);
-    let default_cell = !on_divider && (v.flags & 128u) == 0u && c_style != 1u
-        && abs(v.bg.r - def_bg.r) < 0.002 && abs(v.bg.g - def_bg.g) < 0.002 && abs(v.bg.b - def_bg.b) < 0.002;
+    let default_cell = !on_divider & ((v.flags & 128u) == 0u) & (c_style != 1u)
+        & (abs(v.bg.r - def_bg.r) < 0.002) & (abs(v.bg.g - def_bg.g) < 0.002) & (abs(v.bg.b - def_bg.b) < 0.002);
     if (u.layer == 2u) {
         // Only ink: glyph coverage, or full for the overlays.
-        out_alpha = select(a, 1.0, solid || on_divider);
+        out_alpha = select(a, 1.0, solid | on_divider);
         if (out_alpha <= 0.0) {
             discard;
         }
     } else if (default_cell) {
-        if (u.layer == 1u && !solid) {
+        if ((u.layer == 1u) & !solid) {
             // The clear color is the default background; images below may show here.
             discard;
         }
