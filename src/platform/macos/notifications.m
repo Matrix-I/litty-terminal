@@ -19,6 +19,19 @@ static BOOL available;
 static atomic_bool shutting_down;
 static NSMutableOrderedSet<NSString *> *owned_identifiers;
 
+static UNAuthorizationOptions authorization_options(void) {
+    return UNAuthorizationOptionAlert | UNAuthorizationOptionSound;
+}
+
+static UNMutableNotificationContent *notification_content(NSString *origin, uint64_t pane_id, NSString *title, NSString *body) {
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = title;
+    content.body = body;
+    content.sound = UNNotificationSound.defaultSound;
+    content.userInfo = @{@"origin": origin, @"pane": [NSString stringWithFormat:@"%llu", (unsigned long long)pane_id]};
+    return content;
+}
+
 // Shared by launch and live callbacks; stale Pane activations are idempotent.
 @interface LittyNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @property(nonatomic) NSMutableOrderedSet<NSString *> *seen;
@@ -75,7 +88,7 @@ static BOOL valid_origin(NSString *value) {
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
     (void)center; (void)notification;
-    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
 }
 @end
 
@@ -207,7 +220,7 @@ int litty_notification_show(const char *origin_bytes, uint64_t pane_id, const ch
     dispatch_async(dispatch_get_main_queue(), ^{
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
         if (atomic_load(&shutting_down)) { atomic_fetch_sub(&pending, 1); return; }
-        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert completionHandler:^(BOOL granted, NSError *error) {
+        [center requestAuthorizationWithOptions:authorization_options() completionHandler:^(BOOL granted, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (atomic_load(&shutting_down) || atomic_load(&ticket->finished)) { atomic_fetch_sub(&pending, 1); return; }
                 if (handle_authorization_failure(ticket, granted, error, title, body)) {
@@ -220,10 +233,7 @@ int litty_notification_show(const char *origin_bytes, uint64_t pane_id, const ch
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                     if (expire_submission(ticket)) fprintf(stderr, "litty: notification delivery timed out\n");
                 });
-                UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-                content.title = title;
-                content.body = body;
-                content.userInfo = @{@"origin": origin, @"pane": [NSString stringWithFormat:@"%llu", (unsigned long long)pane_id]};
+                UNMutableNotificationContent *content = notification_content(origin, pane_id, title, body);
                 NSString *identifier = [NSString stringWithFormat:@"litty-pane-%@-%llu", origin, (unsigned long long)++sequence];
                 NSString *oldest = track_identifier(owned_identifiers, identifier);
                 if (oldest) {
@@ -248,6 +258,26 @@ int litty_notification_show(const char *origin_bytes, uint64_t pane_id, const ch
         }];
     });
     return 0;
+}
+
+bool litty_notification_test_authorization_requests_sound(void) {
+    return (authorization_options() & UNAuthorizationOptionSound) != 0;
+}
+bool litty_notification_test_content_has_sound(void) {
+    @autoreleasepool {
+        return notification_content(@"origin", 1, @"Build", @"done").sound != nil;
+    }
+}
+bool litty_notification_test_presentation_has_sound(void) {
+    @autoreleasepool {
+        __block UNNotificationPresentationOptions presented = UNNotificationPresentationOptionNone;
+        // The delegate reads neither argument, and a unit test has no center.
+        UNUserNotificationCenter *center = nil;
+        UNNotification *notification = nil;
+        [[LittyNotificationDelegate new] userNotificationCenter:center willPresentNotification:notification
+            withCompletionHandler:^(UNNotificationPresentationOptions options) { presented = options; }];
+        return (presented & UNNotificationPresentationOptionSound) != 0;
+    }
 }
 
 // Exercises the same parsing, deduplication and completion path as the OS
