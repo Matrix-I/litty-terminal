@@ -785,6 +785,9 @@ fn keep_snapshot_drops_one_over_the_retention_cap() {
     let columns = SearchText { columns: vec![(0, 0, 0); MAX_RETAINED_BYTES / 24 + 1], ..SearchText::default() };
     bar.keep_snapshot(columns);
     assert!(bar.snapshot.is_none(), "column entries count towards the cap");
+    let rows = SearchText { rows: vec![(0, 0); MAX_RETAINED_BYTES / 16 + 1], ..SearchText::default() };
+    bar.keep_snapshot(rows);
+    assert!(bar.snapshot.is_none(), "row entries count towards the cap");
     let under = SearchText { text: "x".repeat(MAX_RETAINED_BYTES), ..SearchText::default() };
     bar.keep_snapshot(under);
     assert!(bar.snapshot.is_some(), "exactly at the cap is kept");
@@ -807,6 +810,29 @@ fn keep_snapshot_releases_capacity_left_by_a_larger_build() {
     let capacity = text.capacity();
     bar.keep_snapshot(SearchText { text, ..SearchText::default() });
     assert_eq!(bar.snapshot.as_ref().unwrap().text.capacity(), capacity);
+}
+
+#[test]
+fn keep_snapshot_shrinks_only_past_twice_the_length_plus_the_floor() {
+    const LEN: usize = 10_000;
+    // Spelled out, not derived from the constant, so a changed floor fails here.
+    let boundary = 2 * LEN + 4096;
+    let capacities_after_keep = |capacity: usize| {
+        let mut text = String::with_capacity(capacity);
+        text.push_str(&"x".repeat(LEN));
+        let (mut rows, mut columns) = (Vec::with_capacity(capacity), Vec::with_capacity(capacity));
+        rows.resize(LEN, (0, 0));
+        columns.resize(LEN, (0, 0, 0));
+        assert_eq!([text.capacity(), rows.capacity(), columns.capacity()], [capacity; 3], "precondition: exact capacities");
+        let mut bar = SearchBar::new();
+        bar.open();
+        bar.keep_snapshot(SearchText { text, rows, columns, ..SearchText::default() });
+        let kept = bar.snapshot.unwrap();
+        [kept.text.capacity(), kept.rows.capacity(), kept.columns.capacity()]
+    };
+    assert_eq!(capacities_after_keep(boundary), [boundary; 3], "at the boundary the slack stays");
+    // Shrunk to the length, then given the usual headroom of half of it.
+    assert_eq!(capacities_after_keep(boundary + 1), [LEN + LEN / 2; 3], "one past it is released");
 }
 
 /// A grid whose eight-row scrollback ring is full, and the count of lines fed.
