@@ -30,7 +30,7 @@ pub(crate) use imp::{
     cleanup_window, clipboard_string, clipboard_write_string, init_clipboard, primary_string, primary_write_string, close_progress_dialog,
     confirm_if_available, cpu_power_setting, install_menu,
     register_reopen_handler, release_free_memory, select_native_tab, set_dock_icon,
-    set_secure_input, set_secure_input_menu_state, set_tabbing_allowed,
+    set_secure_input, set_secure_input_menu_state, set_tabbing_allowed, set_terminate_exit_code,
     show_progress_dialog, system_dark,
 };
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]

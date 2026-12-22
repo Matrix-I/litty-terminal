@@ -160,7 +160,33 @@ fn registry() -> PathBuf {
     PathBuf::from(std::env::var_os("LITTY_ACTIVATION_DIR").expect("private activation registry"))
 }
 
+/// Set in the processes `assert_terminate_keeps_the_exec_status` starts.
+const TERMINATE_CHILD: &str = "LITTY_TERMINATE_CHILD_STATUS";
+
+/// A Dock Quit or logout ends the process inside `terminate:`, which never
+/// returns to `run_exec`: the recorded `-e` status must still be the result.
+fn assert_terminate_keeps_the_exec_status() {
+    for (recorded, expected) in [("none", 0), ("0", 0), ("3", 3)] {
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .env(TERMINATE_CHILD, recorded)
+            .status()
+            .expect("start the terminate child");
+        assert_eq!(status.code(), Some(expected), "recorded status {recorded}: {status:?}");
+    }
+}
+
+/// The child: `terminate:` only works on the main thread, so not in libtest.
+fn terminate_with_status(recorded: &str) -> ! {
+    window::record_exec_exit(recorded.parse().ok());
+    platform::register_reopen_handler(Arc::new(|_| {}));
+    platform::macos::terminate_for_test();
+    panic!("terminate: returned");
+}
+
 pub(crate) fn run() {
+    if let Ok(recorded) = std::env::var(TERMINATE_CHILD) {
+        terminate_with_status(&recorded);
+    }
     // Short enough for a Unix socket path; 0700 and owned by this user.
     let private = PathBuf::from(format!("/tmp/la-native-{}", std::process::id()));
     // A run killed by the watchdog skips cleanup; with PID reuse its empty
@@ -181,6 +207,7 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
     });
+    assert_terminate_keeps_the_exec_status();
     platform::capture_startup_activation();
     platform::macos::set_notification_startup_for_test(Some(true));
     platform::gui::run(|proxy| Lifecycle {
@@ -196,5 +223,5 @@ pub(crate) fn run() {
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:");
 }

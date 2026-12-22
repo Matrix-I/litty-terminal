@@ -1,7 +1,7 @@
 //! App lifecycle: Dock reopen, activation, appearance, memory release.
 
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,15 @@ fn send_reopen() {
     EVENTS.emit(crate::platform::PlatformEvent::Reopen);
 }
 
+/// The status a quit through `terminate:` ends the process with; 0 leaves
+/// the exit to AppKit.
+static TERMINATE_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// Exit with `code` when macOS ends the app itself (Dock Quit, logout).
+pub fn set_terminate_exit_code(code: i32) {
+    TERMINATE_EXIT_CODE.store(code, Ordering::SeqCst);
+}
+
 /// Reopen a window for an explicit Dock click, preserving passive activation.
 pub fn register_reopen_handler(sink: crate::platform::EventSink) {
     EVENTS.set(sink);
@@ -50,6 +59,11 @@ pub fn register_reopen_handler(sink: crate::platform::EventSink) {
         // `terminate:` and never returns to the event loop's own shutdown.
         // Withdrawal is idempotent, so the Cmd+Q path may run it again.
         crate::platform::shutdown_notifications();
+        // `terminate:` would exit with 0 and lose the status of an `-e` program.
+        let code = TERMINATE_EXIT_CODE.load(Ordering::SeqCst);
+        if code != 0 {
+            std::process::exit(code);
+        }
     }
 
     // SAFETY: the method implementations match the type encodings given.
@@ -351,6 +365,17 @@ pub(super) fn forget_deferred_restore(window: Id) {
 
 /// Wayland launcher tokens do not apply to AppKit.
 pub fn capture_startup_activation() { super::activation::capture_start_time(); }
+
+/// Quit as the Dock and logout do. AppKit ends the process inside this call,
+/// provided it runs on the main thread.
+#[cfg(test)]
+pub(crate) fn terminate_for_test() {
+    // SAFETY: NSApp is live; `terminate:` takes a nullable sender.
+    unsafe {
+        let app = shared_application().expect("NSApplication");
+        msg_send!(app, c"terminate:", std::ptr::null_mut::<c_void>() => Id);
+    }
+}
 
 #[cfg(test)]
 mod tests {

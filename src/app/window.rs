@@ -284,7 +284,10 @@ impl ExecExit {
 static EXEC_EXIT: parking_lot::Mutex<ExecExit> = parking_lot::Mutex::new(ExecExit::new());
 
 pub(super) fn record_exec_exit(code: Option<i32>) {
-    EXEC_EXIT.lock().record(code);
+    let mut exit = EXEC_EXIT.lock();
+    exit.record(code);
+    // macOS may end the process without returning to `run_exec`.
+    crate::platform::set_terminate_exit_code(exit.code());
 }
 
 pub(super) fn exec_exit_code() -> i32 {

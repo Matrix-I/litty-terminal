@@ -31,6 +31,9 @@ pub fn register_reopen_handler(sink: crate::platform::EventSink) {
     EVENTS.set(sink);
 }
 
+/// Nothing on Linux ends the app behind the event loop's back.
+pub fn set_terminate_exit_code(_code: i32) {}
+
 /// Dark unless the desktop prefers light (no settings portal keeps the
 /// dark default).
 pub fn system_dark() -> bool {
