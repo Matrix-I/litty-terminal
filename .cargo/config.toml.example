@@ -17,6 +17,11 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
+# Smaller `target/` (opt-in): no debug info in dev builds. Panics still name
+# their file and line; backtrace frames keep function names but lose lines.
+# [profile.dev]
+# debug = 0
+
 # macOS Apple Silicon (opt-in if LLVM lld is available):
 # [target.aarch64-apple-darwin]
 # rustflags = ["-C", "link-arg=-fuse-ld=lld"]

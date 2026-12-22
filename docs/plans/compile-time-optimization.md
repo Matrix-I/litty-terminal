@@ -55,7 +55,38 @@ below whose payoff is shown by a before/after measurement.
   `png` also removed every duplicate-version split the previous revision of
   this plan listed (`miniz_oxide`, `unicode-width`). Nothing left to dedupe.
 
+- **Build tools unoptimized** (`Cargo.toml`, 2026-12-22): `package."*"` also
+  compiled `syn`, `cc`, `wayland-scanner` and the other build-time crates at
+  `opt-level = 2`. They are now at 0; crates in the binary keep 2. Clean
+  builds, wall time (CPU time), two or more alternating runs at load 14–28:
+
+  | Clean build | Before | After |
+  |---|---|---|
+  | macOS `cargo build` | 16.2–16.5 s (42 s) | 10.9–12.6 s (21 s) |
+  | Linux target `cargo check` | 27.0–37.4 s (112–117 s) | 16.1–17.5 s (44–45 s) |
+
+  Incremental builds do not change: they never rebuild these crates.
+
 ## 3. Dropped
+
+- **Other dev profile settings** (2026-12-22, macOS, after `cargo test
+  --no-run` and 3–4 real edits; the starting size is about 485 MB):
+
+  | Setting | `target/` | Why not the default |
+  |---|---|---|
+  | Current (`line-tables-only`, `unpacked`) | 852 MB | — |
+  | `debug = 0` | 675 MB | Backtraces lose line numbers; opt-in in `.cargo/config.toml.example` |
+  | `split-debuginfo = "off"` | 753 MB | Same loss, larger |
+  | `split-debuginfo = "packed"` | 843 MB | Up to 1 s more per rebuild |
+  | `codegen-units = 64` | 777 MB | Slower test rebuilds, same cache size |
+
+  About 550 MB is rustc's incremental cache, which no debug setting shrinks;
+  `tests/native_activation.rs` alone holds 175 MB because it compiles every
+  module again (RV-42 in the
+  [review backlog](2026-12-22-project-review-backlog.md)). With `unpacked`,
+  each rebuild also leaves about 770 small `.o` files (2–3 MB) in
+  `target/debug/deps` that cargo never removes; `cargo clean --profile dev`
+  clears them.
 
 - **sccache**: with 24 crates and a ~2 s incremental build, cache hits save
   less than the wrapper overhead; CI already uses `Swatinem/rust-cache`.

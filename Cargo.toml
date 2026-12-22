@@ -50,6 +50,27 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Proc macros, build scripts and what only they use never reach the binary, so
+# optimizing them just slows clean builds. `package."*"` also covers them and
+# wins over `build-override`, so each one is named here. A crate that leaves the
+# graph makes cargo warn: drop its line.
+[profile.dev.package]
+autocfg.opt-level = 0
+bytemuck_derive.opt-level = 0
+cc.opt-level = 0
+cfg_aliases.opt-level = 0
+find-msvc-tools.opt-level = 0
+pkg-config.opt-level = 0
+proc-macro2.opt-level = 0
+quick-xml.opt-level = 0
+quote.opt-level = 0
+shlex.opt-level = 0
+syn.opt-level = 0
+thiserror-impl.opt-level = 0
+unicode-ident.opt-level = 0
+wayland-scanner.opt-level = 0
+zerocopy-derive.opt-level = 0
+
 [profile.release]
 opt-level = 3
 lto = "fat"
