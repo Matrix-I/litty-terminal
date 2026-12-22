@@ -483,7 +483,10 @@ impl Drop for ActivationServer {
     }
 }
 pub fn start_activation(sink: ActivationSink) -> io::Result<ActivationServer> {
-    let mut server = start_at(root(true)?, sink)?;
+    start_activation_at(root(true)?, sink)
+}
+fn start_activation_at(root: PathBuf, sink: ActivationSink) -> io::Result<ActivationServer> {
+    let mut server = start_at(root, sink)?;
     register_signal_cleanup(&mut server);
     Ok(server)
 }
@@ -1038,9 +1041,8 @@ mod tests {
         use crate::platform::exit_signals::{SLOT_TEST_LOCK, remove_on_exit_signal};
         let _slot = SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new();
-        let mut server =
-            start_at(f.0.clone(), Arc::new(|_, reply| reply.send(Ok(())).unwrap())).unwrap();
-        register_signal_cleanup(&mut server);
+        let server =
+            start_activation_at(f.0.clone(), Arc::new(|_, reply| reply.send(Ok(())).unwrap())).unwrap();
         let dir = f.0.join(server.origin());
         assert_eq!(
             remove_on_exit_signal(&dir.join("s"), &dir).unwrap_err().kind(),

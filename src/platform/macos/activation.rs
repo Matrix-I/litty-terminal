@@ -444,7 +444,10 @@ impl Drop for ActivationServer {
     }
 }
 pub fn start_activation(sink: ActivationSink) -> io::Result<ActivationServer> {
-    let mut server = start_at(root(true)?, sink)?;
+    start_activation_at(root(true)?, sink)
+}
+fn start_activation_at(root: PathBuf, sink: ActivationSink) -> io::Result<ActivationServer> {
+    let mut server = start_at(root, sink)?;
     register_signal_cleanup(&mut server);
     Ok(server)
 }
@@ -1009,6 +1012,39 @@ mod tests {
             Ok(())
         });
         assert_eq!(*delivered.lock().unwrap(), [1]);
+    }
+    const SIGNAL_CHILD_ROOT: &str = "LITTY_ACTIVATION_SIGNAL_ROOT";
+
+    /// Runs only as the child of the test below; the signal ends it.
+    #[test]
+    #[ignore]
+    fn signal_child() {
+        let Some(root) = std::env::var_os(SIGNAL_CHILD_ROOT) else { return };
+        // `cargo test` may have been started with the signal ignored (`nohup`).
+        // SAFETY: this process runs only this test.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+        let server = start_activation_at(root.into(), Arc::new(|_, _| {})).unwrap();
+        assert!(server.root.join(server.origin()).join("s").exists());
+        // SAFETY: ends this process.
+        unsafe { libc::raise(libc::SIGTERM) };
+    }
+    #[test]
+    fn a_signal_removes_the_endpoint_of_a_started_service() {
+        use std::os::unix::process::ExitStatusExt;
+        let f = Fixture::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::macos::activation::tests::signal_child", "--ignored", "--test-threads=1"])
+            .env(SIGNAL_CHILD_ROOT, &f.0)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let left: Vec<_> = fs::read_dir(&f.0).unwrap().map(|e| e.unwrap().path()).collect();
+        for dir in &left {
+            let _ = fs::remove_file(dir.join("s"));
+            let _ = fs::remove_dir(dir);
+        }
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "the child must reach the signal: {status:?}");
+        assert!(left.is_empty(), "the signal left {left:?}");
     }
     #[test]
     fn late_acknowledgement_is_an_error_without_fallback_or_second_admission() {
