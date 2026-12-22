@@ -212,14 +212,20 @@ mod tests {
     }
 
     #[test]
-    fn shifted_span_moves_and_rejects_out_of_range() {
+    fn shifted_span_moves_and_clips_to_the_strip() {
         assert_eq!(shifted_span(80, 4, 1, 0), Some((20, 40)));
         assert_eq!(shifted_span(80, 4, 1, 15), Some((35, 55)));
         assert_eq!(shifted_span(80, 4, 1, -20), Some((0, 20)));
-        assert_eq!(shifted_span(80, 4, 1, -21), None);
-        assert_eq!(shifted_span(80, 4, 3, 1), None);
+        assert_eq!(shifted_span(80, 4, 1, -21), Some((0, 19)), "clipped at the left edge");
+        assert_eq!(shifted_span(80, 4, 3, 1), Some((61, 78)), "clipped at the New Tab button");
         assert_eq!(shifted_span(80, 4, 2, 18), Some((58, 78)), "up to the New Tab button");
-        assert_eq!(shifted_span(80, 4, 2, 19), None, "not over the New Tab button");
+        assert_eq!(shifted_span(80, 4, 2, 19), Some((59, 78)), "not over the New Tab button");
+        assert_eq!(shifted_span(80, 4, 2, 37), Some((77, 78)));
+        assert_eq!(shifted_span(80, 4, 2, 38), None, "nothing left inside the strip");
+        assert_eq!(shifted_span(80, 4, 1, -39), Some((0, 1)));
+        assert_eq!(shifted_span(80, 4, 1, -40), None, "nothing left inside the strip");
+        assert_eq!(shifted_span(80, 4, 1, i32::MAX), None);
+        assert_eq!(shifted_span(80, 4, 1, i32::MIN), None);
     }
 
     #[test]
@@ -308,12 +314,15 @@ pub fn slot_at(cols: usize, count: usize, col: usize) -> usize {
     i
 }
 
-/// Slot of tab `index` moved by `shift` columns, or `None` when it would leave the strip.
+/// Columns of tab `index` moved by `shift` columns, clipped to the strip, or `None` when
+/// nothing of it is left. A tab sliding out of the last slot is wider than that slot, so it
+/// reaches under the New Tab button. The shaders clip the same way.
 pub fn shifted_span(cols: usize, count: usize, index: usize, shift: i32) -> Option<(usize, usize)> {
     let (c0, c1) = span(cols, count, index);
-    let c0 = usize::try_from(c0 as i64 + i64::from(shift)).ok()?;
-    let c1 = usize::try_from(c1 as i64 + i64::from(shift)).ok()?;
-    (c1 <= strip_columns(cols)).then_some((c0, c1))
+    let strip = strip_columns(cols) as i64;
+    let clip = |c: usize| (c as i64 + i64::from(shift)).clamp(0, strip) as usize;
+    let (c0, c1) = (clip(c0), clip(c1));
+    (c0 < c1).then_some((c0, c1))
 }
 
 pub(in crate::render::renderer) fn shows_close(width: usize) -> bool { width >= 6 }
@@ -421,5 +430,115 @@ mod layout_tests {
         assert_eq!(slot_at(80, 3, 79), 2, "button columns clamp to the last tab (hit tests test for the button first)");
         let (c0, c1) = span(80, 3, 2);
         assert!(shows_close(c1 - c0), "the shortened last tab still has room for its close button");
+    }
+}
+
+/// The shaders repeat the strip geometry; these tests draw it and compare with the Rust side.
+#[cfg(test)]
+mod drawn_tests {
+    use super::super::super::{Instance, Uniforms, Viewport};
+    use super::{draw_order, shifted_span, strip_columns};
+    use crate::render::backend::{self, CommandEncoder, HostBuffer, Texture, TextureFormat};
+
+    /// Wide enough that a one-column pill keeps its straight sides.
+    const CELL_W: usize = 32;
+    const CELL_H: usize = 16;
+    /// The strip's background, `bar_bg` in the shaders.
+    const BAR_BG: [u8; 3] = [28, 29, 32];
+
+    /// Pixel ranges of the pills along the middle of the strip; `None` without a GPU.
+    fn drawn_pills(cols: usize, count: usize, shifts: &[i32], dragged: Option<usize>) -> Option<Vec<(usize, usize)>> {
+        let _gpu = backend::TEST_GPU.lock();
+        let (device, queue) = backend::shared_device_and_queue();
+        if !device.has_gpu() {
+            eprintln!("no GPU; skipping");
+            return None;
+        }
+        let (width, height) = (cols * CELL_W, 2 * CELL_H);
+        let format = TextureFormat::Rgba8Unorm;
+        let pipelines = backend::shared_pipelines(&device, format);
+        let target = Texture::new(&device, width as u32, height as u32, format, true);
+        let atlas = Texture::new(&device, 16, 16, TextureFormat::R8Unorm, false);
+        let color_atlas = Texture::new(&device, 16, 16, TextureFormat::Rgba8Unorm, false);
+        let mut uniforms = Uniforms {
+            screen: [width as f32, height as f32],
+            cell: [CELL_W as f32, CELL_H as f32],
+            atlas_size: [16.0, 16.0],
+            cols: cols as u32,
+            slots_per_row: 1,
+            bg_opacity: 1.0,
+            tab_info: count as u32,
+            tab_drag: dragged.map_or(0, |d| d as u32 + 1),
+            ..Default::default()
+        };
+        for (i, &shift) in shifts.iter().enumerate() {
+            uniforms.tab_shifts[i / 4][i % 4] = shift;
+        }
+        let instances = HostBuffer::from_slice(&device, &vec![Instance::default(); cols]);
+        let viewports = HostBuffer::from_slice(&device, &[Viewport::default()]);
+        let mut encoder = CommandEncoder::new(&queue);
+        encoder.begin_render_pass(target.raw_ptr(), Some([0.0, 0.0, 0.0, 1.0])).draw_cells(
+            &pipelines.cells,
+            &instances,
+            &uniforms,
+            &viewports,
+            &atlas,
+            &color_atlas,
+            device.nearest_sampler(),
+            cols as u32,
+        );
+        encoder.submit_and_wait();
+        let mut pixels = vec![0u8; width * 4 * height];
+        target.read_pixels(&mut pixels, width as u32 * 4);
+        let middle = &pixels[(CELL_H * 3 / 4) * width * 4..];
+        let is_pill = |x: usize| middle[x * 4..x * 4 + 3].iter().zip(BAR_BG).any(|(p, b)| p.abs_diff(b) > 1);
+        let mut pills: Vec<(usize, usize)> = Vec::new();
+        for x in (0..strip_columns(cols) * CELL_W).filter(|&x| is_pill(x)) {
+            match pills.last_mut() {
+                Some(pill) if pill.1 == x => pill.1 = x + 1,
+                _ => pills.push((x, x + 1)),
+            }
+        }
+        Some(pills)
+    }
+
+    /// Draws the strip and checks each visible stretch of a tab against `shifted_span`: the pill
+    /// covers exactly those columns, inset from the tab's own (clipped) edges.
+    fn check(cols: usize, count: usize, shifts: &[i32], dragged: Option<usize>) {
+        let Some(pills) = drawn_pills(cols, count, shifts, dragged) else { return };
+        let span_of = |i: usize| shifted_span(cols, count, i, shifts.get(i).copied().unwrap_or(0));
+        let mut owners = vec![None; strip_columns(cols)];
+        for i in draw_order(count, dragged) {
+            if let Some((c0, c1)) = span_of(i) {
+                owners[c0..c1].fill(Some(i));
+            }
+        }
+        let mut want: Vec<(usize, usize, usize)> = Vec::new();
+        for (col, owner) in owners.iter().enumerate().filter_map(|(c, o)| Some((c, (*o)?))) {
+            match want.last_mut() {
+                Some(last) if last.0 == owner && last.2 == col => last.2 = col + 1,
+                _ => want.push((owner, col, col + 1)),
+            }
+        }
+        let context = format!("cols {cols} count {count} shifts {shifts:?} dragged {dragged:?}");
+        let got: Vec<_> = pills.iter().map(|&(x0, x1)| (x0 / CELL_W, x1.div_ceil(CELL_W))).collect();
+        assert_eq!(got, want.iter().map(|&(_, c0, c1)| (c0, c1)).collect::<Vec<_>>(), "{context}");
+        for (&(x0, x1), &(tab, c0, c1)) in pills.iter().zip(&want) {
+            let (t0, t1) = span_of(tab).unwrap();
+            let (left, right) = (x0 - c0 * CELL_W, c1 * CELL_W - x1);
+            assert!(c0 != t0 || (2..=4).contains(&left), "{context}: tab {tab} starts {left} px in");
+            assert!(c1 != t1 || (2..=4).contains(&right), "{context}: tab {tab} ends {right} px in");
+        }
+    }
+
+    #[test]
+    fn shifted_tabs_are_drawn_clipped_to_the_strip() {
+        check(80, 4, &[], None);
+        // Tab 8 slides out of the last slot while tab 9 is held.
+        check(80, 10, &[0, 0, 0, 0, 0, 0, 0, 0, 7, -3], Some(9));
+        check(80, 10, &[0, 0, 0, 0, 0, 0, 0, 0, 8, 0], None);
+        check(80, 4, &[-5, 0, 0, 9], None);
+        check(80, 4, &[0, -40, 38, 0], None);
+        check(80, 4, &[0, -39, 0, 0], Some(1));
     }
 }

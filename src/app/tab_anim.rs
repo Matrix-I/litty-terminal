@@ -140,6 +140,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::TabAnim;
+    use crate::render::renderer::{strip_columns, tab_shifted_span, tab_span};
 
     fn anim(count: usize) -> TabAnim {
         let mut a = TabAnim::default();
@@ -150,7 +151,7 @@ mod tests {
 
     /// Columns where tab `i` is drawn: slot start plus shift.
     fn drawn_left(a: &TabAnim, total: usize, i: usize) -> i32 {
-        crate::render::renderer::tab_span(total, a.shifts.len(), i).0 as i32 + a.shifts[i]
+        tab_span(total, a.shifts.len(), i).0 as i32 + a.shifts[i]
     }
 
     #[test]
@@ -213,6 +214,26 @@ mod tests {
             let after: Vec<i32> = (0..4).map(|i| drawn_left(&a, 82, i)).collect();
             for i in (0..4).filter(|&i| i != to) {
                 assert_eq!(after[i], expected[i], "move {from}->{to}, tab now at {i}");
+            }
+        }
+    }
+
+    /// The last tab gives up the New Tab button's columns, so a wider tab that leaves the
+    /// last slot starts its slide partly under the button. It must stay visible.
+    #[test]
+    fn a_tab_displaced_from_the_last_slot_stays_visible_while_it_slides() {
+        let (cols, n) = (80, 10);
+        let mut a = anim(n);
+        a.begin_drag(n - 2);
+        a.moved(n - 2, n - 1, cols);
+        loop {
+            let busy = a.step(0.008);
+            let span = tab_shifted_span(cols, n, n - 2, a.shifts()[n - 2]);
+            let (c0, c1) = span.unwrap_or_else(|| panic!("blank at shift {}", a.shifts()[n - 2]));
+            assert!(c0 < c1 && c1 <= strip_columns(cols), "{c0}..{c1}");
+            if !busy {
+                assert_eq!((c0, c1), tab_span(cols, n, n - 2), "settled in its slot");
+                break;
             }
         }
     }

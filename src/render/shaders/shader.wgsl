@@ -95,6 +95,14 @@ fn tab_end(t: u32, count: u32, cols: u32, strip: u32) -> u32 {
     return max(next, tab_start(t, count, cols));
 }
 
+// Columns of tab `t` moved by `shift`, clipped to the strip as `tab_bar::shifted_span` does;
+// empty (x >= y) when nothing of the tab is left.
+fn tab_columns(t: u32, shift: i32, count: u32, cols: u32, strip: u32) -> vec2<i32> {
+    let c0 = i32(tab_start(t, count, cols)) + shift;
+    let c1 = i32(tab_end(t, count, cols, strip)) + shift;
+    return clamp(vec2<i32>(c0, c1), vec2<i32>(0), vec2<i32>(i32(strip)));
+}
+
 fn unpack(c: u32) -> vec3<f32> {
     return vec3<f32>(f32((c >> 24u) & 255u), f32((c >> 16u) & 255u), f32((c >> 8u) & 255u)) / 255.0;
 }
@@ -492,10 +500,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                     continue;
                 }
                 let s = tab_shift(t);
-                let a = i32(tab_start(t, tab_count, u.cols)) + s;
-                let b = i32(tab_end(t, tab_count, u.cols, tab_cols_total)) + s;
-                // A tab that would leave the strip is not drawn, as on the CPU side.
-                if (a >= 0 && b <= i32(tab_cols_total) && i32(v.col) >= a && i32(v.col) < b) {
+                let span = tab_columns(t, s, tab_count, u.cols, tab_cols_total);
+                if (i32(v.col) >= span.x && i32(v.col) < span.y) {
                     owner = t;
                     owned = true;
                     shift = s;
@@ -504,11 +510,10 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         }
         if (v.col < tab_cols_total && owned) {
             let tab_i = owner;
-            let c0 = i32(tab_start(tab_i, tab_count, u.cols)) + shift;
-            let c1 = i32(tab_end(tab_i, tab_count, u.cols, tab_cols_total)) + shift;
+            let span = tab_columns(tab_i, shift, tab_count, u.cols, tab_cols_total);
 
-            let x0 = u.offset.x + f32(c0) * u.cell.x + 3.0;
-            let x1 = u.offset.x + f32(c1) * u.cell.x - 3.0;
+            let x0 = u.offset.x + f32(span.x) * u.cell.x + 3.0;
+            let x1 = u.offset.x + f32(span.y) * u.cell.x - 3.0;
             let pill_cx = (x0 + x1) * 0.5;
             let half_w = max((x1 - x0) * 0.5, half_h);
 

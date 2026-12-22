@@ -17,6 +17,8 @@ mod ui;
 use gpu::{make_instance_buf, make_viewport_buffer};
 pub use ui::scrollbar::{scrollbar_thumb, SCROLLBAR_WIDTH};
 pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, strip_columns, TabBarView, WindowControl, MAX_SHIFTED_TABS};
+#[cfg(test)]
+pub use ui::tab_bar::shifted_span as tab_shifted_span;
 
 use crate::render::atlas::{Atlas, FontSet};
 use crate::render::backend::{

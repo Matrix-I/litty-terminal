@@ -107,6 +107,14 @@ static inline uint tab_end(uint t, uint count, uint cols, uint strip) {
     return max(next, tab_start(t, count, cols));
 }
 
+// Columns of tab `t` moved by `shift`, clipped to the strip as `tab_bar::shifted_span` does;
+// empty (x >= y) when nothing of the tab is left.
+static inline int2 tab_columns(uint t, int shift, uint count, uint cols, uint strip) {
+    int c0 = int(tab_start(t, count, cols)) + shift;
+    int c1 = int(tab_end(t, count, cols, strip)) + shift;
+    return clamp(int2(c0, c1), int2(0), int2(int(strip)));
+}
+
 static inline float3 unpack(uint c) {
     return float3(float((c >> 24u) & 255u), float((c >> 16u) & 255u), float((c >> 8u) & 255u)) / 255.0f;
 }
@@ -506,9 +514,8 @@ fragment float4 fs_main(
                     continue;
                 }
                 int s = tab_shift(u, t);
-                int a = int(tab_start(t, tab_count, u.cols)) + s;
-                int b = int(tab_end(t, tab_count, u.cols, tab_cols_total)) + s;
-                if (a >= 0 && b <= int(tab_cols_total) && int(v.col) >= a && int(v.col) < b) {
+                int2 span = tab_columns(t, s, tab_count, u.cols, tab_cols_total);
+                if (int(v.col) >= span.x && int(v.col) < span.y) {
                     owner = t;
                     owned = true;
                     shift = s;
@@ -517,11 +524,10 @@ fragment float4 fs_main(
         }
         if (v.col < tab_cols_total && owned) {
             uint tab_i = owner;
-            int c0 = int(tab_start(tab_i, tab_count, u.cols)) + shift;
-            int c1 = int(tab_end(tab_i, tab_count, u.cols, tab_cols_total)) + shift;
+            int2 span = tab_columns(tab_i, shift, tab_count, u.cols, tab_cols_total);
 
-            float x0 = u.offset.x + float(c0) * u.cell.x + 3.0f;
-            float x1 = u.offset.x + float(c1) * u.cell.x - 3.0f;
+            float x0 = u.offset.x + float(span.x) * u.cell.x + 3.0f;
+            float x1 = u.offset.x + float(span.y) * u.cell.x - 3.0f;
             float pill_cx = (x0 + x1) * 0.5f;
             float half_w = max((x1 - x0) * 0.5f, half_h);
 
