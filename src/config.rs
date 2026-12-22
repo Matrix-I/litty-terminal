@@ -36,7 +36,7 @@ impl CursorStyle {
     }
 }
 
-pub(crate) use crate::platform::{ColorSpace, WindowBorderStyle};
+pub(crate) use crate::platform::{ColorSpace, OptionAsAlt, WindowBorderStyle};
 
 impl From<&Config> for crate::platform::WindowLook {
     fn from(cfg: &Config) -> Self {
@@ -142,6 +142,8 @@ pub struct Config {
     /// macOS: new tabs are native window tabs (NSWindow tabbing) instead of
     /// Litty's own tab bar.
     pub macos_native_tabs: bool,
+    /// macOS: which Option key acts as Alt instead of typing the layout's character.
+    pub macos_option_as_alt: OptionAsAlt,
     /// `custom-shader` files, applied in order (Shadertoy-style GLSL).
     pub custom_shaders: Vec<PathBuf>,
     /// `custom-shader-animation`: `None` = never, `Some(false)` = while
@@ -226,6 +228,7 @@ impl Default for Config {
             grapheme_unicode: true,
             confirm_close_surface: ConfirmClose::Running,
             macos_native_tabs: false,
+            macos_option_as_alt: OptionAsAlt::Off,
             custom_shaders: Vec::new(),
             custom_shader_animation: Some(false),
             unfocused_split_opacity: 0.7,
@@ -539,6 +542,15 @@ impl Config {
                 }
             }
             "macos-native-tabs" => self.macos_native_tabs = if empty { d.macos_native_tabs } else { parse_bool(value)? },
+            "macos-option-as-alt" => {
+                self.macos_option_as_alt = match value {
+                    "" | "false" => OptionAsAlt::Off,
+                    "true" => OptionAsAlt::Both,
+                    "left" => OptionAsAlt::Left,
+                    "right" => OptionAsAlt::Right,
+                    v => return Err(format!("expected true, false, left or right, got `{v}`")),
+                }
+            }
             "confirm-close-surface" => {
                 self.confirm_close_surface = match value {
                     "" | "true" => ConfirmClose::Running,
@@ -1068,6 +1080,14 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 # cursor-style-blink =
 
 # ---------------------------------------------------------------------------
+# Keyboard
+# ---------------------------------------------------------------------------
+
+# macOS: use Option as Alt (Option+B sends Alt+B, a word back in most shells)
+# instead of typing the layout's character: true, false, left or right.
+# macos-option-as-alt = false
+
+# ---------------------------------------------------------------------------
 # Shell integration
 # ---------------------------------------------------------------------------
 
@@ -1547,5 +1567,22 @@ copy-on-select = clipboard
 
         let (_, errs) = Config::parse("window-border-style = dashed\n");
         assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn option_as_alt_values() {
+        assert_eq!(Config::default().macos_option_as_alt, OptionAsAlt::Off);
+        for (value, expected) in [
+            ("true", OptionAsAlt::Both),
+            ("left", OptionAsAlt::Left),
+            ("right", OptionAsAlt::Right),
+            ("false", OptionAsAlt::Off),
+            ("", OptionAsAlt::Off),
+        ] {
+            let (c, errs) = Config::parse(&format!("macos-option-as-alt = true\nmacos-option-as-alt = {value}\n"));
+            assert!(errs.is_empty(), "{errs:?}");
+            assert_eq!(c.macos_option_as_alt, expected, "`{value}`");
+        }
+        assert_eq!(Config::parse("macos-option-as-alt = both\n").1.len(), 1);
     }
 }

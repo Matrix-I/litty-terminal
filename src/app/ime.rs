@@ -41,6 +41,19 @@ pub(super) fn ime_area_cell(bar: Option<(usize, usize)>, cursor: Option<(usize, 
     bar.map(|(col, row)| (row, col)).or(cursor)
 }
 
+/// The text an input-method event commits, if any; the composition ends with it.
+fn committed_text(ime: Ime, preedit: &mut String) -> Option<String> {
+    let text = match ime {
+        Ime::Commit(text) => {
+            preedit.clear();
+            text
+        }
+        Ime::Accept => std::mem::take(preedit),
+        Ime::Enabled | Ime::Preedit(_) | Ime::Disabled => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 pub(super) fn handle_ime(s: &mut State, ime: Ime) {
     match ime {
         Ime::Preedit(text) => {
@@ -50,9 +63,9 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
                 s.window.request_redraw();
             }
         }
-        Ime::Commit(text) => {
-            s.ime.preedit.clear();
-            if s.tabs.is_empty() || text.is_empty() {
+        ime @ (Ime::Commit(_) | Ime::Accept) => {
+            let Some(text) = committed_text(ime, &mut s.ime.preedit) else { return };
+            if s.tabs.is_empty() {
                 return;
             }
             match commit_target(s.history_search.is_open, s.search.is_open, &text) {
@@ -89,7 +102,26 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitTarget as T, commit_target, ime_area_cell};
+    use super::{CommitTarget as T, commit_target, committed_text, ime_area_cell};
+    use crate::platform::gui::Ime;
+
+    #[test]
+    fn accepting_a_composition_commits_the_preedit_once() {
+        let mut preedit = String::from("chào");
+        assert_eq!(committed_text(Ime::Accept, &mut preedit).as_deref(), Some("chào"));
+        assert_eq!(preedit, "");
+        assert_eq!(committed_text(Ime::Accept, &mut preedit), None, "nothing is being composed");
+    }
+
+    #[test]
+    fn a_commit_replaces_the_preedit() {
+        let mut preedit = String::from("chaof");
+        assert_eq!(committed_text(Ime::Commit("chào".into()), &mut preedit).as_deref(), Some("chào"));
+        assert_eq!(preedit, "");
+        preedit.push('x');
+        assert_eq!(committed_text(Ime::Commit(String::new()), &mut preedit), None);
+        assert_eq!(preedit, "", "an empty commit still ends the composition");
+    }
 
     #[test]
     fn the_ime_area_follows_the_open_bar_else_the_terminal_cursor() {

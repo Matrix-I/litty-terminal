@@ -44,6 +44,21 @@ Litty provides complete shortcut parity across macOS and Linux, adhering strictl
 | **Find in Terminal** | <kbd>Cmd</kbd> + <kbd>F</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> *(or <kbd>Super</kbd> + <kbd>F</kbd>)* | Regex search box (top-right); `Enter`/`↑`: older match, `Shift+Enter`/`↓`: newer, `Ctrl+R`: toggle regex/literal, `Esc`: close |
 | **Scroll history locally** | <kbd>Shift</kbd> + <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | <kbd>Shift</kbd> + <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | Scrolls active tab's scrollback buffer |
 
+## Non-Latin layouts and Option
+
+- On a layout that types no Latin letters (Russian, Greek, Hebrew, Arabic),
+  <kbd>Ctrl</kbd> and <kbd>Cmd</kbd>/<kbd>Super</kbd> shortcuts, including
+  control keys such as <kbd>Ctrl</kbd> + <kbd>C</kbd>, follow the key's Latin
+  letter: the one the system reports, else the one at that position on a US
+  keyboard. A `keybind` for the typed letter still wins. A program using the
+  Kitty keyboard protocol's disambiguate or report-all-keys mode gets the
+  letter typed. On Linux, a key that types ASCII punctuation on such a layout,
+  such as Greek or Hebrew <kbd>Q</kbd>, is not mapped.
+- On macOS, <kbd>Option</kbd> types the layout's character unless
+  [`macos-option-as-alt`](configuration.md) is set. Then <kbd>Option</kbd> +
+  <kbd>B</kbd> / <kbd>F</kbd> / <kbd>D</kbd> reach the shell as Alt (with
+  `left` or `right`, only from that Option key).
+
 ## Linux desktop clashes (GNOME, Ubuntu)
 
 The desktop handles some shortcuts before Litty sees them. On Ubuntu 26.04

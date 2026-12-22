@@ -9,7 +9,7 @@ use std::sync::{Once, OnceLock};
 
 use crate::platform::macos::objc::*;
 use crate::platform::gui::{Ime, WindowEvent, WindowId};
-use super::events::{convert_key_event, key_down_outcome, KeyDownOutcome, MODIFIER_COMMAND};
+use super::events::{convert_key_event, key_down_outcome, key_route, option_as_alt, KeyDownOutcome, KeyRoute};
 
 static CLASS_REGISTERED: Once = Once::new();
 static TAG_KEY: u8 = 0;
@@ -61,6 +61,30 @@ unsafe fn set_marked_len(view: Id, len: usize) {
     // SAFETY: view is live per this fn's contract; the key is a static's address; ASSIGN stores the integer without retaining it, so it is never treated as an object.
     // OBJC_ASSOCIATION_ASSIGN (0): the value is a plain integer, not an object.
     unsafe { objc_setAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void, len as Id, 0) }
+}
+
+/// Accept the text being composed in `view` as it is, and make the input method
+/// forget it.
+///
+/// # Safety
+/// `view` is a live `LittyView`, on the main thread.
+unsafe fn accept_marked_text(view: Id) {
+    // SAFETY: view is a live LittyView on the main thread per this fn's contract, meeting set_marked_len's and view_window_id's contracts; inputContext returns nil (checked) or a live NSTextInputContext, whose discardMarkedText takes no arguments and returns nothing.
+    unsafe {
+        // The input method may answer the discard by calling the view back, so the
+        // word is accepted first: a `setMarkedText:` with no text would empty the
+        // preedit, and with no marked text left `unmarkText` does nothing.
+        set_marked_len(view, 0);
+        emit_event(view_window_id(view), WindowEvent::Ime(Ime::Accept));
+        let context = msg_send!(view, c"inputContext"; -> Id);
+        if !context.is_null() {
+            // As within a key press, `insertText:` then stores its text instead of
+            // sending it; dropped here, or the word would be typed twice.
+            KEY_DOWN.set(KeyDownState { active: true, ..KeyDownState::default() });
+            msg_send!(context, c"discardMarkedText");
+            KEY_DOWN.take();
+        }
+    }
 }
 
 /// The text of an `NSString` or `NSAttributedString` passed by the input method.
@@ -194,16 +218,19 @@ fn register_litty_view_class() {
         /// # Safety
         /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
         unsafe extern "C" fn key_down(this: Id, _cmd: Id, event: Id) {
-            // SAFETY: AppKit sends keyDown: on the main thread to a live LittyView with a live key-down NSEvent, meeting the contracts of view_window_id, marked_len and convert_key_event; the NSArray from arrayWithObject: is autoreleased (+0) and only passed on; a nil characters string gives None.
+            // SAFETY: AppKit sends keyDown: on the main thread to a live LittyView with a live key-down NSEvent, meeting the contracts of view_window_id, marked_len, accept_marked_text and convert_key_event; the NSArray from arrayWithObject: is autoreleased (+0) and only passed on; a nil characters string gives None.
             unsafe {
                 let id = view_window_id(this);
                 let flags = msg_send!(event, c"modifierFlags"; -> usize);
-                // Cmd shortcuts are never text: the menu has already had its chance.
-                if flags & MODIFIER_COMMAND != 0 {
+                let composing_before = marked_len(this) > 0;
+                let route = key_route(flags, option_as_alt(), composing_before);
+                if route == KeyRoute::CommitThenDirect {
+                    accept_marked_text(this);
+                }
+                if route != KeyRoute::InputMethod {
                     emit_event(id, WindowEvent::Key(convert_key_event(event, true)));
                     return;
                 }
-                let composing_before = marked_len(this) > 0;
                 KEY_DOWN.with(|k| {
                     *k.borrow_mut() = KeyDownState { active: true, composing_before, ..KeyDownState::default() };
                 });
@@ -502,5 +529,49 @@ mod tests {
         let sink = EventSink::new();
         sink.set(Box::new(|_, _| {}));
         sink.set(Box::new(|_, _| {}));
+    }
+
+    /// `discardMarkedText` of an input method that calls back into the view in
+    /// every way that could lose the word or type it twice.
+    unsafe extern "C" fn discard_with_callbacks(this: Id, _cmd: Id) {
+        const NONE: NSRange = NSRange { location: NS_NOT_FOUND, length: 0 };
+        // SAFETY: this is the LittyView subclass instance of the test, which implements the three selectors with these signatures; the strings are live autoreleased NSStrings.
+        unsafe {
+            msg_send!(this, c"unmarkText");
+            msg_send!(this, c"insertText:replacementRange:", ns_string("chào").unwrap() => Id, NONE => NSRange);
+            msg_send!(this, c"setMarkedText:selectedRange:replacementRange:", ns_string("").unwrap() => Id, NONE => NSRange, NONE => NSRange);
+        }
+    }
+
+    unsafe extern "C" fn own_input_context(this: Id, _cmd: Id) -> Id {
+        this
+    }
+
+    #[test]
+    fn accepting_a_composition_survives_an_input_method_that_answers_the_discard() {
+        ensure_litty_view_class();
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        set_event_callback(move |id, event| log.lock().unwrap().push((id, event)));
+        autoreleasepool(|| {
+            // SAFETY: the class pair is registered once, by this test only; each method has the C signature of its type encoding. The instance stands in for a view: it is never initialized as an NSView, only receives messages LittyView or this subclass implement without touching NSView state, and is never released.
+            unsafe {
+                let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), c"LittyViewAnsweringDiscard".as_ptr(), 0);
+                class_addMethod(cls, sel(c"inputContext"), own_input_context as *const (), c"@@:".as_ptr() as *const _);
+                class_addMethod(cls, sel(c"discardMarkedText"), discard_with_callbacks as *const (), c"v@:".as_ptr() as *const _);
+                objc_registerClassPair(cls);
+                let view = msg_send!(cls, c"alloc"; -> Id);
+                let range = NSRange { location: 0, length: 0 };
+                msg_send!(view, c"setMarkedText:selectedRange:replacementRange:", ns_string("chào").unwrap() => Id, range => NSRange, range => NSRange);
+                accept_marked_text(view);
+                assert_eq!(marked_len(view), 0);
+            }
+        });
+        let events: Vec<Ime> = seen.lock().unwrap().iter().filter_map(|(_, e)| match e {
+            WindowEvent::Ime(ime) => Some(ime.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(events, [Ime::Preedit("chào".into()), Ime::Accept, Ime::Preedit(String::new())]);
+        assert!(KEY_DOWN.with(|k| !k.borrow().active && k.borrow().inserted.is_none()), "the guard is dropped");
     }
 }

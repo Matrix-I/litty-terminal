@@ -43,6 +43,7 @@ fn key_event(index: usize, pressed: bool) -> (u8, KeyInput) {
         text: Some(text),
         pressed,
         repeat: false,
+        composed: false,
     };
     (ch as u8, ev)
 }

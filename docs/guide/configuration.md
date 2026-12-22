@@ -60,6 +60,7 @@ Litty reads its configuration from:
 | **Shaders & Effects** | `custom-shader` | Path to GLSL file (repeatable) | None | Shadertoy GLSL post-processing shader pass (chains in file order). `mainImage` gets `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iMouse`, `iDate` and `iChannel0` (the previous pass). A shader that does not compile is reported once on stderr with its path (on Linux also its line in your file) and skipped |
 | | `custom-shader-animation` | `true` (focused), `false` (off), `always` | `true` | Animation frame loop policy for custom GLSL shaders |
 | **Keybindings & Actions** | `keybind` | `trigger=action`, `trigger=text:<val>`, `unbind`, `clear` | Defaults | Custom shortcut mapping (Ghostty syntax) |
+| | `macos-option-as-alt` | `true`, `false`, `left`, `right` | `false` | Option types the layout's character (such as `@` on a German layout). `true` makes both Option keys act as Alt, `left` or `right` only that one (macOS only; no-op on Linux) |
 | **Auto Update** | `auto-update` | `check`, `download`, `off` (`false`) | `check` | GitHub self-update checking and downloading policy |
 | | `auto-update-channel` | `stable`, `tip` | `stable` | Update release channel (`tip` includes prereleases) |
 
@@ -132,6 +133,8 @@ auto-update-channel = "stable"  # "stable" (default) or "tip"
 keybind = cmd+t=new_split:right
 keybind = ctrl+shift+h=text:hello\n
 keybind = cmd+d=unbind
+
+# macos-option-as-alt = false   # true, left or right: Option acts as Alt
 ```
 
 ## Environment

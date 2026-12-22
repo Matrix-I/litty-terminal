@@ -2,11 +2,13 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, TouchPhase, WindowEvent};
 use crate::platform::input::{Key, KeyCode, KeyInput, KeyLocation, Mods, NamedKey, PhysicalKey};
 use crate::platform::macos::objc::*;
+use crate::platform::OptionAsAlt;
 
 /// Where `event` happened, in the coordinates of `view` (flipped: (0, 0) is its
 /// top-left corner), so it lines up with the terminal grid, tab bar and scrollbars.
@@ -135,6 +137,62 @@ fn scroll_phase(phase: usize, momentum: usize) -> TouchPhase {
 
 /// `NSEventModifierFlagCommand`.
 pub(super) const MODIFIER_COMMAND: usize = 1 << 20;
+/// `NSEventModifierFlagControl` and `NSEventModifierFlagOption`.
+const MODIFIER_CONTROL: usize = 1 << 18;
+const MODIFIER_OPTION: usize = 1 << 19;
+/// Device-dependent bits naming the Option key held (`NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`).
+const LEFT_OPTION: usize = 0x20;
+const RIGHT_OPTION: usize = 0x40;
+
+thread_local! {
+    /// `macos-option-as-alt`, set and read on the main thread.
+    static OPTION_AS_ALT: Cell<OptionAsAlt> = const { Cell::new(OptionAsAlt::Off) };
+}
+
+pub fn set_option_as_alt(setting: OptionAsAlt) {
+    OPTION_AS_ALT.set(setting);
+}
+
+pub(super) fn option_as_alt() -> OptionAsAlt {
+    OPTION_AS_ALT.get()
+}
+
+/// Whether the Option key held in `flags` acts as Alt.
+fn option_is_alt(flags: usize, setting: OptionAsAlt) -> bool {
+    flags & MODIFIER_OPTION != 0
+        && match setting {
+            OptionAsAlt::Off => false,
+            OptionAsAlt::Both => true,
+            OptionAsAlt::Left => flags & LEFT_OPTION != 0,
+            OptionAsAlt::Right => flags & RIGHT_OPTION != 0,
+        }
+}
+
+/// Where a key press goes first.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KeyRoute {
+    /// Through the input method, which may use it (Telex, CJK, dead keys).
+    InputMethod,
+    /// Straight to the terminal: the key is never text.
+    Direct,
+    /// Like `Direct`, once the text being composed has been accepted.
+    CommitThenDirect,
+}
+
+/// Route a key press. Cmd shortcuts are never text (the menu has already had its
+/// chance), nor is Option as Alt, which would start a dead key (US Option+E).
+/// `composing`: there is marked text.
+pub(super) fn key_route(flags: usize, setting: OptionAsAlt, composing: bool) -> KeyRoute {
+    if flags & MODIFIER_COMMAND != 0 {
+        KeyRoute::Direct
+    } else if !option_is_alt(flags, setting) {
+        KeyRoute::InputMethod
+    } else if composing {
+        KeyRoute::CommitThenDirect
+    } else {
+        KeyRoute::Direct
+    }
+}
 
 /// What a key press becomes once the input method has seen it.
 #[derive(Debug, PartialEq, Eq)]
@@ -219,27 +277,74 @@ pub(super) fn key_text(characters: Option<String>) -> Option<String> {
     characters.filter(|s| !s.chars().any(|c| APPKIT_FUNCTION_KEYS.contains(&c)))
 }
 
-/// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
-///
-/// # Safety
-/// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
-pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
-    // SAFETY: event is a live key event per this fn's contract, so keyCode, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
-    unsafe {
-        let key_code = msg_send!(event, c"keyCode"; -> u16);
-        let is_repeat = if pressed {
-            msg_send!(event, c"isARepeat"; -> bool)
-        } else {
-            false
-        };
+/// The position of a key, from its `kVK_ANSI_*` virtual key code.
+fn physical_key(key_code: u16) -> PhysicalKey {
+    match key_code {
+        0 => PhysicalKey::Code(KeyCode::KeyA),
+        11 => PhysicalKey::Code(KeyCode::KeyB),
+        8 => PhysicalKey::Code(KeyCode::KeyC),
+        2 => PhysicalKey::Code(KeyCode::KeyD),
+        14 => PhysicalKey::Code(KeyCode::KeyE),
+        3 => PhysicalKey::Code(KeyCode::KeyF),
+        5 => PhysicalKey::Code(KeyCode::KeyG),
+        4 => PhysicalKey::Code(KeyCode::KeyH),
+        34 => PhysicalKey::Code(KeyCode::KeyI),
+        38 => PhysicalKey::Code(KeyCode::KeyJ),
+        40 => PhysicalKey::Code(KeyCode::KeyK),
+        37 => PhysicalKey::Code(KeyCode::KeyL),
+        46 => PhysicalKey::Code(KeyCode::KeyM),
+        45 => PhysicalKey::Code(KeyCode::KeyN),
+        31 => PhysicalKey::Code(KeyCode::KeyO),
+        35 => PhysicalKey::Code(KeyCode::KeyP),
+        12 => PhysicalKey::Code(KeyCode::KeyQ),
+        15 => PhysicalKey::Code(KeyCode::KeyR),
+        1 => PhysicalKey::Code(KeyCode::KeyS),
+        17 => PhysicalKey::Code(KeyCode::KeyT),
+        32 => PhysicalKey::Code(KeyCode::KeyU),
+        9 => PhysicalKey::Code(KeyCode::KeyV),
+        13 => PhysicalKey::Code(KeyCode::KeyW),
+        7 => PhysicalKey::Code(KeyCode::KeyX),
+        16 => PhysicalKey::Code(KeyCode::KeyY),
+        6 => PhysicalKey::Code(KeyCode::KeyZ),
+        18 => PhysicalKey::Code(KeyCode::Digit1),
+        19 => PhysicalKey::Code(KeyCode::Digit2),
+        20 => PhysicalKey::Code(KeyCode::Digit3),
+        21 => PhysicalKey::Code(KeyCode::Digit4),
+        23 => PhysicalKey::Code(KeyCode::Digit5),
+        22 => PhysicalKey::Code(KeyCode::Digit6),
+        26 => PhysicalKey::Code(KeyCode::Digit7),
+        28 => PhysicalKey::Code(KeyCode::Digit8),
+        25 => PhysicalKey::Code(KeyCode::Digit9),
+        29 => PhysicalKey::Code(KeyCode::Digit0),
+        24 => PhysicalKey::Code(KeyCode::Equal),
+        27 => PhysicalKey::Code(KeyCode::Minus),
+        30 => PhysicalKey::Code(KeyCode::BracketRight),
+        33 => PhysicalKey::Code(KeyCode::BracketLeft),
+        39 => PhysicalKey::Code(KeyCode::Quote),
+        41 => PhysicalKey::Code(KeyCode::Semicolon),
+        42 => PhysicalKey::Code(KeyCode::Backslash),
+        43 => PhysicalKey::Code(KeyCode::Comma),
+        44 => PhysicalKey::Code(KeyCode::Slash),
+        47 => PhysicalKey::Code(KeyCode::Period),
+        50 => PhysicalKey::Code(KeyCode::Backquote),
+        49 => PhysicalKey::Code(KeyCode::Space),
+        other => PhysicalKey::Code(KeyCode::Other(other as u32)),
+    }
+}
 
-        let characters_obj = msg_send!(event, c"characters"; -> Id);
-        let text = ns_string_to_string(characters_obj);
-
-        let characters_ignoring_modifiers_obj = msg_send!(event, c"charactersIgnoringModifiers"; -> Id);
-        let unshifted_text = ns_string_to_string(characters_ignoring_modifiers_obj);
-
-        let (logical, named) = match key_code {
+/// The key press an `NSEvent` describes; the caller fills in `pressed` and `repeat`.
+fn key_input(
+    key_code: u16,
+    flags: usize,
+    characters: Option<String>,
+    unshifted_text: Option<String>,
+    setting: OptionAsAlt,
+) -> KeyInput {
+    // With Ctrl or Cmd, Option is one more modifier of a chord either way.
+    let option_only = flags & MODIFIER_OPTION != 0 && flags & (MODIFIER_CONTROL | MODIFIER_COMMAND) == 0;
+    let is_alt = option_is_alt(flags, setting);
+    let text = if option_only && is_alt { unshifted_text.clone() } else { characters };
+    let (logical, named) = match key_code {
         36 => (Key::Named(NamedKey::Enter), Some(NamedKey::Enter)),
         48 => (Key::Named(NamedKey::Tab), Some(NamedKey::Tab)),
         49 => (Key::Named(NamedKey::Space), Some(NamedKey::Space)),
@@ -281,56 +386,41 @@ pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
         logical.clone()
     };
 
-    let physical = match key_code {
-        0 => PhysicalKey::Code(KeyCode::KeyA),
-        11 => PhysicalKey::Code(KeyCode::KeyB),
-        8 => PhysicalKey::Code(KeyCode::KeyC),
-        2 => PhysicalKey::Code(KeyCode::KeyD),
-        14 => PhysicalKey::Code(KeyCode::KeyE),
-        3 => PhysicalKey::Code(KeyCode::KeyF),
-        5 => PhysicalKey::Code(KeyCode::KeyG),
-        4 => PhysicalKey::Code(KeyCode::KeyH),
-        34 => PhysicalKey::Code(KeyCode::KeyI),
-        38 => PhysicalKey::Code(KeyCode::KeyJ),
-        40 => PhysicalKey::Code(KeyCode::KeyK),
-        37 => PhysicalKey::Code(KeyCode::KeyL),
-        46 => PhysicalKey::Code(KeyCode::KeyM),
-        45 => PhysicalKey::Code(KeyCode::KeyN),
-        31 => PhysicalKey::Code(KeyCode::KeyO),
-        35 => PhysicalKey::Code(KeyCode::KeyP),
-        12 => PhysicalKey::Code(KeyCode::KeyQ),
-        15 => PhysicalKey::Code(KeyCode::KeyR),
-        1 => PhysicalKey::Code(KeyCode::KeyS),
-        17 => PhysicalKey::Code(KeyCode::KeyT),
-        32 => PhysicalKey::Code(KeyCode::KeyU),
-        9 => PhysicalKey::Code(KeyCode::KeyV),
-        13 => PhysicalKey::Code(KeyCode::KeyW),
-        7 => PhysicalKey::Code(KeyCode::KeyX),
-        16 => PhysicalKey::Code(KeyCode::KeyY),
-        6 => PhysicalKey::Code(KeyCode::KeyZ),
-        18 => PhysicalKey::Code(KeyCode::Digit1),
-        19 => PhysicalKey::Code(KeyCode::Digit2),
-        20 => PhysicalKey::Code(KeyCode::Digit3),
-        21 => PhysicalKey::Code(KeyCode::Digit4),
-        23 => PhysicalKey::Code(KeyCode::Digit5),
-        22 => PhysicalKey::Code(KeyCode::Digit6),
-        26 => PhysicalKey::Code(KeyCode::Digit7),
-        28 => PhysicalKey::Code(KeyCode::Digit8),
-        25 => PhysicalKey::Code(KeyCode::Digit9),
-        29 => PhysicalKey::Code(KeyCode::Digit0),
-        49 => PhysicalKey::Code(KeyCode::Space),
-        other => PhysicalKey::Code(KeyCode::Other(other as u32)),
-    };
+    let text = key_text(text);
+    KeyInput {
+        composed: option_only && !is_alt && named.is_none() && text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)),
+        logical,
+        unshifted,
+        physical: physical_key(key_code),
+        location: KeyLocation::Standard,
+        text,
+        pressed: true,
+        repeat: false,
+    }
+}
 
-        KeyInput {
-            logical,
-            unshifted,
-            physical,
-            location: KeyLocation::Standard,
-            text: key_text(text),
-            pressed,
-            repeat: is_repeat,
-        }
+/// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
+///
+/// # Safety
+/// `event` is a live key-down or key-up `NSEvent`: `keyCode`, `isARepeat` and `characters` raise an Objective-C exception on other event types, which cannot unwind through Rust.
+pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
+    // SAFETY: event is a live key event per this fn's contract, so keyCode, modifierFlags, isARepeat (sent only when pressed; its BOOL is read by msg_send! as a signed char, so any non-zero value is YES) and both characters selectors are valid; a nil string gives None in ns_string_to_string.
+    unsafe {
+        let key_code = msg_send!(event, c"keyCode"; -> u16);
+        let flags = msg_send!(event, c"modifierFlags"; -> usize);
+        let is_repeat = if pressed {
+            msg_send!(event, c"isARepeat"; -> bool)
+        } else {
+            false
+        };
+
+        let characters_obj = msg_send!(event, c"characters"; -> Id);
+        let text = ns_string_to_string(characters_obj);
+
+        let characters_ignoring_modifiers_obj = msg_send!(event, c"charactersIgnoringModifiers"; -> Id);
+        let unshifted_text = ns_string_to_string(characters_ignoring_modifiers_obj);
+
+        KeyInput { pressed, repeat: is_repeat, ..key_input(key_code, flags, text, unshifted_text, option_as_alt()) }
     }
 }
 
@@ -446,5 +536,114 @@ mod tests {
         assert_eq!(scroll_phase(0, PHASE_BEGAN), TouchPhase::Started, "momentum start");
         assert_eq!(scroll_phase(0, CHANGED), TouchPhase::Moved);
         assert_eq!(scroll_phase(0, PHASE_ENDED), TouchPhase::Ended);
+    }
+
+    #[test]
+    fn punctuation_keys_have_a_position() {
+        let codes = [24, 27, 30, 33, 39, 41, 42, 43, 44, 47, 50].map(|c| physical_key(c).code());
+        use KeyCode::*;
+        let expected = [Equal, Minus, BracketRight, BracketLeft, Quote, Semicolon, Backslash, Comma, Slash, Period, Backquote];
+        assert_eq!(codes, expected.map(Some));
+        assert_eq!(physical_key(8), PhysicalKey::Code(KeyC));
+        assert_eq!(physical_key(10), PhysicalKey::Code(Other(10)), "ISO section key");
+    }
+
+    const OPTION: usize = MODIFIER_OPTION;
+
+    #[test]
+    fn option_is_alt_on_the_configured_side() {
+        use OptionAsAlt::{Both, Left, Off, Right};
+        let sides = |flags| [Off, Both, Left, Right].map(|s| option_is_alt(flags, s));
+        assert_eq!(sides(OPTION | LEFT_OPTION), [false, true, true, false]);
+        assert_eq!(sides(OPTION | RIGHT_OPTION), [false, true, false, true]);
+        assert_eq!(sides(OPTION | LEFT_OPTION | RIGHT_OPTION), [false, true, true, true]);
+        assert_eq!(sides(OPTION), [false, true, false, false], "no side reported");
+        assert_eq!(sides(0), [false; 4]);
+    }
+
+    #[test]
+    fn option_as_alt_skips_the_input_method_and_accepts_a_composition() {
+        use KeyRoute::{CommitThenDirect, Direct, InputMethod};
+        let route = |flags, composing| key_route(flags, OptionAsAlt::Both, composing);
+        assert_eq!(route(OPTION, false), Direct, "US Option+E must not start a dead key");
+        assert_eq!(route(OPTION, true), CommitThenDirect, "Option+B after a Telex word");
+        assert_eq!([route(0, false), route(0, true)], [InputMethod, InputMethod]);
+        assert_eq!([route(MODIFIER_COMMAND, false), route(MODIFIER_COMMAND, true)], [Direct, Direct]);
+        assert_eq!(route(MODIFIER_COMMAND | OPTION, true), Direct, "Cmd wins");
+        for composing in [false, true] {
+            assert_eq!(key_route(OPTION, OptionAsAlt::Off, composing), InputMethod);
+            assert_eq!(key_route(OPTION | RIGHT_OPTION, OptionAsAlt::Left, composing), InputMethod, "the other side");
+        }
+    }
+
+    #[test]
+    fn option_composes_text_or_acts_as_alt() {
+        let key = |code, flags, chars: &str, base: &str, setting| {
+            let k = key_input(code, flags, Some(chars.into()), Some(base.into()), setting);
+            (k.logical, k.text, k.composed)
+        };
+        let typed = |s: &str, composed| (Key::Character(s.into()), Some(s.to_string()), composed);
+        const CONTROL: usize = 1 << 18;
+        assert_eq!(key(11, OPTION, "\u{222b}", "b", OptionAsAlt::Off), typed("\u{222b}", true));
+        assert_eq!(key(11, OPTION, "\u{222b}", "b", OptionAsAlt::Both), typed("b", false));
+        assert_eq!(key(14, OPTION, "", "e", OptionAsAlt::Both), typed("e", false), "dead key");
+        assert_eq!(key(11, 0, "b", "b", OptionAsAlt::Both), typed("b", false), "no Option");
+        // Ctrl and Cmd make a chord whatever the setting.
+        assert!(!key(11, OPTION | CONTROL, "\u{2}", "b", OptionAsAlt::Off).2);
+        assert_eq!(key(11, OPTION | CONTROL, "\u{2}", "b", OptionAsAlt::Off).0, Key::Character("b".into()));
+        assert!(!key(11, OPTION | MODIFIER_COMMAND, "\u{222b}", "b", OptionAsAlt::Off).2);
+        assert!(!key(76, OPTION, "\u{3}", "\u{3}", OptionAsAlt::Off).2, "Option+Keypad Enter types no text");
+        // Named keys keep Alt: Option+Space and Option+Left.
+        assert!(!key(49, OPTION, "\u{a0}", " ", OptionAsAlt::Off).2);
+        assert!(!key(123, OPTION, "\u{f702}", "\u{f702}", OptionAsAlt::Off).2);
+    }
+
+    /// The Option+B press or release that AppKit builds for the left Option key,
+    /// converted under `setting`.
+    fn converted_option_b(setting: OptionAsAlt, pressed: bool) -> KeyInput {
+        const NS_EVENT_KEY_DOWN: usize = 10;
+        const NS_EVENT_KEY_UP: usize = 11;
+        crate::platform::set_option_as_alt(setting);
+        autoreleasepool(|| {
+            // SAFETY: the signature is the one Apple documents for this NSEvent class method; both strings are live autoreleased NSStrings, a nil context is allowed, and the pool outlives the event, a live key event as convert_key_event requires.
+            unsafe {
+                let event = msg_send!(
+                    class(c"NSEvent").unwrap(),
+                    c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                    if pressed { NS_EVENT_KEY_DOWN } else { NS_EVENT_KEY_UP } => usize,
+                    NSPoint { x: 0.0, y: 0.0 } => NSPoint,
+                    OPTION | LEFT_OPTION => usize,
+                    0.0f64 => f64,
+                    0isize => isize,
+                    std::ptr::null_mut::<c_void>() => Id,
+                    ns_string("\u{222b}").unwrap() => Id,
+                    ns_string("b").unwrap() => Id,
+                    0i8 => i8,
+                    11u16 => u16
+                    ; -> Id
+                );
+                assert!(!event.is_null(), "AppKit built no key event");
+                convert_key_event(event, pressed)
+            }
+        })
+    }
+
+    #[test]
+    fn the_configured_option_setting_reaches_real_key_events() {
+        for pressed in [true, false] {
+            for (setting, text, composed) in [
+                (OptionAsAlt::Off, "\u{222b}", true),
+                (OptionAsAlt::Both, "b", false),
+                (OptionAsAlt::Right, "\u{222b}", true),
+                (OptionAsAlt::Left, "b", false),
+            ] {
+                let key = converted_option_b(setting, pressed);
+                assert_eq!(
+                    (key.logical, key.text.as_deref(), key.composed, key.pressed),
+                    (Key::Character(text.into()), Some(text), composed, pressed),
+                    "{setting:?}"
+                );
+            }
+        }
     }
 }

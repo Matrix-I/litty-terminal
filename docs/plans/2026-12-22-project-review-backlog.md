@@ -5,8 +5,9 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-01, then RV-02 (needs decision D1).
-**State:** no code is fixed yet; fixing is on hold (maintainer, 2026-12-22).
+**Next up:** RV-03.
+**State:** fixing is on hold (maintainer, 2026-12-22); the hold was lifted for
+RV-01 and RV-02 only, both fixed on `fix/non-us-keyboard`, not merged.
 RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
@@ -40,15 +41,16 @@ was not checked.
 | 8 | Privacy: history and AI | Medium | S | 2 | 0 |
 | 9 | Performance guards | Medium | S–M | 4 | 1 |
 | 10 | Structure and small features | Medium | S–M | 4 | 0 |
-| 11 | Low priority | Low | S–M | 14 | 0 |
+| 11 | Low priority | Low | S–M | 19 | 0 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
 ## Decisions
 
-- [ ] **D1** — RV-02: what does Option do by default on macOS, type the
+- [x] **D1** — RV-02: what does Option do by default on macOS, type the
   layout's character or act as Meta? Proposed: type the character, plus a
   `macos-option-as-alt` key (`true`, `false`, `left`, `right`, as in Ghostty).
+  Decided 2026-12-22 (maintainer): as proposed; the default is `false`.
 - [ ] **D2** — RV-18: when the Linux binary passes 5,000,000 bytes, shrink or
   drop `naga` (custom shaders, about 1.4 MB), or raise the budget?
 - [ ] **D3** — RV-16: answer an OSC 52 read with an empty reply, or stop
@@ -67,12 +69,16 @@ was not checked.
   Fix: fall back to the key's US position (`us_layout_char`,
   `src/keymap.rs:1016`). Test-plan case C-24 covers this and was never run;
   check there whether Linux Ctrl+Shift shortcuts fail the same way.
-- [ ] **RV-02** (High, M, macOS, **needs decision D1**, code + run) —
+  Fixed on `fix/non-us-keyboard`, not merged. Real key presses on a foreign
+  layout are still a manual check.
+- [ ] **RV-02** (High, M, macOS, code + run) —
   Option+letter works neither as Meta nor as text: `encode` prefixes ESC to
   the composed character (`src/platform/macos/native/events.rs:198`,
   `src/keymap.rs:624`). US Option+B sends `ESC ∫`; German Option+L sends
   `ESC @`, so `@` cannot be typed at a prompt. The system layouts confirm
   those characters. Dead keys are fine.
+  Fixed on `fix/non-us-keyboard`, not merged. Real key presses on a foreign
+  layout are still a manual check.
 
 ## 2. Bounded image and colour work
 
@@ -237,6 +243,21 @@ Take these when working nearby.
 - [ ] **RV-43** (S) — three tests assert wall-clock limits and may flake under
   load: `src/terminal/pty.rs:2111`, `src/platform/clipboard.rs:399`,
   `src/ai/http.rs:242`. None was seen failing.
+- [ ] **RV-55** (S, code) — a program with Kitty flag 1 but not 4 gets
+  `CSI 1089;5u` for Ctrl+C on a Russian layout and cannot tell which key it
+  was.
+- [ ] **RV-56** (S, code) — Alt-only chords on a non-Latin layout send `ESC` and
+  the layout's letter (`Alt+С`).
+- [ ] **RV-57** (M, code) — a key that types ASCII punctuation on a non-Latin
+  layout is not mapped to its Latin letter (Greek `Q` types `;`, Hebrew `Q`
+  types `/`) in Linux chords, nor in Cmd chords and Shift levels (macOS Arabic
+  `Shift+P` types `[`). With Ctrl on macOS it works: the key event carries the
+  layout's own control code. The other events carry nothing that tells such a
+  key from a real punctuation key.
+- [ ] **RV-58** (S, code) — letter keys of rare scripts that type marks from
+  U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
+- [ ] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
+  chord (Linux, and macOS with option-as-alt; `src/app/search_ui.rs`).
 
 ## 12. Not reviewed or measured yet
 

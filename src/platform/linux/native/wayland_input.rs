@@ -695,6 +695,7 @@ mod tests {
             text: None,
             pressed,
             repeat: false,
+            composed: false,
         }
     }
 
