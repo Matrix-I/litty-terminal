@@ -285,8 +285,9 @@ impl PackageManager {
             Some(Self::Homebrew)
         } else if dir.starts_with("/nix/store") {
             Some(Self::Nix)
-        } else if cfg!(target_os = "macos") && dir.starts_with("/opt/local") {
-            // MacPorts is macOS only; on Linux this is an ordinary folder.
+        } else if cfg!(target_os = "macos") && (dir.starts_with("/opt/local") || dir.starts_with("/Applications/MacPorts")) {
+            // MacPorts is macOS only; on Linux these are ordinary folders. It
+            // puts app bundles in the second one.
             Some(Self::MacPorts)
         } else {
             None
@@ -666,6 +667,11 @@ mod tests {
         ];
         if cfg!(target_os = "macos") {
             cases.push(("/opt/local/bin/litty", None, "sudo port upgrade litty"));
+            cases.push((
+                "/Applications/MacPorts/Litty.app/Contents/MacOS/litty",
+                Some("/Applications/MacPorts/Litty.app"),
+                "sudo port upgrade litty",
+            ));
         }
         for (exe, bundle, command) in cases {
             // A read-only `/nix/store` gets the same advice as a writable one.
@@ -696,7 +702,11 @@ mod tests {
         ] {
             assert_eq!(blocker_for(Path::new(exe), None, |_| true), None, "{exe}");
         }
-        for bundle in ["/Applications/Litty.app", "/Users/u/Applications/Litty.app"] {
+        for bundle in [
+            "/Applications/Litty.app",
+            "/Applications/MacPortsX/Litty.app",
+            "/Users/u/Applications/Litty.app",
+        ] {
             let bundle = Path::new(bundle);
             assert_eq!(blocker_for(&bundle.join("Contents/MacOS/litty"), Some(bundle), |_| true), None, "{bundle:?}");
         }
