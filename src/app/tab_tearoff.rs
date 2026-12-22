@@ -124,7 +124,7 @@ pub(super) fn adopt_dropped_tab(s: &mut State, from: &mut State, x: f64, held: u
             s.ai.insert(pane.id, state);
         }
     }
-    let at = drop_index(s.renderer.column_at(x), s.renderer.tab_layout_cols(), s.tabs.len() + moved.len()).min(s.tabs.len());
+    let at = drop_index(s.renderer.column_at(x), s.renderer.grid_size().0, s.tabs.len() + moved.len()).min(s.tabs.len());
     s.tabs.splice(at..at, moved);
     let index = s.tabs.iter().position(|tab| tab.id == held)?;
     s.active = index;
@@ -134,7 +134,7 @@ pub(super) fn adopt_dropped_tab(s: &mut State, from: &mut State, x: f64, held: u
     s.renderer.invalidate();
     s.window.focus_window();
     s.window.request_redraw();
-    let (c0, c1) = tab_span(s.renderer.tab_layout_cols(), s.tabs.len(), index);
+    let (c0, c1) = tab_span(s.renderer.grid_size().0, s.tabs.len(), index);
     Some((index, (c1 - c0) as f64 / 2.0))
 }
 

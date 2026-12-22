@@ -6,7 +6,7 @@ use super::window::spawn_pane;
 use super::window::{sync_size, sync_size_after_user_resize};
 use super::window::tab_title;
 use super::tab_tearoff::{follow_torn_window, tear_off_while_dragging};
-use crate::render::renderer::{tab_span, tab_strip_end};
+use crate::render::renderer::{strip_columns, tab_span};
 use crate::platform::gui::WindowId;
 
 use crate::platform;
@@ -664,7 +664,7 @@ fn reorder_target(left: i32, from: usize, n: usize, total: usize, last: Option<S
 
 /// Start tracking a press on tab `index`; it becomes a drag once the pointer moves.
 pub(super) fn begin_tab_drag(s: &mut State, index: usize) {
-    let total = s.renderer.tab_layout_cols();
+    let total = s.renderer.grid_size().0;
     let (c0, _) = tab_span(total, s.tabs.len(), index);
     let grab_col = s.renderer.column_at(s.pointer.mouse_pos.0) - c0 as f64;
     s.pointer.tab_drag = Some(TabDrag::new(s.tabs[index].id, s.pointer.mouse_pos, grab_col));
@@ -707,10 +707,10 @@ pub(super) fn drag_tab(s: &mut State) {
     if tear_off_while_dragging(s) {
         return;
     }
-    let (n, total) = (s.tabs.len(), s.renderer.tab_layout_cols());
+    let (n, total) = (s.tabs.len(), s.renderer.grid_size().0);
     let pointer_col = s.renderer.column_at(x);
     let (c0, c1) = tab_span(total, n, from);
-    let mut left = dragged_left_col(pointer_col, grab_col, c1 - c0, tab_strip_end(total));
+    let mut left = dragged_left_col(pointer_col, grab_col, c1 - c0, strip_columns(total));
 
     let last = s.pointer.tab_drag.as_ref().and_then(|drag| drag.swap);
     let to = reorder_target(left, from, n, total, last);
@@ -728,7 +728,7 @@ pub(super) fn drag_tab(s: &mut State) {
         let (n0, n1) = tab_span(total, n, to);
         slot = n0;
         // The new slot can be a column wider, so the clamp must use its width.
-        left = dragged_left_col(pointer_col, grab_col, n1 - n0, tab_strip_end(total));
+        left = dragged_left_col(pointer_col, grab_col, n1 - n0, strip_columns(total));
     }
     s.tab_anim.set_dragged_shift(left - slot as i32);
     s.window.request_redraw();

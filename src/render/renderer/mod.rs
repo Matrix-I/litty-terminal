@@ -16,7 +16,7 @@ use pane_row::RowScratch;
 mod ui;
 use gpu::{make_instance_buf, make_viewport_buffer};
 pub use ui::scrollbar::{scrollbar_thumb, SCROLLBAR_WIDTH};
-pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, strip_columns as tab_strip_end, TabBarView, WindowControl, MAX_SHIFTED_TABS};
+pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, strip_columns, TabBarView, WindowControl, MAX_SHIFTED_TABS};
 
 use crate::render::atlas::{Atlas, FontSet};
 use crate::render::backend::{
@@ -380,12 +380,6 @@ impl Renderer {
     /// Height in pixels of the tab bar band at the top of the window.
     pub fn tab_bar_height(&self) -> f64 {
         f64::from(self.atlas.cell_h) * TAB_BAR_CELLS
-    }
-
-    /// Window width in columns, which the tab slots divide equally (`tab_span`); the last
-    /// tab gives up the New Tab button's columns, so `tab_strip_end` is where tabs stop.
-    pub fn tab_layout_cols(&self) -> usize {
-        self.grid_size().0
     }
 
     /// Height in pixels of everything drawn above the terminal: title bar band and tab strip.
