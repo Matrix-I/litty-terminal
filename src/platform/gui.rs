@@ -648,6 +648,8 @@ pub enum Ime {
     Enabled,
     Preedit(String),
     Commit(String),
+    /// The text being composed is accepted as it is. Only macOS sends it.
+    Accept,
     Disabled,
 }
 

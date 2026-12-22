@@ -168,11 +168,30 @@ fn option_is_alt(flags: usize, setting: OptionAsAlt) -> bool {
         }
 }
 
-/// Whether a key press is never text, so the input method must not see it: Cmd
-/// shortcuts (the menu has already had its chance), and Option as Alt, which would
-/// start a dead key (US Option+E). A composition in progress keeps getting keys.
-pub(super) fn skips_input_method(flags: usize, setting: OptionAsAlt, composing: bool) -> bool {
-    flags & MODIFIER_COMMAND != 0 || (option_is_alt(flags, setting) && !composing)
+/// Where a key press goes first.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KeyRoute {
+    /// Through the input method, which may use it (Telex, CJK, dead keys).
+    InputMethod,
+    /// Straight to the terminal: the key is never text.
+    Direct,
+    /// Like `Direct`, once the text being composed has been accepted.
+    CommitThenDirect,
+}
+
+/// Route a key press. Cmd shortcuts are never text (the menu has already had its
+/// chance), nor is Option as Alt, which would start a dead key (US Option+E).
+/// `composing`: there is marked text.
+pub(super) fn key_route(flags: usize, setting: OptionAsAlt, composing: bool) -> KeyRoute {
+    if flags & MODIFIER_COMMAND != 0 {
+        KeyRoute::Direct
+    } else if !option_is_alt(flags, setting) {
+        KeyRoute::InputMethod
+    } else if composing {
+        KeyRoute::CommitThenDirect
+    } else {
+        KeyRoute::Direct
+    }
 }
 
 /// What a key press becomes once the input method has seen it.
@@ -543,13 +562,18 @@ mod tests {
     }
 
     #[test]
-    fn option_as_alt_skips_the_input_method_outside_a_composition() {
-        let skips = |flags, composing| skips_input_method(flags, OptionAsAlt::Both, composing);
-        assert!(skips(OPTION, false), "US Option+E must not start a dead key");
-        assert!(!skips(OPTION, true));
-        assert!(!skips(0, false));
-        assert!(skips(MODIFIER_COMMAND, false) && skips(MODIFIER_COMMAND, true));
-        assert!(!skips_input_method(OPTION, OptionAsAlt::Off, false));
+    fn option_as_alt_skips_the_input_method_and_accepts_a_composition() {
+        use KeyRoute::{CommitThenDirect, Direct, InputMethod};
+        let route = |flags, composing| key_route(flags, OptionAsAlt::Both, composing);
+        assert_eq!(route(OPTION, false), Direct, "US Option+E must not start a dead key");
+        assert_eq!(route(OPTION, true), CommitThenDirect, "Option+B after a Telex word");
+        assert_eq!([route(0, false), route(0, true)], [InputMethod, InputMethod]);
+        assert_eq!([route(MODIFIER_COMMAND, false), route(MODIFIER_COMMAND, true)], [Direct, Direct]);
+        assert_eq!(route(MODIFIER_COMMAND | OPTION, true), Direct, "Cmd wins");
+        for composing in [false, true] {
+            assert_eq!(key_route(OPTION, OptionAsAlt::Off, composing), InputMethod);
+            assert_eq!(key_route(OPTION | RIGHT_OPTION, OptionAsAlt::Left, composing), InputMethod, "the other side");
+        }
     }
 
     #[test]
@@ -572,5 +596,54 @@ mod tests {
         // Named keys keep Alt: Option+Space and Option+Left.
         assert!(!key(49, OPTION, "\u{a0}", " ", OptionAsAlt::Off).2);
         assert!(!key(123, OPTION, "\u{f702}", "\u{f702}", OptionAsAlt::Off).2);
+    }
+
+    /// The Option+B press or release that AppKit builds for the left Option key,
+    /// converted under `setting`.
+    fn converted_option_b(setting: OptionAsAlt, pressed: bool) -> KeyInput {
+        const NS_EVENT_KEY_DOWN: usize = 10;
+        const NS_EVENT_KEY_UP: usize = 11;
+        crate::platform::set_option_as_alt(setting);
+        autoreleasepool(|| {
+            // SAFETY: the signature is the one Apple documents for this NSEvent class method; both strings are live autoreleased NSStrings, a nil context is allowed, and the pool outlives the event, a live key event as convert_key_event requires.
+            unsafe {
+                let event = msg_send!(
+                    class(c"NSEvent").unwrap(),
+                    c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                    if pressed { NS_EVENT_KEY_DOWN } else { NS_EVENT_KEY_UP } => usize,
+                    NSPoint { x: 0.0, y: 0.0 } => NSPoint,
+                    OPTION | LEFT_OPTION => usize,
+                    0.0f64 => f64,
+                    0isize => isize,
+                    std::ptr::null_mut::<c_void>() => Id,
+                    ns_string("\u{222b}").unwrap() => Id,
+                    ns_string("b").unwrap() => Id,
+                    0i8 => i8,
+                    11u16 => u16
+                    ; -> Id
+                );
+                assert!(!event.is_null(), "AppKit built no key event");
+                convert_key_event(event, pressed)
+            }
+        })
+    }
+
+    #[test]
+    fn the_configured_option_setting_reaches_real_key_events() {
+        for pressed in [true, false] {
+            for (setting, text, composed) in [
+                (OptionAsAlt::Off, "\u{222b}", true),
+                (OptionAsAlt::Both, "b", false),
+                (OptionAsAlt::Right, "\u{222b}", true),
+                (OptionAsAlt::Left, "b", false),
+            ] {
+                let key = converted_option_b(setting, pressed);
+                assert_eq!(
+                    (key.logical, key.text.as_deref(), key.composed, key.pressed),
+                    (Key::Character(text.into()), Some(text), composed, pressed),
+                    "{setting:?}"
+                );
+            }
+        }
     }
 }

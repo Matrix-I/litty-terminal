@@ -8,6 +8,15 @@
 **Branch:** `fix/non-us-keyboard`
 **Plan review:** round 2: round 1 fixes confirmed (1 Critical, 6 Important); 1 new Important (Ctrl+Z on Devanagari and Bangla layouts) fixed as the reviewer proposed, with tests, and left to the whole-branch review: the maintainer asked to go on to the PR without stopping; rejected: none
 
+## Amendments (whole-branch review, 2026-12-22)
+
+These replace what the tasks below say:
+
+- Keys that type ASCII punctuation or nothing (Greek and Hebrew `Q`, Devanagari `Z`): with Ctrl on macOS the layout's own control code, which AppKit leaves in the event's text, names the letter when it agrees with the US position (`ctrl_letter`). A control character no longer counts as non-Latin: that sent ESC for French `Ctrl+^`.
+- Option as Alt during a composition accepts the word (`Ime::Accept`), then acts as Alt; `key_route` replaces `skips_input_method`.
+- Press and release choose the key through one helper (`encoded_key`), so they agree with Kitty flag 2 alone.
+- A test builds real `NSEvent`s to show that the setting reaches the key conversion. The calls at window creation and reload stay a manual check.
+
 ## Confirmed Requirements
 
 - D1 (maintainer, 2026-12-22): Option types the layout's character by default; new key `macos-option-as-alt` = `false` (default), `true`, `left`, `right`, as in Ghostty.
@@ -26,7 +35,7 @@ Invariant: a key chord does what the same physical key does on a US layout when 
 - macOS physical key table without punctuation → in (Task 1)
 - Kitty with flag 1 or 8 → out: the protocol reports the typed letter, and the US key only to a program that also asks for alternates (flag 4: `CSI 1089::99;5u`). A program with flag 1 alone gets `CSI 1089;5u` and cannot tell it is Ctrl+C (follow-up, Task 3)
 - Alt-only chords on a non-Latin layout (`Alt+С` sends `ESC` + the letter) → out (follow-up: not reported, and the letter is text to the shell)
-- A key that types ASCII on a non-Latin layout with and without modifiers (Greek `Q` types `;`; macOS Arabic `Shift+P` types `[`, and AppKit's base character keeps Shift) → out (follow-up: one key event does not tell which layout is active)
+- A key that types ASCII punctuation on a non-Latin layout → in for Ctrl on macOS (see Amendments); out for Linux, Cmd and Shift levels (follow-up RV-57: those events carry nothing that tells such a key from a real punctuation key)
 - Letter keys of rare scripts that type marks from U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) → out (follow-up)
 - Latin layouts (German `Ctrl+ü`) → out: unchanged on purpose, the US position and the layout disagree there
 - Option + character in legacy, `modifyOtherKeys` and Kitty encoding, press and release → in (Task 2)
@@ -51,7 +60,7 @@ Invariant: a key chord does what the same physical key does on a US layout when 
 - A `keybind` that names a Cyrillic letter (`ctrl+с`) → still wins over the US fallback → Task 1 test
 - A config without the new key → default `false` → Task 2 test
 - Open windows on a config reload → the setting is read per key press, so it applies at once → Task 2 wiring
-- A composition in progress under option-as-alt → the key still goes to the input method → Task 2 test
+- A composition in progress under option-as-alt → the word is accepted, then the key acts as Alt → tests of `key_route`, `committed_text` and `accept_marked_text`
 
 ## Global Constraints
 
@@ -71,7 +80,7 @@ Invariant: a key chord does what the same physical key does on a US layout when 
 ## Risks & Rollback
 
 - US users who relied on `ESC ∫`: none known, no shell binds it. Users who want Meta set one key. Revert: the two fix commits are independent of stored data.
-- Option pressed as Alt in the middle of a composition goes to the input method, as every key does then.
+- An input method that inserts its text only after `discardMarkedText` returns would type the word twice; Telex mid-word is in the manual check.
 - Real key presses on foreign layouts cannot be automated here: a manual check stays open and the PR says so.
 
 ### Task 1: Non-Latin layouts keep Ctrl and Cmd chords (RV-01)
@@ -600,5 +609,5 @@ Files: `docs/guide/configuration.md`, `docs/guide/shortcuts.md`, `README.md` (on
 - [ ] End-to-end: start the built app once with a scratch config that sets `macos-option-as-alt = left` and see no config error. Pressing real keys on a Russian and a German layout stays a manual check, listed in the PR:
   - Russian: `Ctrl+С` interrupts `sleep 100`; `Ctrl+R` (physical) opens the history bar and toggles its sort order; `Ctrl+U` clears the prompt; `keybind = ctrl+j=new_tab` opens a tab; `Cmd+C` / `Cmd+V` still work.
   - German: `Option+L` types `@` at the prompt, in the history bar and in the find box.
-  - US: change `macos-option-as-alt` from `false` to `true` and reload with `Cmd+Shift+,`: `Option+B` first types `∫`, then moves a word back, and `Option+E` starts no dead key.
+  - US: change `macos-option-as-alt` from `false` to `true` and reload with `Cmd+Shift+,`: `Option+B` first types `∫`, then moves a word back, and `Option+E` starts no dead key. With `true` and Telex, `Option+B` right after a word (no space yet) types the word once and moves a word back.
 - [x] Ready to commit: the docs and this plan — `docs: describe option and non-latin keyboard behavior`
