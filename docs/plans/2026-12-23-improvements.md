@@ -1452,13 +1452,14 @@ Type: docs · Branch: `docs/improvements-plan` for this file
 Files: this plan; `docs/plans/2026-12-22-project-review-backlog.md` only after the merges
 RED: n/a — no executable behavior, checked by the reports below.
 
-- [ ] Each branch: up to date with `origin/main`; `cargo check`, Linux check, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `git diff --check` on the final commit, results quoted in the PR.
-- [ ] Each code branch: one independent review (`code-review-strict`); findings fixed or answered.
-- [ ] QA (`qa` agent, throwaway `HOME`, never the user's config or history), one verdict with evidence per criterion:
+- [x] Each branch: up to date with `origin/main`; `cargo check`, Linux check, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `git diff --check` on the final commit, results quoted in the PR.
+  The docs-only #231 quotes none.
+- [x] Each code branch: one independent review (`code-review-strict`); findings fixed or answered.
+- [x] QA (`qa` agent, throwaway `HOME`, never the user's config or history), one verdict with evidence per criterion:
   1. RV-50: a copy of the example block as `config` starts Litty with nothing on stderr; the same block from `origin/main` prints four problems.
   2. RV-51 on macOS: every expectation of Task 5's end-to-end step; also with two windows (one box), with the find box open, after a resize, and with a 30-line config of bad lines ("… and 25 more"); idle CPU 0 % while the box is shown.
   3. RV-52: three `cargo test` runs in a row pass; time added.
   4. RV-53 in the Linux container with zenity and Xvfb: the window appears for a check and disappears with the result; killing Litty closes it; without zenity a notification is sent. Once with `LC_ALL` unset and once with `C.UTF-8`.
   5. RV-54: the README link opens the right bullet.
-- [ ] Push each branch and open its PR; watch CI; report links, QA verdicts and what was not run.
-- [ ] After the user merged: tick RV-50 to RV-54 and RV-13 in the backlog with PR numbers, update Progress, Done log and Next up, in the PR of this plan. Not before: an item is ticked when it is merged and verified.
+- [x] Push each branch and open its PR; watch CI; report links, QA verdicts and what was not run.
+- [x] After the user merged: tick RV-50 to RV-54 and RV-13 in the backlog with PR numbers, update Progress, Done log and Next up, in the PR of this plan. Not before: an item is ticked when it is merged and verified.
