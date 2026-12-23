@@ -5,11 +5,12 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-89: a private key pasted into a tall zsh command line can be
-sent to the AI.
+**Next up:** nothing released yet. RV-89 is dropped: the maintainer judged it
+not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30, RV-67 to
-RV-70, RV-77 to RV-80 and RV-84. RV-24 is closed: a re-run showed it was machine load.
+RV-01 to RV-05, RV-12, RV-13, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30,
+RV-50 to RV-54, RV-67 to RV-70, RV-77 to RV-80, RV-84, RV-94 and
+RV-95. RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -35,15 +36,15 @@ was not checked.
 | 1 | Keyboard on non-US layouts | High | S–M | 2 | 2 |
 | 2 | Bounded image and colour work | Medium | M | 4 | 3 |
 | 3 | Linux shader drift | Medium | S–M | 2 | 1 |
-| 4 | Docs match reality | Medium | S | 6 | 1 |
+| 4 | Docs match reality | Medium | S | 6 | 2 |
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
 | 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
-| 10 | Structure and small features | Medium | S–M | 4 | 1 |
-| 11 | Low priority | Low | S–M | 41 | 4 |
-| 13 | Improvements | — | S–M | 5 | 0 |
+| 10 | Structure and small features | Medium | S–M | 5 | 2 |
+| 11 | Low priority | Low | S–M | 49 | 5 |
+| 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
 
@@ -136,11 +137,13 @@ was not checked.
   (`src/config.rs:542`). Accept them as aliases or fix the page.
   Merged 2026-12-23 (#201): `running` is `true` and `never` is `false`.
   Closing a window by hand with `never` is still a manual check.
-- [ ] **RV-13** (Low, S) — `bell-audio-path` is documented as defaulting to
+- [x] **RV-13** (Low, S) — `bell-audio-path` is documented as defaulting to
   System Glass but has no default, so `bell-features = audio` alone is silent;
   `bell-features = system` does nothing on Linux and the page does not say so.
+  Merged 2026-12-23 (#232), with RV-50.
 - [ ] **RV-14** (Low, S) — undocumented: `+list-themes` and `+bench-*` in the
-  CLI guide; four Ghostty keys accepted and ignored (`src/config.rs:638`);
+  CLI guide; four Ghostty keys accepted and ignored (`src/config.rs:638`;
+  documented since #232);
   Ctrl+Cmd+F for macOS full screen; Linux shortcuts that shadow shell keys
   (Ctrl+Shift+-, and Alt+1..9 / Ctrl+6 with two or more tabs).
 
@@ -246,6 +249,7 @@ was not checked.
   the history and the next request (`record_execution`, `continuation_query`
   in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
   bash and fish were not tried. The guide names it as not covered.
+  Dropped 2026-12-23 by the maintainer: not worth the effort.
 
 ## 9. Performance guards
 
@@ -281,6 +285,15 @@ was not checked.
 - [ ] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.
+- [x] **RV-94** (Medium, S, macOS, run) — custom shaders do not compile on
+  macOS: Metal reports "unknown type name 'out'", also for both files in
+  `examples/shaders/`. `wrap` puts the user's GLSL into the Metal source as it
+  is, besides the translated copy (`src/render/postfx.rs:107`). The test
+  `shadertoy_shaders_compile` never calls the Metal compiler. Found by the QA
+  run of RV-50.
+  Merged 2026-12-23 (#233): simple shaders and both example files work again.
+  Many ordinary Shadertoy shaders still do not compile; `ROADMAP.md` has the
+  open item. The look of a real window was not checked.
 
 ## 11. Low priority
 
@@ -417,29 +430,66 @@ Found while fixing RV-67, RV-68 and RV-84:
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
 
+Found while doing group 13:
+
+- [x] **RV-95** (S–M, run) — listing all matches of a pattern such as
+  `\w*[@#]|a` is quadratic: 9 s for one line of 64,000 characters, on the main
+  thread (`src/terminal/regex_lite/mod.rs:162`, `src/terminal/search.rs:358`).
+  Merged 2026-12-23 (#234): 6 s became 3 ms. Texts past a 16 MiB budget (about
+  19 MB for this pattern) are still quadratic.
+- [ ] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
+  stays after many images are deleted and the screen is reset. Some runs give
+  it back within 20 s. The cause was not investigated.
+- [ ] **RV-97** (S, run) — shrinking the window while the history popup or the
+  config box is open leaves stray pixels at its edge until the next resize.
+  Seen on Linux X11 only; macOS was not tried.
+- [ ] **RV-98** (S, run) — checking for updates while an install runs replaces
+  the install's progress window and then closes it; the install goes on
+  (`src/app/actions.rs:77`, `src/app/user_event.rs:129`). Seen on Linux; macOS
+  shares the code.
+- [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
+  with `…`, so a dialog that contains one cannot open. The progress window
+  already sends `...`.
+- [ ] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
+  popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
+- [ ] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
+  U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
+- [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
+  template leaves out fish, nushell and elvish (`TEMPLATE`, `src/config.rs`).
+
 ## 13. Improvements
 
 Not defects: changes that stop the same kinds of problem from coming back, or
 that help users notice them. RV-50 and RV-51 first; they fit well next to
 group 4.
 
-- [ ] **RV-50** (S) — test the docs against the code: every key, accepted value
+- [x] **RV-50** (S) — test the docs against the code: every key, accepted value
   and default in `docs/guide/configuration.md`, and its example file, must
   pass through the config parser. No test reads the docs today; this one would
   have caught RV-12 and RV-13.
-- [ ] **RV-51** (S–M) — show config errors in the app. `Config::load`
+  Merged 2026-12-23 (#232). Numeric ranges are not compared: the parser
+  clamps them. Docs-only pull requests now run the tests.
+- [x] **RV-51** (S–M) — show config errors in the app. `Config::load`
   (`src/config.rs:273`) reports them on stderr only, so a user who starts
   Litty from the Dock never learns that a line was skipped.
-- [ ] **RV-52** (M) — fuzz the image, VT and regex parsers, and add tests that
+  Merged 2026-12-23 (#230): a box in the window, at start and after a reload,
+  once per set of problems.
+- [x] **RV-52** (M) — fuzz the image, VT and regex parsers, and add tests that
   bound their cost. Today there are a few seeded random tests and some limits
   (regex scan time, placement count), but none for the cost of an image
   command or for nesting depth: the class of RV-03, RV-05 and RV-30.
-- [ ] **RV-53** (S–M, Linux) — show update progress. `show_progress_dialog` is
+  Merged 2026-12-23 (#229). The random tests found a crash, fixed there: a `#`
+  color with a non-ASCII digit (OSC 4, 10, 11, 12) aborted the app. What they
+  leave open is RV-95.
+- [x] **RV-53** (S–M, Linux) — show update progress. `show_progress_dialog` is
   empty in `src/platform/linux/dialog.rs:3`, so checking for and installing an
   update gives no sign of progress.
-- [ ] **RV-54** (S) — `README.md:30` promises full Unicode support, while
+  Merged 2026-12-23 (#228): a `zenity` window, or a notification without it.
+- [x] **RV-54** (S) — `README.md:30` promises full Unicode support, while
   ISSUE-033 records that Devanagari and some combining marks are not shaped.
   State the limit, or link the issue.
+  Merged 2026-12-23 (#231). On macOS the signs and marks of ISSUE-033 are drawn;
+  only consonants do not join across cells.
 
 ## Ideas, not scheduled
 
@@ -473,3 +523,7 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Added RV-84 to RV-88, found during those fixes | Not started |
 | 2026-12-23 | Merged RV-67, -84 and -68 (#224 to #226), each with an independent review and a QA run in the app | `cargo test` on macOS with all three: 1,221 passed, 0 failed, 20 ignored; CI passed on Linux for all, on macOS for #226 (no runner in time for the others) |
 | 2026-12-23 | Added RV-89 to RV-93, found during those fixes; widened RV-81, narrowed RV-86 | Not started |
+| 2026-12-23 | Merged RV-50 to RV-54 with RV-13 (#228 to #232), each with a QA run and, except the docs-only RV-54, an independent review | `cargo test` on macOS with all of them: 1,255 passed, 0 failed, 21 ignored; CI passed on Linux for the four with code, on macOS for #229 only (no runner for #228, #230 and #232) |
+| 2026-12-23 | Added RV-94 to RV-102, found during those changes | Not started |
+| 2026-12-23 | Merged RV-94 (#233) with an independent review; QA in the app covered the errors, not the look | `cargo test` on macOS: 1,258 passed, 0 failed, 21 ignored; CI passed on Linux (no macOS runner) |
+| 2026-12-23 | Merged RV-95 (#234) with a QA run, without an independent review; dropped RV-89 | `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored; CI passed on Linux (macOS still pending) |
