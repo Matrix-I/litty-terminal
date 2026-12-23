@@ -139,8 +139,13 @@ pub(super) enum Ast {
 /// Largest `{m,n}` bound, keeping compiled programs small.
 const MAX_REPEAT: usize = 256;
 
+/// Most groups open at once. The parser, compiler, prefilter and `Drop` recurse
+/// per level, so a deeper pattern could overflow the stack and abort the app.
+/// Same value as the default limit of the `regex` crate.
+const MAX_NESTING: usize = 250;
+
 pub(super) fn parse(pattern: &str, ci: bool) -> Result<Ast, &'static str> {
-    let mut parser = Parser { chars: pattern.chars().peekable(), ci, dot_all: false };
+    let mut parser = Parser { chars: pattern.chars().peekable(), ci, dot_all: false, depth: 0 };
     let ast = parser.parse_expr()?;
     match parser.peek() {
         None => Ok(ast),
@@ -158,6 +163,8 @@ struct Parser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     ci: bool,
     dot_all: bool,
+    /// Groups open at the current position.
+    depth: usize,
 }
 
 enum ClassEscape {
@@ -296,7 +303,12 @@ impl Parser<'_> {
                 }
             }
         }
+        if self.depth == MAX_NESTING {
+            return Err("regex nested too deeply");
+        }
+        self.depth += 1;
         let inner = self.parse_expr()?;
+        self.depth -= 1;
         if self.bump() != Some(')') {
             return Err("unclosed group");
         }
