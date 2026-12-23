@@ -60,7 +60,7 @@ Litty reads its configuration from:
 | | `bell-audio-volume` | Float `0.0` .. `1.0` | `0.5` | Bell audio playback volume |
 | **Shaders & Effects** | `custom-shader` | Path to GLSL file (repeatable) | None | Shadertoy GLSL post-processing shader pass (chains in file order). `mainImage` gets `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iMouse`, `iDate` and `iChannel0` (the previous pass). A shader that does not compile is reported once on stderr with its path (on Linux also its line in your file) and skipped |
 | | `custom-shader-animation` | `true` (focused), `false` (off), `always` | `true` | Animation frame loop policy for custom GLSL shaders |
-| **Keybindings & Actions** | `keybind` | `trigger=action`, `trigger=text:<val>`, `unbind`, `clear` | Defaults | Custom shortcut mapping (Ghostty syntax) |
+| **Keybindings & Actions** | `keybind` | `trigger=action`, `trigger=text:<val>`, `trigger=unbind`, `clear` | Defaults | Custom shortcut mapping (Ghostty syntax) |
 | | `macos-option-as-alt` | `true`, `false`, `left`, `right` | `false` | Option types the layout's character (such as `@` on a German layout). `true` makes both Option keys act as Alt, `left` or `right` only that one (macOS only; no-op on Linux) |
 | **Auto Update** | `auto-update` | `check`, `download`, `off` (`false`) | `check` | GitHub self-update checking and downloading policy |
 | | `auto-update-channel` | `stable`, `tip` | `stable` | Update release channel (`tip` includes prereleases) |

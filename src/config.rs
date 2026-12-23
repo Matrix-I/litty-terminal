@@ -1561,7 +1561,7 @@ shell-integration-features = no-cursor,sudo
             ("shell-integration-features", "no-*") => "no-cursor".into(),
             ("keybind", "trigger=action") => "cmd+t=new_tab".into(),
             ("keybind", "trigger=text:<val>") => "ctrl+shift+h=text:hello".into(),
-            ("keybind", "unbind") => "cmd+d=unbind".into(),
+            ("keybind", "trigger=unbind") => "cmd+d=unbind".into(),
             _ => value.into(),
         }
     }
@@ -1618,6 +1618,14 @@ shell-integration-features = no-cursor,sudo
             ("custom-shader", "None"),
             ("keybind", "Defaults"),
         ];
+        // An empty value of these two gives the default itself, so their rows could
+        // never disagree with it: check what the page says about them directly.
+        let d = Config::default();
+        assert_eq!(
+            [d.adjust_cell_width, d.adjust_cell_height],
+            [crate::render::atlas::MetricAdjust::None; 2],
+            "adjust-cell-width and adjust-cell-height are documented as `None`"
+        );
         let mut wrong = Vec::new();
         for row in doc_rows() {
             let unset = UNSET.contains(&(row.key, row.default));
