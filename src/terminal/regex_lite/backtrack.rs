@@ -9,12 +9,25 @@
 //! passes a `Split`, so only the straight runs between them can repeat, and
 //! work stays linear in the text (times the pattern size). Past the bitset
 //! window the caller falls back to the PikeVM.
+//!
+//! When the window covers the whole text, the bits also outlive the
+//! `find_at`, so listing every match stays linear even if each search reads
+//! far past the match it returns. A search returns the first match in
+//! priority order, so every state it visited past the match end had failed,
+//! and the next search starts at or after that end: only the states at its
+//! own start offset can be stale. This holds for one program and one text,
+//! with start offsets that never decrease, which is how [`super::Matches`]
+//! uses its scratch; [`super::Regex::find_at`] makes a fresh one.
 
 use super::compile::{Inst, Prog};
 use super::exec::{byte_eq, decode, eval_assert};
 
 /// Visited bitset budget (256 KiB), as in the `regex` crate's backtracker.
-const VISITED_BITS: usize = 256 * 1024 * 8;
+pub(super) const VISITED_BITS: usize = 256 * 1024 * 8;
+
+/// A text whose states all fit this budget (16 MiB) gets one window over all
+/// of it instead. Freed with the scan's scratch.
+const WHOLE_TEXT_BITS: usize = 16 * 1024 * 1024 * 8;
 
 /// The attempt needs text beyond the visited window.
 pub(super) struct Overflow;
@@ -30,24 +43,55 @@ pub(super) struct Backtracker {
     width: usize,
     /// `(instructions, text length)` the bitset was last sized for.
     sized_for: (usize, usize),
+    /// Budget of a window that slides over a longer text.
+    window_bits: usize,
+    /// Largest budget for a window over the whole text.
+    whole_text_bits: usize,
 }
 
 impl Backtracker {
     pub(super) fn new() -> Self {
-        Backtracker { jobs: Vec::new(), visited: Vec::new(), base: 0, dirty: 0, width: 0, sized_for: (0, 0) }
+        Self::with_budgets(VISITED_BITS, WHOLE_TEXT_BITS)
     }
 
-    /// Start a `find_at` from `pos`: forget states of earlier calls.
+    pub(super) fn with_budgets(window_bits: usize, whole_text_bits: usize) -> Self {
+        Backtracker { jobs: Vec::new(), visited: Vec::new(), base: 0, dirty: 0, width: 0, sized_for: (0, 0), window_bits, whole_text_bits }
+    }
+
+    /// Start a `find_at` from `pos`, which is at least that of the call
+    /// before. A window over the whole text keeps what earlier calls proved;
+    /// a partial one starts over, so that it has its full width ahead of `pos`.
+    pub(super) fn resume(&mut self, n: usize, pos: usize) {
+        if self.width > self.sized_for.1 {
+            self.clear_row(n, pos);
+        } else {
+            self.reset(pos);
+        }
+    }
+
+    /// Forget the states at offset `idx` of a window over the whole text.
+    fn clear_row(&mut self, n: usize, idx: usize) {
+        let (first, end) = (idx * n, (idx + 1) * n);
+        let words = first / 64..end.div_ceil(64);
+        for (word, bits) in words.clone().zip(&mut self.visited[words]) {
+            let low = first.saturating_sub(word * 64);
+            let high = (end - word * 64).min(64);
+            *bits &= !((u64::MAX << low) & (u64::MAX >> (64 - high)));
+        }
+    }
+
+    /// Forget every state and move the window to `pos`.
     pub(super) fn reset(&mut self, pos: usize) {
         self.visited[..self.dirty.div_ceil(64)].fill(0);
         self.dirty = 0;
         self.base = pos;
     }
 
-    /// Re-base the window at `start` once it has drifted past half of it;
-    /// clearing costs no more than the exploration that dirtied the bits.
+    /// Re-base the window at `start` once it has drifted past half of it,
+    /// unless it already reaches the end of the text; clearing costs no more
+    /// than the exploration that dirtied the bits.
     pub(super) fn slide(&mut self, start: usize) {
-        if start - self.base >= self.width / 2 {
+        if start - self.base >= self.width / 2 && self.base + self.width <= self.sized_for.1 {
             self.reset(start);
         }
     }
@@ -59,11 +103,11 @@ impl Backtracker {
             return;
         }
         self.sized_for = (n, text_len);
-        self.width = (VISITED_BITS / n).min(text_len + 1);
-        let words = (self.width * n).div_ceil(64);
-        if self.visited.len() < words {
-            self.visited.resize(words, 0);
-        }
+        let whole = text_len + 1;
+        self.width = if whole.saturating_mul(n) <= self.whole_text_bits { whole } else { (self.window_bits / n).min(whole) };
+        // A new bitset, so no state of another program or text survives.
+        self.visited = vec![0; (self.width * n).div_ceil(64)];
+        (self.base, self.dirty) = (0, 0);
     }
 
     /// Mark Split state `(pc, idx)` visited; `Ok(false)` if it already was.

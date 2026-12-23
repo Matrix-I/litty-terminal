@@ -20,7 +20,7 @@ pub(super) struct Scratch {
     /// Epsilon-closure work stack; each instruction is visited once per list
     /// and pushes at most two successors, so it never reallocates.
     stack: Vec<usize>,
-    backtracker: Backtracker,
+    pub(super) backtracker: Backtracker,
 }
 
 impl Scratch {
@@ -32,6 +32,13 @@ impl Scratch {
             stack: Vec::with_capacity(2 * n + 1),
             backtracker: Backtracker::new(),
         }
+    }
+
+    /// A scratch whose backtracker has other bit budgets, so that a short text
+    /// reaches the sliding window and the PikeVM.
+    #[cfg(test)]
+    pub(super) fn with_budgets(prog: &Prog, window_bits: usize, whole_text_bits: usize) -> Self {
+        Scratch { backtracker: Backtracker::with_budgets(window_bits, whole_text_bits), ..Scratch::new(prog) }
     }
 }
 
@@ -112,7 +119,7 @@ impl Prog {
     fn find_nfa(&self, text: &str, mut pos: usize, scratch: &mut Scratch) -> Option<(usize, usize)> {
         let backtracker = &mut scratch.backtracker;
         backtracker.prepare(self, text.len());
-        backtracker.reset(pos);
+        backtracker.resume(self.insts.len(), pos);
         loop {
             let start = self.prefilter.next(text, pos)?;
             backtracker.slide(start);
