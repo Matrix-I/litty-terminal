@@ -316,7 +316,8 @@ impl Config {
         cfg
     }
 
-    /// Parse config text, returning the config and a list of human-readable errors.
+    /// Parse config text, returning the config and a list of human-readable
+    /// errors by line, the ones about no single line last.
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut cfg = Config::default();
         let mut errors = Vec::new();
@@ -326,7 +327,7 @@ impl Config {
                 Some(Ok(entry)) => entries.push((i + 1, entry)),
                 Some(Err(line)) => {
                     let line=if line.starts_with("ai-api-key") {"ai-api-key <redacted>"}else{line};
-                    errors.push(format!("line {}: expected `key = value`, got `{line}`", i + 1));
+                    errors.push((i + 1, format!("line {}: expected `key = value`, got `{line}`", i + 1)));
                 }
                 None => {}
             }
@@ -336,20 +337,21 @@ impl Config {
         if let Some(&(n, (_, value))) = entries.iter().rev().find(|(_, (k, _))| *k == "theme") {
             let name = theme_variant(value, crate::terminal::grid::color_scheme_is_dark());
             if !value.is_empty() && !cfg.apply_theme(name) {
-                errors.push(format!("line {n}: theme: unknown theme `{value}`"));
+                errors.push((n, format!("line {n}: theme: unknown theme `{value}`")));
             }
         }
         for (n, (key, value)) in entries {
             if let Err(e) = cfg.set(key, value) {
-                errors.push(format!("line {n}: {key}: {e}"));
+                errors.push((n, format!("line {n}: {key}: {e}")));
             }
         }
         if cfg.window_width.is_some() != cfg.window_height.is_some() {
-            errors.push("window-width and window-height must both be set; ignoring".into());
+            errors.push((usize::MAX, "window-width and window-height must both be set; ignoring".into()));
             cfg.window_width = None;
             cfg.window_height = None;
         }
-        (cfg, errors)
+        errors.sort_by_key(|&(line, _)| line);
+        (cfg, errors.into_iter().map(|(_, error)| error).collect())
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -1132,6 +1134,19 @@ mod tests {
         assert_eq!(problems, ["line 2: expected `key = value`, got `not a setting`", "line 3: bogus: unknown option"]);
         let prefix = format!("config {}: ", path.display());
         assert_eq!(printed, problems.iter().map(|p| format!("{prefix}{p}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn problems_are_listed_by_line_whatever_their_kind() {
+        let (_, errors) = Config::parse("bogus = 1\nnot a setting\nwindow-width = 80\ntheme = no-such-theme\nnope = 2\nalso bad");
+        assert_eq!(errors, [
+            "line 1: bogus: unknown option",
+            "line 2: expected `key = value`, got `not a setting`",
+            "line 4: theme: unknown theme `no-such-theme`",
+            "line 5: nope: unknown option",
+            "line 6: expected `key = value`, got `also bad`",
+            "window-width and window-height must both be set; ignoring",
+        ]);
     }
 
     #[test]

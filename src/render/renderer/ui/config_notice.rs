@@ -32,6 +32,23 @@ pub(in crate::render::renderer) fn geometry(lines: &[String], cols: usize, top_r
     Some(((cols - w) / 2, top_rows + (total_rows - top_rows - h) / 2, w, h))
 }
 
+/// Whether a frame let the user read any of the box at `notice` (`None`: closed
+/// or not drawn). The history popup covers it and takes the keys, so nothing
+/// counts as seen under it. The inspector, `(x0, y0, w, h)` cells, can hide
+/// all of the text in a small window. No other overlay can: the find box is
+/// three rows high, the link preview and an IME composition one, and the
+/// smallest box has three rows of text.
+pub(in crate::render::renderer) fn text_seen(
+    notice: Option<(usize, usize, usize, usize)>,
+    popup_open: bool,
+    inspector: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    let Some((x0, y0, w, h)) = notice.filter(|_| !popup_open) else { return false };
+    let (left, right) = (x0 + FRAME_COLS / 2, x0 + w - FRAME_COLS / 2);
+    let (top, bottom) = (y0 + 1, y0 + h - 1);
+    !inspector.is_some_and(|(x, y, iw, ih)| x <= left && right <= x + iw && y <= top && bottom <= y + ih)
+}
+
 /// The start of `text` that fits `room` cells, and whether an ellipsis (whose
 /// cell is reserved) must follow it.
 fn fit(text: &str, room: usize) -> (&str, bool) {
@@ -95,7 +112,7 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, tot
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, geometry};
+    use super::{fit, geometry, text_seen};
 
     fn lines(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|t| t.to_string()).collect()
@@ -127,5 +144,19 @@ mod tests {
         assert_eq!(geometry(&lines, 20, 0, 4), None, "a row short");
         assert_eq!(geometry(&lines, 20, 1, 5), None, "the bar takes a row");
         assert_eq!(geometry(&[], 80, 0, 24), None, "closed");
+    }
+
+    #[test]
+    fn a_box_under_another_overlay_was_not_seen() {
+        // Text cells: columns 29..51, rows 10..13.
+        let notice = Some((27, 9, 26, 5));
+        assert!(text_seen(notice, false, None));
+        assert!(!text_seen(None, false, None), "closed, or the window is too small");
+        assert!(!text_seen(notice, true, None), "the history popup is drawn over it");
+        assert!(!text_seen(notice, false, Some((29, 10, 51, 14))), "only the border shows beside the inspector");
+        assert!(text_seen(notice, false, Some((30, 10, 50, 14))), "a column of text shows");
+        assert!(text_seen(notice, false, Some((20, 11, 60, 13))), "the title shows");
+        assert!(text_seen(notice, false, Some((20, 0, 30, 24))), "the right part shows");
+        assert!(text_seen(notice, false, Some((20, 0, 60, 12))), "the hint shows");
     }
 }

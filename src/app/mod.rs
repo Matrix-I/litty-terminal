@@ -78,8 +78,17 @@ struct App {
 }
 
 impl App {
+    /// A benchmark run: nothing may add work to what it measures.
+    fn is_benchmark(&self) -> bool {
+        self.bench_ram_mode || self.gui_bench.is_some() || self.scroll_fps_run.is_some()
+    }
+
     /// Show what the last config loads found wrong, once per set of problems.
+    /// Not in a benchmark, whose every frame would draw the box.
     fn show_config_problems(&mut self) {
+        if self.is_benchmark() {
+            return;
+        }
         // Every window loads the same file, so the last answer is the current one.
         let loaded = self.windows.iter_mut().filter_map(|s| s.config_problems.take()).last();
         let Some(problems) = loaded.filter(|p| self.shown_config_problems.changed(p)) else { return };
@@ -98,8 +107,7 @@ impl App {
     }
 
     fn start_activation_service(&mut self) {
-        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.bench_ram_mode
-            && self.gui_bench.is_none() && self.scroll_fps_run.is_none() {
+        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.is_benchmark() {
             let proxy = self.waker.proxy.clone();
             let sink = Arc::new(move |request, reply| {
                 if let Err(AppEvent::Activation { reply, .. }) = proxy.send_event(AppEvent::Activation { request, reply })

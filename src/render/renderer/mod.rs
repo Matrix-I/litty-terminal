@@ -627,6 +627,18 @@ impl Renderer {
         ui::config_notice::geometry(lines, cols, bands, rows + bands).is_some()
     }
 
+    /// Whether a frame drawn now shows the box of config problems to the user:
+    /// open, in a window large enough, and not under another overlay.
+    pub fn config_notice_seen(&self, lines: &[String], bands: usize, history: &HistoryView<'_>, inspector: Option<&[String]>) -> bool {
+        let (cols, rows) = self.grid_size_for_tabs(bands);
+        let total_rows = rows + bands;
+        ui::config_notice::text_seen(
+            ui::config_notice::geometry(lines, cols, bands, total_rows),
+            self.history_popup_geometry(history).is_some(),
+            inspector.and_then(|lines| ui::inspector::geometry(lines, cols, bands, total_rows)),
+        )
+    }
+
     pub fn hit_test_tab_bar(&self, x_px: f64, y_px: f64, titles: &[String]) -> Option<TabBarAction> {
         let col = ((x_px - self.origin().0 as f64).max(0.0) as u32 / self.atlas.cell_w.max(1)) as usize;
         TabBarHit {
