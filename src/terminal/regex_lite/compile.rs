@@ -8,6 +8,12 @@ use super::syntax::{fold, class_matches, Ast, AssertKind, ClassItem};
 /// Maximum compiled NFA instructions to bound memory against pathological patterns.
 const MAX_INSTS: usize = 2048;
 
+/// Most class members compiling may copy, repeats expanded. Every emitted copy
+/// clones its class and scans the members for each ASCII char, so without a
+/// bound a long class under a repeat stalls the main thread for seconds.
+/// `MAX_INSTS` does not help: it counts instructions, not their size.
+const MAX_CLASS_ITEMS: usize = 16_384;
+
 /// Placeholder target patched once the successor is emitted.
 const HOLE: usize = usize::MAX;
 
@@ -79,6 +85,9 @@ pub(super) struct Prog {
 
 impl Prog {
     pub(super) fn compile(ast: &Ast) -> Result<Prog, &'static str> {
+        if class_items(ast) > MAX_CLASS_ITEMS {
+            return Err("regex pattern too complex");
+        }
         let mut comp = Compiler { insts: Vec::new(), classes: Vec::new() };
         let frag = comp.emit(ast)?;
         let match_pc = comp.push(Inst::Match)?;
@@ -87,6 +96,19 @@ impl Prog {
         let prefilter = Prefilter::build(ast, &comp.insts, &comp.classes, frag.entry);
         let required = required_literal(ast, &prefilter);
         Ok(Prog { insts: comp.insts, classes: comp.classes, start: frag.entry, linear, prefilter, required })
+    }
+}
+
+/// Class members compiling `ast` would copy. A `{0}` body counts once: it is
+/// not emitted, but the prefilter may still scan it. Saturates, since nested
+/// repeats multiply past `usize`.
+fn class_items(ast: &Ast) -> usize {
+    match ast {
+        Ast::Class { items, .. } => items.len(),
+        Ast::Concat(nodes) | Ast::Alt(nodes) => nodes.iter().map(class_items).fold(0, usize::saturating_add),
+        Ast::Rep { sub, max: Some(max), .. } => class_items(sub).saturating_mul((*max).max(1)),
+        Ast::Rep { sub, min, max: None, .. } => class_items(sub).saturating_mul(min.saturating_add(1)),
+        Ast::Empty | Ast::Char { .. } | Ast::Any { .. } | Ast::Assert(_) => 0,
     }
 }
 

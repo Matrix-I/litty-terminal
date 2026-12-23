@@ -507,6 +507,14 @@ mod tests {
     }
 
     #[test]
+    fn oversized_repeated_class_is_reported() {
+        let mut bar = SearchBar::new();
+        bar.query = format!("[{}]{{256}}", "!".repeat(65));
+        assert!(bar.compile().is_none());
+        assert!(bar.invalid);
+    }
+
+    #[test]
     fn wide_chars_and_soft_wraps_map_to_cells() {
         let mut g = Grid::new(6, 4);
         // "日本x" occupies 5 cells; "abcdefgh" soft-wraps onto the next row.
