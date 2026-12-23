@@ -91,6 +91,7 @@ pub(super) fn run_action(
     match action {
         A::Quit => s.requests.quit = true,
         A::Minimize => s.window.set_minimized(true),
+        A::ToggleFullscreen => s.window.set_fullscreen(!s.window.is_fullscreen()),
         A::OpenConfig => config::open_config_in_editor(),
         A::ReloadConfig => s.requests.reload_config = true,
         A::NewWindow => s.requests.new_window = true,
@@ -230,7 +231,7 @@ pub(super) fn run_tab_action(
                 s.window.request_redraw();
             }
         }
-        A::Quit | A::Minimize | A::OpenConfig | A::ReloadConfig | A::NewTab | A::NewWindow | A::CheckUpdate => {}
+        A::Quit | A::Minimize | A::ToggleFullscreen | A::OpenConfig | A::ReloadConfig | A::NewTab | A::NewWindow | A::CheckUpdate => {}
     }
     true
 }
@@ -297,7 +298,7 @@ mod tests {
 
     #[test]
     fn windowless_actions_ignore_window_and_tab_commands() {
-        for action in [A::Minimize, A::ReloadConfig, A::Copy, A::Paste, A::ClearScreen] {
+        for action in [A::Minimize, A::ToggleFullscreen, A::ReloadConfig, A::Copy, A::Paste, A::ClearScreen] {
             assert_eq!(windowless_action(action), WindowlessAction::Ignore, "{action:?}");
         }
     }

@@ -41,6 +41,8 @@ pub enum Action {
     HistorySearch,
     Quit,
     Minimize,
+    /// Enter full screen, or leave it.
+    ToggleFullscreen,
     OpenConfig,
     ReloadConfig,
     NewTab,
@@ -204,6 +206,8 @@ fn resolve_named(platform: Platform, key: NamedKey, m: Mods) -> Option<Action> {
         // GNOME Terminal / xterm compatibility on Linux.
         NamedKey::Insert if !mac && m.only(true, false, false, false) => Some(Action::Copy),
         NamedKey::Insert if !mac && m.only(false, false, true, false) => Some(Action::Paste),
+        // macOS has Ctrl+Cmd+F in the View menu.
+        NamedKey::F11 if !mac && m.only(false, false, false, false) => Some(Action::ToggleFullscreen),
         NamedKey::Tab if m.ctrl && !m.alt && !m.sup =>Some(if m.shift { Action::PrevTab } else { Action::NextTab }),
         NamedKey::PageUp if m.ctrl && !m.shift && !m.alt => Some(Action::PrevTab),
         NamedKey::PageDown if m.ctrl && !m.shift && !m.alt => Some(Action::NextTab),
@@ -352,6 +356,7 @@ pub fn parse_binding(s: &str) -> Result<Binding, String> {
         "open_config" => Action::OpenConfig,
         "reload_config" => Action::ReloadConfig,
         "toggle_minimize" | "minimize" => Action::Minimize,
+        "toggle_fullscreen" => Action::ToggleFullscreen,
         "previous_tab" => Action::PrevTab,
         "next_tab" => Action::NextTab,
         "last_tab" => Action::SelectTab(8),
@@ -1332,6 +1337,42 @@ mod tests {
     }
 
     #[test]
+    fn full_screen_is_plain_f11_on_linux_only() {
+        let f11 = Key::Named(NamedKey::F11);
+        assert_eq!(linux(&f11, NONE), Some(Action::ToggleFullscreen));
+        assert_eq!(resolve(Platform::Linux, &f11, NONE, true), Some(Action::ToggleFullscreen), "alternate screen");
+        let shift = Mods { shift: true, ..NONE };
+        let alt = Mods { alt: true, ..NONE };
+        for m in [shift, alt, CTRL, CTRL_SHIFT, CTRL_ALT, CMD, CMD_SHIFT] {
+            assert_eq!(linux(&f11, m), None, "{m:?} + F11 belongs to the program");
+        }
+        // macOS has Ctrl+Cmd+F in the View menu.
+        for m in [NONE, shift, alt, CTRL, CMD] {
+            assert_eq!(mac(&f11, m), None, "{m:?} + F11 on macOS");
+        }
+    }
+
+    #[test]
+    fn full_screen_key_works_in_the_find_box_and_history_bar() {
+        let f11 = Key::Named(NamedKey::F11);
+        assert_eq!(
+            find_box_key(Platform::Linux, &[], &f11, &f11, NONE, false),
+            FindBoxKey::Box(Some(Action::ToggleFullscreen))
+        );
+        assert_eq!(history_bar_action(Platform::Linux, &[], &f11, &f11, NONE), Some(Action::ToggleFullscreen));
+    }
+
+    #[test]
+    fn unbinding_f11_gives_it_back_to_the_program() {
+        let f11 = Key::Named(NamedKey::F11);
+        let binds = vec![(parse_trigger("f11").unwrap(), parse_binding("unbind").unwrap())];
+        let user = user_binding(&binds, &f11, &f11, NONE);
+        assert_eq!(user, Some(&Binding::Unbind));
+        assert_eq!(effective_action(user, linux(&f11, NONE)), None);
+        assert_eq!(encode(Platform::Linux, &f11, None, NONE, false), Some(b"\x1b[23~".to_vec()));
+    }
+
+    #[test]
     fn ai_cancel_preserves_platform_copy_shortcuts() {
         let key=Key::Character("c".into());
         for platform in [Platform::MacOs,Platform::Linux] {
@@ -1490,6 +1531,7 @@ mod tests {
 
         assert_eq!(parse_binding("new_tab").unwrap(), Binding::Action(Action::NewTab));
         assert_eq!(parse_binding("new_window").unwrap(), Binding::Action(Action::NewWindow));
+        assert_eq!(parse_binding("toggle_fullscreen").unwrap(), Binding::Action(Action::ToggleFullscreen));
         assert_eq!(parse_binding("inspector:toggle").unwrap(), Binding::Action(Action::ToggleInspector));
         assert_eq!(parse_binding("goto_tab:3").unwrap(), Binding::Action(Action::SelectTab(2)));
         assert_eq!(parse_binding("new_split:down").unwrap(), Binding::Action(Action::SplitDown));
