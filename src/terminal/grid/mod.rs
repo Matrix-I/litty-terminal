@@ -303,12 +303,22 @@ impl Grid {
     }
 
     pub fn cursor_pos(&self) -> Option<(usize, usize)> {
-        if !self.modes.cursor_visible {
-            return None;
-        }
+        let (col, row) = self.cursor_viewport_cell();
+        (self.modes.cursor_visible && row < self.rows).then_some((col, row))
+    }
+
+    /// Where typed text goes, as `(col, row)`: the cursor's cell even while it is
+    /// hidden, on the last row when scrollback has pushed it below the viewport.
+    pub fn input_pos(&self) -> (usize, usize) {
+        let (col, row) = self.cursor_viewport_cell();
+        (col, row.min(self.rows - 1))
+    }
+
+    /// The cursor's `(col, row)` in viewport rows; `row` is `rows` or more when
+    /// it is scrolled out of view.
+    fn cursor_viewport_cell(&self) -> (usize, usize) {
         let off = if self.alt_active { 0 } else { self.display_offset };
-        let r = self.cur.row + off;
-        (r < self.rows).then(|| (self.cur.col.min(self.cols - 1), r))
+        (self.cur.col.min(self.cols - 1), self.cur.row + off)
     }
 
     // ------------------------------------------------------------------
