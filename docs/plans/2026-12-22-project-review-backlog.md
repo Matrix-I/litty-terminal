@@ -229,12 +229,13 @@ was not checked.
   `automountServiceAccountToken: false` in YAML, and the text between two
   `&'static` after `token:`. Fix: leave numbers, booleans, types and file
   positions alone, without sending more secrets.
-- [ ] **RV-88** (Low, M, run) — forms that are still sent and that the guide does
-  not name: a secret before its key id, `KEY%3Asecret`,
-  `$config['password'] = '...'`, `define('DB_PASSWORD', '...')`, triple quotes,
-  a value with two joined strings that both hold a space, and in the forms of RV-79 what follows a literal `\n`, `\r` or `\t`. In a
-  compacted chat also quotes escaped twice, and a name and its value in
-  separate blocks. Fix the common ones, name the others in the guide.
+- [ ] **RV-88** (Low, M, run) — secrets in these forms are still sent. Not named
+  in the guide: a secret before its key id, `KEY%3Asecret`,
+  `$config['password'] = '...'`, `define('DB_PASSWORD', '...')`, triple quotes;
+  in a compacted chat also quotes escaped twice, and a name and its value in
+  separate blocks. Named there: names with a space (`API KEY = ...`), two joined
+  strings that both hold a space, and what follows a literal `\n`, `\r` or `\t`
+  in some values. Fix the common ones, name the others in the guide.
 
 ## 9. Performance guards
 
