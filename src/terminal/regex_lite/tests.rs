@@ -290,6 +290,11 @@ fn unanchored_scan_is_linear_on_failing_patterns() {
     assert!(Regex::new(r"\w+@").unwrap().find_at(&text, 0).is_none());
 }
 
+/// Without the window over the whole text, so that a long one overflows.
+fn sliding_scratch(prog: &compile::Prog) -> Scratch {
+    Scratch::with_budgets(prog, super::backtrack::VISITED_BITS, 0)
+}
+
 #[test]
 fn backtracker_overflow_falls_back_to_the_pikevm() {
     // ~1500 instructions leave the visited window ~1400 offsets wide, and the
@@ -297,12 +302,26 @@ fn backtracker_overflow_falls_back_to_the_pikevm() {
     let re = Regex::new("[ab]*(?:c{0,250}){2}z").unwrap();
     let Engine::Nfa(prog) = &re.engine else { panic!("expected an NFA") };
     let text = format!("{}z", "ab".repeat(5_000));
-    let mut backtracker = super::backtrack::Backtracker::new();
-    backtracker.prepare(prog, text.len());
-    backtracker.reset(0);
-    assert!(matches!(backtracker.run(prog, &text, 0), Err(super::backtrack::Overflow)));
+    let mut scratch = sliding_scratch(prog);
+    scratch.backtracker.prepare(prog, text.len());
+    scratch.backtracker.reset(0);
+    assert!(matches!(scratch.backtracker.run(prog, &text, 0), Err(super::backtrack::Overflow)));
+    assert_eq!(prog.find_at(&text, 0, &mut scratch), Some((0, text.len())));
     assert_eq!(re.find_at(&text, 0).map(|m| m.range()), Some(0..text.len()));
     assert_eq!(re.find_iter(&text).count(), 1);
+}
+
+/// A run cut off by `Overflow` has marked states it never finished, so the
+/// next search of a sliding window has to forget all of them.
+#[test]
+fn the_states_of_an_overflowed_run_are_forgotten() {
+    let prog = nfa("(?:a|b)*z");
+    let text = "ababababz";
+    let mut scratch = Scratch::with_budgets(&prog, 4 * prog.insts.len(), 0);
+    scratch.backtracker.prepare(&prog, text.len());
+    scratch.backtracker.reset(0);
+    assert!(scratch.backtracker.run(&prog, text, 0).is_err(), "the window no longer overflows");
+    assert_eq!(prog.find_at(text, 0, &mut scratch), Some((0, text.len())));
 }
 
 #[test]
@@ -625,9 +644,8 @@ fn the_work_of_a_search_is_linear_in_the_text() {
 }
 
 /// The app lists every match with `find_iter`, so the whole walk has to be
-/// linear too, for the patterns here. Others are not, and are not covered: in
-/// `\w*[@#]|a` each search reads to the end of the text for its first branch
-/// before taking the `a`, so walking all matches is quadratic (on the backlog).
+/// linear too. Here each search stops near its match; the next test has those
+/// that read far past it.
 #[test]
 fn the_work_of_listing_all_matches_grows_with_the_text() {
     const PATTERNS: [&str; 7] = [r"\w+[@#]", r"\w+", "[ab]", "(a|b)+", r"\d+|ab", "[^yz]*[yz]", r"\b\w+"];
@@ -648,6 +666,101 @@ fn the_work_of_listing_all_matches_grows_with_the_text() {
     }
 }
 
+/// RV-95: a higher-priority branch reads to the end of the run before each
+/// short match is taken, so listing every match must not repeat that for each
+/// of them.
+#[test]
+fn listing_all_matches_is_linear_when_an_earlier_branch_reads_ahead() {
+    const PATTERNS: [&str; 9] = [r"\w*[@#]|a", r"\w*[@#]|", r"(?:\w*[@#])?", "[^@]*[@#]|a", ".*?[@#]|a", ".*[@#]|a", r"a(?:\w*[@#])?", r"a\w*[@#]|a", r"\w*?[@#]|a"];
+    for pattern in PATTERNS {
+        let re = Regex::new(pattern).unwrap();
+        // One run, and words over many lines, which `[^@]` reads across.
+        for unit in ["a", "a bad day\n"] {
+            let cost = |units: usize| {
+                let text = unit.repeat(units);
+                let (found, cost) = crate::test_cost::measure(|| re.find_iter(&text).count());
+                assert!(found >= units, "{pattern:?} on {unit:?}: {found} matches");
+                cost
+            };
+            let (once, twice) = (cost(2_000 / unit.len()), cost(4_000 / unit.len()));
+            // About 2 when linear, 4 when each search reads the rest of the text.
+            assert!(once > 0 && twice <= 3 * once, "{pattern:?} on {unit:?}: {once} then {twice}");
+        }
+    }
+}
+
+/// A line longer than the sliding window still gets one window over all of
+/// it, not a PikeVM pass to the end of the line for every match.
+#[test]
+fn a_line_past_the_sliding_window_is_listed_in_linear_work() {
+    const CHARS: usize = 300_000;
+    let pattern = r"\w*[@#]|a";
+    let insts = nfa(pattern).insts.len();
+    assert!(CHARS > super::backtrack::VISITED_BITS / insts, "the text fits the sliding window");
+    let re = Regex::new(pattern).unwrap();
+    let text = "a".repeat(CHARS);
+    // A few matches are enough: without the window each costs a whole pass.
+    let (found, cost) = crate::test_cost::measure(|| re.find_iter(&text).take(50).count());
+    assert_eq!(found, 50);
+    assert!(cost <= 8 * insts as u64 * (CHARS as u64 + 1), "{cost} steps for {insts} instructions");
+}
+
+/// `find_iter` as it would be if no search saw what an earlier one visited.
+fn ranges_with_fresh_scratch(re: &Regex, text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut matches = re.find_iter(text);
+    std::iter::from_fn(|| {
+        matches.scratch = None;
+        matches.next().map(|m| m.range())
+    })
+    .collect()
+}
+
+/// `find_iter` with a sliding window `width` offsets wide and no window over
+/// the whole text.
+fn ranges_with_window(re: &Regex, text: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    let mut matches = re.find_iter(text);
+    if let Engine::Nfa(prog) = &re.engine {
+        matches.scratch = Some(Scratch::with_budgets(prog, width * prog.insts.len(), 0));
+    }
+    matches.map(|m| m.range()).collect()
+}
+
+#[test]
+fn keeping_visited_states_between_searches_changes_no_match() {
+    let mut r = Rng::new(0x95_F1AD);
+    let mut matched = 0;
+    for _ in 0..rounds(3000) {
+        // Half of them read ahead on a preferred branch before a shorter one.
+        let pattern = match r.below(2) {
+            0 => random_pattern(&mut r, 3),
+            _ => format!("(?:{})*[x1]|{}", random_pattern(&mut r, 1), random_pattern(&mut r, 1)),
+        };
+        let Ok(re) = Regex::with_options(&pattern, r.below(2) == 0, true) else { continue };
+        let text = random_text(&mut r, 40);
+        let want = ranges_with_fresh_scratch(&re, &text);
+        let got: Vec<_> = re.find_iter(&text).map(|m| m.range()).collect();
+        assert_eq!(got, want, "{pattern:?} on {text:?}");
+        // Narrow enough to slide, then to overflow.
+        for width in [12, 2] {
+            assert_eq!(ranges_with_window(&re, &text, width), want, "{pattern:?} on {text:?}, window of {width}");
+        }
+        matched += want.len();
+    }
+    assert!(matched > 0, "nothing matched: the generator is wrong");
+}
+
+/// The first search leaves the loop's state visited at offset 1, where the
+/// second starts: kept, it would hide the empty match there and let `b` match.
+#[test]
+fn the_states_at_the_start_of_a_search_are_forgotten() {
+    // The second pattern has rows wider than one word of the bitset.
+    for pattern in ["a*|b", "a*|b|z{100}"] {
+        let re = Regex::new(pattern).unwrap();
+        let got: Vec<_> = re.find_iter("ab").map(|m| m.range()).collect();
+        assert_eq!(got, [0..1, 2..2], "{pattern}");
+    }
+}
+
 /// The same bound where the visited window is too small and the PikeVM takes over.
 #[test]
 fn the_work_of_the_pikevm_fallback_is_linear_in_the_text() {
@@ -656,11 +769,11 @@ fn the_work_of_the_pikevm_fallback_is_linear_in_the_text() {
     let insts = prog.insts.len() as u64;
     let cost = |pairs: usize| {
         let text = format!("{}z", "ab".repeat(pairs));
-        let mut backtracker = super::backtrack::Backtracker::new();
-        backtracker.prepare(&prog, text.len());
-        backtracker.reset(0);
-        assert!(backtracker.run(&prog, &text, 0).is_err(), "the backtracker no longer overflows");
-        let (found, whole) = crate::test_cost::measure(|| prog.find_at(&text, 0, &mut Scratch::new(&prog)));
+        let mut scratch = sliding_scratch(&prog);
+        scratch.backtracker.prepare(&prog, text.len());
+        scratch.backtracker.reset(0);
+        assert!(scratch.backtracker.run(&prog, &text, 0).is_err(), "the backtracker no longer overflows");
+        let (found, whole) = crate::test_cost::measure(|| prog.find_at(&text, 0, &mut sliding_scratch(&prog)));
         assert_eq!(found, Some((0, text.len())));
         let mut scratch = Scratch::new(&prog);
         let (_, pike) = crate::test_cost::measure(|| prog.find_pike(&text, 0, &mut scratch));

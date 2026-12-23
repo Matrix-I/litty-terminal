@@ -16,6 +16,10 @@
 //! Matching is a single-pass PikeVM ([`exec`]) that only starts threads where
 //! a SIMD prefilter ([`prefilter`], [`simd`]) finds a possible match start.
 //! Patterns without metacharacters skip the NFA entirely.
+//!
+//! Listing all matches is linear in the text while `(text bytes + 1) * NFA
+//! instructions` fits 2^27 bits (about 19 MB of text at 7 instructions, 64 KB
+//! at the 2048 limit); past that, a pattern like `\w*[@#]|a` is quadratic.
 
 mod backtrack;
 mod compile;
