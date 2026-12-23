@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-03.
-**State:** fixing is on hold (maintainer, 2026-12-22); the hold was lifted for
-RV-01 and RV-02 only, both fixed on `fix/non-us-keyboard`, not merged.
-RV-24 is closed: a re-run showed it was machine load.
+**Next up:** RV-30, RV-21, RV-15 and RV-27 (in progress, one PR each).
+**State:** the maintainer releases items for fixing one by one. Merged so far:
+RV-01 to RV-05, RV-12, RV-17 and RV-20. RV-24 is closed: a re-run showed it
+was machine load.
 
 ## How to use
 
@@ -31,17 +31,17 @@ was not checked.
 
 | # | Group | Worst | Effort | Items | Done |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Keyboard on non-US layouts | High | S–M | 2 | 0 |
-| 2 | Bounded image and colour work | Medium | M | 4 | 0 |
-| 3 | Linux shader drift | Medium | S–M | 2 | 0 |
-| 4 | Docs match reality | Medium | S | 6 | 0 |
+| 1 | Keyboard on non-US layouts | High | S–M | 2 | 2 |
+| 2 | Bounded image and colour work | Medium | M | 4 | 3 |
+| 3 | Linux shader drift | Medium | S–M | 2 | 1 |
+| 4 | Docs match reality | Medium | S | 6 | 1 |
 | 5 | Terminal protocol gaps | Medium | S | 2 | 0 |
-| 6 | macOS IME position | Medium | S–M | 1 | 0 |
+| 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
-| 8 | Privacy: history and AI | Medium | S | 2 | 0 |
-| 9 | Performance guards | Medium | S–M | 4 | 1 |
+| 8 | Privacy: history and AI | Medium | S | 2 | 1 |
+| 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 4 | 0 |
-| 11 | Low priority | Low | S–M | 19 | 0 |
+| 11 | Low priority | Low | S–M | 28 | 0 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
@@ -55,13 +55,14 @@ was not checked.
   drop `naga` (custom shaders, about 1.4 MB), or raise the budget?
 - [ ] **D3** — RV-16: answer an OSC 52 read with an empty reply, or stop
   advertising `Ms`? Reading the clipboard stays refused either way.
-- [ ] **D4** — RV-20: when a deleted entry belongs to another shell's history
+- [x] **D4** — RV-20: when a deleted entry belongs to another shell's history
   file, only report it, or delete it there too? Editing only the active
   shell's file was a deliberate choice (`docs/plans/0.5.0.md`).
+  Decided 2026-12-23 (maintainer): only report it.
 
 ## 1. Keyboard on non-US layouts
 
-- [ ] **RV-01** (High, S, both platforms, code + run) — Ctrl+letter sends
+- [x] **RV-01** (High, S, both platforms, code + run) — Ctrl+letter sends
   nothing on a non-Latin layout (Russian, Greek, Hebrew, Arabic), so Ctrl+C
   cannot interrupt a program. `encode` in `src/keymap.rs:611` accepts only
   ASCII and returns `None` otherwise. The macOS system layouts give U+0441,
@@ -69,35 +70,40 @@ was not checked.
   Fix: fall back to the key's US position (`us_layout_char`,
   `src/keymap.rs:1016`). Test-plan case C-24 covers this and was never run;
   check there whether Linux Ctrl+Shift shortcuts fail the same way.
-  Fixed on `fix/non-us-keyboard`, not merged. Real key presses on a foreign
-  layout are still a manual check.
-- [ ] **RV-02** (High, M, macOS, code + run) —
+  Merged 2026-12-22 (#200). Real key presses on a foreign layout are still a
+  manual check.
+- [x] **RV-02** (High, M, macOS, code + run) —
   Option+letter works neither as Meta nor as text: `encode` prefixes ESC to
   the composed character (`src/platform/macos/native/events.rs:198`,
   `src/keymap.rs:624`). US Option+B sends `ESC ∫`; German Option+L sends
   `ESC @`, so `@` cannot be typed at a prompt. The system layouts confirm
   those characters. Dead keys are fine.
-  Fixed on `fix/non-us-keyboard`, not merged. Real key presses on a foreign
-  layout are still a manual check.
+  Merged 2026-12-22 (#200). Real key presses on a foreign layout are still a
+  manual check.
 
 ## 2. Bounded image and colour work
 
-- [ ] **RV-03** (Medium, M, code + run) — Kitty `a=c` composes a whole image
+- [x] **RV-03** (Medium, M, code + run) — Kitty `a=c` composes a whole image
   under the grid lock with no limit (`src/terminal/graphics/animation.rs:186`;
   lock per 8 KB chunk, `src/terminal/pty.rs:154`). 55 ms per command for a
   4096x4096 image (up to 246 ms on a loaded machine) and hundreds fit in one
   chunk, so hostile output can freeze every window.
   Fix: a pixel budget, or compose off the lock through `ImageJob`.
-- [ ] **RV-04** (Medium, S–M, code + run) — every scrolled line rescans all
+  Merged 2026-12-23 (#205): `a=c` and `a=f` compose off the lock, without a
+  pixel budget. A flood still keeps its own pane busy.
+- [x] **RV-04** (Medium, S–M, code + run) — every scrolled line rescans all
   images x placements while any image is in scrollback
   (`src/terminal/grid/storage.rs:246`, `src/terminal/graphics/store.rs:248`).
   0.12–0.18 ms per line at 1,024 images; affects normal use with many sixel
   plots.
   Fix: prune only when the first retained line passes a placement's end.
-- [ ] **RV-05** (Medium, S, code + run) — a 20-byte sixel costs 14 s of CPU
+  Merged 2026-12-23 (#204): the search runs only after a removal, or when an
+  image may have lost its last placement.
+- [x] **RV-05** (Medium, S, code + run) — a 20-byte sixel costs 14 s of CPU
   (38 s on a loaded machine): near the pixel cap the canvas grows one column
   at a time (`src/terminal/graphics/sixel.rs:156`). Only that pane stalls.
   Fix: grow geometrically up to the cap.
+  Merged 2026-12-23 (#202).
 - [ ] **RV-06** (Low, S–M, code) — each OSC 4 that changes a colour scans the
   whole scrollback (`src/terminal/grid/colors.rs:322`).
   Fix: collect the pairs and apply them once per chunk.
@@ -125,9 +131,11 @@ was not checked.
 - [ ] **RV-11** (Low, S) — `docs/development/architecture.md:21`,
   `docs/guide/features.md:3` and `src/main.rs:1` still describe `wgpu` and
   `winit`, both removed. The architecture page also omits the layers.
-- [ ] **RV-12** (Medium, S) — `docs/guide/configuration.md:56,121` documents
+- [x] **RV-12** (Medium, S) — `docs/guide/configuration.md:56,121` documents
   `confirm-close-surface = running | never`; the parser rejects both
   (`src/config.rs:542`). Accept them as aliases or fix the page.
+  Merged 2026-12-23 (#201): `running` is `true` and `never` is `false`.
+  Closing a window by hand with `never` is still a manual check.
 - [ ] **RV-13** (Low, S) — `bell-audio-path` is documented as defaulting to
   System Glass but has no default, so `bell-features = audio` alone is silent;
   `bell-features = system` does nothing on Linux and the page does not say so.
@@ -148,12 +156,14 @@ was not checked.
 
 ## 6. macOS IME position
 
-- [ ] **RV-17** (Medium, S–M, code) — the candidate window does not follow the
+- [x] **RV-17** (Medium, S–M, code) — the candidate window does not follow the
   cursor: `set_ime_cursor_area` is a no-op
   (`src/platform/macos/native/window.rs:686`) and `firstRectForCharacterRange`
   returns the window frame (`src/platform/macos/native/view.rs:410`). The
   full-test backlog accepted this for the bars only; it affects the prompt
   too. Matters for Chinese, Japanese and Korean input.
+  Merged 2026-12-23 (#203). The position given to AppKit was checked in the
+  running app; a real input method is still a manual check.
 
 ## 7. Release gates
 
@@ -165,11 +175,13 @@ was not checked.
 
 ## 8. Privacy: history and AI
 
-- [ ] **RV-20** (Medium, S, **needs decision D4**, code) — deleting a history
+- [x] **RV-20** (Medium, S, code) — deleting a history
   entry reports success when nothing was removed: `src/terminal/history.rs:287`
   discards the `false` result. Happens for an entry from another shell's file,
   and for a command zsh has not written yet. The entry, possibly a password,
   stays on disk and comes back.
+  Merged 2026-12-23 (#206), with D4. Known limits are listed in the PR; two of
+  them are RV-67 and RV-68.
 - [ ] **RV-21** (Low, S, code) — AI redaction misses JSON such as
   `"api_key": "..."`: the closing quote stops the match
   (`src/ai/redact.rs:285`).
@@ -259,6 +271,34 @@ Take these when working nearby.
 - [ ] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
   chord (Linux, and macOS with option-as-alt; `src/app/search_ui.rs`).
 
+Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
+
+- [ ] **RV-60** (S, run) — a sixel without a size hint is refused when its
+  padded canvas passes the pixel cap, although the image is under it
+  (5000x2052, 3000x4098). With a hint it is accepted
+  (`src/terminal/graphics/sixel.rs`).
+- [ ] **RV-61** (unknown, run) — 60,000 sixels drawn over each other at one
+  position peak at about 1.46 GB, then drop to about 270 MB when idle. Same
+  before and after RV-04; the cause was not investigated.
+- [ ] **RV-62** (S, code) — storing a decoded image copies it once under the
+  grid lock (`Store::insert`), about 0.65 ms for 4096x4096. Build the `Arc` in
+  the image job.
+- [ ] **RV-63** (S, code) — `prune_dead_virtuals`
+  (`src/terminal/grid/images.rs`) scans the whole history.
+- [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
+  `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
+  `NSIntegerMax`.
+- [ ] **RV-65** (S, code) — the text being composed is not drawn while the
+  program hides the cursor (`src/render/renderer/frame.rs`).
+- [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
+  opens at the logical column, not the drawn one (`src/app/window.rs`).
+- [ ] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
+  behind if reading its metadata fails just before the rename
+  (`remove_command_from_file_using`, `src/terminal/history.rs`).
+- [ ] **RV-68** (S, code) — an existing `$HISTFILE` is edited whatever shell
+  runs in the pane, so an inherited one can belong to another shell. This is
+  the one way left around D4.
+
 ## 12. Not reviewed or measured yet
 
 - [ ] **RV-44** — review X11, XIM, Wayland, portal and `notify_bus` end to end.
@@ -313,3 +353,5 @@ stack (`CSI 22/23 t`), DECSTR, DECKPAM and mode 2048.
 | 2026-12-22 | Second pass over all items: code re-read, encoder and image costs re-run, macOS key layouts queried | RV-24 closed; numbers or scope corrected in RV-03, -04, -05, -07, -15, -28, -31, -36 |
 | 2026-12-22 | `+bench-perf` again, 3 runs at load 8 | Passed 3 of 3; 660k–759k lines/s |
 | 2026-12-22 | Added group 13 (RV-50 to RV-54) after checking each against the code | 5 improvements, not started |
+| 2026-12-23 | Merged RV-12, -17, -04, -05, -03 and -20 (#201 to #206), each with an independent review except RV-12 | `cargo test` on macOS with all six: 1,162 passed, 0 failed, 20 ignored; CI passed on macOS and Linux |
+| 2026-12-23 | Added RV-60 to RV-68, found during those fixes | Not started |
