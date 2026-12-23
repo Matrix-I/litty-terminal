@@ -474,6 +474,17 @@ impl Window {
         }
     }
 
+    /// Ask the window system to enter or leave full screen. It may take a
+    /// moment or refuse; `is_fullscreen` tells what it did.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        match &self.0 {
+            #[cfg(target_os = "macos")]
+            WindowInner::Native(w) => w.set_fullscreen(fullscreen),
+            #[cfg(target_os = "linux")]
+            WindowInner::NativeLinux(w) => w.set_fullscreen(fullscreen),
+        }
+    }
+
     pub fn set_title(&self, title: &str) {
         match &self.0 {
             #[cfg(target_os = "macos")]

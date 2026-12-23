@@ -164,6 +164,18 @@ def main():
             print('PASS X11 closed window is destroyed', flush=True)
             run('xdotool', 'windowactivate', '--sync', normal)
 
+            def full_screen():
+                return '_NET_WM_STATE_FULLSCREEN' in run('xprop', '-id', normal, '_NET_WM_STATE').stdout
+
+            # Full screen is the window manager's to grant, so its property is
+            # the evidence. The key is Litty's: the program must not see it.
+            assert not full_screen(), 'the window starts out of full screen'
+            for entered in [True, False]:
+                sent = press('F11')
+                assert sent == b'', f'F11 reached the program: {sent!r}'
+                wait_for(full_screen, lambda on: on == entered, f'full screen {entered} after F11')
+            print('PASS X11 F11 enters and leaves full screen', flush=True)
+
             assert mods(press('ctrl+a'), 97) == 4
             press('Caps_Lock')
             assert mods(press('ctrl+a'), 97) == 4 + 64

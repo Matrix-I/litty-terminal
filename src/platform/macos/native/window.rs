@@ -623,6 +623,17 @@ impl NativeWindow {
         }
     }
 
+    /// AppKit only has a toggle, so ask for it when the state differs.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        if self.is_fullscreen() == fullscreen {
+            return;
+        }
+        // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
+        unsafe {
+            msg_send!(self.inner.ns_window, c"toggleFullScreen:", std::ptr::null_mut::<c_void>() => Id);
+        }
+    }
+
     pub fn set_title(&self, title: &str) {
         // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {

@@ -334,10 +334,9 @@ impl NativeWindow {
         self.inner.lock().inner_size = granted;
     }
 
-    /// Ask the window manager for fullscreen. No app action calls this
-    /// yet. The state is only recorded when the window manager reports it
-    /// through `observe`: it may refuse or ignore the request.
-    #[allow(dead_code)]
+    /// Ask the window manager for fullscreen. The state is only recorded
+    /// when the window manager reports it through `observe`: it may refuse
+    /// or ignore the request.
     pub fn set_fullscreen(&self, fullscreen: bool) {
         match self.backend() {
             Some(Backend::X11(x11)) => x11.set_fullscreen(fullscreen),

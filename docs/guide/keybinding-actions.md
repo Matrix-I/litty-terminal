@@ -21,6 +21,7 @@ when Shift is held for it (Ctrl+Shift+`=` on a US layout).
 | `close_surface` / `close_tab` | Close active pane (or tab if last pane) |
 | `quit` | Quit terminal application |
 | `toggle_minimize` / `minimize` | Minimize window |
+| `toggle_fullscreen` | Enter or leave full screen |
 | `new_split:right` / `new_split:down` | Split active pane vertically (right) or horizontally (down) |
 | `goto_split:left\|right\|up\|down\|next\|previous` | Move focus spatially across split panes |
 | `resize_split:left\|right\|up\|down` | Move the active pane's split divider one cell in the named direction (a trailing amount, as in `resize_split:left,10`, is ignored) |

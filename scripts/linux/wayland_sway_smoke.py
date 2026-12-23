@@ -18,7 +18,9 @@ it reads from the terminal:
   side) and leaves floating ones to the client, so Litty's own title band
   must come and go with it: the terminal loses rows when the window floats
   and gets them back when it is tiled again.
+- full screen: F11 enters and leaves it, as sway's own tree reports.
 """
+import json
 import os
 import pathlib
 import re
@@ -212,6 +214,21 @@ done
             restored = floating(False, '2', lambda r: r == tiled[0])
             assert restored == tiled, (tiled, restored)
             print(f'PASS Wayland title band follows the compositor\'s frame ({tiled[0]} rows tiled, {framed[0]} floating)', flush=True)
+
+            def full_screen():
+                """sway's `fullscreen_mode` of Litty's window: 0 none, 1 workspace."""
+                tree = subprocess.run(['swaymsg', '-s', str(ipc), '-t', 'get_tree'], env=env, check=True,
+                                      timeout=20, stdout=subprocess.PIPE).stdout
+                nodes = [json.loads(tree)]
+                for node in nodes:
+                    nodes += node.get('nodes', []) + node.get('floating_nodes', [])
+                return [node['fullscreen_mode'] for node in nodes if node.get('pid') == app.pid]
+
+            assert full_screen() == [0], full_screen()
+            for mode in [1, 0]:
+                typing('-k', 'F11')
+                wait_for(full_screen, lambda modes: modes == [mode], f'fullscreen_mode {mode} after F11')
+            print('PASS Wayland F11 enters and leaves full screen', flush=True)
 
             quit_flag.touch()
             code = app.wait(timeout=20)
