@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-69, then RV-70: both were found while fixing RV-21 and RV-30.
+**Next up:** RV-78, then RV-79: AI redaction still sends some secrets.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27 and RV-30. RV-24 is
-closed: a re-run showed it was machine load.
+RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30, RV-69, RV-70
+and RV-77. RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -38,10 +38,10 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
-| 8 | Privacy: history and AI | Medium | S | 3 | 2 |
+| 8 | Privacy: history and AI | Medium | S–M | 8 | 4 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 4 | 1 |
-| 11 | Low priority | Low | S–M | 35 | 1 |
+| 11 | Low priority | Low | S–M | 37 | 2 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
@@ -189,10 +189,32 @@ was not checked.
   (`src/ai/redact.rs:285`).
   Merged 2026-12-23 (#209). The PR lists what is still sent; the worst of it
   is RV-69.
-- [ ] **RV-69** (Medium, S, run) — AI redaction takes an unquoted secret name
+- [x] **RV-69** (Medium, S, run) — AI redaction takes an unquoted secret name
   for the value of the one before it, as in `{secrets: {password:"..."}}` or
   `token=abcd,secret:"..."`: it reports one removal and still sends the
   secret (`src/ai/redact.rs`).
+  Merged 2026-12-23 (#214).
+- [x] **RV-77** (Medium, S, run) — after the word `bearer`, the filter takes a
+  secret's name for the token and sends its value: `token_type: bearer`, then
+  `access_token: ...` on the next line.
+  Merged 2026-12-23 (#215). The PR lists what is hidden in addition, and one
+  rare shape of which it now keeps the end.
+- [ ] **RV-78** (Medium, S, run) — the second half of a key pair is sent:
+  `AKIA...:<secret>` and `ghp_...:<secret>` lose only the first part, and a
+  removal is reported (`redact_aws_keys`, `redact_github_tokens`). Treat their
+  markers as names, as RV-77 does for `bearer`.
+- [ ] **RV-79** (Medium, M, run) — values in these forms are sent whole or in
+  part (`redact_assignments`, `parse_assignment_value`):
+  - after `[`, `:=` or `=>`; inside `$(echo ...)`; after an escaped space
+  - on the line after `access_token: |` or after a quoted name
+  - without quotes after a quoted name; with a quote that is never closed
+  - right after an unquoted part: `token=abcd"..."`, `{secrets: {db:"..."}}`
+  - after the name `"Bearer access_token"`
+- [ ] **RV-80** (Medium, M, run) — when a long conversation is compacted, a
+  secret in escaped quotes (`access_token=\"...\"`) in the assistant's own
+  reply is sent again (`compact`, `src/ai/mod.rs`). The other paths are clean.
+- [ ] **RV-81** (Low, S, run) — a private key without its end line is sent when
+  a `[REDACTED:...]` marker follows it (`redact_private_keys`).
 
 ## 9. Performance guards
 
@@ -313,9 +335,11 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 
 Found while fixing RV-15, RV-21, RV-27 and RV-30:
 
-- [ ] **RV-70** (S, run) — find patterns have no length limit and compile on
+- [x] **RV-70** (S, run) — find patterns have no length limit and compile on
   the main thread at every refresh: a 1 MiB character class with `{256}`
   freezes the app for 15 s (`src/terminal/regex_lite/`).
+  Merged 2026-12-23 (#213): too large repeated classes are refused. What is
+  left is RV-82 and RV-83.
 - [ ] **RV-71** (S, run) — eight nested `){256}` closed by `){0}` overflow a
   multiplication in the find prefilter and panic in debug builds
   (`src/terminal/regex_lite/prefilter.rs:280`). Release builds are right.
@@ -334,6 +358,14 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   (it passes when run with few others) and
   `narrow_tabs_are_drawn_where_they_can_be_clicked`. CI on x86-64 passes; the
   cause was not investigated.
+
+Found while fixing RV-70:
+
+- [ ] **RV-82** (S, run) — a large class is slow on text that is not ASCII:
+  16,384 members take 3.1 s on 1.4 MB (`src/terminal/regex_lite/`).
+- [ ] **RV-83** (S, run) — a pasted find pattern has no length limit: a 16 MiB
+  line costs 118 ms at each refresh, and the compile time is not counted in
+  the find pacing (`last_cost`).
 
 ## 12. Not reviewed or measured yet
 
@@ -394,3 +426,5 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Added RV-60 to RV-68, found during those fixes | Not started |
 | 2026-12-23 | Merged RV-15, -21, -30 and -27 (#208 to #211), each with an independent review | `cargo test` on macOS with all four: 1,185 passed, 0 failed, 20 ignored; CI passed on macOS and Linux |
 | 2026-12-23 | Added RV-69 to RV-76, found during those fixes | Not started |
+| 2026-12-23 | Merged RV-70, -69 and -77 (#213 to #215), each with an independent review and a QA run | `cargo test` on macOS with all three: 1,189 passed, 0 failed, 20 ignored; CI passed on Linux for all, on macOS for #213 and #215 (no runner for #214) |
+| 2026-12-23 | Added RV-78 to RV-83, found during those fixes; RV-78, -79 and -81 re-run on `main` | Not started |
