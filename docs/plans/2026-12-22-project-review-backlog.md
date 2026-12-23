@@ -42,7 +42,6 @@ was not checked.
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 4 | 1 |
 | 11 | Low priority | Low | S–M | 37 | 2 |
-| 12 | Not reviewed or measured yet | — | — | 6 | 0 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
 ## Decisions
@@ -367,17 +366,6 @@ Found while fixing RV-70:
   line costs 118 ms at each refresh, and the compile time is not counted in
   the find pacing (`last_cost`).
 
-## 12. Not reviewed or measured yet
-
-- [ ] **RV-44** — review X11, XIM, Wayland, portal and `notify_bus` end to end.
-- [ ] **RV-45** — review the Vulkan backend, CoreText and the Linux atlas FFI.
-- [ ] **RV-46** — review `search.rs` internals, custom shader loading and the
-  shell scripts under fish, elvish and bash 4+.
-- [ ] **RV-47** — review the deb/rpm scripts and `bundle_macos.sh`.
-- [ ] **RV-48** — measure RAM, input latency, scroll FPS and PTY throughput
-  (these benchmarks open windows).
-- [ ] **RV-49** — run the test suite on real Linux at this commit.
-
 ## 13. Improvements
 
 Not defects: changes that stop the same kinds of problem from coming back, or
@@ -428,3 +416,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Added RV-69 to RV-76, found during those fixes | Not started |
 | 2026-12-23 | Merged RV-70, -69 and -77 (#213 to #215), each with an independent review and a QA run | `cargo test` on macOS with all three: 1,189 passed, 0 failed, 20 ignored; CI passed on Linux for all, on macOS for #213 and #215 (no runner for #214) |
 | 2026-12-23 | Added RV-78 to RV-83, found during those fixes; RV-78, -79 and -81 re-run on `main` | Not started |
+| 2026-12-23 | Removed group 12 (RV-44 to RV-49): review and measurement tasks | The list holds only defects and improvements |
