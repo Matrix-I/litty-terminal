@@ -23,7 +23,28 @@ Multi-step suggestions still require Enter for every command. Editing a pending 
 
 ## Redaction before sending
 
-Everything sent to the provider (queries, continuation output, scrollback the model requests, recorded executed commands and compaction requests) is first filtered. Matches are replaced with `[REDACTED:kind]` and the status line says how many were removed. Covered: PEM private key blocks (a truncated block is cut to the end), AWS access key ids, GitHub tokens, `Bearer` tokens, and `name=value` / `name: value` assignments whose name contains password, passwd, secret, token, api key or access key and whose value has at least four characters. A quoted name, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), is covered when it consists of letters, digits, `_`, `.` or `-` and its value is quoted too and on the same line; a quoted name with other characters (`"vault/password"`), with an unquoted value (possible in YAML) or with a number is not. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too. After an AWS key id or a GitHub token, the other half of the pair is replaced as well: text joined to it by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`. An unquoted value ends at the first space or quote, so in `{secrets: {db: "..."}}` only `{db:` is replaced and the quoted text is still sent, while in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced. This is a bounded safety net: other secret shapes, values passed as `--flag value`, and short values are not detected, so do not rely on it for sensitive output.
+Everything sent to the provider (queries, continuation output, scrollback the model requests, recorded executed commands and compaction requests) is first filtered. Matches are replaced with `[REDACTED:kind]` and the status line says how many were removed.
+
+Covered:
+
+- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
+- **The other half of a key pair:** text joined to an AWS key id or a GitHub token by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`.
+- **Named values** of at least four characters, when the name contains password, passwd, secret, token, api key or access key and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line.
+- **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line.
+- **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
+- **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated.
+- **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
+
+Not covered, among others:
+
+- other secret shapes, short values, and values passed as `--flag value`
+- quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
+- a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
+- strings in a call or an index (`token = decode("...")`), and unquoted list items after the first
+- the later lines of a quoted value that spans several lines
+- when a long chat is compacted, YAML blocks and list strings after the first line in the arguments of a tool call
+
+More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced. This is a bounded safety net, so do not rely on it for sensitive output.
 
 Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 

@@ -18,8 +18,12 @@ use crate::terminal::regex_lite::find_literal_cs;
 type RedactPass = fn(&str) -> Option<(String, usize)>;
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
+const SECRET_MARKER: &str = "[REDACTED:secret]";
 const AWS_MARKER: &str = "[REDACTED:aws-key]";
 const GITHUB_MARKER: &str = "[REDACTED:github-token]";
+
+/// Length of an AWS secret access key.
+const AWS_SECRET_LEN: usize = 40;
 
 /// `text` with every recognised secret replaced by `[REDACTED:kind]`, and how
 /// many replacements were made. Unchanged text is returned without copying.
@@ -302,11 +306,14 @@ fn assigned_name_end(text: &str, start: usize, end: usize) -> Option<usize> {
 
 /// Rule 5: `(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{4,})`
 ///
-/// A quoted name, as in JSON, matches only with a quoted value on the same line:
-/// `(?i)(?<q>\\?["'])<name>\k<q>[ \t]*[=:][ \t]*<value>`, where `<value>` is quoted
+/// A quoted name, as in JSON, matches with a quoted value:
+/// `(?i)(?<q>\\?["'])<name>\k<q>\s*[=:]\s*<value>`, where `<value>` is quoted
 /// with `"` or `'` and escaped like the name (`\"` is JSON inside a shell string).
-/// Bare values are left out: `null`, `true` and numbers are not secrets, and
-/// taking `{password:` as the value of `"secret"` would leave the nested one.
+/// A bare value must look generated: `null`, `true` and numbers are not secrets,
+/// and taking `{password:` as the value of `"secret"` would leave the nested one.
+///
+/// The regex does not know every form of a value. `long_value` finds the others,
+/// and only adds to what the regex removes.
 ///
 /// Escaped quotes do not end a quoted value. That reading, and the quoted name,
 /// only add to what the regex above removes: `resume` moves as it would without
@@ -332,6 +339,8 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let mut resume = 0;
     // The same for markers, apart from `resume` so that they never move it.
     let mut marker_resume = 0;
+    // End of the last long value. No value is read twice, which keeps the scan linear.
+    let mut read_end = 0;
 
     while i < bytes.len() {
         let is_marker = bytes[i..].starts_with(BEARER_MARKER.as_bytes());
@@ -343,6 +352,7 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 bytes[i..].iter().position(|&b| !is_ident_char(b)).map_or(bytes.len(), |len| i + len)
             };
             if is_marker || has_secret_keyword(&bytes[key_start..key_end]) {
+                let first_unread = read_end.max(if is_marker { marker_resume } else { resume });
                 let resume = if is_marker { &mut marker_resume } else { &mut resume };
                 let mut replace = |start: usize, end: usize| {
                     if start < last_copy {
@@ -351,11 +361,13 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     }
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     buf.push_str(&text[last_copy..start]);
-                    buf.push_str("[REDACTED:secret]");
+                    buf.push_str(SECRET_MARKER);
                     last_copy = end;
                     hits += 1;
                 };
-                if let Some((start, end)) = quoted_name_value(text, key_start, key_end)
+                let quoted_name = quoted_name_value_start(bytes, key_start, key_end, is_marker);
+                if let Some(start) = quoted_name
+                    && let Some(end) = quoted_value_end(text, start, bytes[start] == b'\\')
                     && !is_replaced(&text[start..end])
                 {
                     replace(start, end);
@@ -375,6 +387,16 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     }
                     if key_start >= *resume {
                         *resume = plain_end.unwrap_or(*resume);
+                    }
+                }
+                let value = quoted_name.map(|start| (start, true)).or_else(|| value_start(bytes, key_start, key_end));
+                if let Some((start, is_loose)) = value
+                    && start >= first_unread
+                    && let Some((start, end)) = long_value(text, key_start, start, is_loose)
+                {
+                    read_end = end;
+                    if !is_replaced(&text[start..end]) {
+                        replace(start, end);
                     }
                 }
             }
@@ -415,7 +437,7 @@ fn redact_key_pairs(text: &str) -> Option<(String, usize)> {
         {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[last_copy..start]);
-            buf.push_str("[REDACTED:secret]");
+            buf.push_str(SECRET_MARKER);
             last_copy = end;
             hits += 1;
             pos = end;
@@ -439,8 +461,8 @@ fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
     let start = key_end + 1;
     let quote = opening_quote_len(&bytes[start..]);
     if quote > 0 {
-        // Other text after the quote means that it closes a string: `"AKIA...:", "x"`.
-        let opens = text[start + quote..].chars().next().is_some_and(char::is_alphanumeric);
+        // The quote can also close a string: `"AKIA...:", "x"`.
+        let opens = quote_opens(&text[start + quote..], false);
         let end = quoted_value_end(text, start, quote == 2).filter(|_| opens)?;
         return Some((start, end));
     }
@@ -456,8 +478,31 @@ fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
         return (host > 0).then_some((start, start + host));
     }
     // A kept value holds no other key, so no text is parsed twice.
-    let is_path = ["/", "./", "../", "~/"].iter().any(|p| value.starts_with(p)) && !value.contains("[REDACTED:");
+    let is_path = ["/", "./", "../", "~/"].iter().any(|p| value.starts_with(p))
+        && !value.contains("[REDACTED:")
+        && !starts_with_aws_secret(value.as_bytes());
     (!is_path && !is_position(value)).then_some((start, end))
+}
+
+/// Whether `value`, which looks like a path, starts with an AWS secret access key and
+/// goes on: `/<39 characters>:<session token>`. Few slashes tell it from a real path.
+fn starts_with_aws_secret(value: &[u8]) -> bool {
+    const MAX_SLASHES: usize = 3;
+    value.first_chunk::<AWS_SECRET_LEN>().is_some_and(|secret| {
+        is_aws_secret(secret) && secret.iter().filter(|&&b| b == b'/').count() <= MAX_SLASHES
+    })
+}
+
+fn is_aws_secret_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+')
+}
+
+fn is_aws_secret(value: &[u8]) -> bool {
+    value.len() == AWS_SECRET_LEN
+        && value.iter().all(|&b| is_aws_secret_byte(b))
+        && value.iter().any(u8::is_ascii_uppercase)
+        && value.iter().any(u8::is_ascii_lowercase)
+        && value.iter().any(u8::is_ascii_digit)
 }
 
 /// Whether `value` can be a port or a line and column: `443`, `12:5:`.
@@ -470,22 +515,11 @@ fn is_position(value: &str) -> bool {
 /// An AWS secret access key separated from the key id before it only by blanks and
 /// punctuation, as in the CSV file of the AWS console. Its shape tells it from prose.
 fn aws_secret_after(bytes: &[u8], key_end: usize) -> Option<(usize, usize)> {
-    const LEN: usize = 40;
     let is_separator =
         |b: &u8| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b',' | b'|' | b'"' | b'\'' | b'\\');
     let start = key_end + bytes[key_end..].iter().take_while(|b| is_separator(b)).count();
-    let run = bytes[start..]
-        .iter()
-        .take(LEN + 1)
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+'))
-        .count();
-    let secret = &bytes[start..start + run];
-    (start > key_end
-        && run == LEN
-        && secret.iter().any(u8::is_ascii_uppercase)
-        && secret.iter().any(u8::is_ascii_lowercase)
-        && secret.iter().any(u8::is_ascii_digit))
-    .then_some((start, start + LEN))
+    let run = bytes[start..].iter().take(AWS_SECRET_LEN + 1).take_while(|&&b| is_aws_secret_byte(b)).count();
+    (start > key_end && is_aws_secret(&bytes[start..start + run])).then_some((start, start + run))
 }
 
 fn has_secret_keyword(ident: &[u8]) -> bool {
@@ -505,14 +539,8 @@ fn has_secret_keyword(ident: &[u8]) -> bool {
 
 /// Where the value assigned to the unquoted name ending at `key_end` starts.
 fn assigned_value_start(bytes: &[u8], key_end: usize) -> Option<usize> {
-    let skip_whitespace = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
-    let sep = skip_whitespace(key_end);
-    matches!(bytes.get(sep), Some(b'=' | b':')).then(|| skip_whitespace(sep + 1))
+    let sep = skip_whitespace(bytes, key_end);
+    matches!(bytes.get(sep), Some(b'=' | b':')).then(|| skip_whitespace(bytes, sep + 1))
 }
 
 /// Ends of the value at `start` of an unquoted name: as the regex of rule 5 has it,
@@ -525,6 +553,284 @@ fn unquoted_name_value_ends(text: &str, start: usize) -> (Option<usize>, Option<
     (plain_end, full_end)
 }
 
+/// Where the value of the unquoted name at `key_start..key_end` starts, and whether
+/// a bare value there is more often code: `token := next()`, `token => token.id`.
+/// Unlike `assigned_value_start` this knows separators of two characters, and names
+/// that no separator follows.
+fn value_start(bytes: &[u8], key_start: usize, key_end: usize) -> Option<(usize, bool)> {
+    if bytes[..key_start].ends_with(b"configure set ") {
+        return Some((skip_whitespace(bytes, key_end), false));
+    }
+    if let Some(start) = aws_prompt_value_start(bytes, key_start) {
+        return Some((start, false));
+    }
+    // An arm of a Rust `match`: `Self::Token => "token"`.
+    if bytes[..key_start].ends_with(b"::") && bytes[skip_whitespace(bytes, key_end)..].starts_with(b"=>") {
+        return None;
+    }
+    separated_value_start(bytes, key_end)
+}
+
+/// Where the value after a separator at `key_end` starts, and whether that separator
+/// is `:=` or `=>`.
+fn separated_value_start(bytes: &[u8], key_end: usize) -> Option<(usize, bool)> {
+    let sep = skip_whitespace(bytes, key_end);
+    if bytes[sep..].starts_with(b"=>") || bytes[sep..].starts_with(b":=") {
+        return Some((skip_whitespace(bytes, sep + 2), true));
+    }
+    assigned_value_start(bytes, key_end).map(|start| (start, false))
+}
+
+/// Start of the answer to `AWS Secret Access Key [None]: ` of `aws configure`, when
+/// the name at `key_start` is the second word of that prompt.
+fn aws_prompt_value_start(bytes: &[u8], key_start: usize) -> Option<usize> {
+    const PROMPT: &[u8] = b"Secret Access Key [";
+    // `****************` and the last four characters of the current key.
+    const MAX_CURRENT: usize = 20;
+    let current = bytes[key_start..].strip_prefix(PROMPT)?;
+    let len = current.iter().take(MAX_CURRENT + 1).position(|&b| b == b']')?;
+    let start = key_start + PROMPT.len() + len + b"]: ".len();
+    current[len..].starts_with(b"]: ").then_some(start)
+}
+
+fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    at
+}
+
+/// Whether a line ends at `at`, for every reading that the regex of rule 5 does not
+/// know. A chat is compacted in its encoded form, where the commands of a tool call
+/// are separated by `\n`, `\u000a` or, encoded twice, `\\n`. A tab counts too. As this
+/// can also be a real backslash, the readings of the regex do not stop here.
+fn is_line_break(bytes: &[u8], at: usize) -> bool {
+    const CODES: [&[u8]; 6] = [b"n", b"r", b"t", b"u000a", b"u000d", b"u0009"];
+    match bytes[at] {
+        b'\n' => true,
+        // Only at the first backslash, so that a long run of them is read once.
+        b'\\' if at == 0 || bytes[at - 1] != b'\\' => {
+            let run = bytes[at..].iter().take_while(|&&b| b == b'\\').count();
+            CODES.iter().any(|code| bytes[at + run..].starts_with(code))
+        }
+        _ => false,
+    }
+}
+
+fn line_end(bytes: &[u8], start: usize) -> usize {
+    let end = (start..bytes.len()).find(|&at| is_line_break(bytes, at)).unwrap_or(bytes.len());
+    if end > start && bytes[end - 1] == b'\r' { end - 1 } else { end }
+}
+
+/// The value at `start` in the forms that the regex of rule 5 does not know: a YAML
+/// block, a list of strings, a quote that is never closed, and a bare value that
+/// goes on after a blank or a quote.
+fn long_value(text: &str, key_start: usize, start: usize, is_loose: bool) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if let Some(range) = yaml_block(bytes, key_start, start).or_else(|| string_list(text, start)) {
+        return Some(range);
+    }
+    let end = match opening_quote_len(&bytes[start..]) {
+        0 if is_loose => generated_value_end(text, start)?,
+        0 => bare_value_end(text, start)?,
+        quote => quoted_string_end(text, start, quote == 2)?,
+    };
+    Some((start, end))
+}
+
+/// The lines after `name: |` that are indented more than the name, which is the first
+/// on its line as in YAML, after `- ` at most.
+fn yaml_block(bytes: &[u8], key_start: usize, start: usize) -> Option<(usize, usize)> {
+    if !matches!(bytes.get(start), Some(b'|' | b'>')) {
+        return None;
+    }
+    let is_option = |b: &u8| matches!(b, b'+' | b'-' | b' ') || b.is_ascii_digit();
+    let indicator_end = start + 1 + bytes[start + 1..].iter().take_while(|b| is_option(b)).count();
+    if !matches!(bytes[indicator_end..], [b'\n', ..] | [b'\r', b'\n', ..]) {
+        return None;
+    }
+    let indent = |line: &[u8]| line.iter().take_while(|&&b| b == b' ').count();
+    let key_start = key_start - usize::from(matches!(bytes[..key_start], [.., b'"' | b'\'']));
+    let key_indent = bytes[..key_start].iter().rev().take_while(|b| matches!(b, b' ' | b'-')).count();
+    if !matches!(bytes[..key_start - key_indent], [] | [.., b'\n']) {
+        return None;
+    }
+
+    let first = skip_whitespace(bytes, indicator_end);
+    let mut block_end = None;
+    let mut pos = indicator_end;
+    while let Some(len) = bytes[pos..].iter().position(|&b| b == b'\n') {
+        let line = pos + len + 1;
+        let end = line_end(bytes, line);
+        if !bytes[line..end].iter().all(u8::is_ascii_whitespace) {
+            if indent(&bytes[line..end]) <= key_indent {
+                break;
+            }
+            block_end = Some(end);
+        }
+        pos = end;
+    }
+    block_end.map(|end| (first, end))
+}
+
+/// The strings of the list at `start`, without its brackets. One of them must be
+/// long enough for a value.
+fn string_list(text: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let first = skip_whitespace(bytes, start + 1);
+    let mut end = first;
+    let mut has_value = false;
+    let mut pos = first;
+    loop {
+        let quote = opening_quote_len(&bytes[pos..]);
+        if quote == 0 {
+            break;
+        }
+        let value_end = quoted_value_end(text, pos, quote == 2);
+        has_value |= value_end.is_some();
+        // A short string has its end within four characters.
+        let Some(string_end) = value_end.or_else(|| closing_quote(bytes, pos + quote, pos + quote)) else {
+            break;
+        };
+        end = string_end;
+        pos = skip_whitespace(bytes, end);
+        if bytes.get(pos) != Some(&b',') {
+            break;
+        }
+        pos = skip_whitespace(bytes, pos + 1);
+    }
+    has_value.then_some((first, end))
+}
+
+/// End of the quoted value at `start`, or of its line if the quote is never closed.
+fn quoted_string_end(text: &str, start: usize, escaped: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let body = start + 1 + usize::from(escaped);
+    let end = quoted_value_end(text, start, escaped);
+    if bytes[body..].starts_with(b"$(") {
+        // The quotes inside `"$(echo "...")"` do not end the value.
+        let after = substitution_end(bytes, body);
+        return end.max(Some(closing_quote(bytes, body, after).unwrap_or_else(|| line_end(bytes, after))));
+    }
+    if end.is_some() || closing_quote(bytes, body, body).is_some() {
+        return end;
+    }
+    // Without a closing quote, this one can still close a string that starts before
+    // the name: `"Enter token: "`. Then the line has an odd number of them so far.
+    let line_start = (0..start).rev().find(|&at| is_line_break(bytes, at)).unwrap_or(0);
+    let is_same = |at: &usize| bytes[*at] == bytes[body - 1] && (*at > 0 && bytes[at - 1] == b'\\') == escaped;
+    let opens = (line_start..start).filter(is_same).count() % 2 == 0 || quote_opens(&text[body..], true);
+    let end = line_end(bytes, body);
+    (opens && text[body..end].chars().count() >= 4).then_some(end)
+}
+
+/// End of the first quote on the line from `from` on that can close the one before
+/// `body`. An escaped quote does not close a plain one.
+fn closing_quote(bytes: &[u8], body: usize, from: usize) -> Option<usize> {
+    let quote = bytes[body - 1];
+    let escaped = bytes[..body - 1].ends_with(b"\\");
+    let closes = |at: usize| bytes[at] == quote && (escaped || bytes[at - 1] != b'\\');
+    let at = (from..bytes.len()).find(|&at| is_line_break(bytes, at) || closes(at))?;
+    (bytes[at] == quote).then_some(at + 1)
+}
+
+/// Whether the quote before `rest` starts a string, going by what follows it. With
+/// `in_code`, an operator can follow the end of a string too: `"token=" + token`.
+fn quote_opens(rest: &str, in_code: bool) -> bool {
+    rest.chars().next().is_some_and(|c| {
+        !(c.is_whitespace()
+            || in_code && is_line_break(rest.as_bytes(), 0)
+            || matches!(c, ',' | ';' | ':' | ')' | ']' | '}')
+            || in_code && matches!(c, '+' | '|' | '&' | '<' | '>' | '.' | '/' | '"' | '\''))
+    })
+}
+
+/// End of a bare value read like a word of a shell: `\ ` and `$(...)` belong to it,
+/// and so does a string that starts inside it (`abcd"..."`, `{db:"..."`).
+fn bare_value_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && !is_line_break(bytes, pos) {
+        let quote = opening_quote_len(&bytes[pos..]);
+        if quote > 0 {
+            if !continues_with_string(text, start, pos, quote) {
+                break;
+            }
+            // Only the next quote is tried, which keeps this linear.
+            match closing_quote(bytes, pos + quote, pos + quote) {
+                // The apostrophes of `user's key doesn't` are no quotes.
+                Some(end) if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) => pos += quote,
+                Some(end) if quote_opens(&text[end..], true) => pos = end,
+                Some(end) => {
+                    pos = end;
+                    break;
+                }
+                None => pos += quote,
+            }
+        } else if bytes[pos..].starts_with(b"$(") {
+            pos = substitution_end(bytes, pos);
+        } else if bytes[pos..].starts_with(br"\ ") {
+            pos += 2;
+        } else {
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    text[start..pos].chars().nth(3).map(|_| pos)
+}
+
+/// Whether the quote at `at` starts a string that belongs to the bare value from
+/// `start`. It does not when it closes a string around the value, or after a bracket
+/// or a comma, where another item starts: `getenv("..."`, `{"..."`. A quote that is
+/// escaped more than once is left for `compact`, which looks at the decoded text too.
+fn continues_with_string(text: &str, start: usize, at: usize, quote: usize) -> bool {
+    let head = &text.as_bytes()[start..at];
+    if !quote_opens(&text[at + quote..], true)
+        || matches!(head.last(), Some(b'(' | b'[' | b'{' | b','))
+        || head.ends_with(SECRET_MARKER.as_bytes())
+        || !head.is_empty() && head.iter().all(|&b| b == b'\\')
+    {
+        return false;
+    }
+    // A name inside the value has this string for its own: `{password:"..."`.
+    let Some((b':' | b'=', name)) = head.split_last() else {
+        return true;
+    };
+    let name_start = name.iter().rposition(|&b| !is_ident_char(b)).map_or(0, |at| at + 1);
+    !has_secret_keyword(&name[name_start..])
+}
+
+/// End of the `$(...)` at `start`, or of its line if it is never closed.
+fn substitution_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, &b) in bytes.iter().enumerate().skip(start + 1) {
+        match b {
+            _ if is_line_break(bytes, at) => break,
+            b'(' => depth += 1,
+            b')' if depth == 1 => return at + 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    line_end(bytes, start)
+}
+
+/// End of the bare value at `start` if it looks generated: at least eight characters
+/// with a letter and a digit, and no bracket or `$` as in code.
+fn generated_value_end(text: &str, start: usize) -> Option<usize> {
+    const MIN_LEN: usize = 8;
+    let end = parse_assignment_value(text, start)?;
+    let end = (start..end).find(|&at| is_line_break(text.as_bytes(), at)).unwrap_or(end);
+    let value = text[start..end].trim_end_matches(['\\', ',', ';', ')', ']', '}']);
+    (value.len() >= MIN_LEN
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && !value.contains(['(', '[', '{', '$']))
+    .then_some(start + value.len())
+}
+
 /// Length of the quote, plain or escaped, that `value` opens with; 0 if none.
 fn opening_quote_len(value: &[u8]) -> usize {
     match value {
@@ -534,26 +840,17 @@ fn opening_quote_len(value: &[u8]) -> usize {
     }
 }
 
-/// The range of the quoted value assigned to the name at `key_start..key_end`
-/// when that name is itself quoted.
-fn quoted_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+/// Where the value assigned to the name at `key_start..key_end` starts when that name
+/// is itself quoted. A quoted value must be escaped like the name. The marker of rule
+/// 4 can be the end of a name: `"Bearer token"`.
+fn quoted_name_value_start(bytes: &[u8], key_start: usize, key_end: usize, is_marker: bool) -> Option<usize> {
     const QUOTES: [&[u8]; 4] = [b"\"", b"'", b"\\\"", b"\\'"];
-    let bytes = text.as_bytes();
     let quote = QUOTES
         .into_iter()
-        .find(|q| bytes[..key_start].ends_with(q) && bytes[key_end..].starts_with(q))?;
-    let skip_blanks = |mut at: usize| {
-        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
-            at += 1;
-        }
-        at
-    };
-    let sep = skip_blanks(key_end + quote.len());
-    if !matches!(bytes.get(sep), Some(b'=' | b':')) {
-        return None;
-    }
-    let start = skip_blanks(sep + 1);
-    Some((start, quoted_value_end(text, start, quote.len() == 2)?))
+        .find(|q| (is_marker || bytes[..key_start].ends_with(q)) && bytes[key_end..].starts_with(q))?;
+    let (start, _) = separated_value_start(bytes, key_end + quote.len())?;
+    let value_quote = opening_quote_len(&bytes[start..]);
+    (start < bytes.len() && (value_quote == 0 || value_quote == quote.len())).then_some(start)
 }
 
 /// Length of the `[REDACTED:kind]` marker that `text` starts with.
@@ -859,11 +1156,8 @@ mod tests {
             r#"the "secret": nothing to see"#,
             r#"the "password" prompt"#,
             r#""api_key': "FAKE_VALUE_0123""#,
-            "\"api_key\":\n\"FAKE_VALUE_0123\"",
-            r#"{"password": "unterminated"#,
             r#""token":"#,
             r#""token": "\"#,
-            r#"\"token\": \"abcd\\"#,
         ] {
             assert_eq!(clean(text), (text.into(), 0), "{text}");
         }
@@ -1024,9 +1318,10 @@ mod tests {
                 r"bash -c $'export API_TOKEN=[REDACTED:secret]'",
                 1,
             ),
-            // Only a backslash which is the whole start of the nested value counts.
-            (r#"password=abc\ token="FAKE_VALUE_0123""#, "password=[REDACTED:secret] token=[REDACTED:secret]", 2),
-            (r#"secret=C:\dir\"FAKE_VALUE_0123""#, r#"secret=[REDACTED:secret]"FAKE_VALUE_0123""#, 1),
+            // The rest of a bare value, after an escaped space or an escaped quote.
+            (r#"password=abc\ token="FAKE_VALUE_0123""#, "password=[REDACTED:secret][REDACTED:secret]", 2),
+            (r#"secret=C:\dir\"FAKE_VALUE_0123""#, "secret=[REDACTED:secret]", 1),
+            // Here `\t` reads as an encoded tab, so the value ends where the regex has it.
             (r#"secret=C:\token:\dir\"FAKE_VALUE_0123""#, r#"secret=[REDACTED:secret]"FAKE_VALUE_0123""#, 1),
             // A backslash that escapes no quote starts a bare value.
             (r"password=\abcd next", "password=[REDACTED:secret] next", 1),
@@ -1285,7 +1580,15 @@ mod tests {
             ("KEY:Bearer FAKEFAKE1", "KEY:[REDACTED:secret] [REDACTED:bearer]", 3),
             // Inside the value of a name, nothing changes.
             ("password=KEY:fake_value_0123", "password=[REDACTED:secret]", 2),
+            // Only a quote that closes a string is no start of the second half.
+            ("curl -u KEY:'!fake value' x", "curl -u KEY:[REDACTED:secret] x", 2),
+            ("KEY:'_fakevalue1'", "KEY:[REDACTED:secret]", 2),
+            (r#"KEY:"$ecret-value""#, "KEY:[REDACTED:secret]", 2),
+            // An AWS secret can start like a path.
+            ("KEY:SECRET40:FAKE99", "KEY:[REDACTED:secret]", 2),
+            ("KEY:SECRET40/us-east-1", "KEY:[REDACTED:secret]", 2),
             // Digits only, but too many for a port.
+            ("KEY:123456", "KEY:[REDACTED:secret]", 2),
             ("KEY:12345678", "KEY:[REDACTED:secret]", 2),
         ]);
     }
@@ -1302,6 +1605,9 @@ mod tests {
             ("| KEY | SECRET40 |", "| KEY | [REDACTED:secret] |", 2),
             // Longer or shorter text is something else, as is a commit id.
             ("KEY SECRET40x", "KEY SECRET40x", 1),
+            ("KEYSECRET40", "KEYSECRET40", 1),
+            ("KEY 0123456789ABCDEF0123456789ABCDEF01234567", "KEY 0123456789ABCDEF0123456789ABCDEF01234567", 1),
+            ("KEY FakeNameFakeNameFakeNameFakeNameFakeName", "KEY FakeNameFakeNameFakeNameFakeNameFakeName", 1),
             ("KEY 0123456789abcdef0123456789abcdef01234567", "KEY 0123456789abcdef0123456789abcdef01234567", 1),
         ]);
     }
@@ -1315,6 +1621,9 @@ mod tests {
             "- KEY: first key\n- KEY: second key",
             "* **KEY**: first key",
             "KEY:443 refused",
+            "KEY:65535",
+            "KEY:/Users/bob/Projects/App2/src/components/main",
+            r#"f("KEY:") + g("x")"#,
             "KEY:12:5: unexpected",
             "(see KEY:1234:56)",
             "KEY:/usr/local/bin x",
@@ -1354,6 +1663,223 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_separator_and_a_list_lead_to_the_value() {
+        check(&[
+            (r#"token := "FAKE_VALUE_0123""#, "token := [REDACTED:secret]", 1),
+            (r#"token:="FAKE VALUE" x"#, "token:=[REDACTED:secret] x", 1),
+            ("API_TOKEN := fakevalue0123", "API_TOKEN := [REDACTED:secret]", 1),
+            (r#"{ :token => "FAKE_VALUE_0123" }"#, "{ :token => [REDACTED:secret] }", 1),
+            ("['password' => 'fake value', 'n' => 1]", "['password' => [REDACTED:secret], 'n' => 1]", 1),
+            (r#"tokens = ["FAKE_1", "ab", "FAKE_2"] x"#, "tokens = [[REDACTED:secret]] x", 1),
+            (r#"{"tokens": ["ab", "FAKE_2"], "n": 1}"#, r#"{"tokens": [[REDACTED:secret]], "n": 1}"#, 1),
+            ("\"tokens\": [\n  \"FAKE_1\",\n  \"FAKE_2\"\n]", "\"tokens\": [\n  [REDACTED:secret]\n]", 1),
+            (r#""{\"tokens\": [\"FAKE_1\", \"FAKE_2\"]}""#, r#""{\"tokens\": [[REDACTED:secret]]}""#, 1),
+        ]);
+    }
+
+    #[test]
+    fn a_value_on_the_next_lines_is_covered() {
+        check(&[
+            ("access_token: |\n  FAKE_1\n\n  FAKE 2\nn: 1", "access_token: |\n  [REDACTED:secret]\nn: 1", 1),
+            ("a:\n  token: >-\r\n    fake\r\n  n: 1", "a:\n  token: >-\r\n    [REDACTED:secret]\r\n  n: 1", 1),
+            ("- \"token\": |\n    FAKE_1", "- \"token\": |\n    [REDACTED:secret]", 1),
+            ("\"api_key\":\n  \"FAKE_VALUE_0123\"", "\"api_key\":\n  [REDACTED:secret]", 1),
+            ("token: |2+ \n  FAKE_1", "token: |2+ \n  [REDACTED:secret]", 1),
+            ("\"api_key\":\n  fakevalue0123", "\"api_key\":\n  [REDACTED:secret]", 1),
+            // The keys beside the name are not part of the block.
+            (
+                "- password: |\n    FAKE_1\n  user: bob\n",
+                "- password: |\n    [REDACTED:secret]\n  user: bob\n",
+                1,
+            ),
+            ("Unexpected token: >\n    at parse (a.js:1:2)", "Unexpected token: >\n    at parse (a.js:1:2)", 0),
+            // Not indented, so not part of the block.
+            ("| token: |\n| value |", "| token: |\n| value |", 0),
+        ]);
+    }
+
+    #[test]
+    fn a_bare_value_after_a_quoted_name_is_covered_if_it_looks_generated() {
+        check(&[
+            (r#""api_key": fakevalue0123"#, r#""api_key": [REDACTED:secret]"#, 1),
+            ("{'password': fake!value0, n: 1}", "{'password': [REDACTED:secret], n: 1}", 1),
+            (r#""{\"token\":fakevalue0123}""#, r#""{\"token\":[REDACTED:secret]}""#, 1),
+        ]);
+    }
+
+    #[test]
+    fn a_bare_value_is_read_to_its_real_end() {
+        check(&[
+            (r"password=fake\ value\ 2 next", "password=[REDACTED:secret] next", 1),
+            ("token=$(echo FAKE VALUE | tr a b) next", "token=[REDACTED:secret] next", 1),
+            ("token=$(echo $(echo a) FAKE); next", "token=[REDACTED:secret] next", 1),
+            (r#"token="$(echo "FAKE VALUE")" next"#, "token=[REDACTED:secret] next", 1),
+            ("token=$(echo FAKE VALUE", "token=[REDACTED:secret]", 1),
+            // Text after the `$(...)` belongs to the quoted value as well.
+            (r#"{"password": "$(DB_USER)-FAKE", "n": 1}"#, r#"{"password": [REDACTED:secret], "n": 1}"#, 1),
+            (r#"password := \"$(A)F\\\"TAIL\" x"#, "password := [REDACTED:secret] x", 1),
+            (r#"password := "$(X)FAKE" x"#, "password := [REDACTED:secret] x", 1),
+            (r#"password="$(echo "a b") FAKE" x"#, "password=[REDACTED:secret] x", 1),
+            (r#"password="$(A)FAKE\"TAIL" x"#, "password=[REDACTED:secret] x", 1),
+            (r#""{\"password\": \"$(A)F\\\"TAIL\"}""#, r#""{\"password\": [REDACTED:secret]}""#, 1),
+            ("password=\"$(A) FAKE", "password=[REDACTED:secret]", 1),
+            (r#"token=abcd"FAKE VALUE" next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token=abcd\"FAKE VALUE\" next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token=abcd"FAKE"tail next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token=abcd"FAKE"!tail next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token=abcd"F\" VALUE" next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token = b"FAKE VALUE";"#, "token = [REDACTED:secret];", 1),
+            (r#"{secrets: {db:"FAKE VALUE"}}"#, "{secrets: [REDACTED:secret]}}", 1),
+            (r#"{secrets: {a:"FAKE VALUE"}}"#, "{secrets: [REDACTED:secret]}}", 1),
+            ("password=pass'word next", "password=[REDACTED:secret] next", 1),
+            (r#""password=pa'ssword" next"#, r#""password=[REDACTED:secret]" next"#, 1),
+            ("token=AKIAIOSFODNN7EXAMPLE\"FAKE VALUE\"", "token=[REDACTED:secret]", 2),
+        ]);
+    }
+
+    #[test]
+    fn an_encoded_line_break_after_a_string_ends_the_value() {
+        // No second pass: it takes the text joined to a marker, as after any string.
+        for (text, expected) in [
+            // An encoded line break or tab after a string is no part of the value.
+            (r#"token=x"FAKE"\ncurl host"#, r"token=[REDACTED:secret]\ncurl host"),
+            (r#"token=x\\\"FAKE\\\"\\u000acurl host"#, r"token=[REDACTED:secret]\\u000acurl host"),
+            (r#"token=x"FAKE"\r\ncurl host"#, r"token=[REDACTED:secret]\r\ncurl host"),
+            (r#"token=x"FAKE"\u0009curl host"#, r"token=[REDACTED:secret]\u0009curl host"),
+            (r"token=pa'ss\tcurl host", r"token=[REDACTED:secret]\tcurl host"),
+            (r#"token=x"FAKE\ncurl "host""#, r#"token=[REDACTED:secret]\ncurl "host""#),
+            (r#"token="FAKE\ncurl host"#, r"token=[REDACTED:secret]\ncurl host"),
+            (r"token=$(echo FAKE\ncurl host", r"token=[REDACTED:secret]\ncurl host"),
+            (r"token := fakevalue0123\ncurl host", r"token := [REDACTED:secret]\ncurl host"),
+            // Before a string it can be a real backslash.
+            (r"password=abc\nde next", "password=[REDACTED:secret] next"),
+        ] {
+            assert_eq!(clean(text), (expected.into(), 1), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_before_an_encoded_line_break_hides_nothing_after_it() {
+        for line_break in [r"\n", r"\\n", r"\u000a", r"\\u000a", r"\r\n", r"\t"] {
+            for quote in ["\"", r#"\""#, r#"\\\""#] {
+                let prompt = format!("echo {quote}token: {quote}{line_break}curl one{line_break}ls two");
+                assert_eq!(clean(&prompt), (prompt.clone(), 0));
+                let after = format!("{line_break}curl one{line_break}ls two");
+                let (out, _) = clean(&format!("echo {quote}password: $PASS{quote}{after}"));
+                assert!(out.ends_with(&after), "{quote}{line_break}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_that_is_never_closed_hides_the_rest_of_the_line() {
+        check(&[
+            ("password=\"fake value\nnext", "password=[REDACTED:secret]\nnext", 1),
+            ("password: 'fake value\r\nnext", "password: [REDACTED:secret]\r\nnext", 1),
+            (r#"{"password": "fake value"#, r#"{"password": [REDACTED:secret]"#, 1),
+            (r#""{\"password\": \"fake value"#, r#""{\"password\": [REDACTED:secret]"#, 1),
+            (r#"{"password": "/fake+value"#, r#"{"password": [REDACTED:secret]"#, 1),
+            (r#""{\"password\": \"+fake/value"#, r#""{\"password\": [REDACTED:secret]"#, 1),
+            ("it's password: 'fake value", "it's password: [REDACTED:secret]", 1),
+            ("password='.fake value", "password=[REDACTED:secret]", 1),
+            ("password=\" fake value", "password=[REDACTED:secret]", 1),
+            ("password=\",fake value", "password=[REDACTED:secret]", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_quoted_name_that_the_bearer_rule_took_in_part_still_hides_its_value() {
+        check(&[
+            (r#"{"Bearer access_token": "FAKE VALUE"}"#, r#"{"Bearer [REDACTED:bearer]": [REDACTED:secret]}"#, 2),
+            (r#""{\"Bearer access_token\":\"FAKE VALUE\"}""#, r#""{\"Bearer [REDACTED:bearer]\":[REDACTED:secret]}""#, 2),
+        ]);
+    }
+
+    #[test]
+    fn aws_configure_does_not_show_the_secret() {
+        check(&[
+            (
+                "AWS Secret Access Key [None]: FAKE_VALUE_0123\nDefault region name [None]: x",
+                "AWS Secret Access Key [None]: [REDACTED:secret]\nDefault region name [None]: x",
+                1,
+            ),
+            (
+                "AWS Secret Access Key [****************FAKE]: FAKE_VALUE_0123",
+                "AWS Secret Access Key [****************FAKE]: [REDACTED:secret]",
+                1,
+            ),
+            (
+                "AWS Secret Access Key [None]: \nDefault region name [None]: x",
+                "AWS Secret Access Key [None]: \nDefault region name [None]: x",
+                0,
+            ),
+            (
+                "aws configure set aws_secret_access_key FAKE_VALUE_0123 --profile x",
+                "aws configure set aws_secret_access_key [REDACTED:secret] --profile x",
+                1,
+            ),
+            (
+                "aws configure set aws_session_token 'FAKE VALUE'",
+                "aws configure set aws_session_token [REDACTED:secret]",
+                1,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn ordinary_code_and_output_is_kept() {
+        for text in [
+            // Rust
+            r#"Self::Token => "token","#,
+            r#"println!("token={}", t);"#,
+            "error[E0425]: cannot find value `token` in this scope\n  |\n12 |     f(token)\n",
+            "fn next_token(&mut self) -> Option<Token> {",
+            "Token => 5,",
+            // Go
+            "token := getToken(ctx)",
+            r#"token := r.Header.Get("X-Id")"#,
+            "tokens := []string{}",
+            "secret, err := load(path)",
+            "token := cfg.Token",
+            "for i, token := range tokens {",
+            // Ruby, PHP, JavaScript
+            ":tokens => 5",
+            "'token' => null, 'password' => $password2,",
+            "'secret' => env('APP_ID'),",
+            "tokens.map(token => token.id)",
+            "tokens.map(token => f(token, 12345678))",
+            // JSON, YAML
+            "tokens: [1, 2]",
+            "tokens: []",
+            r#"tokens: ["a", "b"]"#,
+            r#"{"max_tokens": 4096, "secret": {"name": "bob"}}"#,
+            r#"token: {"id": 5}"#,
+            "tokens: |\nnext: 1",
+            // Shell, prose, Markdown
+            r#"read -p "Token:" -s value"#,
+            r#"echo "Token:">&2"#,
+            r#"print("token: "+t)"#,
+            r#"print("token:", t)"#,
+            "the 'token' isn't valid",
+            r#"the "password": it isn't set"#,
+            "- **token**: see below",
+            "aws configure set region us-east-1",
+            "Secret Access Key [see below]",
+        ] {
+            assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+        // An unquoted value goes, as before, but not the string or text after it.
+        check(&[
+            (r#"token = os.getenv("NAME_1")"#, r#"token = [REDACTED:secret]"NAME_1")"#, 1),
+            (r#"token = config["name"]"#, r#"token = [REDACTED:secret]"name"]"#, 1),
+            ("curl -H 'x-token: fake' -d 'name'", "curl -H 'x-token: [REDACTED:secret]' -d 'name'", 1),
+            (r#""token=fake"+name+"x""#, r#""token=[REDACTED:secret]"+name+"x""#, 1),
+            (r#"["token=fake", "name"]"#, r#"["token=[REDACTED:secret]", "name"]"#, 1),
+            ("token: user's key doesn't match", "token: [REDACTED:secret] key doesn't match", 1),
+        ]);
     }
 
     #[test]
