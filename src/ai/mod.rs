@@ -419,6 +419,84 @@ fn with_real_line_breaks(encoded: &str) -> String {
         .collect::<Vec<_>>()
         .join(r"\\")
 }
+/// `encoded` redacted as a whole. A quote that was escaped in a tool call's
+/// `arguments` has seven backslashes here, which redaction takes for the value of
+/// `token=\"...\"` and keeps the real one. If that happens, the text with fewer of
+/// them is used: with three they are too short for a value.
+fn redact_whole(encoded: &str) -> String {
+    let (clean, _) = redact::redact(encoded);
+    let shorter = with_fewer_backslashes(encoded);
+    let (shorter, _) = redact::redact(&shorter);
+    if with_fewer_backslashes(&clean) == shorter {
+        clean.into_owned()
+    } else {
+        shorter.into_owned()
+    }
+}
+/// `text` with at most six backslashes before a `"`. They go in fours, which leaves
+/// the quote as escaped as it was for redaction.
+fn with_fewer_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive('"') {
+        out.push_str(part);
+        if let Some(before) = part.strip_suffix('"') {
+            let run = before.len() - before.trim_end_matches('\\').len();
+            if run >= 7 {
+                out.truncate(out.len() - 1 - (run - 3) / 4 * 4);
+                out.push('"');
+            }
+        }
+    }
+    out
+}
+/// `encoded` with the secrets removed from each text in it, decoded: an escaped
+/// quote in a text (`\"`) is encoded as `\\\"`, which redaction does not recognise.
+///
+/// `encoded` has been redacted as a whole and need not be valid JSON any more, so
+/// it is cut at every quote that is not escaped, and what lies between two of them
+/// is cleaned as a text wherever it stands. Nothing removed before can come back.
+///
+/// With `decode_arguments`, the texts in the `arguments` of a tool call, which are
+/// JSON in a string, are cleaned as well. Only one level: a provider can nest them.
+fn redact_texts(encoded: &str, decode_arguments: bool) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut previous = ["", ""];
+    let mut in_arguments = false;
+    let mut rest = encoded;
+    loop {
+        let (text, tail) = rest.split_at(unescaped_quote(rest).unwrap_or(rest.len()));
+        if previous == ["arguments", ":"] {
+            in_arguments = decode_arguments;
+        } else if text == "," || text.starts_with('}') {
+            // Not at the next quote: a removed value can take the backslash of one.
+            in_arguments = false;
+        }
+        let escaped = text.replace('\n', r"\u000a").replace('\r', r"\u000d").replace('\t', r"\u0009");
+        if let Ok(Json::Str(mut decoded)) = Json::parse(&format!("\"{escaped}\"")) {
+            if in_arguments {
+                decoded = with_real_line_breaks(&redact_texts(&decoded, false));
+            }
+            let clean = Json::from(&*redact::redact(&decoded).0).encode();
+            out.push_str(&clean[1..clean.len() - 1]);
+        } else {
+            out.push_str(text);
+        }
+        if tail.is_empty() {
+            return out;
+        }
+        out.push('"');
+        previous = [previous[1], text];
+        rest = &tail[1..];
+    }
+}
+fn unescaped_quote(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    text.bytes().position(|b| {
+        let found = b == b'"' && !escaped;
+        escaped = b == b'\\' && !escaped;
+        found
+    })
+}
 fn compact(
     c: &config::Config,
     s: &mut Session,
@@ -451,8 +529,10 @@ fn compact(
         .map(Json::encode)
         .collect::<Vec<_>>()
         .join("\n");
+    // The whole first: a private key can span texts, and the name and the value of
+    // a member are separate ones.
     let text = with_real_line_breaks(&text);
-    let (text, _) = redact::redact(&text);
+    let text = with_real_line_breaks(&redact_texts(&redact_whole(&text), true));
     let messages = [provider::message("user", &text)];
     let mut request = provider::build(
         c,
@@ -821,6 +901,11 @@ mod integration_tests {
 
     /// The text that compaction sends for a history that starts with `first`.
     fn compacted_text(first: Json) -> String {
+        compacted_texts(vec![first])
+    }
+
+    /// The same for a history that starts with all of `first`.
+    fn compacted_texts(first: Vec<Json>) -> String {
         let (url, requests, server) = mock(vec![
             r#"{"choices":[{"message":{"role":"assistant","content":"Summary."}}]}"#,
             r#"{"choices":[{"message":{"role":"assistant","content":"Ready."}}]}"#,
@@ -828,7 +913,7 @@ mod integration_tests {
         let c = config(url);
         let mut session = Session {
             identity: format!("ollama\n{}\n{}", c.model, c.url),
-            history: vec![first],
+            history: first,
             ..Session::default()
         };
         for i in 0..4 {
@@ -878,6 +963,93 @@ mod integration_tests {
             &text[..200]
         );
         assert!(!text.contains("FAKE_VALUE"));
+    }
+
+    #[test]
+    fn compaction_removes_secrets_in_escaped_quotes_from_replies() {
+        let command = r#"curl -d "{\"password\": \"FAKE VALUE 0123\"}" localhost"#;
+        let input = json::obj([("command", command.into()), ("pending", true.into())]);
+        let function = json::obj([("name", "command".into()), ("arguments", input.encode().into())]);
+        let replies = [
+            provider::message("assistant", r#"Run: export access_token=\"FAKE VALUE 0123\" and retry"#),
+            provider::message("assistant", r#"Run: curl -d "{\"password\": \"FAKE VALUE 0123\"}" and retry"#),
+            json::obj([
+                ("role", "assistant".into()),
+                ("content", Json::Arr(vec![json::obj([("type", "tool_use".into()), ("input", input)])])),
+            ]),
+            json::obj([
+                ("role", "assistant".into()),
+                ("tool_calls", Json::Arr(vec![json::obj([("function", function)])])),
+            ]),
+        ];
+        let sent = replies.map(|reply| compacted_text(reply).lines().next().unwrap().to_string());
+        let leaked: Vec<_> = sent.iter().filter(|text| text.contains("FAKE VALUE")).collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
+        for text in &sent {
+            assert!(text.contains("[REDACTED:secret]"), "{text}");
+            assert!(text.contains("and retry") || text.contains("localhost"), "{text}");
+        }
+    }
+
+    #[test]
+    fn compaction_removes_a_private_key_split_over_texts() {
+        let start = "Here:\n-----BEGIN RSA PRIVATE KEY-----\nFAKEBODY1\n";
+        let end = "FAKEBODY2\n-----END RSA PRIVATE KEY-----\ndone";
+        let block = |text: &str| json::obj([("type", "text".into()), ("text", text.into())]);
+        let histories = [
+            vec![
+                provider::message("assistant", start),
+                provider::message("user", "continue"),
+                provider::message("assistant", end),
+            ],
+            vec![json::obj([
+                ("role", "assistant".into()),
+                ("content", Json::Arr(vec![block(start), block(end)])),
+            ])],
+        ];
+        let sent = histories.map(compacted_texts);
+        let leaked: Vec<_> = sent
+            .iter()
+            .filter(|text| text.contains("FAKEBODY"))
+            .map(|text| &text[..300])
+            .collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
+        for text in &sent {
+            assert!(text.contains("Here:\n[REDACTED:private-key]\ndone"), "{}", &text[..300]);
+        }
+    }
+
+    fn tool_call(arguments: &str) -> Json {
+        let function = json::obj([("name", "command".into()), ("arguments", arguments.into())]);
+        json::obj([
+            ("role", "assistant".into()),
+            ("tool_calls", Json::Arr(vec![json::obj([("function", function)])])),
+        ])
+    }
+
+    #[test]
+    fn compaction_keeps_the_commands_after_a_secret_in_tool_arguments() {
+        for quote in ["'", r#"\""#, r#"\\\""#] {
+            let text = compacted_text(tool_call(&format!(
+                r#"{{"command":"export token={quote}FAKE_VALUE_0123{quote}\ncurl localhost"}}"#
+            )));
+            assert!(!text.contains("FAKE_VALUE"), "{}", &text[..300]);
+            assert!(text.contains("[REDACTED:secret]\ncurl localhost"), "{}", &text[..300]);
+        }
+    }
+
+    #[test]
+    fn compaction_does_not_grow_nested_tool_arguments() {
+        // `\u005c` keeps the reply small: each level adds one escape per backslash,
+        // which writing it as `\\` again would double.
+        let mut arguments = String::from("1");
+        for _ in 0..14 {
+            let escaped = arguments.replace('\\', r"\u005c").replace('"', r"\u0022");
+            arguments = format!(r#"{{"arguments":"{escaped}"}}"#);
+        }
+        let size = arguments.len();
+        let sent = compacted_text(tool_call(&arguments)).lines().next().unwrap().len();
+        assert!(sent < 3 * size, "{size} bytes became {sent}");
     }
 
     #[test]
