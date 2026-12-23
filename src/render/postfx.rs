@@ -17,8 +17,11 @@ use std::sync::Mutex;
 
 use crate::render::backend::{CommandEncoder, Device, ObjPtr, Queue, Texture, TextureFormat};
 
-/// Marks where the user's shader starts in the wrapped source.
+/// Marks where the user's shader starts in the wrapped GLSL, so that compile
+/// errors can name the line in the user's file.
+#[cfg(not(target_os = "macos"))]
 pub(crate) const USER_START: &str = "/*__LITTY_USER_START__*/";
+#[cfg(not(target_os = "macos"))]
 pub(crate) const USER_END: &str = "/*__LITTY_USER_END__*/";
 
 /// Uniforms every pass sees (64 bytes, matches `MSL_PRELUDE` and
@@ -90,35 +93,36 @@ vertex PostFxVsOut vs_postfx(uint i [[vertex_id]]) {
 }
 "#;
 
-/// Wrap a user Shadertoy GLSL snippet into a self-contained MSL shader source,
-/// preserving the user snippet between markers for zero-dependency validation.
+/// Wrap a user Shadertoy GLSL snippet into a self-contained MSL shader source.
+/// Only the translated text goes in: the GLSL as written is not MSL, and no
+/// comment or `#if` around it would hold for every user text.
 #[cfg(target_os = "macos")]
 fn wrap(user: &str) -> String {
     // Transform `out vec4 name` / `in vec2 name` parameter qualifiers for MSL compatibility.
+    // `inout` first: `out vec4 ` also matches inside it.
     let msl_body = user
-        .replace("out vec4 ", "thread vec4& ")
         .replace("inout vec4 ", "thread vec4& ")
+        .replace("out vec4 ", "thread vec4& ")
         .replace("in vec2 ", "vec2 ");
 
     // Inject Shadertoy uniform bindings into `mainImage` scope via macros.
     format!(
         "{MSL_PRELUDE}
-{USER_START}
-{user}
-{USER_END}
 #define iResolution (_litty_g._litty_resolution.xyz)
 #define iTime (_litty_g.iTime)
 #define iTimeDelta (_litty_g.iTimeDelta)
 #define iFrame (_litty_g.iFrame)
 #define iMouse (_litty_g.iMouse)
 #define iDate (_litty_g.iDate)
-
-static LittyGlobals _litty_unused_globals = {{}};
 "
     ) + &msl_body.replace(
         "void mainImage(",
         "static inline void _litty_user_mainImage(constant LittyGlobals& _litty_g, LittyChannel iChannel0, ",
-    ) + r#"
+    )
+        // The user's last line may end in `\`, which joins the next line to
+        // it: give it an empty one to take.
+        + "\n"
+        + r#"
 fragment float4 fs_postfx(
     PostFxVsOut v [[stage_in]],
     constant LittyGlobals& _litty_g [[buffer(0)]],
@@ -187,27 +191,24 @@ void main() {{
     )
 }
 
-/// Validate a wrapped shader when the config loads. Metal compiles only when
-/// a window builds the pipeline, so a heuristic check runs first there;
-/// Vulkan compiles here, which reports real errors with their line.
-fn validate(src: &str) -> Result<(), String> {
+/// Wrap a user shader and validate it when the config loads. Metal compiles
+/// only when a window builds the pipeline, so a heuristic check runs first
+/// there; Vulkan compiles here, which reports real errors with their line.
+fn validate(user: &str) -> Result<String, String> {
+    let src = wrap(user);
     #[cfg(target_os = "macos")]
-    let result = check(src).and_then(|()| crate::render::backend::validate_postfx(src));
+    let result = check(user).and_then(|()| crate::render::backend::validate_postfx(&src));
     #[cfg(not(target_os = "macos"))]
-    let result = crate::render::backend::validate_postfx(src);
+    let result = crate::render::backend::validate_postfx(&src);
     // A missing `}` makes the compiler fail in the wrapper after the user's
     // code; say where the mistake probably is.
-    result.map_err(|e| match balance(user_code(src)) {
-        Ok(()) => e,
-        Err(hint) => format!("{e} ({hint} in your shader?)"),
-    })
-}
-
-/// The user's shader within a wrapped source.
-fn user_code(src: &str) -> &str {
-    src.split_once(USER_START)
-        .and_then(|(_, rest)| rest.split_once(USER_END))
-        .map_or(src, |(u, _)| u)
+    match result {
+        Ok(()) => Ok(src),
+        Err(e) => Err(match balance(user) {
+            Ok(()) => e,
+            Err(hint) => format!("{e} ({hint} in your shader?)"),
+        }),
+    }
 }
 
 /// Whether braces and parentheses pair up (comments are not skipped).
@@ -239,11 +240,10 @@ fn balance(user: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a wrapped Shadertoy shader before the backend compiles it.
+/// Validate a user's Shadertoy shader before the backend compiles it.
 /// Checks balanced braces/parens, `mainImage` entrypoint presence, and Undeclared identifiers.
 #[cfg(any(target_os = "macos", test))]
-fn check(src: &str) -> Result<(), String> {
-    let user = user_code(src);
+fn check(user: &str) -> Result<(), String> {
     if !user.contains("mainImage") {
         return Err("missing `mainImage` entry point".to_string());
     }
@@ -369,10 +369,9 @@ pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> (Vec<Source>, bool
     let mut sources = Vec::new();
     let mut animated = false;
     for path in paths {
-        let loaded = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|user| {
-            let src = wrap(&user);
-            validate(&src).map(|()| (user, src))
-        });
+        let loaded = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|user| validate(&user).map(|src| (user, src)));
         match loaded {
             Ok((user, src)) => {
                 animated |= uses_time(&user);
@@ -555,7 +554,7 @@ mod tests {
             vec4 c = texture(iChannel0, uv);
             fragColor = vec4(1.0 - c.rgb, c.a);
         }";
-        check(&wrap(invert)).unwrap();
+        check(invert).unwrap();
         assert!(!uses_time(invert));
 
         let crt = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {
@@ -563,22 +562,104 @@ mod tests {
             float scan = 0.9 + 0.1 * sin(uv.y * iResolution.y * 3.14159 + iTime);
             fragColor = texture(iChannel0, uv) * scan;
         }";
-        check(&wrap(crt)).unwrap();
+        check(crt).unwrap();
         assert!(uses_time(crt));
 
-        assert!(check(&wrap("void mainImage(out vec4 c, in vec2 f) { c = nope; }")).is_err());
+        assert!(check("void mainImage(out vec4 c, in vec2 f) { c = nope; }").is_err());
+    }
+
+    /// `check` is only a heuristic; the wrapped source must also get through
+    /// the Metal compiler that builds the pipeline when a window opens.
+    /// Needs a Metal device: without one `shared_device_and_queue` panics.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wrapped_shaders_compile_with_metal() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, _queue) = crate::render::backend::shared_device_and_queue();
+        let failures: Vec<String> = [
+            ("smallest", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }"),
+            ("invert", include_str!("../../examples/shaders/invert.glsl")),
+            ("scanlines", include_str!("../../examples/shaders/scanlines.glsl")),
+            (
+                "comments and conditionals",
+                "/* a */ // */ /*\n#if 1\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n#endif",
+            ),
+            (
+                "inout helper",
+                "void dim(inout vec4 c) { c *= 0.5; }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); dim(o); }",
+            ),
+            // A `\` on the last line splices the next one into it.
+            ("trailing backslash", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n// \\"),
+            ("trailing backslash and newline", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n// \\\n"),
+        ]
+        .into_iter()
+        .filter_map(|(name, user)| {
+            // `validate` as `load` does, then what `PostFx::new` does.
+            let result = validate(user).and_then(|src| device.create_postfx_pipeline(&src, TextureFormat::Bgra8Unorm));
+            result.err().map(|e| format!("{name}: {e}"))
+        })
+        .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `scanlines.glsl` at chosen times, against its own formula. A real
+    /// frame takes `iTime` from the clock, so this draws the pass `run` draws
+    /// with `Globals` of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scanlines_follow_the_time() {
+        const W: usize = 16;
+        const H: usize = 24;
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, queue) = crate::render::backend::shared_device_and_queue();
+        let format = TextureFormat::Rgba8Unorm;
+        let src = validate(include_str!("../../examples/shaders/scanlines.glsl")).unwrap();
+        let pipeline = device.create_postfx_pipeline(&src, format).unwrap();
+        // A shader input is stored bottom row first; every row differs.
+        let input: Vec<u8> = (0..H)
+            .flat_map(|row| (0..W).flat_map(move |x| [200, (row * 8) as u8, (x * 8) as u8, 255]))
+            .collect();
+        let source = Texture::new(&device, W as u32, H as u32, format, false);
+        source.write_rect(&queue, 0, 0, W as u32, H as u32, &input, W as u32 * 4);
+
+        let render = |time: f32| {
+            let target = Texture::new(&device, W as u32, H as u32, format, true);
+            let globals = Globals { resolution: [W as f32, H as f32, 1.0, 0.0], time, to_screen: 1, ..Default::default() };
+            let mut encoder = CommandEncoder::new(&queue);
+            {
+                let mut pass = encoder.begin_render_pass(target.raw_ptr(), Some([0.0, 0.0, 0.0, 1.0]));
+                pass.draw_postfx(&pipeline, &globals, &source, device.linear_sampler());
+            }
+            encoder.submit_and_wait();
+            let mut pixels = vec![0u8; W * H * 4];
+            target.read_pixels(&mut pixels, W as u32 * 4);
+            // On screen, top row first: the input's last row is the top one.
+            for (row, line) in pixels.as_chunks::<{ W * 4 }>().0.iter().enumerate() {
+                let frag_y = H as f32 - (row as f32 + 0.5);
+                let shade = 0.85 + 0.15 * (frag_y * 1.5 + time * 4.0).sin();
+                let stored = &input[(H - 1 - row) * W * 4..(H - row) * W * 4];
+                for (i, (&got, &plain)) in line.iter().zip(stored).enumerate() {
+                    let want = if i % 4 == 3 { f32::from(plain) } else { f32::from(plain) * shade };
+                    assert!((f32::from(got) - want).abs() <= 2.0, "time {time}, row {row}, byte {i}: {got} is not {want}");
+                }
+            }
+            pixels
+        };
+
+        assert_eq!(render(1.0), render(1.0), "the same time gives the same frame");
+        assert_ne!(render(1.0), render(1.5), "another time moves the lines");
     }
 
     #[test]
     fn defined_names_are_declared() {
-        check(&wrap("#define PI 3.14159\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o.x = PI; }")).unwrap();
+        check("#define PI 3.14159\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o.x = PI; }").unwrap();
     }
 
     /// Only `iChannel0` is bound; the others would fail later, in the
     /// backend's compiler, without naming the identifier.
     #[test]
     fn channels_litty_does_not_bind_are_undeclared() {
-        let err = check(&wrap("void mainImage(out vec4 o, in vec2 f) { o = texture(iChannel1, f); }")).unwrap_err();
+        let err = check("void mainImage(out vec4 o, in vec2 f) { o = texture(iChannel1, f); }").unwrap_err();
         assert!(err.contains("iChannel1"), "{err}");
     }
 
@@ -604,7 +685,7 @@ mod tests {
     /// code; the message says the user's shader is the likely place.
     #[test]
     fn a_missing_brace_points_at_the_users_shader() {
-        let err = validate(&wrap("void mainImage(out vec4 o, in vec2 f) {\n o = vec4(1.0);\n")).unwrap_err();
+        let err = validate("void mainImage(out vec4 o, in vec2 f) {\n o = vec4(1.0);\n").unwrap_err();
         assert!(err.contains("unbalanced braces or parentheses in your shader?"), "{err}");
     }
 
@@ -614,7 +695,7 @@ mod tests {
             ("void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0; }", "unbalanced braces or parentheses"),
             ("void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0)); }", "unmatched `)`"),
         ] {
-            let err = validate(&wrap(user)).unwrap_err();
+            let err = validate(user).unwrap_err();
             assert!(err.contains(&format!("{hint} in your shader?")), "{err}");
         }
     }
