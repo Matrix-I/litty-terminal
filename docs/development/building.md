@@ -6,9 +6,9 @@
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
 - **Linux:** Vulkan drivers, `libxkbcommon`, `fontconfig`
 - **Linux, at runtime:** `zenity` for confirmation dialogs (multi-line paste,
-  closing a running program). Without it a multi-line paste into a program
-  without bracketed paste is dropped. The `.deb` and `.rpm` packages
-  recommend it.
+  closing a running program) and the update progress window. Without it a
+  multi-line paste into a program without bracketed paste is dropped. The
+  `.deb` and `.rpm` packages recommend it.
 
 ## Build from Source
 

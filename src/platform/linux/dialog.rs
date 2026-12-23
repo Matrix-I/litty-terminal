@@ -1,8 +1,56 @@
-//! Modal alerts through `zenity`; the update progress window has no Linux twin.
+//! Modal alerts and the update progress window through zenity.
 
-pub fn show_progress_dialog(_title: &str, _text: &str) {}
+/// The `zenity` process of the progress window, while one is open.
+static PROGRESS: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
-pub fn close_progress_dialog() {}
+/// Show a window with a moving bar that stays until `close_progress_dialog`.
+/// Closing it by hand does not stop the work, as on macOS. Without `zenity`
+/// the text is shown once as a desktop notification.
+pub fn show_progress_dialog(title: &str, text: &str) {
+    show_progress_with(&PROGRESS, zenity_bin(), title, text, crate::platform::process::show_notification);
+}
+
+pub fn close_progress_dialog() {
+    close_progress_in(&PROGRESS);
+}
+
+/// `show_progress_dialog` with the slot, the tool and the notification
+/// injected. A zenity that starts but cannot open a display shows nothing and
+/// is not notified here; the result dialog reports the outcome later.
+fn show_progress_with(
+    slot: &std::sync::Mutex<Option<std::process::Child>>, bin: &str, title: &str, text: &str, notify: impl FnOnce(&str, &str),
+) {
+    close_progress_in(slot);
+    let mut cmd = dialog_command(bin, progress_args(title, text));
+    // The open pipe keeps the bar moving; when Litty exits it closes, and with
+    // it the window (`--auto-close`).
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(child) => *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child),
+        Err(e) => {
+            eprintln!("litty: cannot start zenity: {e}");
+            notify(title, text);
+        }
+    }
+}
+
+fn close_progress_in(slot: &std::sync::Mutex<Option<std::process::Child>>) {
+    let child = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(mut child) = child else { return };
+    // It may have exited already, when the user closed the window; `wait` reaps it either way.
+    if let Err(e) = child.kill().and_then(|()| child.wait()) {
+        eprintln!("litty: cannot close the progress window: {e}");
+    }
+}
+
+/// `--progress` has no `--no-markup`: its text is always read as Pango
+/// markup, after C-style escapes. Without a UTF-8 locale zenity refuses to
+/// start when an argument is not ASCII, so the ellipsis is spelled out.
+fn progress_args(title: &str, text: &str) -> Vec<String> {
+    let title = &title.replace('…', "...");
+    let text = text.replace('…', "...").replace('\\', r"\\").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    ["--progress", "--pulsate", "--auto-close", "--no-cancel", "--title", title, "--text", &text].into_iter().map(String::from).collect()
+}
 
 /// Returns the index of the chosen button. The first button is the default
 /// action, the last one is Cancel, and any in between become extra buttons.
@@ -490,5 +538,68 @@ mod tests {
             .unwrap();
         assert!(status.success(), "child failed: {status}");
         assert!(marker.exists(), "the dialog script must have run");
+    }
+
+    #[test]
+    fn progress_text_is_escaped_for_zenitys_markup() {
+        let args = progress_args("Updating…", r"a < b & c > d \n…");
+        assert_eq!(
+            args,
+            ["--progress", "--pulsate", "--auto-close", "--no-cancel", "--title", "Updating...", "--text", r"a &lt; b &amp; c &gt; d \\n..."]
+        );
+    }
+
+    #[test]
+    fn closing_the_progress_window_ends_and_reaps_its_process() {
+        let (path, _marker, _guards) = script_fixture("progress", "exec sleep 1000\n");
+        let slot = std::sync::Mutex::new(None);
+        show_progress_with(&slot, path.to_str().unwrap(), "T", "x", |_, _| panic!("zenity was there"));
+        let pid = slot.lock().unwrap().as_ref().expect("a running window").id() as libc::pid_t;
+        close_progress_in(&slot);
+        assert!(slot.lock().unwrap().is_none());
+        // SAFETY: signal 0 only asks whether the process, zombie or not, exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "process {pid} is gone and reaped");
+        close_progress_in(&slot);
+    }
+
+    #[test]
+    fn the_progress_windows_input_stays_open_until_litty_lets_go() {
+        // Like zenity, the fixture reads its input and ends only at its end.
+        let (path, _marker, _guards) = script_fixture("progress-stdin", "exec cat > /dev/null\n");
+        let slot = std::sync::Mutex::new(None);
+        show_progress_with(&slot, path.to_str().unwrap(), "T", "x", |_, _| panic!("zenity was there"));
+        let mut child = slot.lock().unwrap().take().expect("a running window");
+        let input = child.stdin.take().expect("Litty holds the window's input open");
+        assert!(child.try_wait().unwrap().is_none(), "the window is still open");
+        // What Litty's exit does to the pipe.
+        drop(input);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn a_second_progress_window_replaces_the_first() {
+        let (path, _marker, _guards) = script_fixture("progress-twice", "exec sleep 1000\n");
+        let slot = std::sync::Mutex::new(None);
+        let show = || show_progress_with(&slot, path.to_str().unwrap(), "T", "x", |_, _| panic!("zenity was there"));
+        show();
+        let first = slot.lock().unwrap().as_ref().unwrap().id();
+        show();
+        let second = slot.lock().unwrap().as_ref().unwrap().id();
+        assert_ne!(first, second);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(first as libc::pid_t, 0) }, -1, "the first window is gone");
+        close_progress_in(&slot);
+    }
+
+    #[test]
+    fn progress_without_zenity_is_a_notification() {
+        let slot = std::sync::Mutex::new(None);
+        let shown = std::cell::RefCell::new(Vec::new());
+        show_progress_with(&slot, "/nonexistent/zenity", "Updating Litty…", "Downloading", |t, x| {
+            shown.borrow_mut().push((t.to_string(), x.to_string()));
+        });
+        assert_eq!(*shown.borrow(), [("Updating Litty…".to_string(), "Downloading".to_string())]);
+        assert!(slot.lock().unwrap().is_none());
     }
 }
