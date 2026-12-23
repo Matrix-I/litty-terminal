@@ -2,7 +2,8 @@
 //!
 //! This is a bounded safety net, not a guarantee: it recognises a fixed set of
 //! well-known secret shapes (private keys, AWS access key ids, GitHub tokens,
-//! `Bearer` tokens and `password=`-style assignments). Secrets in any other
+//! `Bearer` tokens, `password=`-style assignments and the second half of a key
+//! pair such as `AKIA...:<secret>`). Secrets in any other
 //! form pass through unchanged, and an assignment whose value is shorter than
 //! four characters is left alone to avoid rewriting ordinary prose such as
 //! `tokens: 5`.
@@ -17,6 +18,8 @@ use crate::terminal::regex_lite::find_literal_cs;
 type RedactPass = fn(&str) -> Option<(String, usize)>;
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
+const AWS_MARKER: &str = "[REDACTED:aws-key]";
+const GITHUB_MARKER: &str = "[REDACTED:github-token]";
 
 /// `text` with every recognised secret replaced by `[REDACTED:kind]`, and how
 /// many replacements were made. Unchanged text is returned without copying.
@@ -24,12 +27,13 @@ pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
     let mut out = Cow::Borrowed(text);
     let mut total_count = 0;
 
-    let passes: [RedactPass; 5] = [
+    let passes: [RedactPass; 6] = [
         redact_private_keys,
         redact_aws_keys,
         redact_github_tokens,
         redact_bearer_tokens,
         redact_assignments,
+        redact_key_pairs,
     ];
 
     for pass in passes {
@@ -153,7 +157,7 @@ fn redact_aws_keys(text: &str) -> Option<(String, usize)> {
             if !matched.contains("[REDACTED:") {
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                 buf.push_str(&text[last_copy..i]);
-                buf.push_str("[REDACTED:aws-key]");
+                buf.push_str(AWS_MARKER);
                 last_copy = i + 20;
                 hits += 1;
             }
@@ -192,7 +196,7 @@ fn redact_github_tokens(text: &str) -> Option<(String, usize)> {
                 if end - (i + 4) >= 36 && at_word_end(bytes, end) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     buf.push_str(&text[last_copy..i]);
-                    buf.push_str("[REDACTED:github-token]");
+                    buf.push_str(GITHUB_MARKER);
                     last_copy = end;
                     hits += 1;
                     i = end;
@@ -206,7 +210,7 @@ fn redact_github_tokens(text: &str) -> Option<(String, usize)> {
                 if end - (i + 11) >= 22 && at_word_end(bytes, end) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     buf.push_str(&text[last_copy..i]);
-                    buf.push_str("[REDACTED:github-token]");
+                    buf.push_str(GITHUB_MARKER);
                     last_copy = end;
                     hits += 1;
                     i = end;
@@ -386,6 +390,104 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
     })
 }
 
+/// Rule 6: the second half of a pair whose first half rule 2 or 3 replaced, as in
+/// `curl -u AKIA...:<secret>` or `https://ghp_...:<secret>@host`.
+///
+/// It runs last: before rule 5 it could take a name, as in `AKIA...:password="..."`,
+/// and leave the value of that name.
+fn redact_key_pairs(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copy = 0;
+    let mut hits = 0;
+    let mut pos = 0;
+
+    while let Some(off) = find_literal_cs(&bytes[pos..], b"[REDACTED:") {
+        let key_start = pos + off;
+        let Some(marker) = [AWS_MARKER, GITHUB_MARKER].into_iter().find(|m| text[key_start..].starts_with(m)) else {
+            pos = key_start + 1;
+            continue;
+        };
+        let key_end = key_start + marker.len();
+        pos = key_end;
+        if let Some((start, end)) =
+            joined_value(text, key_start, key_end).or_else(|| aws_secret_after(bytes, key_end))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copy..start]);
+            buf.push_str("[REDACTED:secret]");
+            last_copy = end;
+            hits += 1;
+            pos = end;
+        }
+    }
+
+    out.map(|mut buf| {
+        buf.push_str(&text[last_copy..]);
+        (buf, hits)
+    })
+}
+
+/// The value joined to the key at `key_start..key_end` by `:` or `=` without a
+/// blank, which would be prose. A bare one ends like that of rule 5, or before the
+/// host of a URL. Ports, line numbers and paths are kept.
+fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if !matches!(bytes.get(key_end), Some(b':' | b'=')) {
+        return None;
+    }
+    let start = key_end + 1;
+    let quote = opening_quote_len(&bytes[start..]);
+    if quote > 0 {
+        // Other text after the quote means that it closes a string: `"AKIA...:", "x"`.
+        let opens = text[start + quote..].chars().next().is_some_and(char::is_alphanumeric);
+        let end = quoted_value_end(text, start, quote == 2).filter(|_| opens)?;
+        return Some((start, end));
+    }
+    // Already replaced, or a key with a second half of its own.
+    if marker_len(&text[start..]).is_some() {
+        return None;
+    }
+    let end = parse_assignment_value(text, start)?;
+    let value = &text[start..end];
+    if text[..key_start].ends_with("://")
+        && let Some(host) = value.rfind('@')
+    {
+        return (host > 0).then_some((start, start + host));
+    }
+    // A kept value holds no other key, so no text is parsed twice.
+    let is_path = ["/", "./", "../", "~/"].iter().any(|p| value.starts_with(p)) && !value.contains("[REDACTED:");
+    (!is_path && !is_position(value)).then_some((start, end))
+}
+
+/// Whether `value` can be a port or a line and column: `443`, `12:5:`.
+fn is_position(value: &str) -> bool {
+    const MAX_DIGITS: usize = 5;
+    value.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b',' | b';' | b')' | b']' | b'}'))
+        && value.split(|c: char| !c.is_ascii_digit()).all(|digits| digits.len() <= MAX_DIGITS)
+}
+
+/// An AWS secret access key separated from the key id before it only by blanks and
+/// punctuation, as in the CSV file of the AWS console. Its shape tells it from prose.
+fn aws_secret_after(bytes: &[u8], key_end: usize) -> Option<(usize, usize)> {
+    const LEN: usize = 40;
+    let is_separator =
+        |b: &u8| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b',' | b'|' | b'"' | b'\'' | b'\\');
+    let start = key_end + bytes[key_end..].iter().take_while(|b| is_separator(b)).count();
+    let run = bytes[start..]
+        .iter()
+        .take(LEN + 1)
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+'))
+        .count();
+    let secret = &bytes[start..start + run];
+    (start > key_end
+        && run == LEN
+        && secret.iter().any(u8::is_ascii_uppercase)
+        && secret.iter().any(u8::is_ascii_lowercase)
+        && secret.iter().any(u8::is_ascii_digit))
+    .then_some((start, start + LEN))
+}
+
 fn has_secret_keyword(ident: &[u8]) -> bool {
     let mut lower = [0u8; 128];
     let len = ident.len().min(lower.len());
@@ -454,27 +556,29 @@ fn quoted_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(us
     Some((start, quoted_value_end(text, start, quote.len() == 2)?))
 }
 
+/// Length of the `[REDACTED:kind]` marker that `text` starts with.
+fn marker_len(text: &str) -> Option<usize> {
+    let kind = text.strip_prefix("[REDACTED:")?;
+    let end = kind.bytes().position(|b| !b.is_ascii_lowercase() && b != b'-')?;
+    (kind.as_bytes()[end] == b']').then_some(text.len() - kind.len() + end + 1)
+}
+
 /// Whether earlier rules left nothing of this value to hide: a quoted one is
 /// just a marker, after `Bearer ` for that rule, and a bare one has no letter or
 /// digit outside its markers (it can hold the brackets that follow the value).
 fn is_replaced(value: &str) -> bool {
-    let after_marker = |text: &str| -> Option<usize> {
-        let kind = text.strip_prefix("[REDACTED:")?;
-        let end = kind.bytes().position(|b| !b.is_ascii_lowercase() && b != b'-')?;
-        (kind.as_bytes()[end] == b']').then_some(text.len() - kind.len() + end + 1)
-    };
     if value.trim_start_matches('\\').starts_with(['"', '\'']) {
         let inner = value.trim_matches(['\\', '"', '\'']);
         let inner = match inner.split_once(|c: char| c.is_ascii_whitespace()) {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim_ascii_start(),
             _ => inner,
         };
-        return after_marker(inner) == Some(inner.len());
+        return marker_len(inner) == Some(inner.len());
     }
     let mut rest = value;
     let mut found = false;
     while let Some(next) = rest.chars().next() {
-        if let Some(end) = after_marker(rest) {
+        if let Some(end) = marker_len(rest) {
             found = true;
             rest = &rest[end..];
         } else if next.is_alphanumeric() {
@@ -1126,6 +1230,130 @@ mod tests {
             ),
             ("token_type=bearer&access_token=FAKE_VALUE_0123", "token_type=[REDACTED:secret]", 1),
         ]);
+    }
+
+    const AWS: &str = "AKIAIOSFODNN7EXAMPLE";
+    const GITHUB: [&str; 2] =
+        ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "github_pat_11ABCDEFG0123456789_abcdefghij"];
+    /// Has the shape of an AWS secret access key.
+    const AWS_SECRET: &str = "/FAKEsecret0FAKEsecret0FAKEsecret0FAKE+/";
+
+    /// Checks each `(input, output, replacements)` row with every kind of key for
+    /// `KEY`, and an AWS secret for `SECRET40`.
+    fn check_keys(rows: &[(&str, &str, usize)]) {
+        assert_eq!(AWS_SECRET.len(), 40);
+        for (key, marker) in [
+            (AWS, "[REDACTED:aws-key]"),
+            (GITHUB[0], "[REDACTED:github-token]"),
+            (GITHUB[1], "[REDACTED:github-token]"),
+        ] {
+            for &(text, expected, hits) in rows {
+                let text = text.replace("KEY", key).replace("SECRET40", AWS_SECRET);
+                let expected = expected.replace("KEY", marker).replace("SECRET40", AWS_SECRET);
+                check(&[(&text, &expected, hits)]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_half_of_a_key_pair_is_replaced() {
+        check_keys(&[
+            ("KEY:fake_value_0123", "KEY:[REDACTED:secret]", 2),
+            ("use KEY:fake_value_0123 here\nnext", "use KEY:[REDACTED:secret] here\nnext", 2),
+            ("use KEY:fake_value_0123\r\nnext", "use KEY:[REDACTED:secret]\r\nnext", 2),
+            ("KEY=fake_value_0123", "KEY=[REDACTED:secret]", 2),
+            ("curl -u KEY:fake_value_0123 https://host/", "curl -u KEY:[REDACTED:secret] https://host/", 2),
+            ("curl -u 'KEY:fake!value' https://host/", "curl -u 'KEY:[REDACTED:secret]' https://host/", 2),
+            (r#"{"auth": "KEY:fake_value_0123"}"#, r#"{"auth": "KEY:[REDACTED:secret]"}"#, 2),
+            (r#"curl -u KEY:"fake value" x"#, "curl -u KEY:[REDACTED:secret] x", 2),
+            (r"KEY:\'fake value\' x", "KEY:[REDACTED:secret] x", 2),
+            ("KEY:é_fake_é é", "KEY:[REDACTED:secret] é", 2),
+            ("KEY:\"é\"", "KEY:\"é\"", 1),
+            ("Bearer KEY:fake_value_0123", "Bearer KEY:[REDACTED:secret]", 2),
+            // Only the user info of a URL goes, up to its last `@`.
+            ("https://KEY:fake_value_0123@host/p x", "https://KEY:[REDACTED:secret]@host/p x", 2),
+            ("https://KEY:p@FAKE@host:443/p", "https://KEY:[REDACTED:secret]@host:443/p", 2),
+            ("https://KEY:12345@host/p", "https://KEY:[REDACTED:secret]@host/p", 2),
+            ("https://KEY:@host/p", "https://KEY:@host/p", 1),
+            ("KEY:p@fake", "KEY:[REDACTED:secret]", 2),
+            // Several pairs, and pairs that hold other secrets.
+            ("KEY:fake_1 KEY:fake_2", "KEY:[REDACTED:secret] KEY:[REDACTED:secret]", 4),
+            ("KEY:fake_1,KEY:fake_2", "KEY:[REDACTED:secret]", 3),
+            ("KEY:/a,KEY:fake_2", "KEY:[REDACTED:secret]", 3),
+            ("KEY:KEY:fake_2", "KEY:KEY:[REDACTED:secret]", 3),
+            (r#"KEY:password="fake value""#, "KEY:[REDACTED:secret]", 3),
+            ("KEY:Bearer FAKEFAKE1", "KEY:[REDACTED:secret] [REDACTED:bearer]", 3),
+            // Inside the value of a name, nothing changes.
+            ("password=KEY:fake_value_0123", "password=[REDACTED:secret]", 2),
+            // Digits only, but too many for a port.
+            ("KEY:12345678", "KEY:[REDACTED:secret]", 2),
+        ]);
+    }
+
+    #[test]
+    fn an_aws_secret_is_replaced_after_any_separator() {
+        check_keys(&[
+            ("KEY:SECRET40", "KEY:[REDACTED:secret]", 2),
+            ("KEY: SECRET40.", "KEY: [REDACTED:secret].", 2),
+            ("KEY SECRET40", "KEY [REDACTED:secret]", 2),
+            ("Access key ID,Secret\r\nKEY,SECRET40\r\n", "Access key ID,Secret\r\nKEY,[REDACTED:secret]\r\n", 2),
+            (r#"client("KEY", "SECRET40")"#, r#"client("KEY", "[REDACTED:secret]")"#, 2),
+            (r#"{"KEY": "SECRET40"}"#, r#"{"KEY": "[REDACTED:secret]"}"#, 2),
+            ("| KEY | SECRET40 |", "| KEY | [REDACTED:secret] |", 2),
+            // Longer or shorter text is something else, as is a commit id.
+            ("KEY SECRET40x", "KEY SECRET40x", 1),
+            ("KEY 0123456789abcdef0123456789abcdef01234567", "KEY 0123456789abcdef0123456789abcdef01234567", 1),
+        ]);
+    }
+
+    #[test]
+    fn ordinary_text_after_a_key_is_kept() {
+        let rows = [
+            "KEY: revoked yesterday",
+            "KEY:\nrevoked yesterday",
+            "KEY = revoked",
+            "- KEY: first key\n- KEY: second key",
+            "* **KEY**: first key",
+            "KEY:443 refused",
+            "KEY:12:5: unexpected",
+            "(see KEY:1234:56)",
+            "KEY:/usr/local/bin x",
+            "KEY:./src/main.rs:12:5 x",
+            "KEY:../src/main.rs",
+            "KEY:~/notes.txt",
+            "KEY:abc",
+            "KEY:",
+            "KEY: ",
+            "KEY:é",
+            "KEY, revoked",
+            "KEY/20130524/us-east-1/s3",
+            "https://KEY@host/path",
+            r#"echo "KEY:"; echo "done""#,
+            r#"["KEY:", "revoked"]"#,
+            r#"{"KEY": "revoked key"}"#,
+        ];
+        for row in rows {
+            check_keys(&[(row, row, row.matches("KEY").count())]);
+        }
+    }
+
+    #[test]
+    fn text_around_a_key_pair_never_breaks_the_second_pass() {
+        const PARTS: [&str; 24] = [
+            "", ":", "=", ": ", ",", "\"", "'", "\\\"", "\\", "@", "é", "\u{1f511}", "\n", "://", "/", "12", "abcd", "fake_é_1",
+            "[REDACTED:", "[REDACTED:secret]", "[REDACTED:é", "bearer ", AWS, AWS_SECRET,
+        ];
+        for a in PARTS {
+            for b in PARTS {
+                for c in PARTS {
+                    for text in [format!("{AWS}{a}{b}{c}"), format!("{a}{AWS}{b}{c}"), format!("{a}://{AWS}:{b}{c}")] {
+                        let (once, hits) = clean(&text);
+                        assert_eq!(hits > 0, once != text, "{text}");
+                        assert_eq!(clean(&once), (once.clone(), 0), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
