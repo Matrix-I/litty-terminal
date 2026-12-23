@@ -337,6 +337,29 @@ impl Grid {
         Some((row, col))
     }
 
+    /// REP (`CSI Pn b`): write the character before the cursor `n` more times,
+    /// with the current pen. One screenful at most: the count comes from the
+    /// PTY and is applied under the grid lock.
+    fn repeat_previous(&mut self, n: usize) {
+        // Without autowrap the cursor stays on a just-written last column, so
+        // `previous_cell` cannot tell what precedes it there.
+        if !self.modes.autowrap && self.cur.col + 1 == self.cols {
+            return;
+        }
+        // After a cursor movement or SGR this repeats whatever is left of the
+        // cursor: ECMA-48 leaves that case undefined, xterm ignores it.
+        let Some((row, col)) = self.previous_cell() else { return };
+        let cp = self.row_mut(row)[col].codepoint;
+        if cp == 0 || cp & PH_FLAG != 0 {
+            return;
+        }
+        // A one-column grid has no room for the second half.
+        let w = if self.cols >= 2 && is_wide_cp(cp) { 2 } else { 1 };
+        for _ in 0..n.min(self.rows * self.cols) {
+            self.put_char(cp, w);
+        }
+    }
+
 
     /// Append `c` to the grapheme in cell `(row, col)`, turning it into a
     /// cluster. `widen` makes a narrow one double-width (emoji presentation)
