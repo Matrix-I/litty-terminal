@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-78, then RV-79: AI redaction still sends some secrets.
+**Next up:** RV-84: AI redaction can send most of a private key.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
 RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30, RV-69, RV-70
-and RV-77. RV-24 is closed: a re-run showed it was machine load.
+and RV-77 to RV-80. RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -38,7 +38,7 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
-| 8 | Privacy: history and AI | Medium | S–M | 8 | 4 |
+| 8 | Privacy: history and AI | Medium | S–M | 13 | 7 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 4 | 1 |
 | 11 | Low priority | Low | S–M | 37 | 2 |
@@ -198,22 +198,43 @@ was not checked.
   `access_token: ...` on the next line.
   Merged 2026-12-23 (#215). The PR lists what is hidden in addition, and one
   rare shape of which it now keeps the end.
-- [ ] **RV-78** (Medium, S, run) — the second half of a key pair is sent:
-  `AKIA...:<secret>` and `ghp_...:<secret>` lose only the first part, and a
-  removal is reported (`redact_aws_keys`, `redact_github_tokens`). Treat their
-  markers as names, as RV-77 does for `bearer`.
-- [ ] **RV-79** (Medium, M, run) — values in these forms are sent whole or in
-  part (`redact_assignments`, `parse_assignment_value`):
-  - after `[`, `:=` or `=>`; inside `$(echo ...)`; after an escaped space
-  - on the line after `access_token: |` or after a quoted name
-  - without quotes after a quoted name; with a quote that is never closed
-  - right after an unquoted part: `token=abcd"..."`, `{secrets: {db:"..."}}`
-  - after the name `"Bearer access_token"`
-- [ ] **RV-80** (Medium, M, run) — when a long conversation is compacted, a
-  secret in escaped quotes (`access_token=\"...\"`) in the assistant's own
-  reply is sent again (`compact`, `src/ai/mod.rs`). The other paths are clean.
+- [x] **RV-78** (Medium, S, run) — the second half of a key pair was sent:
+  `AKIA...:<secret>` and `ghp_...:<secret>` lost only the first part.
+  Merged 2026-12-23 (#219).
+- [x] **RV-79** (Medium, M, run) — values written in less common ways were sent
+  whole or in part: after `:=`, `=>` or `[`, in a YAML block, with an unclosed
+  quote, and others. Merged 2026-12-23 (#221, #222). The guide lists what is
+  covered.
+- [x] **RV-80** (Medium, M, run) — when a long conversation was compacted, a
+  secret in escaped quotes in the assistant's own reply was sent again.
+  Merged 2026-12-23 (#220).
 - [ ] **RV-81** (Low, S, run) — a private key without its end line is sent when
   a `[REDACTED:...]` marker follows it (`redact_private_keys`).
+- [ ] **RV-84** (Medium, S, run) — a private key is sent without its first line
+  when the line limit cuts that line off: the limit comes before the redaction
+  (`extract_scrollback_lines`, `src/terminal/grid/prompt.rs:76`), and the rest
+  is not recognised. Fix: also treat an `END ... PRIVATE KEY` line without a
+  start as a key, back to the start of the text.
+- [ ] **RV-85** (Low, S, run) — the working directory goes into the system prompt
+  without redaction, and so do the assistant's earlier replies in a follow-up
+  question, while `docs/guide/ai-assistant.md` says that everything sent is
+  filtered. Signed reasoning blocks must stay as they are.
+- [ ] **RV-86** (Low, S, run) — a `BEGIN ... PRIVATE KEY` line without an end,
+  even one only mentioned in prose, removes the rest of the conversation from
+  the summary of a compaction. Many of them without line breaks also take
+  quadratic time: about 13 s for 500 KB (`redact_private_keys`).
+- [ ] **RV-87** (Low, M, run) — ordinary code is replaced without need, so the
+  model misses it: `src/token.rs:12:5` in compiler output,
+  `let token_count = 12345;`, `secretName:` and
+  `automountServiceAccountToken: false` in YAML, and the text between two
+  `&'static` after `token:`. Fix: leave numbers, booleans, types and file
+  positions alone, without sending more secrets.
+- [ ] **RV-88** (Low, M, run) — forms that are still sent and that the guide does
+  not name: a secret before its key id, `KEY%3Asecret`,
+  `$config['password'] = '...'`, `define('DB_PASSWORD', '...')`, triple quotes,
+  a value with two joined strings that both hold a space, and in the forms of RV-79 what follows a literal `\n`, `\r` or `\t`. In a
+  compacted chat also quotes escaped twice, and a name and its value in
+  separate blocks. Fix the common ones, name the others in the guide.
 
 ## 9. Performance guards
 
@@ -417,3 +438,6 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Merged RV-70, -69 and -77 (#213 to #215), each with an independent review and a QA run | `cargo test` on macOS with all three: 1,189 passed, 0 failed, 20 ignored; CI passed on Linux for all, on macOS for #213 and #215 (no runner for #214) |
 | 2026-12-23 | Added RV-78 to RV-83, found during those fixes; RV-78, -79 and -81 re-run on `main` | Not started |
 | 2026-12-23 | Removed group 12 (RV-44 to RV-49): review and measurement tasks | The list holds only defects and improvements |
+| 2026-12-23 | Made the Linux smoke tests stable in CI: Xvfb no longer resets between clients (#218) | 0 of 600 runs failed, 5 of 640 before |
+| 2026-12-23 | Merged RV-78, -80 and -79 (#219 to #222), each with an independent review | `cargo test` on macOS with all of them: 1,228 passed, 0 failed, 20 ignored; CI passed on Linux (no macOS runner); QA against a local stub server: passed, except one contrived form that is now in RV-88 |
+| 2026-12-23 | Added RV-84 to RV-88, found during those fixes | Not started |
