@@ -14,6 +14,10 @@ env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
   RUST_BACKTRACE: 1
+  # -noreset: by default the X server resets when its last client leaves and
+  # drops a client that is just connecting, so a test starting as another ends
+  # could not open its window.
+  XVFB_ARGS: "-screen 0 1280x800x24 -noreset"
 
 permissions:
   contents: read
@@ -113,7 +117,7 @@ jobs:
         env:
           LITTY_REQUIRE_X11: "1"
         run: >-
-          xvfb-run -a -s "-screen 0 1280x800x24"
+          xvfb-run -a -s "$XVFB_ARGS"
           cargo test --bin litty -- --include-ignored
           render::renderer::tests::the_frame_is_laid_out_for_the_swapchain_not_a_stale_window_size
           render::renderer::tests::resizing_to_the_same_size_keeps_the_swapchain
@@ -140,14 +144,14 @@ jobs:
         # +bench-pty-throughput opens a window, so the test is ignored in
         # the headless run above.
         run: >-
-          xvfb-run -a -s "-screen 0 1280x800x24"
+          xvfb-run -a -s "$XVFB_ARGS"
           cargo test --test stdout_errors -- --include-ignored
       - name: litty -e test (Xvfb, lavapipe)
         if: runner.os == 'Linux'
         # The program runs in a window, so its test is ignored in the
         # headless run above.
         run: >-
-          xvfb-run -a -s "-screen 0 1280x800x24"
+          xvfb-run -a -s "$XVFB_ARGS"
           cargo test --test exec_arg -- --include-ignored
       - name: xdg-open dispatch smoke
         if: runner.os == 'Linux'
