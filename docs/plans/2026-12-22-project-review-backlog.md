@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-30, RV-21, RV-15 and RV-27 (in progress, one PR each).
+**Next up:** RV-69, then RV-70: both were found while fixing RV-21 and RV-30.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-17 and RV-20. RV-24 is closed: a re-run showed it
-was machine load.
+RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27 and RV-30. RV-24 is
+closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -35,13 +35,13 @@ was not checked.
 | 2 | Bounded image and colour work | Medium | M | 4 | 3 |
 | 3 | Linux shader drift | Medium | S–M | 2 | 1 |
 | 4 | Docs match reality | Medium | S | 6 | 1 |
-| 5 | Terminal protocol gaps | Medium | S | 2 | 0 |
+| 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
-| 8 | Privacy: history and AI | Medium | S | 2 | 1 |
+| 8 | Privacy: history and AI | Medium | S | 3 | 2 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
-| 10 | Structure and small features | Medium | S–M | 4 | 0 |
-| 11 | Low priority | Low | S–M | 28 | 0 |
+| 10 | Structure and small features | Medium | S–M | 4 | 1 |
+| 11 | Low priority | Low | S–M | 35 | 1 |
 | 12 | Not reviewed or measured yet | — | — | 6 | 0 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
@@ -146,10 +146,12 @@ was not checked.
 
 ## 5. Terminal protocol gaps
 
-- [ ] **RV-15** (Medium, S, code) — REP (`CSI Pn b`) is ignored although the
+- [x] **RV-15** (Medium, S, code) — REP (`CSI Pn b`) is ignored although the
   ncurses 6 entry for `xterm-256color` advertises it, so curses programs in a
   C/POSIX locale draw one character instead of a run. Affects Linux, SSH and
   Homebrew programs; the terminfo macOS ships has no REP.
+  Merged 2026-12-23 (#208). Known limit: with autowrap off, one cell can stay
+  empty at the last column.
 - [ ] **RV-16** (Low, S, **needs decision D3**, unconfirmed) — an OSC 52 read
   is dropped silently (`src/terminal/grid/perform.rs:419`) while XTGETTCAP
   advertises `Ms`; Neovim over SSH may wait for a timeout. Neovim not run.
@@ -182,9 +184,15 @@ was not checked.
   stays on disk and comes back.
   Merged 2026-12-23 (#206), with D4. Known limits are listed in the PR; two of
   them are RV-67 and RV-68.
-- [ ] **RV-21** (Low, S, code) — AI redaction misses JSON such as
+- [x] **RV-21** (Low, S, code) — AI redaction misses JSON such as
   `"api_key": "..."`: the closing quote stops the match
   (`src/ai/redact.rs:285`).
+  Merged 2026-12-23 (#209). The PR lists what is still sent; the worst of it
+  is RV-69.
+- [ ] **RV-69** (Medium, S, run) — AI redaction takes an unquoted secret name
+  for the value of the one before it, as in `{secrets: {password:"..."}}` or
+  `token=abcd,secret:"..."`: it reports one removal and still sends the
+  secret (`src/ai/redact.rs`).
 
 ## 9. Performance guards
 
@@ -208,8 +216,11 @@ was not checked.
 - [ ] **RV-26** (Low, S, code) — pane removal exists twice with different
   focus rules (`src/app/tabs.rs:298`, `src/app/user_event.rs:36`), so closing
   by shortcut and by `exit` focus different panes. Fix: one `Tab::remove_pane`.
-- [ ] **RV-27** (Medium, S) — no bindable `toggle_fullscreen` action, and no
+- [x] **RV-27** (Medium, S) — no bindable `toggle_fullscreen` action, and no
   way to enter full screen from Litty on Linux.
+  Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
+  container; entering and leaving with the action on macOS is still a manual
+  check.
 - [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
@@ -222,8 +233,9 @@ was not checked.
 
 Take these when working nearby.
 
-- [ ] **RV-30** (S, run) — a pasted find regex nested about 20,000 deep
+- [x] **RV-30** (S, run) — a pasted find regex nested about 20,000 deep
   overflows the stack and aborts the app (`src/terminal/regex_lite/syntax.rs:285`).
+  Merged 2026-12-23 (#210): patterns nested over 250 groups are refused.
 - [ ] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
   confirmed (`src/terminal/pty.rs:1052` to `:1218`). Ordinary spawns only;
   the strict path already sets close-on-exec.
@@ -299,6 +311,30 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   runs in the pane, so an inherited one can belong to another shell. This is
   the one way left around D4.
 
+Found while fixing RV-15, RV-21, RV-27 and RV-30:
+
+- [ ] **RV-70** (S, run) — find patterns have no length limit and compile on
+  the main thread at every refresh: a 1 MiB character class with `{256}`
+  freezes the app for 15 s (`src/terminal/regex_lite/`).
+- [ ] **RV-71** (S, run) — eight nested `){256}` closed by `){0}` overflow a
+  multiplication in the find prefilter and panic in debug builds
+  (`src/terminal/regex_lite/prefilter.rs:280`). Release builds are right.
+- [ ] **RV-72** (S, run) — many REPs with huge counts add up: 64 KiB of
+  `a CSI 65535 b` takes 1.28 s on a 400x100 grid. Write repeats per row
+  segment, as printed ASCII runs do (`src/terminal/grid/mod.rs`).
+- [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
+  full screen (`src/app/csd.rs`).
+- [ ] **RV-74** (S, code) — holding the full screen key repeats the action, so
+  the window flips until the key is released (`src/app/actions.rs`).
+- [ ] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
+  Linux: `src/platform/linux/native/xim.rs:383` converts a `wchar_t` that is
+  already `u32` there.
+- [ ] **RV-76** (unknown, run) — two render tests fail in that container on
+  arm64 with software Vulkan: `rounded_corners_fade_a_premultiplied_frame`
+  (it passes when run with few others) and
+  `narrow_tabs_are_drawn_where_they_can_be_clicked`. CI on x86-64 passes; the
+  cause was not investigated.
+
 ## 12. Not reviewed or measured yet
 
 - [ ] **RV-44** — review X11, XIM, Wayland, portal and `notify_bus` end to end.
@@ -337,8 +373,9 @@ group 4.
 ## Ideas, not scheduled
 
 Not defects: missing `command`, `env` and config-include keys; remote control;
-iTerm2 images (OSC 1337) and Kitty notifications (OSC 99); XTVERSION, the title
-stack (`CSI 22/23 t`), DECSTR, DECKPAM and mode 2048.
+an option to open new windows in full screen; iTerm2 images (OSC 1337) and
+Kitty notifications (OSC 99); XTVERSION, the title stack (`CSI 22/23 t`),
+DECSTR, DECKPAM and mode 2048.
 
 ## Done log
 
@@ -355,3 +392,5 @@ stack (`CSI 22/23 t`), DECSTR, DECKPAM and mode 2048.
 | 2026-12-22 | Added group 13 (RV-50 to RV-54) after checking each against the code | 5 improvements, not started |
 | 2026-12-23 | Merged RV-12, -17, -04, -05, -03 and -20 (#201 to #206), each with an independent review except RV-12 | `cargo test` on macOS with all six: 1,162 passed, 0 failed, 20 ignored; CI passed on macOS and Linux |
 | 2026-12-23 | Added RV-60 to RV-68, found during those fixes | Not started |
+| 2026-12-23 | Merged RV-15, -21, -30 and -27 (#208 to #211), each with an independent review | `cargo test` on macOS with all four: 1,185 passed, 0 failed, 20 ignored; CI passed on macOS and Linux |
+| 2026-12-23 | Added RV-69 to RV-76, found during those fixes | Not started |
