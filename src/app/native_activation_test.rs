@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::input::{Key, KeyInput, KeyLocation, NamedKey, PhysicalKey};
+
 struct Lifecycle {
     app: App,
     endpoint: Option<PathBuf>,
@@ -172,6 +174,136 @@ impl EventHandler<AppEvent> for Lifecycle {
     fn about_to_wait(&mut self, _: &LoopCtx) {}
 }
 
+/// The box of config problems through the app's own entry points: a real
+/// window, its frames, key events and reloads.
+struct ConfigBox {
+    app: App,
+    home: PathBuf,
+}
+
+impl ConfigBox {
+    fn write_config(&self, text: &str) {
+        std::fs::write(self.home.join(".litty/config"), format!("auto-update = off\n{text}")).expect("write the config");
+    }
+
+    /// Save `text` as the config and reload it as the reload shortcut does.
+    fn reload(&mut self, ctx: &LoopCtx, text: &str) {
+        self.write_config(text);
+        self.app.windows[0].requests.reload_config = true;
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+        self.app.about_to_wait(ctx);
+    }
+
+    fn send(&mut self, ctx: &LoopCtx, event: WindowEvent) {
+        let id = self.app.windows[0].window.id();
+        self.app.window_event(ctx, id, event);
+    }
+
+    fn draw(&mut self, ctx: &LoopCtx) {
+        self.app.windows[0].occluded = false;
+        self.send(ctx, WindowEvent::RedrawRequested);
+    }
+
+    fn press(&mut self, ctx: &LoopCtx, logical: Key, repeat: bool) {
+        let text = match &logical {
+            Key::Character(c) => Some(c.clone()),
+            _ => None,
+        };
+        self.send(ctx, WindowEvent::Key(KeyInput {
+            unshifted: logical.clone(),
+            logical,
+            physical: PhysicalKey::Unidentified(0),
+            location: KeyLocation::Standard,
+            text,
+            pressed: true,
+            repeat,
+            composed: false,
+        }));
+    }
+
+    fn type_char(&mut self, ctx: &LoopCtx, c: &str) {
+        self.press(ctx, Key::Character(c.into()), false);
+    }
+
+    /// The title of the box in each window, `None` where it is closed.
+    fn titles(&self) -> Vec<Option<&str>> {
+        self.app.windows.iter().map(|s| s.config_notice.lines().first().map(String::as_str)).collect()
+    }
+}
+
+impl EventHandler<AppEvent> for ConfigBox {
+    fn cycle_started(&mut self, _: bool) {}
+    fn resumed(&mut self, ctx: &LoopCtx) {
+        const ONE: Option<&str> = Some("1 config problem");
+        const TWO: Option<&str> = Some("2 config problems");
+        // Writes the line it read to a FIFO, whose reader below waits for it.
+        let typed = self.home.join("typed");
+        let path = std::ffi::CString::new(typed.to_str().expect("UTF-8 path")).expect("no NUL");
+        // SAFETY: `path` is a valid C string for the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+        let script = r#"read line; printf %s "$line" > "$1"; exec cat"#;
+        gui_bench::set_pane_program(["/bin/sh", "-c", script, "sh", typed.to_str().expect("UTF-8 path")].map(String::from).to_vec());
+
+        self.write_config("bogus = 1\n");
+        self.app.resumed(ctx);
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.app.windows.len(), 1);
+        assert_eq!(self.app.windows[0].config_notice.lines(), ["1 config problem", "line 2: bogus: unknown option", "Press any key to close"]);
+
+        self.type_char(ctx, "b");
+        assert_eq!(self.titles(), [ONE], "a key before the first frame closed a box nobody saw");
+        self.draw(ctx);
+        self.press(ctx, Key::Named(NamedKey::Shift), false);
+        assert_eq!(self.titles(), [ONE], "a modifier on its own");
+        self.press(ctx, Key::Character("c".into()), true);
+        assert_eq!(self.titles(), [ONE], "the repeat of a held key");
+        self.type_char(ctx, "a");
+        assert_eq!(self.titles(), [None], "a key after the drawn frame");
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert_eq!(std::fs::read_to_string(&typed).expect("typed line"), "bca", "every key still reaches the program");
+
+        self.reload(ctx, "bogus = 1\n");
+        assert_eq!(self.titles(), [None], "the same problems again");
+        // The parsed config stays the same: only the problems differ.
+        self.reload(ctx, "bogus = 1\nnope = 2\n");
+        assert_eq!(self.titles(), [TWO], "a new bad line");
+
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow).into());
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.titles(), [TWO, None], "a new window repeats the problems");
+        self.app.windows.truncate(1);
+        self.reload(ctx, "");
+        assert_eq!(self.titles(), [None], "the file is fixed");
+
+        // The history popup covers the box, which must outlive its keys.
+        self.reload(ctx, "bogus = 1\n");
+        let waker = self.app.waker.clone();
+        run_action(&mut self.app.windows[0], crate::keymap::Action::HistorySearch, &waker);
+        assert!(self.app.windows[0].history_search.is_open);
+        self.draw(ctx);
+        self.type_char(ctx, "x");
+        self.press(ctx, Key::Named(NamedKey::Escape), false);
+        assert!(!self.app.windows[0].history_search.is_open);
+        assert_eq!(self.titles(), [ONE], "keys typed in the history popup closed the box under it");
+        self.draw(ctx);
+        self.type_char(ctx, "x");
+        assert_eq!(self.titles(), [None], "seen once the popup is gone");
+
+        // Benchmarks measure frames without the box.
+        self.app.bench_ram_mode = true;
+        self.reload(ctx, "bogus = 1\nnope = 2\n");
+        assert_eq!(self.titles(), [None], "the box is in a benchmark's frames");
+        self.app.bench_ram_mode = false;
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.titles(), [TWO]);
+        ctx.exit();
+    }
+    fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}
+    fn window_event(&mut self, _: &LoopCtx, _: WindowId, _: WindowEvent) {}
+    fn about_to_wait(&mut self, _: &LoopCtx) {}
+}
+
 impl Drop for Lifecycle {
     fn drop(&mut self) {
         self.app.windows.clear();
@@ -192,6 +324,8 @@ fn registry() -> PathBuf {
 const TERMINATE_CHILD: &str = "LITTY_TERMINATE_CHILD_STATUS";
 /// Set in the process `assert_an_exec_run_ends_with_its_program` starts.
 const EXEC_CHILD: &str = "LITTY_EXEC_CHILD";
+/// Set to a throwaway home in the process `assert_the_config_box_lifecycle` starts.
+const CONFIG_CHILD: &str = "LITTY_CONFIG_BOX_CHILD_HOME";
 
 /// Run this executable again with `var` set to `value` and return its status.
 /// A child that does not end by itself is killed, and fails the test.
@@ -255,12 +389,50 @@ fn exec_child() -> ! {
     std::process::exit(super::run_exec("/bin/sh".into(), argv, None))
 }
 
+/// The box reads the config of `HOME`, which only a fresh process can change
+/// safely; the user's own config must stay out of it.
+fn assert_the_config_box_lifecycle() {
+    let home = std::env::temp_dir().join(format!("litty-config-box-{}", std::process::id()));
+    std::fs::create_dir(&home).expect("throwaway home");
+    std::fs::create_dir(home.join(".litty")).expect("config directory");
+    let status = child_status(CONFIG_CHILD, home.to_str().expect("UTF-8 path"));
+    std::fs::remove_dir_all(&home).expect("remove the throwaway home");
+    assert_eq!(status.code(), Some(0), "box of config problems: {status:?}");
+}
+
+/// The child: one event loop whose first turn runs `ConfigBox`.
+fn config_box_child(home: PathBuf) -> ! {
+    // SAFETY: called from main() before this process starts any other thread.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        // Would lead the history popup to the user's own history.
+        std::env::remove_var("HISTFILE");
+        std::env::remove_var("ZDOTDIR");
+    }
+    platform::capture_startup_activation();
+    platform::macos::set_notification_startup_for_test(Some(true));
+    platform::gui::run(|proxy| ConfigBox { app: new_app(proxy), home });
+    std::process::exit(0)
+}
+
+fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
+    App {
+        waker: Waker::new(proxy), activation: None, _notification_router: None,
+        startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
+        scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+        shown_config_problems: Default::default(),
+    }
+}
+
 pub(crate) fn run() {
     if let Ok(recorded) = std::env::var(TERMINATE_CHILD) {
         terminate_with_status(&recorded);
     }
     if std::env::var_os(EXEC_CHILD).is_some() {
         exec_child();
+    }
+    if let Some(home) = std::env::var_os(CONFIG_CHILD) {
+        config_box_child(home.into());
     }
     // Short enough for a Unix socket path; 0700 and owned by this user.
     let private = PathBuf::from(format!("/tmp/la-native-{}", std::process::id()));
@@ -285,14 +457,11 @@ pub(crate) fn run() {
     platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
     assert_terminate_keeps_the_exec_status();
     assert_an_exec_run_ends_with_its_program();
+    assert_the_config_box_lifecycle();
     platform::capture_startup_activation();
     platform::macos::set_notification_startup_for_test(Some(true));
     platform::gui::run(|proxy| Lifecycle {
-        app: App {
-            waker: Waker::new(proxy), activation: None, _notification_router: None,
-            startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
-            scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
-        },
+        app: new_app(proxy),
         endpoint: None,
     });
     platform::macos::set_notification_startup_for_test(None);
@@ -300,5 +469,5 @@ pub(crate) fn run() {
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems");
 }

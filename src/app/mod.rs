@@ -8,6 +8,7 @@ mod native_activation_test;
 pub(crate) use native_activation_test::run as run_native_activation_test;
 mod actions;
 mod ai_bridge;
+mod config_notice;
 mod csd;
 mod gui_bench;
 mod history_ui;
@@ -72,12 +73,41 @@ struct App {
     gui_bench: Option<gui_bench::GuiBench>,
     /// A finished in-app benchmark's report, printed when the loop next idles.
     gui_bench_result: Option<Result<String, String>>,
+    /// Config problems the box showed last, in any window.
+    shown_config_problems: config_notice::ShownProblems,
 }
 
 impl App {
+    /// A benchmark run: nothing may add work to what it measures.
+    fn is_benchmark(&self) -> bool {
+        self.bench_ram_mode || self.gui_bench.is_some() || self.scroll_fps_run.is_some()
+    }
+
+    /// Show what the last config loads found wrong, once per set of problems.
+    /// Not in a benchmark, whose every frame would draw the box.
+    fn show_config_problems(&mut self) {
+        if self.is_benchmark() {
+            return;
+        }
+        // Every window loads the same file, so the last answer is the current one.
+        let loaded = self.windows.iter_mut().filter_map(|s| s.config_problems.take()).last();
+        let Some(problems) = loaded.filter(|p| self.shown_config_problems.changed(p)) else { return };
+        let focused: Vec<bool> = self.windows.iter().map(|s| s.focused).collect();
+        let target = config_notice::window_to_show(&focused);
+        for (i, s) in self.windows.iter_mut().enumerate() {
+            let closed = s.config_notice.clear();
+            if Some(i) == target {
+                s.config_notice.show(&problems);
+            } else if !closed {
+                continue;
+            }
+            s.renderer.invalidate();
+            s.window.request_redraw();
+        }
+    }
+
     fn start_activation_service(&mut self) {
-        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.bench_ram_mode
-            && self.gui_bench.is_none() && self.scroll_fps_run.is_none() {
+        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.is_benchmark() {
             let proxy = self.waker.proxy.clone();
             let sink = Arc::new(move |request, reply| {
                 if let Err(AppEvent::Activation { reply, .. }) = proxy.send_event(AppEvent::Activation { request, reply })
@@ -547,6 +577,7 @@ impl EventHandler<AppEvent> for App {
                 s.window.request_redraw();
             }
         }
+        self.show_config_problems();
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
             return;
@@ -669,6 +700,7 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
         scroll_fps_run,
         gui_bench,
         gui_bench_result: None,
+        shown_config_problems: Default::default(),
     });
 }
 
@@ -718,6 +750,7 @@ mod wake_up_tests {
             waker: Waker::new(proxy), activation: None, _notification_router: None,
             startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
             scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+            shown_config_problems: Default::default(),
         };
         (app, rx)
     }

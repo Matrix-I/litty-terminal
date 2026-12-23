@@ -5,6 +5,19 @@ use super::{Cells, DirtyRows};
 use crate::render::atlas::GlyphStyle;
 use crate::terminal::grid::char_width;
 
+/// Top-left cell and size `(x0, y0, w, h)` of the panel for `lines` (title
+/// first), or `None` when the window cannot hold it.
+pub(in crate::render::renderer) fn geometry(lines: &[String], cols: usize, top_rows: usize, total_rows: usize) -> Option<(usize, usize, usize, usize)> {
+    let (title, body) = lines.split_first()?;
+    let width = body.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(title.chars().count() + 4) + 4;
+    let w = width.min(cols);
+    let h = body.len() + 2;
+    if w < 8 || h + top_rows > total_rows {
+        return None;
+    }
+    Some((cols - w, total_rows - h, w, h))
+}
+
 /// Inspector panel in the bottom-right corner: a frame around `lines`,
 /// the first of which is the title.
 pub(in crate::render::renderer) fn build(
@@ -22,13 +35,7 @@ pub(in crate::render::renderer) fn build(
     const VALUE_FG: u32 = 0xF2F2_F780;
     const LABEL_COLS: usize = 10;
     let Some((title, body)) = lines.split_first() else { return };
-    let width = body.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(title.chars().count() + 4) + 4;
-    let w = width.min(cols);
-    let h = body.len() + 2;
-    if w < 8 || h + top_rows > total_rows {
-        return;
-    }
-    let (x0, y0) = (cols - w, total_rows - h);
+    let Some((x0, y0, w, h)) = geometry(lines, cols, top_rows, total_rows) else { return };
 
     let queue = cells.queue;
     let atlas = &mut *cells.atlas;

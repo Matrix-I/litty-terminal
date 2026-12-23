@@ -58,7 +58,7 @@ fn build_window(
     adopt: &mut Option<TornTab>,
     strict_cwd: bool,
 ) -> std::io::Result<State> {
-    let cfg = config::Config::load();
+    let (cfg, mut problems) = config::Config::load_with_problems();
     grid::set_default_colors(cfg.foreground, cfg.background);
     grid::set_palette(&cfg.palette);
     grid::set_scrollback_limit(cfg.scrollback_limit);
@@ -102,7 +102,9 @@ fn build_window(
     grid::set_color_scheme_dark(dark);
     // `theme = light:X,dark:Y` was parsed before the appearance was known.
     let cfg = if !dark && cfg.theme.as_deref().is_some_and(config::theme_is_conditional) {
-        let cfg = config::Config::load();
+        let second = config::Config::load_with_problems();
+        let cfg = second.0;
+        problems = second.1;
         grid::set_default_colors(cfg.foreground, cfg.background);
         grid::set_palette(&cfg.palette);
         cfg
@@ -193,6 +195,7 @@ fn build_window(
         config: cfg,
         color_scheme_dark: dark,
         config_mtime,
+        config_problems: Some(problems),
         consumed_keys: Vec::new(),
         locks: 0,
         cursor_blink_epoch: std::time::Instant::now(),
@@ -205,6 +208,7 @@ fn build_window(
         winch: super::winch::WinchResignal::default(),
         background_resize: super::winch::BackgroundResize::default(),
         resize_overlay: super::resize_overlay::ResizeOverlay::default(),
+        config_notice: Default::default(),
         titles_refreshed_at: std::time::Instant::now(),
         titled_tab: 0,
         requests: WindowRequests {
@@ -508,7 +512,8 @@ pub(super) fn cursor_is_visible_now(s: &State) -> bool {
 
 pub(super) fn reload_config(s: &mut State) {
     let old = s.config.clone();
-    let new = config::Config::load();
+    let (new, problems) = config::Config::load_with_problems();
+    s.config_problems = Some(problems);
     s.config_mtime = config::config_mtime();
     if new == old {
         return;
@@ -630,9 +635,13 @@ pub(super) fn render_active(s: &mut State) {
         &s.ime.preedit,
         inspector.as_deref(),
         s.resize_overlay.panes(),
+        s.config_notice.lines(),
     );
     if frame_drawn && s.renderer.history_popup_geometry(&s.history_search.view()).is_some() {
         s.history_search.mark_notice_drawn();
+    }
+    if frame_drawn && s.renderer.config_notice_seen(s.config_notice.lines(), bands, &s.history_search.view(), inspector.as_deref()) {
+        s.config_notice.mark_drawn();
     }
     // Tabs are still sliding, or glyphs drawn before their font was open
     // need their rows rebuilt: ask for the next frame (vsync paces it); idle

@@ -20,7 +20,7 @@ use super::terminal_io::write_pty;
 use super::window::apply_system_appearance;
 use super::window::refresh_tab_titles;
 use super::window::{sync_size, sync_size_after_user_resize};
-use super::App;
+use super::{config_notice, App};
 use super::ime::handle_ime;
 use super::keyboard::handle_key;
 
@@ -105,12 +105,23 @@ impl App {
                 if event.pressed && s.renderer.set_bell_border(false) {
                     s.window.request_redraw();
                 }
+                // The key still goes to the program.
+                if config_notice::is_typing(&event) && s.config_notice.close_on_typing() {
+                    s.renderer.invalidate();
+                    s.window.request_redraw();
+                }
                 if s.ime.preedit.is_empty() {
                     handle_key(s, &event, &waker);
                 }
             }
 
-            WindowEvent::Ime(ime) => handle_ime(s, ime),
+            WindowEvent::Ime(ime) => {
+                if config_notice::types_text(&ime) && s.config_notice.close_on_typing() {
+                    s.renderer.invalidate();
+                    s.window.request_redraw();
+                }
+                handle_ime(s, ime);
+            }
 
             // Dropped files paste their shell-quoted paths, separated by spaces.
             WindowEvent::DroppedFile(path) => {

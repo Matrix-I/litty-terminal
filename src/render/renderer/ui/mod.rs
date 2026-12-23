@@ -6,6 +6,7 @@ use super::{Instance, Renderer};
 use crate::render::atlas::Atlas;
 use crate::terminal::grid::char_width;
 
+pub(super) mod config_notice;
 pub(super) mod history_popup;
 pub(super) mod inspector;
 pub(super) mod link_preview;
@@ -269,6 +270,40 @@ fn resize_label_draws_the_size_centred_in_its_pane() {
     assert_eq!(at(&cells, x0, y0 - 1), untouched, "above the label");
     assert_eq!(at(&cells, x0, y0 + 1), untouched, "below the label");
     assert_eq!(dirty, DirtyRows { lo: y0, hi: y0 });
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU adapter; run explicitly on macOS and Linux"]
+fn config_notice_draws_its_lines_in_a_frame() {
+    use crate::render::atlas::{load_font, Atlas, GlyphStyle};
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (device, queue) = crate::render::backend::shared_device_and_queue();
+    let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+    const SENTINEL: Instance = Instance { glyph: 7, fg: 0x1111_1180, bg: 0x2222_2280 };
+    let mut instances = vec![SENTINEL; 160 * 40];
+    let mut dirty = DirtyRows::NONE;
+    let mut cells = Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols: 160 };
+    let lines: Vec<String> = ["1 config problem", &"é日".repeat(100), "Press any key to close"].map(String::from).into();
+    let (x0, y0, w, h) = config_notice::geometry(&lines, 160, 1, 40).expect("the box fits");
+    for _ in 0..3 {
+        config_notice::build(&mut cells, 1, 40, &lines, &mut dirty);
+    }
+    assert_eq!(crate::test_alloc::allocations(|| config_notice::build(&mut cells, 1, 40, &lines, &mut dirty)), 0);
+    let glyph = |cells: &mut Cells, ch: char| u32::from(cells.atlas.glyph_slots(cells.queue, ch as u32, 1, GlyphStyle::default()).0);
+    // 156 cells of room: 51 pairs of `é日` take 153, `é` one more, and `日`
+    // would need the cell kept for the ellipsis.
+    let expected = [(0, 0, '╭'), (0, w - 1, '╮'), (h - 1, 0, '╰'), (h - 1, w - 1, '╯'), (1, 2, '1'), (2, w - 4, '…'), (3, 2, 'P')];
+    for (row, col, ch) in expected {
+        let want = glyph(&mut cells, ch);
+        assert_eq!(cells.instances[(y0 + row) * 160 + x0 + col].glyph, want, "{ch} at {row},{col}");
+    }
+    for (i, cell) in cells.instances.iter().enumerate() {
+        let (row, col) = (i / 160, i % 160);
+        let inside = (y0..y0 + h).contains(&row) && (x0..x0 + w).contains(&col);
+        assert_eq!(cell.bg != SENTINEL.bg, inside, "cell {row},{col}");
+    }
+    assert_eq!(dirty, DirtyRows { lo: y0, hi: y0 + h - 1 });
 }
 
 /// Bounded decimal counters and static labels used by overlay builders.
