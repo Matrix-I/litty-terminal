@@ -403,6 +403,7 @@ fn a_preedit_in_the_history_bar_is_drawn_and_cleared() {
         sort_mode: SortMode::Relevance,
         items: &items,
         filtered: &[],
+        notice: None,
     };
     let geometry = ui::history_popup::geometry(COLS, ROWS).unwrap();
     let mut instances = vec![Instance::default(); COLS * ROWS];
@@ -459,4 +460,48 @@ fn a_preedit_in_the_history_bar_is_drawn_and_cleared() {
         }
     }
     assert!(before == after, "clearing the composition restores the frame");
+}
+
+/// The history popup's notice replaces the separator below the query: whole
+/// where it fits, cut before the right border on the narrowest popup.
+#[test]
+fn the_history_notice_stays_inside_the_popup() {
+    use super::*;
+    use crate::render::atlas::{load_font, Atlas};
+    use crate::terminal::history::SortMode;
+    const ROWS: usize = 12;
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (device, queue) = backend::shared_device_and_queue();
+    if !device.has_gpu() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+    let line = atlas.slot(&queue, '─' as u32) as u32;
+    let items = std::collections::VecDeque::new();
+    let notice = "Not found in the files Litty reads; your shell may save it";
+    let padded = format!(" {notice} ");
+    for (cols, shown) in [(30, 25), (100, padded.len())] {
+        let geometry = ui::history_popup::geometry(cols, ROWS).unwrap();
+        let mut frame = |notice| {
+            let view = crate::render::HistoryView {
+                is_open: true, query: "ls", selected: 0, scroll_offset: 0,
+                sort_mode: SortMode::Relevance, items: &items, filtered: &[], notice,
+            };
+            let mut instances = vec![Instance::default(); cols * ROWS];
+            let mut cells = ui::Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols };
+            let mut dirty = ui::DirtyRows::NONE;
+            ui::history_popup::build(&mut cells, geometry, ROWS, &view, 0, &mut dirty);
+            instances.iter().map(|i| i.glyph).collect::<Vec<_>>()
+        };
+        let (plain, noticed) = (frame(None), frame(Some(notice)));
+        let (x0, y0, popup_w, ..) = geometry;
+        let row = (y0 + 2) * cols;
+        assert!(plain[row + x0 + 1..row + x0 + popup_w - 1].iter().all(|&glyph| glyph == line), "{cols} columns: a plain separator");
+        let mut expected = plain;
+        for (i, c) in padded.chars().take(shown).enumerate() {
+            expected[row + x0 + 2 + i] = atlas.slot(&queue, c as u32) as u32;
+        }
+        assert!(noticed == expected, "{cols} columns: only the notice's cells differ");
+    }
 }

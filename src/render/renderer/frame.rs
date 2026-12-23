@@ -121,6 +121,7 @@ fn snap_fractional_scroll(panes: &[RenderPane]) {
 }
 
 impl Renderer {
+    /// Returns whether a frame was drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn render_panes(
         &mut self,
@@ -133,13 +134,13 @@ impl Renderer {
         preedit: &str,
         inspector: Option<&[String]>,
         resize_labels: &[u64],
-    ) {
+    ) -> bool {
         let capture_start = self.frame_capture.as_ref().map(|_| std::time::Instant::now());
         let is_search_open = history_search.is_some_and(|h| h.is_open) || search.is_open;
         // Set again by `collect_overlays` once this frame draws an open bar.
         self.ime_bar_anchor = bar_anchor_at_frame_start(self.ime_bar_anchor, is_search_open && !panes.is_empty());
         if panes.is_empty() {
-            return;
+            return false;
         }
         self.note_overlay_inputs(inspector.is_some(), preedit, hovered_link);
         // Overlays are redrawn every frame on top of the cells.
@@ -160,14 +161,14 @@ impl Renderer {
             && !tab_bar.is_some_and(|view| view.dirty)
             && self.nothing_changed(panes, active_pane.id, &active, &layout, effective_visible)
         {
-            return;
+            return false;
         }
 
         let acquire_start = capture_start.map(|_| std::time::Instant::now());
         let Some(frame) = self.acquire_frame() else {
             // The tab bar's change flag was consumed by the caller; keep the rebuild pending.
             self.force_full |= tab_bar.is_some_and(|view| view.dirty);
-            return;
+            return false;
         };
         let acquire_ms = acquire_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
@@ -217,6 +218,7 @@ impl Renderer {
             let now = std::time::Instant::now();
             capture.record(now, now.duration_since(start).as_secs_f64() * 1000.0, acquire_ms);
         }
+        true
     }
 
     /// Force a full redraw when the inspector, preedit text or hovered link changed.

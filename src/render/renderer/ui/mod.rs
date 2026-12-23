@@ -158,7 +158,7 @@ fn warm_overlay_builders_do_not_allocate() {
     assert_eq!(crate::test_alloc::allocations(||{ search_box::build(&mut cells,2,40,&search,0,&mut dirty); }), 0);
     let items:std::collections::VecDeque<String>=(0..9).map(|_|format!("echo {}", "x".repeat(200))).collect();
     let filtered:Vec<MatchResult>=(0..9).map(|i|MatchResult{item_index:i,score:0,match_indices:vec![0,1,2,3]}).collect();
-    let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered};
+    let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered,notice:Some("Not found in the files Litty reads; your shell may save it")};
     let geometry=history_popup::geometry(160,40).unwrap();
     for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);}
     assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty); }), 0);

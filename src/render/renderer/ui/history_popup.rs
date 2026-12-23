@@ -71,6 +71,7 @@ pub(in crate::render::renderer) fn build(
     const SEL_TEXT_FG: u32 = 0xFFFF_FF80;     // Bright white text for selected item
     const TEXT_FG: u32 = 0xBAC2_DE80;        // Soft text for unselected item
     const MATCH_FG: u32 = 0xF9E2_AF80;       // Warm gold for matched characters
+    const NOTICE_FG: u32 = 0xFAB3_8780;      // Peach notice on the separator
     const PREVIEW_TITLE_FG: u32 = 0x89DC_EB80;
     const PREVIEW_TEXT_FG: u32 = 0xCDD6_F480;
     const FOOTER_FG: u32 = 0x7F84_9C80;      // Subdued footer text
@@ -193,6 +194,13 @@ pub(in crate::render::renderer) fn build(
     cells.instances[r2 + x0 + popup_w - 1] = Instance { glyph: s_mr, fg: BORDER_FG, bg: POPUP_BG };
     for c in 1..(popup_w - 1) {
         cells.instances[r2 + x0 + c] = Instance { glyph: s_h, fg: BORDER_FG, bg: POPUP_BG };
+    }
+    if let Some(notice) = search.notice {
+        let padded = std::iter::once(' ').chain(notice.chars()).chain(std::iter::once(' '));
+        for (i, ch) in padded.take(popup_w - 3).enumerate() {
+            let slot = cells.atlas.slot(queue, ch as u32) as u32;
+            cells.instances[r2 + x0 + 2 + i] = Instance { glyph: slot, fg: NOTICE_FG, bg: POPUP_BG };
+        }
     }
 
     // 5. Result items

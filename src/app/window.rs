@@ -620,7 +620,7 @@ pub(super) fn render_active(s: &mut State) {
 
     let hovered_link = s.pointer.hovered_link.as_ref().map(|l| (l.pane_id, &l.link));
 
-    s.renderer.render_panes(
+    let frame_drawn = s.renderer.render_panes(
         render_panes,
         tab_bar,
         hovered_link,
@@ -631,6 +631,9 @@ pub(super) fn render_active(s: &mut State) {
         inspector.as_deref(),
         s.resize_overlay.panes(),
     );
+    if frame_drawn && s.renderer.history_popup_geometry(&s.history_search.view()).is_some() {
+        s.history_search.mark_notice_drawn();
+    }
     // Tabs are still sliding, or glyphs drawn before their font was open
     // need their rows rebuilt: ask for the next frame (vsync paces it); idle
     // stops here.
