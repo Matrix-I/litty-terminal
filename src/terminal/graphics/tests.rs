@@ -19,6 +19,74 @@ fn sixel_rejects_cumulative_overpainting() {
 }
 
 #[test]
+fn sixel_canvas_growth_near_the_pixel_cap_is_geometric() {
+    // Raster hints whose next power-of-two canvas is over `MAX_PIXELS`. Each
+    // input then needs 64 more columns, 64 more bands, or 32 of both. The last
+    // band goes past `MAX_SIDE`, so the input is refused without the cost of
+    // converting 8 million pixels.
+    let skip = |bands: usize| "-".repeat(bands);
+    let columns = format!("\"1;1;2049;4097!{}~", 2049 + 64);
+    let rows = format!("\"1;1;2049;4096{}{}", skip(683), "~-".repeat(64));
+    let both: String = (1..=32).map(|k| format!("!{}~-", 2049 + k)).collect();
+    let both = format!("\"1;1;2049;4097{}{both}", skip(683));
+    let growths = [columns, rows, both].map(|input| {
+        GROWTHS.set(0);
+        let refused = input + &skip(1366) + "~";
+        assert!(decode_sixel(refused.as_bytes(), true).is_none());
+        GROWTHS.get()
+    });
+    assert!(growths.iter().all(|&n| n <= 14), "reallocations for [columns, rows, both]: {growths:?}");
+}
+
+#[test]
+fn sixel_pixels_survive_growth_near_the_pixel_cap() {
+    // On the canvas itself: decoding would convert 8 million pixels to RGBA.
+    let (w, h) = (2049, 4098);
+    let mut canvas = SixelCanvas::with_size(w, h);
+    let mut put = |x, band, color| {
+        GROWTHS.set(0);
+        canvas.put(x, band, 0b1, color).unwrap();
+        GROWTHS.get()
+    };
+    // The old corners, then a new column, then a band past the new allocation.
+    assert_eq!([put(0, 0, 1), put(w - 1, 0, 2), put(0, 682, 3), put(w - 1, 682, 4)], [0; 4]);
+    assert_eq!(put(w, 1, 5), 1, "column reallocates");
+    assert_eq!(put(w + 1, 2, 6), 0, "column fits the allocation");
+    assert_eq!(put(2, 1000, 7), 1, "band reallocates");
+    assert_eq!(put(3, 1001, 8), 0, "band fits the allocation");
+    let drawn = [
+        (0, 0, 1),
+        (w - 1, 0, 2),
+        (0, 4092, 3),
+        (w - 1, 4092, 4),
+        (w, 6, 5),
+        (w + 1, 12, 6),
+        (2, 6000, 7),
+        (3, 6006, 8),
+    ];
+    // Every row and column holding a drawn pixel is otherwise untouched.
+    let color_at = |x, y| drawn.iter().find(|d| (d.0, d.1) == (x, y)).map_or(0, |d| d.2 + 1);
+    for (dx, dy, _) in drawn {
+        for x in 0..w + 2 {
+            assert_eq!(canvas.at(x, dy), color_at(x, dy), "pixel {x},{dy}");
+        }
+        for y in 0..6012 {
+            assert_eq!(canvas.at(dx, y), color_at(dx, y), "pixel {dx},{y}");
+        }
+    }
+}
+
+#[test]
+fn sixel_past_the_pixel_cap_is_refused() {
+    // 4095 x 4097 is one pixel under the cap.
+    let mut canvas = SixelCanvas::with_size(2049, 4097);
+    assert!(canvas.put(4094, 0, 0b1, 0).is_some());
+    assert!(canvas.put(4095, 0, 0b1, 0).is_none());
+    assert!(canvas.put(0, 683, 0b1, 0).is_none());
+    assert!(decode_sixel(b"\"1;1;2049;4097!4096~", true).is_none());
+}
+
+#[test]
 #[ignore = "manual performance measurement"]
 fn benchmark_sixel_legitimate_image() {
     let image = b"#1;2;100;0;0!800~$#2;2;0;100;0!800@-".repeat(100);
@@ -1161,4 +1229,32 @@ fn a_virtual_placement_on_one_screen_keeps_the_other_screens() {
     assert_eq!(store.virtuals.len(), 2);
     store.place_virtual(virt(true));
     assert_eq!(store.virtuals.len(), 2, "same id on the same screen still replaces");
+}
+
+#[test]
+fn next_scroll_frees_an_image_orphaned_by_a_placement_cap() {
+    let mut store = Store::default();
+    let shown = store.insert(1, 1, 1, vec![0; 4]);
+    let regular = store.insert(0, 1, 1, vec![0; 4]);
+    let virtual_only = store.insert(0, 1, 1, vec![0; 4]);
+    let at = |image_id| Placement { image_id, placement_id: 0, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false };
+    let virtual_of = |image_id, placement_id| VirtualPlacement { image_id, placement_id, cols: 1, rows: 1, z: 0, alt: false };
+    // Oldest entries of both lists, so the next cap drain drops them.
+    store.place(at(regular));
+    store.place_virtual(virtual_of(virtual_only, 1));
+    for _ in 1..MAX_PLACEMENTS {
+        store.place(at(shown));
+    }
+    for i in 1..MAX_VIRTUALS {
+        store.place_virtual(virtual_of(shown, i as u32 + 1));
+    }
+    // `prune(0)` is a scroll on which nothing expires.
+    store.prune(0);
+    store.place(at(shown));
+    store.prune(0);
+    assert!(store.image(regular).is_none(), "regular cap");
+    assert!(store.image(virtual_only).is_some(), "still has its virtual placement");
+    store.place_virtual(virtual_of(shown, 0));
+    store.prune(0);
+    assert!(store.image(virtual_only).is_none(), "virtual cap");
 }

@@ -13,11 +13,7 @@ const SIXEL_PALETTE: [u32; 16] = [
 pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>)> {
     let mut palette = [0u32; 256];
     palette[..16].copy_from_slice(&SIXEL_PALETTE);
-    // Pixels as palette color + 1 (0 = never drawn), grown as needed. `u16`
-    // holds all 257 values at half the memory of `u32`.
-    let (mut w, mut h) = (0usize, 0usize);
-    let (mut max_w, mut max_h) = (0usize, 0usize);
-    let mut px: Vec<u16> = Vec::new();
+    let mut canvas = SixelCanvas::default();
     let (mut x, mut band) = (0usize, 0usize);
     let mut color = 0usize;
     // Up to eight full-canvas passes: allow normal multi-color images while
@@ -44,13 +40,6 @@ pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>
         }
         p
     };
-    let mut canvas = SixelCanvas {
-        px: &mut px,
-        w: &mut w,
-        h: &mut h,
-        max_w: &mut max_w,
-        max_h: &mut max_h,
-    };
     while i < data.len() {
         let b = data[i];
         match b {
@@ -67,11 +56,7 @@ pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>
                     && pw * ph <= MAX_PIXELS
                     && canvas.px.is_empty()
                 {
-                    *canvas.w = pw;
-                    *canvas.h = ph;
-                    *canvas.max_w = pw;
-                    *canvas.max_h = ph;
-                    *canvas.px = vec![0; pw * ph];
+                    canvas = SixelCanvas::with_size(pw, ph);
                 }
             }
             b'#' => {
@@ -117,13 +102,14 @@ pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>
             _ => i += 1,
         }
     }
+    let (max_w, max_h) = (canvas.max_w, canvas.max_h);
     if max_w == 0 || max_h == 0 {
         return None;
     }
     let mut rgba = Vec::with_capacity(max_w * max_h * 4);
     for y in 0..max_h {
         for x in 0..max_w {
-            match px[y * w + x] {
+            match canvas.at(x, y) {
                 0 if transparent => rgba.extend_from_slice(&[0, 0, 0, 0]),
                 0 => rgba.extend_from_slice(&rgb_bytes(palette[0])),
                 c => rgba.extend_from_slice(&rgb_bytes(palette[(c - 1) as usize])),
@@ -137,48 +123,94 @@ fn rgb_bytes(c: u32) -> [u8; 4] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
 }
 
-struct SixelCanvas<'a> {
-    px: &'a mut Vec<u16>,
-    w: &'a mut usize,
-    h: &'a mut usize,
-    max_w: &'a mut usize,
-    max_h: &'a mut usize,
+#[cfg(test)]
+thread_local! {
+    /// Canvas reallocations on this thread, for the growth cost test.
+    pub(super) static GROWTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl SixelCanvas<'_> {
+#[derive(Default)]
+pub(super) struct SixelCanvas {
+    /// Pixels as palette color + 1 (0 = never drawn), `stride` to a row. `u16`
+    /// holds all 257 values at half the memory of `u32`.
+    px: Vec<u16>,
+    /// Allocated row length: at least `w`, more when growing near the cap.
+    stride: usize,
+    /// Size counted against [`MAX_PIXELS`].
+    w: usize,
+    h: usize,
+    /// Size of the image drawn so far.
+    max_w: usize,
+    max_h: usize,
+}
+
+impl SixelCanvas {
+    pub(super) fn with_size(w: usize, h: usize) -> Self {
+        Self {
+            px: vec![0; w * h],
+            stride: w,
+            w,
+            h,
+            max_w: w,
+            max_h: h,
+        }
+    }
+
+    pub(super) fn at(&self, x: usize, y: usize) -> u16 {
+        self.px[y * self.stride + x]
+    }
+
     /// Set the six pixels of one sixel, growing the canvas geometrically when needed.
-    fn put(&mut self, x: usize, band: usize, bits: u8, color: usize) -> Option<()> {
+    pub(super) fn put(&mut self, x: usize, band: usize, bits: u8, color: usize) -> Option<()> {
         let need_w = x + 1;
         let need_h = band * 6 + 6;
-        if need_w > MAX_SIDE as usize || need_h > MAX_SIDE as usize {
+        let side = MAX_SIDE as usize;
+        if need_w > side || need_h > side {
             return None;
         }
-        if need_w > *self.w || need_h > *self.h {
-            let mut nw = need_w.max(*self.w).max(64).next_power_of_two().min(MAX_SIDE as usize).max(need_w);
-            let mut nh = need_h.max(*self.h).max(64).next_power_of_two().min(MAX_SIDE as usize).max(need_h);
+        if need_w > self.w || need_h > self.h {
+            let mut nw = need_w.max(self.w).max(64).next_power_of_two().min(side).max(need_w);
+            let mut nh = need_h.max(self.h).max(64).next_power_of_two().min(side).max(need_h);
+            let (mut alloc_w, mut alloc_h) = (nw, nh);
             if nw * nh > MAX_PIXELS {
-                // Geometric growth would overshoot the cap: grow exactly instead.
-                (nw, nh) = (need_w.max(*self.w), need_h.max(*self.h));
+                // Geometric growth would overshoot the cap: count the exact size instead.
+                (nw, nh) = (need_w.max(self.w), need_h.max(self.h));
                 if nw * nh > MAX_PIXELS {
                     return None;
                 }
+                // Allocate past it, splitting the room left under the cap between
+                // both sides: each reallocation at least halves that room, so few
+                // are needed. As `nw * nh` fits the cap, `MAX_PIXELS / nh >= nw`;
+                // so `alloc_w` is between those two, and `alloc_h >= nh`.
+                alloc_w = nw.midpoint((MAX_PIXELS / nh).min(side));
+                alloc_h = (MAX_PIXELS / alloc_w).min(side);
             }
-            let mut grown = vec![0u16; nw * nh];
-            for y in 0..*self.max_h {
-                grown[y * nw..y * nw + *self.max_w].copy_from_slice(&self.px[y * *self.w..y * *self.w + *self.max_w]);
+            if nw > self.stride || nh * self.stride > self.px.len() {
+                self.reallocate(alloc_w, alloc_h);
             }
-            *self.px = grown;
-            *self.w = nw;
-            *self.h = nh;
+            self.w = nw;
+            self.h = nh;
         }
-        *self.max_w = (*self.max_w).max(need_w);
-        *self.max_h = (*self.max_h).max(need_h);
+        self.max_w = self.max_w.max(need_w);
+        self.max_h = self.max_h.max(need_h);
         for k in 0..6 {
             if bits & (1 << k) != 0 {
-                self.px[(band * 6 + k) * *self.w + x] = color as u16 + 1;
+                self.px[(band * 6 + k) * self.stride + x] = color as u16 + 1;
             }
         }
         Some(())
+    }
+
+    fn reallocate(&mut self, stride: usize, rows: usize) {
+        #[cfg(test)]
+        GROWTHS.set(GROWTHS.get() + 1);
+        let mut grown = vec![0u16; stride * rows];
+        for y in 0..self.max_h {
+            grown[y * stride..y * stride + self.max_w]
+                .copy_from_slice(&self.px[y * self.stride..y * self.stride + self.max_w]);
+        }
+        self.px = grown;
+        self.stride = stride;
     }
 }
 

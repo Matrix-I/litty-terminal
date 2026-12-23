@@ -298,6 +298,8 @@ impl Store {
         };
         self.placements.retain(|p| p.alt != alt || !hit(p.image_id, p.placement_id));
         self.virtuals.retain(|v| v.alt != alt || !hit(v.image_id, v.placement_id));
+        // Lowercase leaves auto-id images for the next scroll to collect.
+        self.orphans = true;
         if selector.is_ascii_uppercase() {
             self.free_unshown(alt, (selector == b'I').then_some(id));
         }
