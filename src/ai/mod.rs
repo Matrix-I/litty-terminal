@@ -1054,6 +1054,15 @@ mod integration_tests {
     }
 
     #[test]
+    fn compaction_removes_every_string_of_a_list_in_tool_arguments() {
+        for list in [r#"tokens: [\"FAKE_1\", \"FAKE_2\"]"#, r#"\"tokens\": [\"FAKE_1\", \"FAKE_2\"]"#] {
+            let text = compacted_text(tool_call(&format!(r#"{{"command":"{list} localhost"}}"#)));
+            assert!(!text.contains("FAKE_"), "{}", &text[..300]);
+            assert!(text.contains("localhost"), "{}", &text[..300]);
+        }
+    }
+
+    #[test]
     fn compaction_does_not_grow_nested_tool_arguments() {
         // `\u005c` keeps the reply small: each level adds one escape per backslash,
         // which writing it as `\\` again would double.
