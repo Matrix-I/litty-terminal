@@ -70,57 +70,85 @@ fn at_word_end(bytes: &[u8], i: usize) -> bool {
     i >= bytes.len() || !is_word_byte(bytes[i])
 }
 
+const KEY_BEGIN: &[u8] = b"-----BEGIN ";
+const KEY_END: &[u8] = b"-----END ";
+
+/// Start and end of the first `<marker>[A-Z0-9 ]*PRIVATE KEY-----` at or after `from`.
+fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, usize)> {
+    const NAME: &[u8] = b"PRIVATE KEY";
+    const DASHES: &[u8] = b"-----";
+
+    let mut pos = from;
+    while let Some(off) = find_literal_cs(&bytes[pos..], marker) {
+        let start = pos + off;
+        let label_start = start + marker.len();
+        let label_len = bytes[label_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || **b == b' ')
+            .count();
+        let label_end = label_start + label_len;
+        if bytes[label_start..label_end].ends_with(NAME) && bytes[label_end..].starts_with(DASHES) {
+            return Some((start, label_end + DASHES.len()));
+        }
+        pos = label_end;
+    }
+    None
+}
+
+/// Terminal `output` with a start for every private key that lacks one: when no
+/// `BEGIN` marker stands between the previous key and an `END` marker, all that is
+/// between them is replaced by one, so that [`redact`] sees a whole key.
+///
+/// Meant for terminal output only, which can begin in the middle of a key. In other
+/// text an `END` marker may just be mentioned, and what comes before it is lost.
+pub fn restore_key_start(output: &str) -> Cow<'_, str> {
+    let bytes = output.as_bytes();
+    let mut out = String::new();
+    let mut last_copy = 0;
+    // End of the previous key.
+    let mut pos = 0;
+    let mut begin = find_key_marker(bytes, 0, KEY_BEGIN);
+
+    while let Some((end, mut key_end)) = find_key_marker(bytes, pos, KEY_END) {
+        // Searched again only once it is passed, which keeps this linear.
+        if begin.is_some_and(|(start, _)| start < pos) {
+            begin = find_key_marker(bytes, pos, KEY_BEGIN);
+        }
+        if let Some((_, body_start)) = begin.filter(|&(start, _)| start < end) {
+            if end < body_start {
+                // It shares its dashes with the start, so `redact` takes a later one.
+                let Some((_, later)) = find_key_marker(bytes, body_start, KEY_END) else { break };
+                key_end = later;
+            }
+        } else {
+            out.push_str(&output[last_copy..pos]);
+            if pos > 0 && output[pos..end].contains('\n') {
+                out.push('\n');
+            }
+            out.push_str("-----BEGIN PRIVATE KEY-----\n");
+            last_copy = end;
+        }
+        pos = key_end;
+    }
+
+    if out.is_empty() {
+        return Cow::Borrowed(output);
+    }
+    out.push_str(&output[last_copy..]);
+    Cow::Owned(out)
+}
+
 /// Rule 1: `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`
 fn redact_private_keys(text: &str) -> Option<(String, usize)> {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    const PK_TAIL: &[u8] = b"PRIVATE KEY-----";
-    const END: &[u8] = b"-----END ";
-
     let bytes = text.as_bytes();
     let mut pos = 0;
     let mut out: Option<String> = None;
     let mut last_copy = 0;
     let mut hits = 0;
 
-    while let Some(off) = find_literal_cs(&bytes[pos..], BEGIN) {
-        let start = pos + off;
-        let label_start = start + BEGIN.len();
-        let line_end = bytes[label_start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |p| label_start + p);
-        let Some(pk_off) = find_literal_cs(&bytes[label_start..line_end], PK_TAIL) else {
-            pos = label_start;
-            continue;
-        };
-        if !bytes[label_start..label_start + pk_off]
-            .iter()
-            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-        {
-            pos = label_start;
-            continue;
-        }
-        let body_start = label_start + pk_off + PK_TAIL.len();
-        // Search for `-----END [A-Z0-9 ]*PRIVATE KEY-----` or end of text.
-        let mut match_end = bytes.len();
-        let mut scan = body_start;
-        while let Some(end_off) = find_literal_cs(&bytes[scan..], END) {
-            let end_pos = scan + end_off;
-            let end_label = end_pos + END.len();
-            let end_line = bytes[end_label..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |p| end_label + p);
-            if let Some(end_pk) = find_literal_cs(&bytes[end_label..end_line], PK_TAIL)
-                && bytes[end_label..end_label + end_pk]
-                    .iter()
-                    .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-            {
-                match_end = end_label + end_pk + PK_TAIL.len();
-                break;
-            }
-            scan = end_label;
-        }
+    while let Some((start, body_start)) = find_key_marker(bytes, pos, KEY_BEGIN) {
+        // Up to the end marker, or to the end of the text without one.
+        let match_end = find_key_marker(bytes, body_start, KEY_END).map_or(bytes.len(), |(_, end)| end);
 
         let matched = &text[start..match_end];
         if !matched.contains("[REDACTED:") {
@@ -2013,5 +2041,86 @@ mod tests {
         let (twice, n) = clean(&once);
         assert_eq!(once, twice);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_key_without_its_start_is_replaced_with_all_before_it() {
+        for (cut, rest) in [
+            ("FAKEBODY\nFAKEBODYend=\n-----END RSA PRIVATE KEY-----\nafter\n", "\nafter\n"),
+            ("FAKEBODY\n-----END EC PRIVATE KEY-----\n", "\n"),
+            ("FAKEBODY\n-----END OPENSSH PRIVATE KEY-----", ""),
+            ("FAKEBODY\n-----END PRIVATE KEY-----\n", "\n"),
+            // Only the end marker is left.
+            ("-----END PRIVATE KEY-----\nafter", "\nafter"),
+            // Nothing tells the output before the key from the key.
+            ("FAKEBODY first\n$ cat key\nFAKEBODY\n-----END RSA PRIVATE KEY-----\nafter", "\nafter"),
+            // The row limit can cut inside the first line.
+            ("IN RSA PRIVATE KEY-----\nFAKEBODY\n-----END RSA PRIVATE KEY-----\nafter", "\nafter"),
+            // On one line, as in JSON or an environment variable.
+            (r#"FAKEBODY\nFAKEBODY\n-----END PRIVATE KEY-----\n", "id": 1"#, r#"\n", "id": 1"#),
+            // Prefixes, as from `grep -n` or `docker compose logs`.
+            ("7:FAKEBODY\n8:-----END RSA PRIVATE KEY-----\n9:after", "\n9:after"),
+            ("web-1  | FAKEBODY\nweb-1  | -----END RSA PRIVATE KEY-----\nweb-1  | after", "\nweb-1  | after"),
+            // Other blocks before the end marker are not the start of the key.
+            ("-----BEGIN CERTIFICATE-----\nFAKEBODY\n-----END PRIVATE KEY-----\nafter", "\nafter"),
+            ("FAKEBODY\n-----END CERTIFICATE-----\nFAKEBODY\n-----END PRIVATE KEY-----\nafter", "\nafter"),
+        ] {
+            assert_eq!(clean(&restore_key_start(cut)), (format!("[REDACTED:private-key]{rest}"), 1), "{cut}");
+        }
+    }
+
+    #[test]
+    fn every_key_without_its_start_is_replaced() {
+        const KEY: &str = "[REDACTED:private-key]";
+        let whole = "-----BEGIN EC PRIVATE KEY-----\nWHOLE\n-----END EC PRIVATE KEY-----";
+        let cut = "FAKEBODY\n-----END RSA PRIVATE KEY-----";
+        for (output, expected, hits) in [
+            // As from `tail a.pem b.pem`.
+            (format!("==> a <==\n{cut}\n\n==> b <==\n{cut}\nafter"), format!("{KEY}\n{KEY}\nafter"), 2),
+            (format!("{cut}\n{cut}\n{cut}\nafter"), format!("{KEY}\n{KEY}\n{KEY}\nafter"), 3),
+            (format!("before\n{whole}\nmid\n{cut}\nafter"), format!("before\n{KEY}\n{KEY}\nafter"), 2),
+            (format!("before\n{whole}\nmid\n-----END PRIVATE KEY-----\n"), format!("before\n{KEY}\n{KEY}\n"), 2),
+            (format!("{cut}\nmid\n{whole}\nafter"), format!("{KEY}\nmid\n{KEY}\nafter"), 2),
+            (format!("{cut}\nmid\n{whole}\n{cut}\nafter"), format!("{KEY}\nmid\n{KEY}\n{KEY}\nafter"), 3),
+            // A last key without its end stays one for `redact`.
+            (format!("{whole}\n{cut}\nmid\n-----BEGIN PRIVATE KEY-----\nFAKEBODY"), format!("{KEY}\n{KEY}\nmid\n{KEY}"), 3),
+            // On one line there is no line break to keep.
+            (format!("{} {} after", cut.replace('\n', " "), cut.replace('\n', " ")), format!("{KEY}{KEY} after"), 2),
+        ] {
+            assert_eq!(clean(&restore_key_start(&output)), (expected, hits), "{output}");
+        }
+    }
+
+    #[test]
+    fn whole_keys_stay_as_they_are_next_to_one_without_its_start() {
+        let whole = "-----BEGIN EC PRIVATE KEY-----\nWHOLE\n-----END EC PRIVATE KEY-----";
+        assert_eq!(
+            restore_key_start(&format!("a\n{whole}\nb\n{whole}\nFAKEBODY\n-----END PRIVATE KEY-----\nc\n{whole}\nd")),
+            format!("a\n{whole}\nb\n{whole}\n-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\nc\n{whole}\nd")
+        );
+    }
+
+    #[test]
+    fn output_without_a_cut_key_is_not_copied() {
+        for text in [
+            "",
+            "plain output\n",
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nFAKEBODY\n-----END RSA PRIVATE KEY-----\nafter",
+            // Its end marker cannot share dashes with the start, as for `redact`.
+            "before\n-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----\nFAKEBODY",
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nFAKEBODY",
+            "FAKEBODY\n-----END CERTIFICATE-----\n",
+            "FAKEBODY\n-----END PUBLIC KEY-----\n",
+            "FAKEBODY\n-----END RSA PRIVATE KEY----\n",
+            "FAKEBODY\n-----END my PRIVATE KEY-----\n",
+        ] {
+            assert!(matches!(restore_key_start(text), Cow::Borrowed(same) if same == text), "{text}");
+        }
+    }
+
+    #[test]
+    fn redact_alone_keeps_text_before_a_mentioned_end_marker() {
+        let text = "The file must finish with\n-----END RSA PRIVATE KEY-----\nand a line break.";
+        assert_eq!(clean(text), (text.into(), 0));
     }
 }
