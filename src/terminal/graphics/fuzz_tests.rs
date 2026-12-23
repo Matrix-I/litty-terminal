@@ -20,9 +20,40 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Size of the compressed images. No other command here can name a width of 11
+/// and no sixel is 7 high, so a stored image of this size came from `o=z`. All
+/// of them are black: a payload taken as raw pixels without being inflated is
+/// stored too, but begins with the zlib header.
+const ZLIB_SIZE: (u32, u32) = (11, 7);
+
+/// A transmission with a zlib payload, one in three of them damaged.
+fn zlib_command(r: &mut Rng) -> String {
+    let (w, h) = ZLIB_SIZE;
+    let format = *r.pick(&[24u32, 32, 100]);
+    let len = (w * h * if format == 24 { 3 } else { 4 }) as usize;
+    let mut data = if format == 100 {
+        png::zlib_store(&png::encode_test_png(w, h, 2, &vec![0; (w * h * 3) as usize]))
+    } else {
+        png::zlib_compress_zeros(len)
+    };
+    if r.below(3) == 0 {
+        let at = r.below(data.len());
+        if r.below(2) == 0 {
+            data[at] ^= 1 << r.below(8);
+        } else {
+            data.truncate(at);
+        }
+    }
+    let (action, id) = (*r.pick(&['t', 'T']), 1 + r.below(3));
+    format!("\x1b_Ga={action},i={id},f={format},s={w},v={h},o=z;{}\x1b\\", base64(&data))
+}
+
 /// One kitty graphics command. It never names a medium (`t=`): those are
 /// refused today, and a random test must not be what finds that they opened a file.
 fn kitty_command(r: &mut Rng) -> String {
+    if r.below(8) == 0 {
+        return zlib_command(r);
+    }
     if r.below(5) == 0 {
         // A compose needs an image with two frames, which random numbers hardly ever name.
         let i = 1 + r.below(3);
@@ -84,7 +115,7 @@ fn check_store(store: &Store, input: &str) {
 #[test]
 fn random_image_commands_keep_the_store_consistent() {
     let mut r = Rng::new(0x5EED_1A6E);
-    let mut stored = 0;
+    let (mut stored, mut inflated) = (0, 0);
     COMPOSES.set(0);
     for _ in 0..rounds(300) {
         let mut grid = Grid::new(20, 6);
@@ -105,9 +136,13 @@ fn random_image_commands_keep_the_store_consistent() {
             check_store(&grid.graphics, &input);
         }
         stored += grid.graphics.images.len();
+        inflated += grid.graphics.images.values().filter(|image| {
+            (image.width, image.height) == ZLIB_SIZE && image.rgba.chunks(4).all(|pixel| pixel[..3] == [0; 3])
+        }).count();
     }
     let composed = COMPOSES.get();
     assert!(stored > 0 && composed >= 100, "stored {stored}, composed {composed}: the generator is wrong");
+    assert!(inflated > 0, "no compressed payload was stored: the generator is wrong");
 }
 
 #[test]
