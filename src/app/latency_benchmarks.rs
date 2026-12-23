@@ -413,10 +413,9 @@ fn benchmark_before_vs_after() {
     for i in 0..hover_events {
         let col = 9 + (i % 12);
         let t_lock = Instant::now();
-        let (lcol, cand) = {
+        let cand = {
             let g = hover_grid.lock();
-            let lcol = g.logical_col(0, col);
-            (lcol, g.find_hyperlink_candidate_at(0, lcol))
+            g.find_hyperlink_candidate_at(0, g.logical_col(0, col))
         };
         new_lock_hold += t_lock.elapsed();
 
@@ -424,7 +423,7 @@ fn benchmark_before_vs_after() {
             Some(c) => {
                 if let Some(existing) = cached_hover
                     .as_ref()
-                    .filter(|h| super::pointer::matches_cached_hover_candidate(h, 0, lcol, &c))
+                    .filter(|h| super::pointer::matches_cached_hover_candidate(h, &c))
                 {
                     Some(existing.clone())
                 } else {

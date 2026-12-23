@@ -28,6 +28,7 @@ mod colors;
 mod clusters;
 mod control;
 mod images;
+mod link_rows;
 mod links;
 mod modes;
 mod resize;

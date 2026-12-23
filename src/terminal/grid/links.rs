@@ -2,6 +2,7 @@
 //! OSC 8 explicit links, SGR 58 underline colors, the interned `CellExtra`
 //! table and its reclamation, and the inspector's cell description.
 
+use super::link_rows::{Join, LinkRows};
 use super::*;
 
 /// `extras_witness` value for a slot no scan has seen in a cell.
@@ -12,9 +13,10 @@ const LINK_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
 /// How a link in plain text starts: one of `LINK_SCHEMES` and its separator.
 /// Longer prefixes first, so `https://` is not read as `http`.
 const TEXT_LINK_PREFIXES: [&str; 5] = ["https://", "http://", "ftps://", "ftp://", "mailto:"];
-/// Most rows a link detected in text may span (a 4096-byte path at 64
-/// columns), so a pathological wrapped line costs a bounded scan.
-const LINK_MAX_ROWS: usize = 64;
+/// Most readings of a hard-broken path checked on disk for one hover.
+const LINK_MAX_READINGS: usize = 8;
+/// How a path that does not start on the first joined row can begin.
+const PATH_ROOTS: [&str; 4] = ["/", "~/", "./", "../"];
 
 impl Grid {
     #[inline]
@@ -39,117 +41,84 @@ impl Grid {
             return None;
         }
         let r = self.display_row(row);
+        let line = self.abs_line(row);
 
         // 1. An explicit OSC 8 hyperlink wins over anything detected in the text.
         if let Some(link) = self.cell_link(&r[col]) {
-            let same = |c: &Cell| self.cell_link(c) == Some(link);
-            let start = r[..col].iter().rposition(|c| !same(c)).map_or(0, |i| i + 1);
-            let end = r[col..].iter().position(|c| !same(c)).map_or(self.cols, |i| col + i);
             let (url, is_path) = osc8_target(&link.uri)?;
+            let spans = self.osc8_spans(line, col, r, link);
+            return Some(HyperlinkCandidate::Resolved(Hyperlink { spans, url, is_path }));
+        }
+        // Neither a URL nor a path contains a blank.
+        if self.cell_char(&r[col]) == ' ' {
+            return None;
+        }
+
+        // 2. A URL. It cannot be checked, so a hard-broken one is taken as read.
+        let rows = self.link_rows(line, r, Join::Url);
+        if let Some((start, end)) = rows.index_of(line, col).and_then(|at| url_at(&rows.chars, at)) {
             return Some(HyperlinkCandidate::Resolved(Hyperlink {
-                row,
-                start_col: start,
-                end_col: end - 1,
-                url,
-                is_path,
+                spans: self.link_spans(&rows, start, end),
+                url: rows.chars[start..end].iter().collect(),
+                is_path: false,
             }));
         }
 
-        // The logical line the hovered row belongs to: soft-wrapped rows
-        // before and after it, so a wrapped URL or path is read whole.
-        let line = self.abs_line(row);
-        let mut first = line;
-        while first > self.first_line() && line - first < LINK_MAX_ROWS / 2 && self.line_wrapped(first - 1) {
-            first -= 1;
+        // 3. A file or directory path: as soft-wrapped, and as hard-broken.
+        let rows = self.link_rows(line, r, Join::Soft);
+        let soft = rows.index_of(line, col).and_then(|at| self.path_at(&rows, 0, rows.chars.len(), at));
+        let joined = self.hard_wrapped_paths(line, col, r, soft.as_ref());
+        let soft = soft.map(|(spans, token)| HyperlinkCandidate::ImplicitPath { spans, token });
+        if joined.is_empty() {
+            return soft;
         }
-        let mut last = line;
-        while last - first + 1 < LINK_MAX_ROWS && self.line_wrapped(last) && self.line_cells(last + 1).is_some() {
-            last += 1;
-        }
-        let mut chars: Vec<char> = Vec::with_capacity((last - first + 1) * self.cols);
-        for l in first..=last {
-            match self.line_cells(l) {
-                Some(cells) => chars.extend(cells.iter().map(|c| self.cell_char(c))),
-                None => chars.extend(r.iter().map(|c| self.cell_char(c))),
-            }
-        }
-        // Offset of the hovered row in `chars`; spans are reported on that row.
-        let row_start = (line - first) * self.cols;
-        let col = row_start + col;
-        let on_row = |start: usize, end: usize| {
-            (start.max(row_start) - row_start, end.min(row_start + self.cols) - 1 - row_start)
+        Some(HyperlinkCandidate::HardWrappedPath { joined, soft: soft.map(Box::new) })
+    }
+
+    /// The path around `rows.chars[at]`, read within `rows.chars[from..to]`.
+    fn path_at(&self, rows: &LinkRows, from: usize, to: usize, at: usize) -> Option<(Vec<LinkSpan>, String)> {
+        let (start, end) = path_token(&rows.chars[from..to], at - from)?;
+        let (start, end) = (from + start, from + end);
+        Some((self.link_spans(rows, start, end), rows.chars[start..end].iter().collect()))
+    }
+
+    /// Paths read across hard line breaks, longest first. The rows around
+    /// a path may hold unrelated text, so a reading may also start at a later
+    /// row that begins like a path, or stop before a later break.
+    fn hard_wrapped_paths(
+        &self,
+        line: usize,
+        col: usize,
+        hovered: &[Cell],
+        soft: Option<&(Vec<LinkSpan>, String)>,
+    ) -> Vec<Hyperlink> {
+        let rows = self.link_rows(line, hovered, Join::Path);
+        let mut paths: Vec<Hyperlink> = Vec::new();
+        let Some(at) = rows.index_of(line, col) else {
+            return paths;
         };
-
-        // 2. Try URL matching
-        let mut idx = 0;
-        while idx < chars.len() {
-            let starts_with = |pat: &str| pat.chars().enumerate().all(|(k, p)| chars.get(idx + k) == Some(&p));
-            if let Some(prefix) = TEXT_LINK_PREFIXES.iter().find(|p| starts_with(p)) {
-                let start = idx;
-                let prefix_len = prefix.chars().count();
-                let mut end = idx + prefix_len;
-                while end < chars.len() {
-                    let ch = chars[end];
-                    if ch.is_ascii_whitespace()
-                        || ch == '\0'
-                        || ('\u{E000}'..='\u{F8FF}').contains(&ch)
-                        || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
-                    {
-                        break;
-                    }
-                    end += 1;
+        let breaks = || rows.parts.iter().filter(|p| p.hard);
+        let starts = std::iter::once(0).chain(breaks().filter(|p| {
+            p.at <= at && PATH_ROOTS.iter().any(|root| starts_with_at(&rows.chars, p.at, root))
+        }).map(|p| p.at));
+        let ends = std::iter::once(rows.chars.len())
+            .chain(breaks().rev().filter(|p| p.at > at).map(|p| p.at));
+        for to in ends {
+            for from in starts.clone() {
+                if paths.len() == LINK_MAX_READINGS {
+                    return paths;
                 }
-                let end = trim_trailing_punctuation(&chars, start, end);
-                if col >= start && col < end && end > start + 7 {
-                    let url_str: String = chars[start..end].iter().collect();
-                    let (start_col, end_col) = on_row(start, end);
-                    return Some(HyperlinkCandidate::Resolved(Hyperlink {
-                        row,
-                        start_col,
-                        end_col,
-                        url: url_str,
-                        is_path: false,
-                    }));
+                let Some((spans, url)) = self.path_at(&rows, from, to, at) else {
+                    continue;
+                };
+                let is_soft = soft.is_some_and(|(s, t)| *s == spans && *t == url);
+                let link = Hyperlink { spans, url, is_path: true };
+                if !is_soft && !paths.contains(&link) {
+                    paths.push(link);
                 }
-                idx = end.max(idx + 1);
-            } else {
-                idx += 1;
             }
         }
-
-        // 3. Try file/directory path matching at `col`
-        if !Self::is_path_char(chars[col]) {
-            return None;
-        }
-        let mut start = col;
-        while start > 0 && Self::is_path_char(chars[start - 1]) {
-            start -= 1;
-        }
-        let mut end = col + 1;
-        while end < chars.len() && Self::is_path_char(chars[end]) {
-            end += 1;
-        }
-
-        let end = trim_trailing_punctuation(&chars, start, end);
-
-        if start >= end || end - start < 2 {
-            return None;
-        }
-
-        let token_str: String = chars[start..end].iter().collect();
-
-        // Must look like a path: contain '/' or start with '~'
-        if !token_str.contains('/') && token_str != "~" {
-            return None;
-        }
-
-        let (start_col, end_col) = on_row(start, end);
-        Some(HyperlinkCandidate::ImplicitPath {
-            row,
-            start_col,
-            end_col,
-            token: token_str,
-        })
+        paths
     }
 
     /// Detect a URL (http:// or https://) or a file/directory path containing `(row, col)`.
@@ -449,6 +418,66 @@ impl Grid {
         };
         self.set_pen_extra(new);
     }
+}
+
+fn starts_with_at(chars: &[char], at: usize, pat: &str) -> bool {
+    pat.chars().enumerate().all(|(k, p)| chars.get(at + k) == Some(&p))
+}
+
+/// A character a URL in plain text may contain.
+pub(super) fn is_url_char(ch: char) -> bool {
+    !(ch.is_ascii_whitespace()
+        || ch == '\0'
+        || ('\u{E000}'..='\u{F8FF}').contains(&ch)
+        || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`'))
+}
+
+/// Whether the text of a row begins a link of its own.
+pub(super) fn row_starts_link(text: &[char]) -> bool {
+    TEXT_LINK_PREFIXES.iter().any(|p| starts_with_at(text, 0, p))
+}
+
+/// The range of the URL in `chars` that contains index `at`.
+fn url_at(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    let mut idx = 0;
+    while idx <= at {
+        let Some(prefix) = TEXT_LINK_PREFIXES.iter().find(|p| starts_with_at(chars, idx, p)) else {
+            idx += 1;
+            continue;
+        };
+        let mut end = idx + prefix.len();
+        while end < chars.len() && is_url_char(chars[end]) {
+            end += 1;
+        }
+        let end = trim_trailing_punctuation(chars, idx, end);
+        if at < end && end > idx + 7 {
+            return Some((idx, end));
+        }
+        idx = end.max(idx + 1);
+    }
+    None
+}
+
+/// The range of the path in `chars` that contains index `at`.
+fn path_token(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    if !Grid::is_path_char(chars[at]) {
+        return None;
+    }
+    let mut start = at;
+    while start > 0 && Grid::is_path_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < chars.len() && Grid::is_path_char(chars[end]) {
+        end += 1;
+    }
+    let end = trim_trailing_punctuation(chars, start, end);
+    if start >= end || end - start < 2 {
+        return None;
+    }
+    // Must look like a path: contain '/' or be '~'.
+    let token = &chars[start..end];
+    (token.contains(&'/') || token == ['~']).then_some((start, end))
 }
 
 /// FNV-1a over `underline_color`, `id` and the `uri` pieces joined by ';', so a

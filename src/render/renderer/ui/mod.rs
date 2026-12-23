@@ -218,7 +218,7 @@ fn warm_overlay_builders_do_not_allocate() {
     let inspector_lines: Vec<String> = vec!["Terminal Inspector".into(), "Grid      80x24".into(), "Cursor    row 0 col 0".into()];
     for _ in 0..3 { inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty)), 0);
-    let link = crate::terminal::grid::Hyperlink { url: "https://example.com/".to_string() + &"a/very/long/path/".repeat(12), row: 0, start_col: 0, end_col: 10, is_path: false };
+    let link = crate::terminal::grid::Hyperlink { url: "https://example.com/".to_string() + &"a/very/long/path/".repeat(12), spans: Vec::new(), is_path: false };
     for _ in 0..3 { link_preview::build(&mut cells, 40, &link, &mut dirty); }
     assert_eq!(crate::test_alloc::allocations(|| link_preview::build(&mut cells, 40, &link, &mut dirty)), 0);
     // Preedit: drawn with the given colours, never at or past `limit` (`日` would straddle it).

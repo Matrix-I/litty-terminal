@@ -66,7 +66,7 @@ pub(super) fn build_pane_row(
     let row = g.display_row(src_row);
     let hits = g.search_hits(src_row);
     let start = instance_start.unwrap_or(dst_row * cells.cols + rect.col);
-    let is_link_row = pane.hovered_link.is_some_and(|l| l.row == src_row);
+    let link_cols = pane.hovered_link.and_then(|l| l.cols_on(src_row));
     let is_last_row = src_row + 1 == rect.rows;
 
     let is_border_right_active = pane.is_active
@@ -140,7 +140,7 @@ pub(super) fn build_pane_row(
             }
         };
         // Underline style + strikethrough; a hovered link gets at least a single underline.
-        let hovered = is_link_row && pane.hovered_link.is_some_and(|l| col >= l.start_col && col <= l.end_col);
+        let hovered = link_cols.is_some_and(|(start, end)| col >= start && col <= end);
         let deco = match cell.bg & (BG_UNDERLINE_MASK | BG_STRIKE) {
             d if hovered && d & BG_UNDERLINE_MASK == 0 => d | UNDERLINE_SINGLE as u32,
             d => d,
@@ -217,4 +217,44 @@ fn joined_maximum_cluster_keeps_every_mark_without_allocating() {
         assert_eq!(joined.chars().skip(1).count(), 31);
         assert!(joined.chars().skip(1).all(|c| c == '\u{064e}'));
     }), 0);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GPU adapter; run explicitly on macOS and Linux"]
+fn a_hovered_link_is_underlined_on_every_row_it_covers() {
+    use crate::render::atlas::{load_font, Atlas};
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (device, queue) = crate::render::backend::shared_device_and_queue();
+    let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+    let mut g = Grid::new(20, 4);
+    let mut parser = vte::Parser::new();
+    for &b in b"go https://example.com/abcdefghij ok" {
+        g.feed_byte(&mut parser, b);
+    }
+    let link = g.find_hyperlink_at(1, 2, None).expect("soft-wrapped link");
+    let rect = PaneRect { id: 1, col: 0, row: 0, cols: 20, rows: 4, has_border_right: false, has_border_bottom: false };
+    let ctx = PaneRowCtx {
+        rect: &rect,
+        is_active: true,
+        active_rect: None,
+        hovered_link: Some(&link),
+        pane_defaults: None,
+        p_cols: 20,
+        selection_colors: (0, 0),
+    };
+    let mut instances = vec![Instance { glyph: 0, fg: 0, bg: 0 }; 20 * 4];
+    let mut scratch = RowScratch::default();
+    let mut cells = Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols: 20 };
+    for _ in 0..3 {
+        (0..4).for_each(|row| build_pane_row(&mut cells, &mut scratch, &g, &ctx, row, None, row));
+    }
+    let allocations = crate::test_alloc::allocations(|| {
+        (0..4).for_each(|row| build_pane_row(&mut cells, &mut scratch, &g, &ctx, row, None, row));
+    });
+    assert_eq!(allocations, 0);
+    let underlined: Vec<usize> = (0..instances.len())
+        .filter(|&i| instances[i].bg & BG_UNDERLINE_MASK != 0)
+        .collect();
+    assert_eq!(underlined, (3..33).collect::<Vec<_>>());
 }
