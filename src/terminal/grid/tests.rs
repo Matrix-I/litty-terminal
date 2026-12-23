@@ -3260,6 +3260,121 @@ fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
     assert!(steps >= 3, "rows were dropped from inside the wrapped line, got {steps}");
 }
 
+/// A one-cell image placement at column `col` of absolute line `line`.
+fn image_at(image_id: u32, line: usize, col: usize, alt: bool) -> crate::terminal::graphics::Placement {
+    crate::terminal::graphics::Placement { image_id, placement_id: 0, line, col, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt, fit: false }
+}
+
+/// A grid whose screen is full, so every further newline scrolls, with one
+/// auto-id image placed on the last row.
+fn full_grid_with_image() -> (Grid, u32) {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "\r\n\r\n\r\n\r\n");
+    let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+    g.graphics.place(image_at(id, g.lines_pushed + 4, 0, false));
+    feed(&mut g, "\r\n");
+    (g, id)
+}
+
+#[test]
+fn scrolling_without_expiry_does_not_rescan_images() {
+    const IMAGES: usize = 1024;
+    let mut g = Grid::new(20, 5);
+    for col in 0..IMAGES {
+        let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+        g.graphics.place(image_at(id, 0, col % 20, false));
+    }
+    // The first scroll may search once: the images were inserted unplaced.
+    feed(&mut g, "\r\n\r\n\r\n\r\n\r\n");
+    let before = g.graphics.scans;
+    // The scrollback limit is far away: nothing can expire.
+    feed(&mut g, &"\r\n".repeat(100));
+    assert!(g.history_rows() > 0, "the screen must have scrolled into history");
+    assert_eq!(g.graphics.placements.len(), IMAGES);
+    assert_eq!(g.graphics.scans - before, 0, "searched for dead images while nothing expired");
+}
+
+#[test]
+fn alt_screen_scrolls_without_removal_do_not_rescan_images() {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "\x1b[?1049h");
+    let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+    // Above the scroll region (rows 2 to 5), so no scroll touches it.
+    g.graphics.place(image_at(id, g.lines_pushed, 0, true));
+    feed(&mut g, "\x1b[2;5r\x1b[5;1H\n");
+    let before = g.graphics.scans;
+    feed(&mut g, &"\n".repeat(20));
+    feed(&mut g, &"\x1b[T".repeat(20));
+    assert_eq!(g.graphics.placements.len(), 1);
+    assert_eq!(g.graphics.scans - before, 0, "searched for dead images while nothing was removed");
+}
+
+#[test]
+fn next_scroll_frees_an_image_inserted_without_placement() {
+    let (mut g, shown) = full_grid_with_image();
+    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,I=1,q=2;/wAA\x1b\\");
+    // Auto ids count down, and this one was never placed.
+    assert!(g.graphics.image(shown - 1).is_some());
+    feed(&mut g, "\r\n");
+    assert!(g.graphics.image(shown - 1).is_none());
+    assert!(g.graphics.image(shown).is_some());
+}
+
+#[test]
+fn next_scroll_frees_an_image_orphaned_by_a_lowercase_delete() {
+    for alt in [false, true] {
+        let (mut g, shown) = full_grid_with_image();
+        if alt {
+            feed(&mut g, "\x1b[?1049h\x1b[5;1H");
+        }
+        let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+        g.graphics.place(image_at(id, g.lines_pushed + 4, 1, alt));
+        // A second placement keeps the alternate screen's scroll pruning.
+        g.graphics.place(image_at(shown, g.lines_pushed + 4, 2, alt));
+        feed(&mut g, "\n");
+        feed(&mut g, &format!("\x1b_Ga=d,d=i,i={id}\x1b\\"));
+        assert!(g.graphics.image(id).is_some(), "lowercase keeps the data, alt {alt}");
+        feed(&mut g, "\n");
+        assert!(g.graphics.image(id).is_none(), "alt {alt}");
+        assert!(g.graphics.image(shown).is_some(), "alt {alt}");
+    }
+}
+
+#[test]
+fn image_is_freed_on_the_scroll_that_expires_its_placement() {
+    let mut g = Grid::new(20, 2);
+    g.scrollback = 2;
+    g.cap = 4;
+    g.cells.truncate(4 * 20);
+    let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+    g.graphics.place(image_at(id, 0, 0, false));
+    // Line 0 is still in the scrollback after two scrolls, gone after three.
+    feed(&mut g, "\r\n\r\n\r\n");
+    assert!(g.graphics.image(id).is_some());
+    feed(&mut g, "\r\n");
+    assert!(g.graphics.placements.is_empty());
+    assert!(g.graphics.image(id).is_none());
+}
+
+#[test]
+fn image_is_freed_at_once_when_a_clear_or_reverse_scroll_removes_its_placement() {
+    for (name, alt, sequence) in [("delete_lines", false, "\x1b[2J"), ("scroll_alt_down", true, "\x1b[T")] {
+        let mut g = Grid::new(20, 5);
+        if alt {
+            feed(&mut g, "\x1b[?1049h");
+        }
+        let id = g.graphics.insert(0, 1, 1, vec![0; 4]);
+        // The last row, so one scroll down pushes it off the screen.
+        g.graphics.place(image_at(id, g.lines_pushed + 4, 0, alt));
+        // Clears the pending search left by the insert, so only the removal can free it.
+        g.graphics.prune(0);
+        assert!(g.graphics.image(id).is_some(), "{name}");
+        feed(&mut g, sequence);
+        assert!(g.graphics.placements.is_empty(), "{name}");
+        assert!(g.graphics.image(id).is_none(), "{name}");
+    }
+}
+
 #[test]
 fn input_pos_follows_a_visible_and_a_hidden_cursor() {
     let mut g = Grid::new(20, 5);
