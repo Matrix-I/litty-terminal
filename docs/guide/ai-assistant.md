@@ -43,6 +43,7 @@ Not covered, among others:
 - strings in a call or an index (`token = decode("...")`), and unquoted list items after the first
 - the later lines of a quoted value that spans several lines
 - names with a space, such as `API KEY = ...`
+- the second of two strings joined into one value, when both hold a space
 - what follows a literal `\n`, `\r` or `\t` in a value that is more than one plain or quoted word after `=` or `:`
 - when a long chat is compacted, YAML blocks and lists that span several lines in the arguments of a tool call
 
