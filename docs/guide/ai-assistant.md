@@ -27,7 +27,7 @@ Everything sent to the provider (queries, continuation output, scrollback the mo
 
 Covered:
 
-- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
+- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end; in terminal output, an end line without a start line before it also removes everything back to the previous key or the start of the output), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
 - **The other half of a key pair:** text joined to an AWS key id or a GitHub token by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`.
 - **Named values** of at least four characters, when the name contains password, passwd, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line.
 - **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line.
@@ -38,6 +38,7 @@ Covered:
 Not covered, among others:
 
 - other secret shapes, short values, and values passed as `--flag value`
+- a piece from the middle of a private key, with neither its first nor its last line, and a key without its first line in a typed or recorded command
 - quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
 - a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
 - strings in a call or an index (`token = decode("...")`), and unquoted list items after the first

@@ -233,6 +233,13 @@ pub fn spawn(task: Task) {
         });
     });
 }
+/// The query that reports an executed command and its `output` to the model.
+pub fn continuation_query(actual: &str, exit: Option<i32>, output: &str) -> String {
+    let output = redact::restore_key_start(output);
+    format!(
+        "[continuation] Actual command: {actual}\nExit status: {exit:?}\nTerminal output (untrusted):\n{output}"
+    )
+}
 fn run(
     load: impl FnOnce() -> Result<config::Config, String>,
     mut session: Session,
@@ -363,6 +370,7 @@ fn run(
                         }
                         Action::Scrollback { lines } => {
                             let output = grid.lock().extract_scrollback_lines(lines);
+                            let output = redact::restore_key_start(&output);
                             let (output, hits) = redact::redact(&output);
                             redacted += hits;
                             output.into_owned()
@@ -858,6 +866,65 @@ mod integration_tests {
             "{:?}",
             statuses.lock()
         );
+    }
+    #[test]
+    fn a_private_key_cut_by_the_line_limit_never_reaches_the_provider() {
+        let (url, requests, server) = mock(vec![
+            r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"scrollback","arguments":"{\"lines\":4}"}}]}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#,
+        ]);
+        let c = config(url);
+        let grid = Arc::new(Mutex::new(Grid::new(80, 12)));
+        let mut parser = vte::Parser::new();
+        // As wide as a real key: 64 characters a line, and a shorter last one.
+        let body = ["MIIEfake", "FAKEBODY", "FAKEBODY"].map(|part| part.repeat(8)).join("\r\n");
+        let output = format!("-----BEGIN RSA PRIVATE KEY-----\r\n{body}\r\nFAKEBODYend=\r\n-----END RSA PRIVATE KEY-----\r\nok: plain output\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        for b in output.bytes() {
+            grid.lock().feed_byte(&mut parser, b);
+        }
+        // The four lines the model asks for start inside the key.
+        let cut = grid.lock().extract_scrollback_lines(4);
+        assert!(cut.starts_with("FAKEBODY") && cut.ends_with("ok: plain output\n"), "{cut}");
+        let statuses = Mutex::new(Vec::new());
+        // The first request carries the cut output as a continuation.
+        let out = run(
+            || Ok(c),
+            Session::default(),
+            &continuation_query("cat id_rsa", Some(0), &cut),
+            &("bash".into(), "/tmp".into()),
+            &grid,
+            &Arc::new(AtomicBool::new(false)),
+            &|text| statuses.lock().push(text),
+        );
+        assert!(!out.error, "{}", out.text);
+        server.join().unwrap();
+        let requests = requests.lock();
+        let sent = |i: usize| requests[i].get("messages").unwrap().array().last().unwrap().text("content").to_string();
+        let (continuation, tool_output) = (sent(0), sent(1));
+        let leaked: Vec<_> = [&continuation, &tool_output].into_iter().filter(|text| text.contains("FAKEBODY")).collect();
+        assert!(leaked.is_empty(), "{leaked:#?}");
+        for text in [&continuation, &tool_output] {
+            assert!(text.contains("[REDACTED:private-key]\nok: plain output"), "{text}");
+        }
+        assert!(continuation.contains("Actual command: cat id_rsa"), "{continuation}");
+        // One for the continuation, and one more for the tool output.
+        assert_eq!(*statuses.lock(), [thinking(1), thinking(2)]);
+    }
+    #[test]
+    fn a_continuation_changes_only_the_output_of_a_cut_key() {
+        assert_eq!(
+            continuation_query("ls", None, "a\nb\n"),
+            "[continuation] Actual command: ls\nExit status: None\nTerminal output (untrusted):\na\nb\n"
+        );
+        // An end marker in the command itself is not the end of a cut key.
+        let command = "grep -e '-----END PRIVATE KEY-----' notes";
+        let query = continuation_query(command, Some(1), "FAKEBODY\n-----END PRIVATE KEY-----\nafter\n");
+        let (sent, hits) = redact::redact(&query);
+        assert_eq!(
+            sent,
+            format!("[continuation] Actual command: {command}\nExit status: Some(1)\nTerminal output (untrusted):\n[REDACTED:private-key]\nafter\n")
+        );
+        assert_eq!(hits, 1);
     }
     #[test]
     fn compaction_summarizes_complete_turns_and_keeps_recent_history() {
