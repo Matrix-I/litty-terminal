@@ -181,6 +181,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            if bench_ram {
+                config::use_benchmark_config();
+            }
             app::run(bench_ram, scroll_fps);
         }
     }

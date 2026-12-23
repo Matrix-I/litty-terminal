@@ -16,6 +16,10 @@ use crate::terminal::history;
 /// tight budgets are not tripped by one-off scheduler noise.
 const BEST_OF_PASSES: usize = 10;
 
+/// Passes of the BiDi measurement. One pass takes about 0.1 ms, so ten of them
+/// fit in one slow moment of the CPU; this many run for tens of milliseconds.
+const BIDI_PASSES: usize = 500;
+
 /// Stress throughput floor. 350,000 lines/s was set on an Apple M1 Pro
 /// (610,940 lines/s, docs/development/performance.md); an i5-8365U on the
 /// `performance` power profile gives 297k–351k, so Linux uses 280,000
@@ -510,7 +514,7 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     let mut order = Vec::new();
     // Best of several passes: the budget guards the code's cost, not scheduler noise.
     let mut dur_bidi_ms = f64::MAX;
-    for _ in 0..BEST_OF_PASSES {
+    for _ in 0..BIDI_PASSES {
         let t_bidi = Instant::now();
         for r in 0..500 {
             bidi_grid.bidi_order(r, &mut chars, &mut levels, &mut order);
