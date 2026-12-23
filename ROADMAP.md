@@ -9,7 +9,8 @@ optimization candidates are identified separately from reproduced failures.
 
 | Version | Record |
 | --- | --- |
-| [v0.16.0](./docs/plans/0.16.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.17.0](./docs/plans/0.17.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.16.0](./docs/plans/0.16.0.md) | Release record (in preparation, 2026-12-23) — MINOR: non-US keyboard fixes and `macos-option-as-alt`, `toggle_fullscreen`, config problems shown in the window, links across rows, safer history deletion and AI redaction, macOS custom shaders |
 | [v0.15.2](./docs/plans/0.15.2.md) | Release record (2026-12-19) — PATCH: tab boundaries aligned with split dividers, macOS "Last login" line, one-cell split resize with a size overlay |
 | [v0.15.1](./docs/plans/0.15.1.md) | Release record (2026-12-19) — PATCH: fixes from the 2026-12-18 full-codebase review (history search crash, macOS dialog hooks, paste control characters, Kitty file media refused, font work off the grid lock) |
 | [v0.15.0](./docs/plans/0.15.0.md) | Release record (2026-12-13) — `litty -e`, window border and `paste-confirm` keys, full test run fixes |
@@ -60,7 +61,7 @@ cross-UID runtime checks move to [v0.14.0](./docs/plans/0.14.0.md#macos-app-acti
 macOS is the primary usage platform and the active v0.14.0 focus. The
 maintainer reports Linux is not yet stable; Linux-specific fixes and remaining
 Wayland acceptance/integration are deferred and unscheduled in the
-[v0.16.0 backlog](./docs/plans/0.16.0.md).
+[v0.17.0 backlog](./docs/plans/0.17.0.md).
 Historical Linux results below describe their original tested scope and do
 not establish current Linux stability. Shared-code changes still follow the
 project's platform compatibility and verification rules.
@@ -79,7 +80,7 @@ project's platform compatibility and verification rules.
   - Found 2026-12-19 while aligning the two-tab boundary with the 50/50 split divider (`fix/tab-split-alignment`): `shader.metal` and `shader.wgsl` now place tab pills with `tab_start`/`tab_end` over the full grid width, but `src/render/shaders/shader.spv` (loaded at `src/render/backend/linux_gpu/device.rs:9`) was not rebuilt (no WGSL-to-SPIR-V toolchain on the machine) and still splits `cols - 2` by floor.
   - Until it is rebuilt, Linux draws the pills one or two columns off the titles, hit test and drag, which use the new math. The edited WGSL is also unvalidated: nothing in the build parses it.
   - Fix: compile `shader.wgsl` to SPIR-V (validating it), replace `shader.spv`, then check two tabs plus a vertical split on Linux.
-  - Rebuilt 2026-12-22 (naga 30.0.2, SPIR-V 1.0; 48,808 bytes against 47,208, inside the Linux binary budget). The WGSL translated to Metal passes the offscreen tab tests, and the interface matches the old module. **Not drawn on Linux yet**: check two tabs plus a vertical split there before the next Linux release.
+  - Rebuilt 2026-12-22 (naga 30.0.2, SPIR-V 1.0; 48,808 bytes against 47,208, inside the Linux binary budget). The WGSL translated to Metal passes the offscreen tab tests, and the interface matches the old module. Drawn on Linux 2026-12-24 (X11 under Xvfb with software Vulkan): with two tabs and a vertical split, and with ten tabs at 80 columns, each pill is on its own title and the tab boundary on the divider. Not checked on Wayland, a real GPU or a fractional scale.
 
 - [x] **Tab strip follow-ups from the full-width tab slots review (2026-12-19, #195)**
   - Narrow last tab: the last tab gives up the New Tab button's two columns, so with many tabs it drops its title first (80 cols, 16 tabs: 3 columns against 5), and in very narrow windows it can reach zero width and stop being clickable (10 cols, 4 tabs: `(8, 8)` from `tab_bar::span`). Consider a minimum width for the last tab.
@@ -133,7 +134,7 @@ project's platform compatibility and verification rules.
 From [the 2026-11-11 review](./docs/reviews/2026-11-11-linux-history-ai-graphics.md). Not scheduled.
 
 - [x] **Linux: native Wayland backend preview.** All seven backend phases are implemented and merged (`129dc36`); opt in with `LITTY_BACKEND=wayland`. X11 remains the default.
-  - Moved to its own plan and branch (decided 2026-11-13): [Wayland backend](./docs/plans/wayland-backend.md). The merged preview ships in v0.13.0; unfinished acceptance is deferred in the [v0.16.0 backlog](./docs/plans/0.16.0.md).
+  - Moved to its own plan and branch (decided 2026-11-13): [Wayland backend](./docs/plans/wayland-backend.md). The merged preview ships in v0.13.0; unfinished acceptance is deferred in the [v0.17.0 backlog](./docs/plans/0.17.0.md).
   - [x] Phase 1 (window and surface) done on `feat/wayland-window` (2026-11-13), opt-in with `LITTY_BACKEND=wayland`: an `xdg_toplevel` (app id `litty`) on one shared connection, Vulkan surface, configure, resize, title, close, and redraws paced by frame callbacks. Checked on Ubuntu GNOME (mutter): the window opens and draws, idle costs 1 CPU tick per 5 s (cursor blink), and a headless Weston smoke test (`scripts/linux/wayland_smoke.py`) checks open, a compositor-driven resize, frame callbacks and close. Terminal output is paced too: `yes` in the window presents ~60 frames/s, each after its frame callback. Known cost: each presented frame allocates the `wl_callback` proxy wayland-rs creates for the frame request (no way to reuse one). The remaining backend phases have since landed; X11 stays the default.
   - [x] Phase 2 (input) done on `feat/wayland-input` (2026-11-14): keyboard through the compositor's xkb keymap (libxkbcommon loaded at run time with `xkbcommon-dl`, so the binary still links only libc), keys named by keysym so remaps such as `caps:escape` apply, client key repeat on a timerfd (and the compositor's own, `wl_keyboard` v10), pointer motion, buttons and wheel/touchpad scroll, and cursors through `wp_cursor_shape_v1` with a cursor-theme fallback. Checked on Ubuntu GNOME (mutter): the keymap compiles and the cursor shape is set on enter; a headless sway smoke test (`scripts/linux/wayland_sway_smoke.py`, `wtype`/`wlrctl`) checks shifted text, Ctrl, client key repeat and cursor-shape binding. Dead keys and Compose landed in phase 5; horizontal scroll remains unsupported.
   - [x] Phase 3 (scale and outputs) done on `feat/wayland-scale` (2026-11-14): `wp_fractional_scale_v1` through a `wp_viewport` (integer scale as the fallback, scale 1 without a viewporter), pointer and touchpad positions in buffer pixels, and `current_monitor` from the output the window is on (current mode size and refresh rate). Checked on Ubuntu GNOME at 125%: a 968x620 window draws a 1210x775 buffer and reports 60 Hz; the sway smoke test checks a 150% output (682x426 logical, 1023x639 buffer). Integrated checks passed scale changes 100–200% and moves between virtual sway outputs at 200% and 125%, plus KWin startup scales 100–200%. Live KDE 6.6.6 scale changes 100–200% also passed on the physical panel; physical mixed-DPI moves remain unchecked.

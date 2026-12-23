@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** nothing released yet. RV-89 is dropped: the maintainer judged it
-not worth the effort.
+**Next up:** nothing released for fixing. RV-89 is dropped: the maintainer
+judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-13, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30,
+RV-01 to RV-05, RV-12, RV-13, RV-15, RV-17, RV-18, RV-20, RV-21, RV-27, RV-30,
 RV-50 to RV-54, RV-67 to RV-70, RV-77 to RV-80, RV-84, RV-94 and
 RV-95. RV-24 is closed: a re-run showed it was machine load.
 
@@ -39,7 +39,7 @@ was not checked.
 | 4 | Docs match reality | Medium | S | 6 | 2 |
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
-| 7 | Release gates | Medium | S | 2 | 0 |
+| 7 | Release gates | Medium | S | 2 | 1 |
 | 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 5 | 2 |
@@ -173,7 +173,7 @@ was not checked.
 
 ## 7. Release gates
 
-- [ ] **RV-18** (Medium, S, **D2 only if shrinking fails**) — the Linux binary
+- [x] **RV-18** (Medium, S, **D2 only if shrinking fails**) — the Linux binary
   has 8,088 bytes left of its 5,000,000-byte budget and `release.yml` never
   checks it. Fail the job above the budget; try `opt-level = "s"` for `naga`.
   Fix on branch `fix/linux-binary-size`. Measured locally on 2026-12-23, not on
@@ -181,6 +181,8 @@ was not checked.
   `x86_64-unknown-linux-gnu.2.34`): `a409172` 5,069,440 bytes, with `naga` at
   `opt-level = "s"` 4,736,080. The same setup gives 4,990,000 for v0.15.2,
   whose CI-built asset is 4,991,912.
+  Merged 2026-12-23 (#236): `release.yml` now fails either build job at the
+  budget.
 - [ ] **RV-19** (Low, S) — the Linux release job runs no test on the binary it
   ships. Add at least a `--version` smoke run.
 
@@ -541,3 +543,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Merged RV-94 (#233) with an independent review; QA in the app covered the errors, not the look | `cargo test` on macOS: 1,258 passed, 0 failed, 21 ignored; CI passed on Linux (no macOS runner) |
 | 2026-12-23 | Merged RV-95 (#234) with a QA run, without an independent review; dropped RV-89 | `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored; CI passed on Linux (macOS still pending) |
 | 2026-12-23 | Independent review of #234; added RV-103 | 6.3M random pattern/text cases, old against new: 0 differences; no release blocker |
+| 2026-12-23 | Merged RV-18 (#236) | Linux binary 5,069,440 to 4,736,080 bytes, measured locally, not on a CI build; `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored |

@@ -7,32 +7,32 @@ collection reclaims unused entries.
 
 ## macOS
 
-Measured on 2026-12-19: v0.15.2 tree (`8215a73` plus version/docs), Apple
+Measured on 2026-12-23: v0.16.0 tree (`e4382bc` plus version/docs), Apple
 Silicon, macOS 27.3, fresh `HOME`. The full pre-release suite passed (one run).
 The closed-window samples launched the packaged app directly with an empty
 environment and `SHELL=/usr/bin/true`; the shell exited before sampling.
 
 | Metric | Result | How it was measured |
 | :--- | :---: | :--- |
-| Idle footprint, 1 window / 1 tab | **76 MB** (one run; 76–87 MB across runs at v0.15.0) | `+bench-ram`; includes GPU surfaces; budget 85 MB |
-| 1 window / 3 tabs | 83 MB | Pre-release run |
-| 2 windows / 6 tabs | 108 MB | Same run |
-| After benchmark cleanup | 72 MB | Returns to one window / one tab; not the closed-window measurement |
-| Idle footprint, all windows closed | **30 MB** | Packaged app; `footprint`, about 55 s after launch; 21–30 MB over 6 runs. The installed v0.15.1 gave 21–30 MB the same day (18 MB at its release), so the rise is the machine, not the release |
-| Closed-window idle CPU | **0.0%** | No CPU time used over 30 s, 6 runs |
-| PTY DSR roundtrip | Mean 0.008 ms, P99 0.016 ms | Pre-release suite; excludes shell/rendering |
-| 20k-line stress | 666,413 lines/s; worst chunk stall 1.78 ms (531k–579k in two `--perf` reruns; v0.15.1 not re-measured that day) | Pre-release suite |
-| Release binary size | macOS **2,454,576 bytes** (app binary 2,440,448) | Local `bundle_macos.sh` build; below 5,000,000 bytes. Linux size is checked on the CI build |
+| Idle footprint, 1 window / 1 tab | **78 MB** (one run) | `+bench-ram`, 100x30 window at scale 2; includes GPU surfaces; budget 85 MB |
+| 1 window / 3 tabs | 79 MB | Pre-release run |
+| 2 windows / 6 tabs | 98 MB | Same run |
+| After benchmark cleanup | 75 MB | Returns to one window / one tab; not the closed-window measurement |
+| Idle footprint, all windows closed | **30 MB** | Packaged app; `footprint`, about 50 s after launch; 21–30 MB over 7 runs. The installed v0.15.2 gave 30 MB in 3 runs the same day |
+| Closed-window idle CPU | **0.0%** | At most 0.01 s of CPU time over 30 s, 4 runs |
+| PTY DSR roundtrip | Mean 0.009 ms, P99 0.014 ms | Pre-release suite; excludes shell/rendering |
+| 20k-line stress | 991,762 lines/s; worst chunk stall 1.09 ms | Pre-release suite |
+| Release binary size | macOS **2,520,880 bytes** (app binary 2,506,368); Linux x86_64 4,748,072 | Local builds; both below 5,000,000 bytes, which the release workflow checks |
 
 README idle RAM/CPU badges use the closed-window packaged-app sample above.
 Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
-See [v0.15.2 validation](../validation/release-0.15.2.md) for coverage and gaps.
+See [v0.16.0 validation](../validation/release-0.16.0.md) for coverage and gaps.
 
-`+bench-ram` now opens fixed 100x30 windows with the default config. Up to
-v0.15.2 it read the config under `HOME`: the suite figures above come from a
-fresh `HOME`, so from the default 960x600 pt window, and are not directly
-comparable with later ones.
+Since v0.16.0 `+bench-ram` opens fixed 100x30 windows with the default config.
+Before, it read the config under `HOME`: the suite figures of v0.15.x come from
+a fresh `HOME`, so from the default 960x600 pt window (76 MB with one window at
+v0.15.2), and are not directly comparable.
 
 ### Historical v0.12.0 measurements
 

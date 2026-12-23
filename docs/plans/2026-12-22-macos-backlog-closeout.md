@@ -40,7 +40,7 @@ Invariant: an open, non-parked item that can be built and checked on macOS ends 
 - ROADMAP LLM assistant validation → out (descoped 2026-11-13)
 - backlog 1084 (lavapipe container test) → out (needs the Linux container)
 - Items marked "Parked until a user reports it" → out (user decision 2026-12-03)
-- `0.16.0.md` Wayland acceptance, Linux hardware checks → out (not possible on macOS)
+- `0.16.0.md` Wayland acceptance (moved to `0.17.0.md` on 2026-12-23), Linux hardware checks → out (not possible on macOS)
 - `2026-12-22-project-review-backlog.md` except RV-07 → out (follow-up: that file puts fixing on hold, maintainer 2026-12-22)
 - `0.8.0.md` 27–28, 58 and `2026-11-08-performance-gaps.md` 337 → out (descoped or conditional by an earlier decision)
 
