@@ -14,6 +14,9 @@ pub fn close_progress_dialog() {
     close_progress_in(&PROGRESS);
 }
 
+/// `show_progress_dialog` with the slot, the tool and the notification
+/// injected. A zenity that starts but cannot open a display shows nothing and
+/// is not notified here; the result dialog reports the outcome later.
 fn show_progress_with(
     slot: &std::sync::Mutex<Option<std::process::Child>>, bin: &str, title: &str, text: &str, notify: impl FnOnce(&str, &str),
 ) {
@@ -557,6 +560,21 @@ mod tests {
         // SAFETY: signal 0 only asks whether the process, zombie or not, exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "process {pid} is gone and reaped");
         close_progress_in(&slot);
+    }
+
+    #[test]
+    fn the_progress_windows_input_stays_open_until_litty_lets_go() {
+        // Like zenity, the fixture reads its input and ends only at its end.
+        let (path, _marker, _guards) = script_fixture("progress-stdin", "exec cat > /dev/null\n");
+        let slot = std::sync::Mutex::new(None);
+        show_progress_with(&slot, path.to_str().unwrap(), "T", "x", |_, _| panic!("zenity was there"));
+        let mut child = slot.lock().unwrap().take().expect("a running window");
+        let input = child.stdin.take().expect("Litty holds the window's input open");
+        assert!(child.try_wait().unwrap().is_none(), "the window is still open");
+        // What Litty's exit does to the pipe.
+        drop(input);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status}");
     }
 
     #[test]
