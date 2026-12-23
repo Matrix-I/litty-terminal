@@ -153,6 +153,8 @@ impl Prog {
         let bytes = text.as_bytes();
         let (mut pc, mut idx) = (self.start, pos);
         loop {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
             let inst = &self.insts[pc];
             match *inst {
                 Inst::Match => return Some(idx),
@@ -204,6 +206,8 @@ impl Prog {
             let decoded = decode(text, pos);
             next.dense.clear();
             for i in 0..current.dense.len() {
+                #[cfg(test)]
+                crate::test_cost::charge(1);
                 let pc = current.dense[i];
                 let inst = &self.insts[pc];
                 if let Inst::Match = inst {
@@ -230,6 +234,8 @@ impl Prog {
     fn add_thread(&self, list: &mut Threads, stack: &mut Vec<usize>, pc: usize, text: &str, idx: usize, start: usize) {
         stack.push(pc);
         while let Some(pc) = stack.pop() {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
             if list.contains(pc) {
                 continue;
             }

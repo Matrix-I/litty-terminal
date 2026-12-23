@@ -91,6 +91,8 @@ impl Backtracker {
         self.jobs.push((prog.start, start));
         while let Some((mut pc, mut idx)) = self.jobs.pop() {
             loop {
+                #[cfg(test)]
+                crate::test_cost::charge(1);
                 let inst = &prog.insts[pc];
                 match *inst {
                     Inst::Match => return Ok(Some(idx)),
@@ -145,6 +147,8 @@ impl Backtracker {
         let class = &prog.classes[class];
         let bytes = text.as_bytes();
         while self.visit(n, split, idx)? {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
             self.jobs.push((exit, idx));
             let len = match bytes.get(idx) {
                 Some(&b) if b < 0x80 => usize::from(class.matches_ascii(b)),

@@ -1,6 +1,7 @@
 use super::prefilter::Prefilter;
 use super::simd::ByteSet;
 use super::*;
+use crate::test_rng::{rounds, Rng};
 
 #[test]
 fn literal_fast_path_and_smart_case() {
@@ -534,5 +535,90 @@ fn ordinary_class_patterns_are_accepted_and_match() {
     for (pattern, text) in cases {
         let re = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(re.find_iter(text).next().map(|m| m.as_str()), Some(text), "{pattern}");
+    }
+}
+
+/// A random pattern of ordinary syntax. Groups nest at most three deep: eight
+/// levels of `{256}` overflow the prefilter in debug builds (RV-71).
+fn random_pattern(r: &mut Rng, depth: usize) -> String {
+    const ATOMS: [&str; 16] = ["a", "b", "ab", "é", "日", ".", "[ab]", "[^a]", r"\w", r"\d", r"\b", "^", "$", "[a-z]", r"\s", "(?:a|b)"];
+    const REPEATS: [&str; 12] = ["", "", "", "", "*", "+", "?", "*?", "+?", "{2}", "{0,3}", "{1,}"];
+    let mut out = String::new();
+    for _ in 0..1 + r.below(4) {
+        if depth > 0 && r.below(3) == 0 {
+            out.push_str(&format!("({})", random_pattern(r, depth - 1)));
+        } else {
+            out.push_str(r.pick(&ATOMS));
+        }
+        out.push_str(r.pick(&REPEATS));
+        if r.below(6) == 0 {
+            out.push('|');
+        }
+    }
+    out
+}
+
+/// Text in which those patterns match now and then.
+fn random_text(r: &mut Rng, chars: usize) -> String {
+    (0..chars).map(|_| *r.pick(&['a', 'a', 'b', 'é', '日', '1', ' ', '\n', 'x'])).collect()
+}
+
+#[test]
+fn random_patterns_find_what_the_pikevm_finds() {
+    let mut r = Rng::new(0x4E_6E37);
+    let mut matched = 0;
+    for _ in 0..rounds(3000) {
+        let pattern = random_pattern(&mut r, 3);
+        let Ok(re) = Regex::with_options(&pattern, r.below(2) == 0, true) else { continue };
+        let Engine::Nfa(prog) = &re.engine else { continue };
+        let text = random_text(&mut r, 40);
+        let mut scratch = super::exec::Scratch::new(prog);
+        let slow = prog.find_pike(&text, 0, &mut scratch);
+        let fast = re.find_at(&text, 0).map(|m| (m.start(), m.end()));
+        assert_eq!(fast, slow, "{pattern:?} on {text:?}");
+        for m in re.find_iter(&text) {
+            assert!(text.is_char_boundary(m.start()) && text.is_char_boundary(m.end()), "{pattern:?} on {text:?}");
+        }
+        matched += usize::from(fast.is_some());
+    }
+    assert!(matched > 0, "nothing matched: the generator is wrong");
+}
+
+#[test]
+fn garbage_patterns_are_refused_or_searched() {
+    let mut r = Rng::new(0x6A5BA6E);
+    for _ in 0..rounds(5000) {
+        let pattern: String = (0..r.below(12)).map(|_| *r.pick(&['(', ')', '[', ']', '{', '}', '*', '+', '?', '|', '\\', '^', '$', '-', ',', '1', '9', 'a', ':', 'é'])).collect();
+        for regex_mode in [true, false] {
+            if let Ok(re) = Regex::with_options(&pattern, true, regex_mode) {
+                re.find_iter("a1é-(9)\\a").for_each(drop);
+            }
+        }
+    }
+}
+
+/// One search visits each instruction at each character a bounded number of
+/// times, whatever the pattern: retrying from every start would be quadratic.
+#[test]
+fn the_work_of_a_search_is_linear_in_the_text() {
+    const CHARS: usize = 1500;
+    let mut r = Rng::new(0xC057);
+    // They end in a class: a required literal the text lacks would end the
+    // search before it starts.
+    const RETRYING: [&str; 5] = [r"\w+[@#]", "[^yz]*[yz]", "(a|b)*[yz]", "(a*)*[yz]", "(?:a|a)*[yz]"];
+    let mut patterns: Vec<String> = RETRYING.map(String::from).into();
+    patterns.extend((0..rounds(200)).map(|_| random_pattern(&mut r, 2)));
+    for (i, pattern) in patterns.into_iter().enumerate() {
+        let Ok(re) = Regex::new(&pattern) else { continue };
+        let Engine::Nfa(prog) = &re.engine else { continue };
+        let insts = prog.insts.len() as u64;
+        if insts > 40 {
+            continue;
+        }
+        for text in ["a".repeat(CHARS), random_text(&mut r, CHARS)] {
+            let (_, cost) = crate::test_cost::measure(|| re.find_at(&text, 0).is_some());
+            assert!(cost <= 8 * insts * (CHARS as u64 + 1), "{pattern:?}: {cost} steps for {insts} instructions");
+            assert!(i >= RETRYING.len() || cost >= CHARS as u64, "{pattern:?} charged only {cost}");
+        }
     }
 }
