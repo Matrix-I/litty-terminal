@@ -1039,6 +1039,21 @@ mod integration_tests {
     }
 
     #[test]
+    fn compaction_keeps_the_commands_after_a_prompt_in_tool_arguments() {
+        for prompt in [r#"echo \"token: \""#, r#"echo \"password: $P\""#, r#"echo \"token := \""#] {
+            let text = compacted_text(tool_call(&format!(r#"{{"command":"{prompt}\ncurl one\nls two"}}"#)));
+            assert!(text.contains("\ncurl one\nls two"), "{prompt}: {}", &text[..300]);
+        }
+    }
+
+    #[test]
+    fn compaction_removes_all_of_a_string_in_tool_arguments() {
+        let text = compacted_text(tool_call(r#"{"command":"login token: \"FAKE_1 FAKE_2\"x localhost"}"#));
+        assert!(!text.contains("FAKE_"), "{}", &text[..300]);
+        assert!(text.contains("localhost"), "{}", &text[..300]);
+    }
+
+    #[test]
     fn compaction_does_not_grow_nested_tool_arguments() {
         // `\u005c` keeps the reply small: each level adds one escape per backslash,
         // which writing it as `\\` again would double.
