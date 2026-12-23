@@ -505,3 +505,283 @@ fn the_history_notice_stays_inside_the_popup() {
         assert!(noticed == expected, "{cols} columns: only the notice's cells differ");
     }
 }
+
+/// Whole frames of a real `Renderer` with `custom-shader` files, read back
+/// from the drawable it presents to. The window is a bare `NSView`, so no
+/// screen (or screen recording permission) is needed.
+#[cfg(target_os = "macos")]
+mod custom_shader_pixels {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{Arc, Once};
+
+    use super::super::{RenderPane, Renderer};
+    use crate::render::window::{RawHandle, RenderWindow};
+    use crate::render::{postfx, PaneRect};
+    use crate::terminal::grid::Grid;
+    use crate::terminal::search::SearchBar;
+
+    type Id = *mut c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+        fn objc_retain(obj: Id) -> Id;
+        fn objc_release(obj: Id);
+        fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
+        fn objc_registerClassPair(class: Id);
+        fn class_addMethod(class: Id, name: Id, imp: *const (), types: *const c_char) -> bool;
+        fn class_getMethodImplementation(class: Id, name: Id) -> *const ();
+        fn object_setClass(obj: Id, class: Id) -> Id;
+    }
+
+    /// The texture of the last drawable the watched layer handed out, retained.
+    static DRAWN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// `-nextDrawable` of the watched layer: `CAMetalLayer`'s, keeping the
+    /// texture so the test can read what the renderer then draws into it.
+    unsafe extern "C" fn next_drawable(layer: Id, cmd: Id) -> Id {
+        // SAFETY: `cmd` is `nextDrawable`, which `CAMetalLayer` implements;
+        // the drawable's texture is retained until `draw` releases it.
+        unsafe {
+            let base = objc_getClass(c"CAMetalLayer".as_ptr());
+            let f: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(class_getMethodImplementation(base, cmd));
+            let drawable = f(layer, cmd);
+            if !drawable.is_null() {
+                let previous = DRAWN.swap(objc_retain(send(drawable, c"texture")), Ordering::SeqCst);
+                if !previous.is_null() {
+                    objc_release(previous);
+                }
+            }
+            drawable
+        }
+    }
+
+    /// Make `view`'s layer readable and watch its drawables. Only this layer
+    /// changes class, so the renderer itself is untouched.
+    fn watch_layer(view: Id) {
+        static REGISTER: Once = Once::new();
+        let name = c"LittyTestMetalLayer";
+        // SAFETY: the subclass adds no instance variables, so an existing
+        // `CAMetalLayer` may take it on.
+        unsafe {
+            REGISTER.call_once(|| {
+                let class = objc_allocateClassPair(objc_getClass(c"CAMetalLayer".as_ptr()), name.as_ptr(), 0);
+                assert!(!class.is_null());
+                assert!(class_addMethod(class, sel(c"nextDrawable"), next_drawable as *const (), c"@@:".as_ptr()));
+                objc_registerClassPair(class);
+            });
+            let layer = send(view, c"layer");
+            object_setClass(layer, objc_getClass(name.as_ptr()));
+            // A framebuffer-only drawable cannot be read back.
+            let f: unsafe extern "C" fn(Id, Id, bool) = std::mem::transmute(objc_msgSend as *const ());
+            f(layer, sel(c"setFramebufferOnly:"), false);
+        }
+    }
+
+    fn sel(name: &CStr) -> Id {
+        // SAFETY: registering a selector name is always valid.
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    /// `[receiver name]`, returning an object.
+    unsafe fn send(receiver: Id, name: &CStr) -> Id {
+        // SAFETY: the caller sends a selector that takes nothing and returns an object.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            f(receiver, sel(name))
+        }
+    }
+
+    struct ViewWindow(Id);
+    // SAFETY: the test uses the view on its own thread only.
+    unsafe impl Send for ViewWindow {}
+    unsafe impl Sync for ViewWindow {}
+
+    impl RenderWindow for ViewWindow {
+        fn raw_handle(&self) -> Option<RawHandle> {
+            Some(RawHandle::AppKit { ns_view: self.0 })
+        }
+        fn scale_factor(&self) -> f64 {
+            1.0
+        }
+        fn inner_size(&self) -> (u32, u32) {
+            (W as u32, H as u32)
+        }
+        fn pre_present_notify(&self) {}
+        fn present_skipped(&self) {}
+    }
+
+    const W: usize = 160;
+    const H: usize = 96;
+
+    /// Pixels of one frame, top row first.
+    struct Frame(Vec<u8>);
+
+    impl Frame {
+        /// The three color channels (the alpha byte is left out).
+        fn color(&self, x: usize, y: usize) -> [u8; 3] {
+            let i = (y * W + x) * 4;
+            [self.0[i], self.0[i + 1], self.0[i + 2]]
+        }
+
+        /// Every pixel is `want(y, plain pixel)` of `plain`'s at the same position.
+        fn assert_maps(&self, plain: &Frame, what: &str, want: impl Fn(usize, u8) -> f32) {
+            if let Some((worst, x, y)) = self.worst(plain, &want) {
+                assert!(
+                    worst <= 2.0,
+                    "{what}: off by {worst} at ({x}, {y}): got {:?}, plain {:?}",
+                    self.color(x, y),
+                    plain.color(x, y)
+                );
+            }
+        }
+
+        /// The largest channel error against `want`, and where it is.
+        fn worst(&self, plain: &Frame, want: &impl Fn(usize, u8) -> f32) -> Option<(f32, usize, usize)> {
+            (0..H)
+                .flat_map(|y| (0..W).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let error = (0..3)
+                        .map(|c| (f32::from(self.color(x, y)[c]) - want(y, plain.color(x, y)[c])).abs())
+                        .fold(0.0, f32::max);
+                    (error, x, y)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+        }
+
+        /// The frame is `scanlines.glsl` over `input(plain)` at some `iTime`:
+        /// the time of a real frame is not known, so any phase may fit.
+        fn assert_scanlines(&self, plain: &Frame, what: &str, input: impl Fn(u8) -> f32) {
+            let best = (0..630)
+                .map(|step| {
+                    let phase = step as f32 * 0.01;
+                    let want = |y: usize, c: u8| {
+                        // `fragCoord` counts from the bottom, at pixel centers.
+                        let frag_y = H as f32 - (y as f32 + 0.5);
+                        input(c) * (0.85 + 0.15 * (frag_y * 1.5 + phase).sin())
+                    };
+                    self.worst(plain, &want).map_or(f32::MAX, |w| w.0)
+                })
+                .fold(f32::MAX, f32::min);
+            assert!(best <= 2.0, "{what}: no time fits, best error {best}");
+        }
+    }
+
+    /// One frame as the app draws it, read back once the GPU is done.
+    fn draw(renderer: &mut Renderer, panes: &[RenderPane]) -> Frame {
+        let search = SearchBar::new();
+        assert!(renderer.render_panes(panes, None, None, true, None, &search, "", None, &[], &[]));
+        assert!(renderer.surface.wait_gpu_idle(std::time::Duration::from_secs(5)), "the GPU failed the frame");
+        let texture = DRAWN.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        assert!(!texture.is_null(), "the frame took no drawable");
+
+        #[repr(C)]
+        struct Region {
+            origin: [usize; 3],
+            size: [usize; 3],
+        }
+        let mut pixels = vec![0u8; W * H * 4];
+        // SAFETY: the texture is `W` x `H` BGRA8 and `pixels` holds all of it.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Id, *mut c_void, usize, Region, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(
+                texture,
+                sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                pixels.as_mut_ptr().cast(),
+                W * 4,
+                Region { origin: [0; 3], size: [W, H, 1] },
+                0,
+            );
+            objc_release(texture);
+        }
+        Frame(pixels)
+    }
+
+    #[test]
+    fn custom_shaders_render_upright_and_chain() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+
+        let dir = std::env::temp_dir().join(format!("litty-postfx-pixels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, src: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, src).unwrap();
+            path
+        };
+        let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/shaders");
+        let invert = examples.join("invert.glsl");
+        let scanlines = examples.join("scanlines.glsl");
+        let dim = write(
+            "dim.glsl",
+            "void dim(inout vec4 c) { c *= 0.5; }\n\
+             void mainImage(out vec4 o, in vec2 f) { o = texture(iChannel0, f / iResolution.xy); dim(o); }",
+        );
+        // Rejected when loaded, and rejected only by the Metal compiler.
+        let unknown = write("unknown.glsl", "void mainImage(out vec4 o, in vec2 f) { o = nope; }");
+        let mistyped = write("mistyped.glsl", "void mainImage(out vec4 o, in vec2 f) { o = vec3(1.0); }");
+
+        // Colored blocks and text placed so that no flip or mirror maps the
+        // picture onto itself.
+        let mut grid = Grid::new(64, 16);
+        let mut parser = vte::Parser::new();
+        for byte in "\x1b[48;2;200;40;80m    \x1b[0m\r\n \x1b[38;2;230;230;230mLq7\x1b[0m\r\n\r\n      \x1b[48;2;40;180;90m   \x1b[0m".bytes() {
+            grid.feed_byte(&mut parser, byte);
+        }
+
+        // SAFETY: `[NSView new]` returns a view this test owns and releases.
+        let view = unsafe { send(objc_getClass(c"NSView".as_ptr()), c"new") };
+        let window: Arc<dyn RenderWindow> = Arc::new(ViewWindow(view));
+        let font = crate::render::atlas::load_font(&[]);
+        let mut renderer = Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
+        watch_layer(view);
+        let (cols, rows) = renderer.grid_size_for_tabs(0);
+        let panes = [RenderPane {
+            id: 1,
+            grid: Arc::new(parking_lot::Mutex::new(grid)),
+            rect: PaneRect { id: 1, col: 0, row: 0, cols, rows, has_border_right: false, has_border_bottom: false },
+            is_active: true,
+        }];
+        let mut with = |shaders: &[&PathBuf]| {
+            let paths: Vec<PathBuf> = shaders.iter().map(|p| (*p).clone()).collect();
+            renderer.set_custom_shaders(&paths, None);
+            draw(&mut renderer, &panes)
+        };
+
+        let plain = with(&[]);
+        let differs = |map: fn(usize, usize) -> (usize, usize)| {
+            (0..H).any(|y| (0..W).any(|x| {
+                let (mx, my) = map(x, y);
+                plain.color(x, y) != plain.color(mx, my)
+            }))
+        };
+        assert!(differs(|x, y| (x, H - 1 - y)), "the plain frame must not be symmetric top to bottom");
+        assert!(differs(|x, y| (W - 1 - x, y)), "the plain frame must not be symmetric left to right");
+
+        let inverse = |c: u8| 255.0 - f32::from(c);
+        with(&[&invert]).assert_maps(&plain, "invert", |_, c| inverse(c));
+        with(&[&scanlines]).assert_scanlines(&plain, "scanlines", f32::from);
+        with(&[&invert, &scanlines]).assert_scanlines(&plain, "invert then scanlines", inverse);
+        // An even number of passes that undo each other: upright or bust.
+        with(&[&invert, &invert]).assert_maps(&plain, "invert twice", |_, c| f32::from(c));
+        with(&[&dim]).assert_maps(&plain, "inout dim", |_, c| f32::from(c) * 0.5);
+        with(&[&unknown, &mistyped, &invert]).assert_maps(&plain, "broken then invert", |_, c| inverse(c));
+
+        let mut problems = Vec::new();
+        let (sources, _) = postfx::load(&[unknown.clone(), mistyped.clone(), invert.clone()], &mut problems);
+        assert!(postfx::PostFx::new(&renderer.device, renderer.config.format, &sources, &mut problems).is_some());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("unknown.glsl") && problems[0].contains("nope"), "{problems:?}");
+        assert!(problems[1].contains("mistyped.glsl"), "{problems:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        drop(renderer);
+        drop(window);
+        // SAFETY: the renderer, the view's last user, is gone.
+        unsafe { objc_release(view) };
+    }
+}
