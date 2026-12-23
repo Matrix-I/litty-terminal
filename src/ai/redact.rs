@@ -392,9 +392,9 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 let value = quoted_name.map(|start| (start, true)).or_else(|| value_start(bytes, key_start, key_end));
                 if let Some((start, is_loose)) = value
                     && start >= first_unread
-                    && let Some((start, end)) = long_value(text, key_start, start, is_loose)
+                    && let Some((start, end, value_read_end)) = long_value(text, key_start, start, is_loose)
                 {
-                    read_end = end;
+                    read_end = value_read_end;
                     if !is_replaced(&text[start..end]) {
                         replace(start, end);
                     }
@@ -624,18 +624,25 @@ fn line_end(bytes: &[u8], start: usize) -> usize {
 
 /// The value at `start` in the forms that the regex of rule 5 does not know: a YAML
 /// block, a list of strings, a quote that is never closed, and a bare value that
-/// goes on after a blank or a quote.
-fn long_value(text: &str, key_start: usize, start: usize, is_loose: bool) -> Option<(usize, usize)> {
+/// goes on after a blank or a quote. The third number is the end of the part in which
+/// no name is looked for any more.
+fn long_value(text: &str, key_start: usize, start: usize, is_loose: bool) -> Option<(usize, usize, usize)> {
     let bytes = text.as_bytes();
-    if let Some(range) = yaml_block(bytes, key_start, start).or_else(|| string_list(text, start)) {
-        return Some(range);
+    if let Some((first, end)) = yaml_block(bytes, key_start, start) {
+        return Some((first, end, end));
+    }
+    if let Some((first, end)) = string_list(text, start) {
+        // After quotes with several backslashes a bare value can go on.
+        return Some(bare_value_end(text, start).map_or((first, end, end), |(bare_end, read_end)| {
+            (start, end.max(bare_end), read_end)
+        }));
     }
     let end = match opening_quote_len(&bytes[start..]) {
         0 if is_loose => generated_value_end(text, start)?,
-        0 => bare_value_end(text, start)?,
+        0 => return bare_value_end(text, start).map(|(end, read_end)| (start, end, read_end)),
         quote => quoted_string_end(text, start, quote == 2)?,
     };
-    Some((start, end))
+    Some((start, end, end))
 }
 
 /// The lines after `name: |` that are indented more than the name, which is the first
@@ -646,13 +653,15 @@ fn yaml_block(bytes: &[u8], key_start: usize, start: usize) -> Option<(usize, us
     }
     let is_option = |b: &u8| matches!(b, b'+' | b'-' | b' ') || b.is_ascii_digit();
     let indicator_end = start + 1 + bytes[start + 1..].iter().take_while(|b| is_option(b)).count();
-    if !matches!(bytes[indicator_end..], [b'\n', ..] | [b'\r', b'\n', ..]) {
-        return None;
-    }
     let indent = |line: &[u8]| line.iter().take_while(|&&b| b == b' ').count();
     let key_start = key_start - usize::from(matches!(bytes[..key_start], [.., b'"' | b'\'']));
     let key_indent = bytes[..key_start].iter().rev().take_while(|b| matches!(b, b' ' | b'-')).count();
     if !matches!(bytes[..key_start - key_indent], [] | [.., b'\n']) {
+        return None;
+    }
+    let has_comment = bytes[..indicator_end].ends_with(b" ") && bytes[indicator_end..].starts_with(b"#");
+    let indicator_end = if has_comment { line_end(bytes, indicator_end) } else { indicator_end };
+    if !matches!(bytes[indicator_end..], [b'\n', ..] | [b'\r', b'\n', ..]) {
         return None;
     }
 
@@ -685,11 +694,17 @@ fn string_list(text: &str, start: usize) -> Option<(usize, usize)> {
     let mut has_value = false;
     let mut pos = first;
     loop {
-        let quote = opening_quote_len(&bytes[pos..]);
-        if quote == 0 {
+        // A chat that is compacted has more than one backslash before a quote.
+        let backslashes = bytes[pos..].iter().take_while(|&&b| b == b'\\').count();
+        let quote = backslashes + 1;
+        if !matches!(bytes.get(pos + backslashes), Some(b'"' | b'\'')) {
             break;
         }
-        let value_end = quoted_value_end(text, pos, quote == 2);
+        let value_end = if backslashes < 2 {
+            quoted_value_end(text, pos, backslashes == 1)
+        } else {
+            closing_quote(bytes, pos + quote, pos + quote).filter(|end| end - pos >= 2 * quote + 4)
+        };
         has_value |= value_end.is_some();
         // A short string has its end within four characters.
         let Some(string_end) = value_end.or_else(|| closing_quote(bytes, pos + quote, pos + quote)) else {
@@ -750,20 +765,48 @@ fn quote_opens(rest: &str, in_code: bool) -> bool {
 
 /// End of a bare value read like a word of a shell: `\ ` and `$(...)` belong to it,
 /// and so does a string that starts inside it (`abcd"..."`, `{db:"..."`).
-fn bare_value_end(text: &str, start: usize) -> Option<usize> {
+///
+/// The second number is the end of its first word, blanks in a string not included: a
+/// name after that can have a longer value.
+fn bare_value_end(text: &str, start: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut pos = start;
-    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && !is_line_break(bytes, pos) {
+    // End of a string with more text joined to it, and the first blank inside it. After
+    // that blank only the string and the rest of its last word are added, so that a long
+    // chain of strings is not read again for every name in it.
+    let mut string_end = start;
+    let mut word_end = None;
+    while pos < bytes.len() {
         let quote = opening_quote_len(&bytes[pos..]);
-        if quote > 0 {
+        let is_end = bytes[pos].is_ascii_whitespace() || is_line_break(bytes, pos);
+        if pos >= string_end && (is_end || word_end.is_some() && quote > 0) {
+            break;
+        }
+        if is_end {
+            word_end = word_end.or(Some(pos));
+        }
+        if word_end.is_some() {
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        } else if quote > 0 {
             if !continues_with_string(text, start, pos, quote) {
+                if pos < string_end {
+                    pos += quote;
+                    continue;
+                }
                 break;
             }
             // Only the next quote is tried, which keeps this linear.
             match closing_quote(bytes, pos + quote, pos + quote) {
-                // The apostrophes of `user's key doesn't` are no quotes.
-                Some(end) if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) => pos += quote,
-                Some(end) if quote_opens(&text[end..], true) => pos = end,
+                Some(end) if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) => {
+                    // The apostrophes of `user's key doesn't` are no quotes.
+                    let is_apostrophe =
+                        ["'s ", "'t ", "'d ", "'m ", "'re ", "'ll ", "'ve "].iter().any(|s| text[pos..].starts_with(s));
+                    if !is_apostrophe && pos >= string_end {
+                        string_end = end;
+                    }
+                    pos += quote;
+                }
+                Some(end) if end < string_end || quote_opens(&text[end..], true) => pos = end,
                 Some(end) => {
                     pos = end;
                     break;
@@ -778,7 +821,7 @@ fn bare_value_end(text: &str, start: usize) -> Option<usize> {
             pos += text[pos..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    text[start..pos].chars().nth(3).map(|_| pos)
+    text[start..pos].chars().nth(3).map(|_| (pos, word_end.unwrap_or(pos)))
 }
 
 /// Whether the quote at `at` starts a string that belongs to the bare value from
@@ -1676,6 +1719,7 @@ mod tests {
             (r#"tokens = ["FAKE_1", "ab", "FAKE_2"] x"#, "tokens = [[REDACTED:secret]] x", 1),
             (r#"{"tokens": ["ab", "FAKE_2"], "n": 1}"#, r#"{"tokens": [[REDACTED:secret]], "n": 1}"#, 1),
             ("\"tokens\": [\n  \"FAKE_1\",\n  \"FAKE_2\"\n]", "\"tokens\": [\n  [REDACTED:secret]\n]", 1),
+            (r#"tokens: [\\\"FAKE_1\\\", \\\"a\\\", \\\"FAKE_2\\\"]"#, "tokens: [REDACTED:secret]]", 1),
             (r#""{\"tokens\": [\"FAKE_1\", \"FAKE_2\"]}""#, r#""{\"tokens\": [[REDACTED:secret]]}""#, 1),
         ]);
     }
@@ -1688,6 +1732,8 @@ mod tests {
             ("- \"token\": |\n    FAKE_1", "- \"token\": |\n    [REDACTED:secret]", 1),
             ("\"api_key\":\n  \"FAKE_VALUE_0123\"", "\"api_key\":\n  [REDACTED:secret]", 1),
             ("token: |2+ \n  FAKE_1", "token: |2+ \n  [REDACTED:secret]", 1),
+            ("password: | # note\n  FAKE_1\nn: 1", "password: | # note\n  [REDACTED:secret]\nn: 1", 1),
+            ("password: >- # a note\r\n  FAKE_1", "password: >- # a note\r\n  [REDACTED:secret]", 1),
             ("\"api_key\":\n  fakevalue0123", "\"api_key\":\n  [REDACTED:secret]", 1),
             // The keys beside the name are not part of the block.
             (
@@ -1729,6 +1775,10 @@ mod tests {
             (r#"token=abcd"FAKE VALUE" next"#, "token=[REDACTED:secret] next", 1),
             (r#"token=abcd\"FAKE VALUE\" next"#, "token=[REDACTED:secret] next", 1),
             (r#"token=abcd"FAKE"tail next"#, "token=[REDACTED:secret] next", 1),
+            (r#"token=abcd"FAKE pass 1234"tail next"#, "token=[REDACTED:secret] next", 1),
+            (r#"password=pre"mid FAKE"post next"#, "password=[REDACTED:secret] next", 1),
+            (r#"password=pre\"mid FAKE\"9 next"#, "password=[REDACTED:secret] next", 1),
+            ("password=pre'mid FAKE'post next", "password=[REDACTED:secret] next", 1),
             (r#"token=abcd"FAKE"!tail next"#, "token=[REDACTED:secret] next", 1),
             (r#"token=abcd"F\" VALUE" next"#, "token=[REDACTED:secret] next", 1),
             (r#"token = b"FAKE VALUE";"#, "token = [REDACTED:secret];", 1),
