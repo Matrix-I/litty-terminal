@@ -408,6 +408,17 @@ fn thinking(redacted: usize) -> String {
         n => format!("Thinking... (redacted {n} secrets before sending)"),
     }
 }
+/// `encoded` JSON with its escaped line breaks and tabs made real, so redaction
+/// ends a value at them as it did in the live turn. The result is no longer valid
+/// JSON, which is fine: the model only reads it as text, encoded again when sent.
+/// Splitting at `\\` keeps a `\u000a` that was typed as such.
+fn with_real_line_breaks(encoded: &str) -> String {
+    encoded
+        .split(r"\\")
+        .map(|part| part.replace(r"\u000a", "\n").replace(r"\u000d", "\r").replace(r"\u0009", "\t"))
+        .collect::<Vec<_>>()
+        .join(r"\\")
+}
 fn compact(
     c: &config::Config,
     s: &mut Session,
@@ -440,6 +451,7 @@ fn compact(
         .map(Json::encode)
         .collect::<Vec<_>>()
         .join("\n");
+    let text = with_real_line_breaks(&text);
     let (text, _) = redact::redact(&text);
     let messages = [provider::message("user", &text)];
     let mut request = provider::build(
@@ -805,6 +817,73 @@ mod integration_tests {
         assert!(second.contains("[context compacted]"));
         assert!(second.contains("turn 3"));
         assert!(!second.contains("turn 0"));
+    }
+
+    /// The text that compaction sends for a history that starts with `first`.
+    fn compacted_text(first: Json) -> String {
+        let (url, requests, server) = mock(vec![
+            r#"{"choices":[{"message":{"role":"assistant","content":"Summary."}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Ready."}}]}"#,
+        ]);
+        let c = config(url);
+        let mut session = Session {
+            identity: format!("ollama\n{}\n{}", c.model, c.url),
+            history: vec![first],
+            ..Session::default()
+        };
+        for i in 0..4 {
+            session.history.push(provider::message(
+                "user",
+                &format!("turn {i}: {}", "x".repeat(6000)),
+            ));
+            session.boundaries.push(session.history.len());
+        }
+        let out = run(
+            || Ok(c),
+            session,
+            "next",
+            &("zsh".into(), "/tmp".into()),
+            &Arc::new(Mutex::new(Grid::new(80, 12))),
+            &Arc::new(AtomicBool::new(false)),
+            &|_| {},
+        );
+        assert!(!out.error, "{}", out.text);
+        server.join().unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2, "the history is compacted first");
+        requests[0].get("messages").unwrap().array().last().unwrap().text("content").to_string()
+    }
+
+    #[test]
+    fn compaction_keeps_the_harmless_lines_after_a_removed_secret() {
+        let output = "DB_PASSWORD=FAKE_VALUE_0123\r\n\tREGION=eu-west-1\nDB_USER=bob\nX-Trace: on\n";
+        let (live, hits) = redact::redact(output);
+        assert_eq!(hits, 1);
+        let text = compacted_text(provider::message("user", &live));
+        assert!(
+            text.contains("DB_PASSWORD=[REDACTED:secret]\r\n\tREGION=eu-west-1\nDB_USER=bob\nX-Trace: on\n"),
+            "{}",
+            &text[..200]
+        );
+        assert!(!text.contains("FAKE_VALUE_0123"));
+    }
+
+    #[test]
+    fn compaction_removes_secrets_from_messages_that_were_never_filtered() {
+        let reply = "Run:\npassword=FAKE_VALUE_0123\ntoken=\"FAKE_VALUE_4567\"\nthen restart";
+        let text = compacted_text(provider::message("assistant", reply));
+        assert!(
+            text.contains("Run:\npassword=[REDACTED:secret]\ntoken=[REDACTED:secret]\nthen restart"),
+            "{}",
+            &text[..200]
+        );
+        assert!(!text.contains("FAKE_VALUE"));
+    }
+
+    #[test]
+    fn only_escaped_line_breaks_become_real_ones() {
+        let encoded = Json::from("a\nb\r\tc \\u000a \\\n\"").encode();
+        assert_eq!(with_real_line_breaks(&encoded), "\"a\nb\r\tc \\\\u000a \\\\\n\\\"\"");
     }
 }
 
