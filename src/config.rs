@@ -1519,17 +1519,162 @@ shell-integration-features = no-cursor,sudo
         assert_eq!(parse_color("gray50").unwrap(), 0x8080_8000);
     }
 
+    const GUIDE: &str = include_str!("../docs/guide/configuration.md");
+
+    /// A row of the reference table: key, accepted values and default cells.
+    struct DocRow {
+        key: &'static str,
+        accepted: &'static str,
+        default: &'static str,
+    }
+
+    fn doc_rows() -> Vec<DocRow> {
+        let rows: Vec<DocRow> = GUIDE
+            .lines()
+            .skip_while(|l| !l.starts_with("| Category |"))
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .map(|line| {
+                let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+                assert_eq!(cells.len(), 7, "a `|` inside a cell breaks the table: {line}");
+                DocRow { key: ticked(cells[2]).next().expect("a key"), accepted: cells[3], default: cells[4] }
+            })
+            .collect();
+        assert!(rows.len() > 40, "found only {} rows", rows.len());
+        rows
+    }
+
+    /// The texts between backticks.
+    fn ticked(cell: &'static str) -> impl Iterator<Item = &'static str> {
+        cell.split('`').skip(1).step_by(2)
+    }
+
+    /// A documented value as it could stand in a config file: placeholders get
+    /// an example value, `None` when the text names no value.
+    fn sample(key: &str, value: &'static str) -> Option<String> {
+        Some(match (key, value) {
+            (_, "#rrggbb") => "#102030".into(),
+            ("palette", "N=color") => "1=#ff0000".into(),
+            ("theme", "light:X,dark:Y") => "light:Dracula,dark:Dracula".into(),
+            ("window-padding-x", "left,right") | ("window-padding-y", "top,bottom") => "4,6".into(),
+            ("mouse-scroll-multiplier", "precision:P,discrete:D") => "precision:1,discrete:3".into(),
+            ("shell-integration-features", "no-*") => "no-cursor".into(),
+            ("keybind", "trigger=action") => "cmd+t=new_tab".into(),
+            ("keybind", "trigger=text:<val>") => "ctrl+shift+h=text:hello".into(),
+            ("keybind", "unbind") => "cmd+d=unbind".into(),
+            _ => value.into(),
+        })
+    }
+
     #[test]
-    fn documented_confirm_close_surface_values_parse() {
-        let page = include_str!("../docs/guide/configuration.md");
-        let row = page.lines().find(|l| l.contains("| `confirm-close-surface` |")).expect("table row");
-        // Cells 3 and 4 are the accepted values and the default.
-        let listed = row.split('|').skip(3).take(2).flat_map(|cell| cell.split('`').skip(1).step_by(2));
-        let mut errors: Vec<String> =
-            listed.flat_map(|v| Config::parse(&format!("confirm-close-surface = {v}\n")).1).collect();
-        let example = page.lines().find(|l| l.starts_with("# confirm-close-surface ")).expect("example line");
-        errors.extend(Config::parse(example.trim_start_matches("# ")).1);
+    fn documented_values_are_accepted() {
+        let mut errors = Vec::new();
+        for row in doc_rows() {
+            for value in ticked(row.accepted).filter_map(|v| sample(row.key, v)) {
+                errors.extend(Config::parse(&format!("{} = {value}\n", row.key)).1);
+            }
+        }
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
+    fn documented_defaults_are_the_defaults() {
+        // What the page may say in words for a setting whose default is "unset".
+        const UNSET: [&str; 9] = [
+            "None", "`None` (auto)", "`None`", "Shell CWD / Title", "System monospace", "Default 16-color",
+            "Default blue", "Default light", "Background",
+        ];
+        let mut wrong = Vec::new();
+        for row in doc_rows() {
+            let unset = UNSET.contains(&row.default)
+                || (row.key, row.default) == ("cursor-color", "`foreground`")
+                || (row.key, row.default) == ("cursor-style-blink", "Unset (app-set)")
+                || (row.key, row.default) == ("keybind", "Defaults");
+            let value = if unset { Some("") } else { ticked(row.default).next() };
+            let Some(value) = value else {
+                wrong.push(format!("{}: `{}` names no default", row.key, row.default));
+                continue;
+            };
+            let (parsed, errors) = Config::parse(&format!("{} = {value}\n", row.key));
+            let mut default = Config { font_size: DEFAULT_FONT_PT, ..Config::default() };
+            let parsed = Config { font_size: if row.key == "font-size" { parsed.font_size } else { DEFAULT_FONT_PT }, ..parsed };
+            if row.key == "scrollback-limit" {
+                // Unset means the grid's own default, which a grid test pins to this value.
+                default.scrollback_limit = Some(10_000_000);
+            }
+            if !errors.is_empty() || parsed != default {
+                wrong.push(format!("{}: documented default `{}` is not the default {errors:?}", row.key, row.default));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The keys `Config::set` matches on, read from this file.
+    fn parser_keys() -> Vec<&'static str> {
+        let source = include_str!("config.rs");
+        let body = source.split_once("fn set(&mut self, key: &str").expect("Config::set").1;
+        let body = body.split_once("Err(\"unknown option\".into())").expect("last arm").0;
+        // Arms of the outer match are indented by 12 spaces; `|` continues one.
+        let keys: Vec<&str> = body
+            .lines()
+            .filter(|l| l.starts_with("            \"") || l.starts_with("            | \""))
+            .flat_map(|l| l.split("=>").next().unwrap_or(l).split('"').skip(1).step_by(2))
+            .collect();
+        assert!(keys.contains(&"font-size") && keys.contains(&"alpha-blending"), "{keys:?}");
+        keys
+    }
+
+    #[test]
+    fn every_key_is_documented() {
+        // Only refused with an explanation, so there is nothing to document.
+        const REMOVED: [&str; 1] = ["quick-terminal-autohide"];
+        let missing: Vec<&str> = parser_keys()
+            .into_iter()
+            .filter(|key| !REMOVED.contains(key) && !GUIDE.contains(&format!("`{key}`")))
+            .collect();
+        assert!(missing.is_empty(), "not in docs/guide/configuration.md: {missing:?}");
+    }
+
+    /// The setting on a line, commented out or not; `None` for prose.
+    fn setting(line: &str) -> Option<&str> {
+        let line = line.trim_start_matches(['#', ' ']);
+        let key = line.split_once('=')?.0.trim_end();
+        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')).then_some(line)
+    }
+
+    /// Every setting of an example must be accepted, also once a reader
+    /// uncomments it, and must not carry a comment behind its value: that
+    /// would become part of the value.
+    #[track_caller]
+    fn check_example(name: &str, text: &str) {
+        let settings: Vec<&str> = text.lines().filter_map(setting).collect();
+        assert!(!settings.is_empty(), "{name}: no setting found");
+        let mut wrong = Config::parse(&settings.join("\n")).1;
+        // The value's first token may be a `#rrggbb` color; only what follows it can be a comment.
+        let trailing_comment = |s: &&str| {
+            let value = s.split_once('=').map_or("", |(_, v)| v.trim_start());
+            value.find(' ').is_some_and(|end| value[end..].contains(" #"))
+        };
+        wrong.extend(settings.iter().copied().filter(trailing_comment).map(|s| format!("comment behind a value: {s}")));
+        assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+    }
+
+    fn code_blocks(page: &'static str) -> impl Iterator<Item = &'static str> {
+        page.split("```").skip(1).step_by(2).filter(|b| b.starts_with("ini\n") || b.contains("\nkeybind = "))
+    }
+
+    #[test]
+    fn documented_examples_are_accepted() {
+        check_example("template", TEMPLATE);
+        for (name, page) in [
+            ("configuration.md", GUIDE),
+            ("ai-assistant.md", include_str!("../docs/guide/ai-assistant.md")),
+            ("keybinding-actions.md", include_str!("../docs/guide/keybinding-actions.md")),
+            ("shortcuts.md", include_str!("../docs/guide/shortcuts.md")),
+        ] {
+            assert!(code_blocks(page).count() > 0, "{name}: no example found");
+            code_blocks(page).for_each(|block| check_example(name, block));
+        }
     }
 
     #[test]

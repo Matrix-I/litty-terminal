@@ -29,8 +29,8 @@ Litty reads its configuration from:
 | | `title` | String | Shell CWD / Title | Force a fixed window title instead of the running program's |
 | **Fonts & Typography** | `font-family` | String (name or file path) | System monospace | Monospace font family. Repeatable to define fallback chain in priority order |
 | | `font-size` | Float `6.0` .. `72.0` | `14.0` | Base font size in points (<kbd>Cmd+0</kbd> resets to this size) |
-| | `adjust-cell-width` | Percentage (`10%`) or px (`-1`, `2`) | `0` | Adjust cell width metric; resulting raster cell width is clamped to 1–2,048 pixels |
-| | `adjust-cell-height` | Percentage (`10%`) or px (`-1`, `2`) | `0` | Adjust cell height / line spacing; resulting raster cell height is clamped to 1–2,048 pixels |
+| | `adjust-cell-width` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell width metric; resulting raster cell width is clamped to 1–2,048 pixels |
+| | `adjust-cell-height` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell height / line spacing; resulting raster cell height is clamped to 1–2,048 pixels |
 | | `font-thicken` | `true`, `false` | `false` | Enable synthetic bold/thickening for thin fonts |
 | | `font-feature` | Comma-separated or repeatable | None | OpenType font features (e.g. `-calt`, `ss01`, `liga=0`) |
 | | `grapheme-width-method` | `unicode`, `legacy`, `wcswidth` | `unicode` | `unicode` enables DEC mode 2027 (emoji ZWJ clustering); `legacy` is 1 cell/codepoint |
@@ -55,8 +55,8 @@ Litty reads its configuration from:
 | | `unfocused-split-opacity` | Float `0.15` .. `1.0` | `0.7` | Opacity/dim factor applied to inactive split panes |
 | | `unfocused-split-fill` | `#rrggbb` | Background | Color inactive splits fade toward |
 | | `confirm-close-surface` | `true` (alias `running`), `false` (alias `never`), `always` | `true` | When to ask before closing: `true` only while a program other than the shell is running, `always` every time, `false` not at all |
-| **Bell & Notifications** | `bell-features` | Comma-separated: `system`, `attention`, `title`, `audio`, `border` | `attention,title` | Actions triggered on terminal `BEL` (`\a`) |
-| | `bell-audio-path` | Path to audio file | System Glass | Custom audio sound file for bell alerts |
+| **Bell & Notifications** | `bell-features` | Comma-separated: `system`, `attention`, `title`, `audio`, `border` | `attention,title` | Actions triggered on terminal `BEL` (`\a`); `system` plays the macOS alert sound (no-op on Linux), `audio` plays `bell-audio-path` |
+| | `bell-audio-path` | Path to audio file | `None` | Sound file for `bell-features = audio`; without it `audio` is silent |
 | | `bell-audio-volume` | Float `0.0` .. `1.0` | `0.5` | Bell audio playback volume |
 | **Shaders & Effects** | `custom-shader` | Path to GLSL file (repeatable) | None | Shadertoy GLSL post-processing shader pass (chains in file order). `mainImage` gets `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iMouse`, `iDate` and `iChannel0` (the previous pass). A shader that does not compile is reported once on stderr with its path (on Linux also its line in your file) and skipped |
 | | `custom-shader-animation` | `true` (focused), `false` (off), `always` | `true` | Animation frame loop policy for custom GLSL shaders |
@@ -64,6 +64,8 @@ Litty reads its configuration from:
 | | `macos-option-as-alt` | `true`, `false`, `left`, `right` | `false` | Option types the layout's character (such as `@` on a German layout). `true` makes both Option keys act as Alt, `left` or `right` only that one (macOS only; no-op on Linux) |
 | **Auto Update** | `auto-update` | `check`, `download`, `off` (`false`) | `check` | GitHub self-update checking and downloading policy |
 | | `auto-update-channel` | `stable`, `tip` | `stable` | Update release channel (`tip` includes prereleases) |
+
+`link-url`, `adjust-cursor-thickness`, `window-inherit-working-directory` and `alpha-blending` are accepted so that a Ghostty config loads without errors, but have no effect.
 
 ## Example `~/.litty/config`
 
@@ -84,11 +86,13 @@ window-colorspace = "display-p3"
 # Colors & Palette
 background = #121316
 foreground = #e6e6e6
-# theme = "Catppuccin Mocha"     # any name from `litty +list-themes`
+# any name from `litty +list-themes`
+# theme = "Catppuccin Mocha"
 # theme = light:Horizon Bright,dark:Dracula
 
 # Cursor
-cursor-style = "block"          # "block", "bar", "underline", "block_hollow"
+# "block", "bar", "underline", "block_hollow"
+cursor-style = "block"
 cursor-style-blink = true
 
 # Mouse & Scrolling
@@ -96,7 +100,8 @@ mouse-hide-while-typing = true
 mouse-scroll-multiplier = precision:1.0,discrete:3.0
 
 # Shell Integration
-shell-integration = "detect"     # "detect", "zsh", "bash", "fish", "nushell", "elvish", "none"
+# "detect", "zsh", "bash", "fish", "nushell", "elvish", "none"
+shell-integration = "detect"
 shell-integration-features = "cursor,title"
 
 # Padding & Layout
@@ -112,31 +117,44 @@ window-padding-balance = true
 # paste-confirm = true
 # title = Work
 # bell-features = border,audio,no-attention
-# bell-audio-path = /System/Library/Sounds/Glass.aiff   # macOS (afplay)
-# bell-audio-path = /usr/share/sounds/freedesktop/stereo/bell.oga   # Linux (paplay)
-# font-feature = -calt          # ligatures are on with fonts that have them; also ss01, liga=0
-# adjust-cell-height = 10%       # or pixels: 2 / -1; also adjust-cell-width
+# macOS (afplay)
+# bell-audio-path = /System/Library/Sounds/Glass.aiff
+# Linux (paplay)
+# bell-audio-path = /usr/share/sounds/freedesktop/stereo/bell.oga
+# ligatures are on with fonts that have them; also ss01, liga=0
+# font-feature = -calt
+# or pixels: 2 / -1; also adjust-cell-width
+# adjust-cell-height = 10%
 # font-thicken = true
-# grapheme-width-method = unicode # unicode (DEC mode 2027) or legacy
-# custom-shader = ~/.litty/shaders/crt.glsl   # Ghostty/Shadertoy GLSL; repeat to chain
-# macos-native-tabs = false      # Cmd+T opens native macOS window tabs
+# unicode (DEC mode 2027) or legacy
+# grapheme-width-method = unicode
+# Ghostty/Shadertoy GLSL; repeat to chain
+# custom-shader = ~/.litty/shaders/crt.glsl
+# Cmd+T opens native macOS window tabs
+# macos-native-tabs = false
 # ask before closing: true (default, alias running), false (alias never), always
 # confirm-close-surface = true
-# scrollback-limit = 10000000    # bytes, as in Ghostty (default)
-# unfocused-split-opacity = 0.7  # fade inactive splits (0.15 - 1.0)
+# bytes, as in Ghostty (default)
+# scrollback-limit = 10000000
+# fade inactive splits (0.15 - 1.0)
+# unfocused-split-opacity = 0.7
 # unfocused-split-fill = #000000
-# minimum-contrast = 1.1         # force readable text (1 = off, 21 = black/white)
+# force readable text (1 = off, 21 = black/white)
+# minimum-contrast = 1.1
 
 # Auto Update
-auto-update = "check"           # "check" (default), "download", or "off"
-auto-update-channel = "stable"  # "stable" (default) or "tip"
+# "check" (default), "download", or "off"
+auto-update = "check"
+# "stable" (default) or "tip"
+auto-update-channel = "stable"
 
 # Key bindings (Ghostty syntax; the last match wins, `keybind = clear` drops them all)
 keybind = cmd+t=new_split:right
 keybind = ctrl+shift+h=text:hello\n
 keybind = cmd+d=unbind
 
-# macos-option-as-alt = false   # true, left or right: Option acts as Alt
+# true, left or right: Option acts as Alt
+# macos-option-as-alt = false
 ```
 
 ## Environment
