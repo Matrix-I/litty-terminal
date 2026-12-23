@@ -42,6 +42,12 @@ mod test_alloc;
 #[cfg(test)]
 mod test_window;
 
+#[cfg(test)]
+mod test_cost;
+
+#[cfg(test)]
+mod test_rng;
+
 // The normal unit harness cannot run AppKit on main. The dedicated executable
 // uses this same entry point; retain the reference when compiling either target.
 #[cfg(all(test, target_os = "macos"))]

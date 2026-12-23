@@ -497,7 +497,8 @@ pub(super) fn parse_x11_color(spec: &[u8]) -> Option<u32> {
         }
         rgb
     } else if let Some(digits) = spec.strip_prefix('#') {
-        if digits.is_empty() || digits.len() % 3 != 0 || digits.len() > 12 {
+        // The channels are byte slices: a multi-byte character would be split.
+        if digits.is_empty() || !digits.is_ascii() || digits.len() % 3 != 0 || digits.len() > 12 {
             return None;
         }
         let n = digits.len() / 3;

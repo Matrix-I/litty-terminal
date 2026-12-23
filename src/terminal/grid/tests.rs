@@ -744,6 +744,18 @@ fn x11_color_rejects_malformed_channels_without_panicking() {
 }
 
 #[test]
+fn x11_color_rejects_non_ascii_hex_digits_without_panicking() {
+    // `#` specs are cut into channels by byte offset, which used to split a character.
+    for spec in ["#a\u{e9}", "#ab\u{301}cde", "#\u{65e5}"] {
+        assert_eq!(parse_x11_color(spec.as_bytes()), None, "{spec:?}");
+    }
+    let mut g = Grid::new(20, 5);
+    let fg = g.fg_color();
+    feed(&mut g, "\x1b]10;#a\u{e9}\x07\x1b]4;1;#a\u{e9}\x07ok");
+    assert_eq!(g.fg_color(), fg, "OSC 10 ignores a malformed spec");
+}
+
+#[test]
 fn kitty_and_sixel_images_are_placed_at_the_cursor() {
     let mut g = Grid::new(20, 5);
     g.cell_px = (10, 20);

@@ -1,6 +1,7 @@
 use super::prefilter::Prefilter;
 use super::simd::ByteSet;
 use super::*;
+use crate::test_rng::{rounds, Rng};
 
 #[test]
 fn literal_fast_path_and_smart_case() {
@@ -535,4 +536,140 @@ fn ordinary_class_patterns_are_accepted_and_match() {
         let re = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(re.find_iter(text).next().map(|m| m.as_str()), Some(text), "{pattern}");
     }
+}
+
+/// A random pattern of ordinary syntax. Groups nest at most three deep: eight
+/// levels of `{256}` overflow the prefilter in debug builds (RV-71).
+fn random_pattern(r: &mut Rng, depth: usize) -> String {
+    const ATOMS: [&str; 16] = ["a", "b", "ab", "é", "日", ".", "[ab]", "[^a]", r"\w", r"\d", r"\b", "^", "$", "[a-z]", r"\s", "(?:a|b)"];
+    const REPEATS: [&str; 12] = ["", "", "", "", "*", "+", "?", "*?", "+?", "{2}", "{0,3}", "{1,}"];
+    let mut out = String::new();
+    for _ in 0..1 + r.below(4) {
+        if depth > 0 && r.below(3) == 0 {
+            out.push_str(&format!("({})", random_pattern(r, depth - 1)));
+        } else {
+            out.push_str(r.pick(&ATOMS));
+        }
+        out.push_str(r.pick(&REPEATS));
+        if r.below(6) == 0 {
+            out.push('|');
+        }
+    }
+    out
+}
+
+/// Text in which those patterns match now and then.
+fn random_text(r: &mut Rng, chars: usize) -> String {
+    (0..chars).map(|_| *r.pick(&['a', 'a', 'b', 'é', '日', '1', ' ', '\n', 'x'])).collect()
+}
+
+#[test]
+fn random_patterns_find_what_the_pikevm_finds() {
+    let mut r = Rng::new(0x4E_6E37);
+    let mut matched = 0;
+    for _ in 0..rounds(3000) {
+        let pattern = random_pattern(&mut r, 3);
+        let Ok(re) = Regex::with_options(&pattern, r.below(2) == 0, true) else { continue };
+        let Engine::Nfa(prog) = &re.engine else { continue };
+        let text = random_text(&mut r, 40);
+        // Without the prefilter, which a shared reference search could not catch out.
+        let plain = unfiltered(prog);
+        let slow = plain.find_pike(&text, 0, &mut Scratch::new(&plain));
+        let fast = re.find_at(&text, 0).map(|m| (m.start(), m.end()));
+        assert_eq!(fast, slow, "{pattern:?} on {text:?}");
+        for m in re.find_iter(&text) {
+            assert!(text.is_char_boundary(m.start()) && text.is_char_boundary(m.end()), "{pattern:?} on {text:?}");
+        }
+        matched += usize::from(fast.is_some());
+    }
+    assert!(matched > 0, "nothing matched: the generator is wrong");
+}
+
+#[test]
+fn garbage_patterns_are_refused_or_searched() {
+    let mut r = Rng::new(0x6A5BA6E);
+    for _ in 0..rounds(5000) {
+        let pattern: String = (0..r.below(12)).map(|_| *r.pick(&['(', ')', '[', ']', '{', '}', '*', '+', '?', '|', '\\', '^', '$', '-', ',', '1', '9', 'a', ':', 'é'])).collect();
+        for regex_mode in [true, false] {
+            if let Ok(re) = Regex::with_options(&pattern, true, regex_mode) {
+                re.find_iter("a1é-(9)\\a").for_each(drop);
+            }
+        }
+    }
+}
+
+/// One search visits each instruction at each character a bounded number of
+/// times, whatever the pattern: retrying from every start would be quadratic.
+#[test]
+fn the_work_of_a_search_is_linear_in_the_text() {
+    const CHARS: usize = 1500;
+    let mut r = Rng::new(0xC057);
+    // They end in a class: a required literal the text lacks would end the
+    // search before it starts.
+    const RETRYING: [&str; 5] = [r"\w+[@#]", "[^yz]*[yz]", "(a|b)*[yz]", "(a*)*[yz]", "(?:a|a)*[yz]"];
+    let mut patterns: Vec<String> = RETRYING.map(String::from).into();
+    patterns.extend((0..rounds(200)).map(|_| random_pattern(&mut r, 2)));
+    for (i, pattern) in patterns.into_iter().enumerate() {
+        let Ok(re) = Regex::new(&pattern) else { continue };
+        let Engine::Nfa(prog) = &re.engine else { continue };
+        let insts = prog.insts.len() as u64;
+        if insts > 40 {
+            continue;
+        }
+        for text in ["a".repeat(CHARS), random_text(&mut r, CHARS)] {
+            let (_, cost) = crate::test_cost::measure(|| re.find_at(&text, 0).is_some());
+            assert!(cost <= 8 * insts * (CHARS as u64 + 1), "{pattern:?}: {cost} steps for {insts} instructions");
+            assert!(i >= RETRYING.len() || cost >= CHARS as u64, "{pattern:?} charged only {cost}");
+        }
+    }
+}
+
+/// The app lists every match with `find_iter`, so the whole walk has to be
+/// linear too, for the patterns here. Others are not, and are not covered: in
+/// `\w*[@#]|a` each search reads to the end of the text for its first branch
+/// before taking the `a`, so walking all matches is quadratic (on the backlog).
+#[test]
+fn the_work_of_listing_all_matches_grows_with_the_text() {
+    const PATTERNS: [&str; 7] = [r"\w+[@#]", r"\w+", "[ab]", "(a|b)+", r"\d+|ab", "[^yz]*[yz]", r"\b\w+"];
+    for pattern in PATTERNS {
+        let prog = nfa(pattern);
+        let re = Regex::new(pattern).unwrap();
+        // Many matches, then one long run that ends in one or in none.
+        for unit in ["ab1 @x#yz\n", "a"] {
+            let cost = |units: usize| {
+                let text = unit.repeat(units);
+                crate::test_cost::measure(|| re.find_iter(&text).count()).1
+            };
+            let (once, twice) = (cost(600), cost(1200));
+            let insts = prog.insts.len();
+            // About 2 when linear, 4 when each search reads the rest of the text.
+            assert!(once > 0 && twice <= 3 * once, "{pattern:?} on {unit:?} ({insts} instructions): {once} then {twice}");
+        }
+    }
+}
+
+/// The same bound where the visited window is too small and the PikeVM takes over.
+#[test]
+fn the_work_of_the_pikevm_fallback_is_linear_in_the_text() {
+    // ~1500 instructions leave the window ~1400 offsets wide.
+    let prog = nfa("[ab]*(?:c{0,250}){2}z");
+    let insts = prog.insts.len() as u64;
+    let cost = |pairs: usize| {
+        let text = format!("{}z", "ab".repeat(pairs));
+        let mut backtracker = super::backtrack::Backtracker::new();
+        backtracker.prepare(&prog, text.len());
+        backtracker.reset(0);
+        assert!(backtracker.run(&prog, &text, 0).is_err(), "the backtracker no longer overflows");
+        let (found, whole) = crate::test_cost::measure(|| prog.find_at(&text, 0, &mut Scratch::new(&prog)));
+        assert_eq!(found, Some((0, text.len())));
+        let mut scratch = Scratch::new(&prog);
+        let (_, pike) = crate::test_cost::measure(|| prog.find_pike(&text, 0, &mut scratch));
+        // At least one thread is stepped and one instruction added per character.
+        assert!(pike >= 2 * pairs as u64 * 2, "the PikeVM charged only {pike}");
+        assert!(whole >= pike, "{whole} for the search, {pike} for the PikeVM alone");
+        assert!(whole <= 8 * insts * (text.len() as u64 + 1), "{whole} steps for {insts} instructions");
+        whole
+    };
+    let (once, twice) = (cost(1_200), cost(2_400));
+    assert!(twice <= 3 * once, "{once} then {twice}");
 }

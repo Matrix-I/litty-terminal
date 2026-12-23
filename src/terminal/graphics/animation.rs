@@ -40,6 +40,12 @@ pub(super) const DEFAULT_GAP: i32 = 40;
 /// for frame deadlines after that.
 pub(super) static ANIMATIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// Frames composed by `a=c` on this thread, so a random test can tell that it reaches them.
+    pub(super) static COMPOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn any_animation() -> bool {
     ANIMATIONS.load(Ordering::Relaxed)
 }
@@ -172,11 +178,15 @@ impl BaseFrame {
         // Copies a frame the store (or an overlapping source) still shares, and
         // composes in the new buffer, so the result needs no second copy.
         let canvas = Arc::make_mut(&mut rgba);
+        #[cfg(test)]
+        crate::test_cost::charge(width as usize * height as usize);
         // usize offsets: intermediate u32 products could wrap.
         let offset = |(x, y): (u32, u32), row: u32, stride: u32| ((y as usize + row as usize) * stride as usize + x as usize) * 4;
         let (w, h) = patch.size;
         // A patch wholly right of the frame has no columns, and no valid offset.
         let rows = if w == 0 { 0 } else { h };
+        #[cfg(test)]
+        crate::test_cost::charge(w as usize * rows as usize);
         for row in 0..rows {
             let src = &patch.pixels[offset(patch.from, row, patch.stride)..][..w as usize * 4];
             let dst = &mut canvas[offset(patch.to, row, width)..][..w as usize * 4];
@@ -292,6 +302,10 @@ impl Store {
             }
         };
         self.bytes = self.bytes - replaced + len;
+        #[cfg(test)]
+        if compose {
+            COMPOSES.set(COMPOSES.get() + 1);
+        }
         self.evict();
         Ok(())
     }
