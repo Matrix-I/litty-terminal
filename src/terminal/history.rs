@@ -759,6 +759,13 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = path.with_file_name(format!(".{file_name}.litty-{}-{count}-{nanos}.tmp", std::process::id()));
+    /// Removes the temp file on every exit; after the rename there is nothing left to remove.
+    struct TempCleanup<'a>(&'a Path);
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
 
     for _ in 0..3 {
         let before = std::fs::metadata(&path)?;
@@ -769,26 +776,18 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
 
         let _ = std::fs::remove_file(&tmp);
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let written = file
-            .write_all(&updated)
+        let _cleanup = TempCleanup(&tmp);
+        file.write_all(&updated)
             .and_then(|_| file.sync_all())
-            .and_then(|_| std::fs::set_permissions(&tmp, before.permissions()));
+            .and_then(|_| std::fs::set_permissions(&tmp, before.permissions()))?;
         drop(file);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
 
         before_check();
         let after = std::fs::metadata(&path)?;
         if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
-            let _ = std::fs::remove_file(&tmp);
             continue;
         }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        std::fs::rename(&tmp, &path)?;
         return Ok(true);
     }
     Err(std::io::Error::other("the history file kept changing"))
@@ -1556,6 +1555,16 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"echo gone\nnew\nnew\nnew\n", "the other writer's lines survive");
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file stays behind");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deleting_from_a_file_that_disappears_leaves_no_temp_file() {
+        let path = temp_history(".bash_history", b"echo gone\necho kept\n");
+        let result = remove_command_from_file_using(&path, "echo gone", || std::fs::remove_file(&path).unwrap());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(left.is_empty(), "no temp file stays behind: {left:?}");
     }
 
     #[test]
