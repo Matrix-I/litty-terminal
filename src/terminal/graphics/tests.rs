@@ -1003,3 +1003,31 @@ fn a_virtual_placement_on_one_screen_keeps_the_other_screens() {
     store.place_virtual(virt(true));
     assert_eq!(store.virtuals.len(), 2, "same id on the same screen still replaces");
 }
+
+#[test]
+fn next_scroll_frees_an_image_orphaned_by_a_placement_cap() {
+    let mut store = Store::default();
+    let shown = store.insert(1, 1, 1, vec![0; 4]);
+    let regular = store.insert(0, 1, 1, vec![0; 4]);
+    let virtual_only = store.insert(0, 1, 1, vec![0; 4]);
+    let at = |image_id| Placement { image_id, placement_id: 0, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false };
+    let virtual_of = |image_id, placement_id| VirtualPlacement { image_id, placement_id, cols: 1, rows: 1, z: 0, alt: false };
+    // Oldest entries of both lists, so the next cap drain drops them.
+    store.place(at(regular));
+    store.place_virtual(virtual_of(virtual_only, 1));
+    for _ in 1..MAX_PLACEMENTS {
+        store.place(at(shown));
+    }
+    for i in 1..MAX_VIRTUALS {
+        store.place_virtual(virtual_of(shown, i as u32 + 1));
+    }
+    // `prune(0)` is a scroll on which nothing expires.
+    store.prune(0);
+    store.place(at(shown));
+    store.prune(0);
+    assert!(store.image(regular).is_none(), "regular cap");
+    assert!(store.image(virtual_only).is_some(), "still has its virtual placement");
+    store.place_virtual(virtual_of(shown, 0));
+    store.prune(0);
+    assert!(store.image(virtual_only).is_none(), "virtual cap");
+}
