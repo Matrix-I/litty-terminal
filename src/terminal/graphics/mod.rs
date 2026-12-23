@@ -41,7 +41,9 @@ fn next_key() -> u64 {
 }
 
 pub use animation::any_animation;
-pub(crate) use kitty::{decode_kitty, DecodedImage, KittyPreparation};
+#[cfg(test)]
+pub(crate) use kitty::decode_kitty;
+pub(crate) use kitty::{KittyJob, KittyPreparation, KittyResult};
 pub use kitty::{parse_kitty, KittyCommand, KittyOutcome};
 #[cfg(test)]
 pub use png::decode_png;

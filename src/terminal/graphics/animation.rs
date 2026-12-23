@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::kitty::{compose_pixel, DecodedImage, KittyCommand};
+use super::kitty::{compose_pixel, KittyCommand};
 use super::store::Store;
 use super::{next_key, MAX_ANIMATION_BYTES, MAX_ANIMATION_FRAMES};
 
@@ -123,112 +123,176 @@ impl Image {
     }
 }
 
+/// The frame an `a=f` or `a=c` builds on. The pixels are shared with the store,
+/// so taking one under the grid lock copies nothing.
+pub(super) struct BaseFrame {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    /// `None`: a transparent canvas.
+    pub(super) rgba: Option<Arc<[u8]>>,
+}
+
+/// A finished frame, ready to be swapped into an image of the same size.
+pub(crate) struct ComposedFrame {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rgba: Arc<[u8]>,
+}
+
+/// A rectangle of RGBA pixels to put on a frame. It must lie inside both.
+struct Patch<'a> {
+    pixels: &'a [u8],
+    /// Pixels per row of `pixels`.
+    stride: u32,
+    /// Top-left corner in `pixels` and in the frame.
+    from: (u32, u32),
+    to: (u32, u32),
+    size: (u32, u32),
+    replace: bool,
+}
+
+impl BaseFrame {
+    /// `a=f`: put the decoded frame data at `x`,`y`, clipped to the frame.
+    pub(super) fn overlay(self, cmd: &KittyCommand, (width, height, pixels): (u32, u32, Vec<u8>)) -> ComposedFrame {
+        let size = (width.min(self.width.saturating_sub(cmd.x)), height.min(self.height.saturating_sub(cmd.y)));
+        self.compose(Patch { pixels: &pixels, stride: width, from: (0, 0), to: (cmd.x, cmd.y), size, replace: cmd.replace })
+    }
+
+    /// `a=c`: copy the rectangle checked by [`Store::compose_target`] from `source`.
+    pub(super) fn copy_from(self, cmd: &KittyCommand, source: &[u8]) -> ComposedFrame {
+        let size = compose_size(cmd, self.width, self.height);
+        let stride = self.width;
+        self.compose(Patch { pixels: source, stride, from: (cmd.src_left, cmd.src_top), to: (cmd.x, cmd.y), size, replace: cmd.overwrite })
+    }
+
+    /// Walks up to a whole image: must run without the grid lock.
+    fn compose(self, patch: Patch) -> ComposedFrame {
+        let (width, height) = (self.width, self.height);
+        let mut rgba = self.rgba.unwrap_or_else(|| vec![0; width as usize * height as usize * 4].into());
+        // Copies a frame the store (or an overlapping source) still shares, and
+        // composes in the new buffer, so the result needs no second copy.
+        let canvas = Arc::make_mut(&mut rgba);
+        // usize offsets: intermediate u32 products could wrap.
+        let offset = |(x, y): (u32, u32), row: u32, stride: u32| ((y as usize + row as usize) * stride as usize + x as usize) * 4;
+        let (w, h) = patch.size;
+        // A patch wholly right of the frame has no columns, and no valid offset.
+        let rows = if w == 0 { 0 } else { h };
+        for row in 0..rows {
+            let src = &patch.pixels[offset(patch.from, row, patch.stride)..][..w as usize * 4];
+            let dst = &mut canvas[offset(patch.to, row, width)..][..w as usize * 4];
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                compose_pixel(d, s, patch.replace);
+            }
+        }
+        ComposedFrame { width, height, rgba }
+    }
+}
+
+/// Size of the `a=c` rectangle: `w` x `h`, default the whole image.
+fn compose_size(cmd: &KittyCommand, width: u32, height: u32) -> (u32, u32) {
+    (if cmd.src_w == 0 { width } else { cmd.src_w }, if cmd.src_h == 0 { height } else { cmd.src_h })
+}
+
 impl Store {
     /// `a=f`: add (or with `r=`, edit) an animation frame. The frame data
     /// (`s`/`v` sized, default the whole image) goes at `x`,`y` over a copy
     /// of frame `c` (or a transparent canvas), blended unless `X=1`.
-    pub(super) fn kitty_frame(&mut self, cmd: &KittyCommand, decoded: DecodedImage) -> Result<(), String> {
+    pub(super) fn prepare_frame(&self, cmd: &KittyCommand) -> Result<BaseFrame, String> {
+        let img = self.frame_target(cmd)?;
+        let rgba = match (cmd.rows as usize, cmd.cols as usize) {
+            (0, 0) => None,
+            (0, b) => Some(img.frame(b - 1).1.clone()),
+            (e, _) => Some(img.frame(e - 1).1.clone()),
+        };
+        Ok(BaseFrame { width: img.width, height: img.height, rgba })
+    }
+
+    /// The image of an `a=f`, if the command may change it.
+    fn frame_target(&self, cmd: &KittyCommand) -> Result<&Image, String> {
         let img = self.images.get(&cmd.id).ok_or("ENOENT:image not found")?;
         let (edit, base) = (cmd.rows as usize, cmd.cols as usize);
         let n = img.frame_count();
         if edit > n || base > n {
             return Err("EINVAL:no such frame".into());
         }
-        let (iw, ih) = (img.width, img.height);
         if edit == 0 {
             if img.frames.len() >= MAX_ANIMATION_FRAMES {
                 return Err("EBIG:too many animation frames".into());
             }
-            let frame_bytes = (iw as usize).saturating_mul(ih as usize).saturating_mul(4);
+            let frame_bytes = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
             if img.bytes().saturating_add(frame_bytes) > MAX_ANIMATION_BYTES {
                 return Err("EBIG:animation exceeds memory limit".into());
             }
         }
-        let (fw, fh, pixels) = decoded?;
-        let mut canvas = match (edit, base) {
-            (0, 0) => vec![0u8; (iw * ih * 4) as usize],
-            (0, b) => img.frame(b - 1).1.to_vec(),
-            (e, _) => img.frame(e - 1).1.to_vec(),
-        };
-        for y in 0..fh.min(ih.saturating_sub(cmd.y)) {
-            for x in 0..fw.min(iw.saturating_sub(cmd.x)) {
-                let src = &pixels[((y * fw + x) * 4) as usize..][..4];
-                let dst = &mut canvas[(((cmd.y + y) * iw + cmd.x + x) * 4) as usize..][..4];
-                compose_pixel(dst, src, cmd.replace);
-            }
-        }
-        let len = canvas.len();
-        let img = self.images.get_mut(&cmd.id).ok_or("ENOENT:image not found")?;
-        let gap = if cmd.z != 0 { cmd.z } else { DEFAULT_GAP };
-        match edit {
-            0 => img.frames.push(Frame { key: next_key(), rgba: canvas.into(), gap }),
-            1 => {
-                img.key = next_key();
-                img.rgba = canvas.into();
-                if cmd.z != 0 {
-                    img.anim.root_gap = cmd.z;
-                }
-                self.bytes -= len;
-            }
-            e => {
-                let f = &mut img.frames[e - 2];
-                *f = Frame { key: next_key(), rgba: canvas.into(), gap: if cmd.z != 0 { cmd.z } else { f.gap } };
-                self.bytes -= len;
-            }
-        }
-        self.bytes += len;
-        self.evict();
-        Ok(())
+        Ok(img)
     }
 
     /// `a=c`: copy a `w` x `h` rectangle at `X`,`Y` of frame `r` to `x`,`y`
-    /// of frame `c`, blended unless `C=1`.
-    pub(super) fn kitty_compose(&mut self, cmd: &KittyCommand) -> Result<(), String> {
-        let img = self.images.get_mut(&cmd.id).ok_or("ENOENT:image not found")?;
+    /// of frame `c`, blended unless `C=1`. Returns the pixels of frame `r` and
+    /// the frame to change.
+    pub(super) fn prepare_compose(&self, cmd: &KittyCommand) -> Result<(Arc<[u8]>, BaseFrame), String> {
+        let img = self.compose_target(cmd)?;
+        let source = img.frame(cmd.rows as usize - 1).1.clone();
+        let destination = img.frame(cmd.cols as usize - 1).1.clone();
+        Ok((source, BaseFrame { width: img.width, height: img.height, rgba: Some(destination) }))
+    }
+
+    /// The image of an `a=c`, if its frames and rectangles are valid.
+    fn compose_target(&self, cmd: &KittyCommand) -> Result<&Image, String> {
+        let img = self.images.get(&cmd.id).ok_or("ENOENT:image not found")?;
         let (src, dst) = (cmd.rows as usize, cmd.cols as usize);
         let n = img.frame_count();
         if !(1..=n).contains(&src) || !(1..=n).contains(&dst) {
             return Err("ENOENT:no such frame".into());
         }
         let (iw, ih) = (img.width, img.height);
-        let w = if cmd.src_w == 0 { iw } else { cmd.src_w };
-        let h = if cmd.src_h == 0 { ih } else { cmd.src_h };
+        let (w, h) = compose_size(cmd, iw, ih);
         if [(cmd.src_left, w, iw), (cmd.src_top, h, ih), (cmd.x, w, iw), (cmd.y, h, ih)]
             .into_iter().any(|(start, size, bound)| start.checked_add(size).is_none_or(|end| end > bound)) {
             return Err("EINVAL:rectangle out of bounds".into());
         }
-        let source = img.frame(src - 1).1.clone();
-        let destination = img.frame(dst - 1).1;
         let image_bytes = (iw as usize).checked_mul(ih as usize).and_then(|n| n.checked_mul(4));
-        if image_bytes != Some(source.len()) || image_bytes != Some(destination.len()) {
+        if [src, dst].into_iter().any(|i| image_bytes != Some(img.frame(i - 1).1.len())) {
             return Err("EINVAL:invalid frame dimensions".into());
         }
-        let mut canvas = img.frame(dst - 1).1.to_vec();
-        // The rectangle endpoints and full frame byte lengths were validated
-        // above. Use usize for offsets so intermediate u32 products cannot wrap.
-        let stride = iw as usize * 4;
-        for y in 0..h {
-            let src_row = (cmd.src_top + y) as usize * stride;
-            let dst_row = (cmd.y + y) as usize * stride;
-            for x in 0..w {
-                let src_offset = src_row + (cmd.src_left + x) as usize * 4;
-                let dst_offset = dst_row + (cmd.x + x) as usize * 4;
-                let s = &source[src_offset..src_offset + 4];
-                let d = &mut canvas[dst_offset..dst_offset + 4];
-                compose_pixel(d, s, cmd.overwrite);
-            }
+        Ok(img)
+    }
+
+    /// Swap in the frame composed for an `a=f` or `a=c`. The grid was unlocked
+    /// meanwhile, so everything the command relies on is checked again.
+    pub(super) fn finish_frame(&mut self, cmd: &KittyCommand, frame: ComposedFrame) -> Result<(), String> {
+        let compose = cmd.action == b'c';
+        let img = if compose { self.compose_target(cmd)? } else { self.frame_target(cmd)? };
+        if (img.width, img.height) != (frame.width, frame.height) {
+            return Err("EINVAL:invalid frame dimensions".into());
         }
-        match dst {
-            1 => {
-                img.key = next_key();
-                img.rgba = canvas.into();
+        let img = self.images.get_mut(&cmd.id).ok_or("ENOENT:image not found")?;
+        // An `a=c` has no gap: its `z=` is ignored.
+        let (target, gap) = if compose { (cmd.cols, 0) } else { (cmd.rows, cmd.z) };
+        let len = frame.rgba.len();
+        let replaced = match target as usize {
+            0 => {
+                let gap = if gap != 0 { gap } else { DEFAULT_GAP };
+                img.frames.push(Frame { key: next_key(), rgba: frame.rgba, gap });
+                0
             }
-            d => {
-                let f = &mut img.frames[d - 2];
-                f.key = next_key();
-                f.rgba = canvas.into();
+            i => {
+                let (key, rgba, frame_gap) = match i {
+                    1 => (&mut img.key, &mut img.rgba, &mut img.anim.root_gap),
+                    i => {
+                        let f = &mut img.frames[i - 2];
+                        (&mut f.key, &mut f.rgba, &mut f.gap)
+                    }
+                };
+                *key = next_key();
+                if gap != 0 {
+                    *frame_gap = gap;
+                }
+                std::mem::replace(rgba, frame.rgba).len()
             }
-        }
+        };
+        self.bytes = self.bytes - replaced + len;
+        self.evict();
         Ok(())
     }
 
