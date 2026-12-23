@@ -572,8 +572,9 @@ fn random_patterns_find_what_the_pikevm_finds() {
         let Ok(re) = Regex::with_options(&pattern, r.below(2) == 0, true) else { continue };
         let Engine::Nfa(prog) = &re.engine else { continue };
         let text = random_text(&mut r, 40);
-        let mut scratch = super::exec::Scratch::new(prog);
-        let slow = prog.find_pike(&text, 0, &mut scratch);
+        // Without the prefilter, which a shared reference search could not catch out.
+        let plain = unfiltered(prog);
+        let slow = plain.find_pike(&text, 0, &mut Scratch::new(&plain));
         let fast = re.find_at(&text, 0).map(|m| (m.start(), m.end()));
         assert_eq!(fast, slow, "{pattern:?} on {text:?}");
         for m in re.find_iter(&text) {
@@ -621,4 +622,54 @@ fn the_work_of_a_search_is_linear_in_the_text() {
             assert!(i >= RETRYING.len() || cost >= CHARS as u64, "{pattern:?} charged only {cost}");
         }
     }
+}
+
+/// The app lists every match with `find_iter`, so the whole walk has to be
+/// linear too, for the patterns here. Others are not, and are not covered: in
+/// `\w*[@#]|a` each search reads to the end of the text for its first branch
+/// before taking the `a`, so walking all matches is quadratic (on the backlog).
+#[test]
+fn the_work_of_listing_all_matches_grows_with_the_text() {
+    const PATTERNS: [&str; 7] = [r"\w+[@#]", r"\w+", "[ab]", "(a|b)+", r"\d+|ab", "[^yz]*[yz]", r"\b\w+"];
+    for pattern in PATTERNS {
+        let prog = nfa(pattern);
+        let re = Regex::new(pattern).unwrap();
+        // Many matches, then one long run that ends in one or in none.
+        for unit in ["ab1 @x#yz\n", "a"] {
+            let cost = |units: usize| {
+                let text = unit.repeat(units);
+                crate::test_cost::measure(|| re.find_iter(&text).count()).1
+            };
+            let (once, twice) = (cost(600), cost(1200));
+            let insts = prog.insts.len();
+            // About 2 when linear, 4 when each search reads the rest of the text.
+            assert!(once > 0 && twice <= 3 * once, "{pattern:?} on {unit:?} ({insts} instructions): {once} then {twice}");
+        }
+    }
+}
+
+/// The same bound where the visited window is too small and the PikeVM takes over.
+#[test]
+fn the_work_of_the_pikevm_fallback_is_linear_in_the_text() {
+    // ~1500 instructions leave the window ~1400 offsets wide.
+    let prog = nfa("[ab]*(?:c{0,250}){2}z");
+    let insts = prog.insts.len() as u64;
+    let cost = |pairs: usize| {
+        let text = format!("{}z", "ab".repeat(pairs));
+        let mut backtracker = super::backtrack::Backtracker::new();
+        backtracker.prepare(&prog, text.len());
+        backtracker.reset(0);
+        assert!(backtracker.run(&prog, &text, 0).is_err(), "the backtracker no longer overflows");
+        let (found, whole) = crate::test_cost::measure(|| prog.find_at(&text, 0, &mut Scratch::new(&prog)));
+        assert_eq!(found, Some((0, text.len())));
+        let mut scratch = Scratch::new(&prog);
+        let (_, pike) = crate::test_cost::measure(|| prog.find_pike(&text, 0, &mut scratch));
+        // At least one thread is stepped and one instruction added per character.
+        assert!(pike >= 2 * pairs as u64 * 2, "the PikeVM charged only {pike}");
+        assert!(whole >= pike, "{whole} for the search, {pike} for the PikeVM alone");
+        assert!(whole <= 8 * insts * (text.len() as u64 + 1), "{whole} steps for {insts} instructions");
+        whole
+    };
+    let (once, twice) = (cost(1_200), cost(2_400));
+    assert!(twice <= 3 * once, "{once} then {twice}");
 }
