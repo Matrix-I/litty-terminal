@@ -284,6 +284,22 @@ impl Config {
         Config::load_from(&active_config_path(), |_| {})
     }
 
+    /// [`Config::load`] that also returns the problems, for the box in the
+    /// window. They leave out the file's path, which stderr names on each line.
+    pub fn load_with_problems() -> (Config, Vec<String>) {
+        Config::load_with_problems_from(&active_config_path(), |problem| eprintln!("litty: {problem}"))
+    }
+
+    fn load_with_problems_from(path: &Path, mut print: impl FnMut(&str)) -> (Config, Vec<String>) {
+        let prefix = format!("config {}: ", path.display());
+        let mut problems = Vec::new();
+        let cfg = Config::load_from(path, |problem| {
+            print(&problem);
+            problems.push(problem.strip_prefix(&prefix).unwrap_or(&problem).to_owned());
+        });
+        (cfg, problems)
+    }
+
     fn load_from(path: &Path, mut report: impl FnMut(String)) -> Config {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -1104,6 +1120,28 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problems_for_the_window_leave_out_the_path_that_stderr_names() {
+        let path = std::env::temp_dir().join(format!("litty-config-problems-{}.conf", std::process::id()));
+        std::fs::write(&path, "font-size = 15\nnot a setting\nbogus = 1\n").unwrap();
+        let mut printed = Vec::new();
+        let (cfg, problems) = Config::load_with_problems_from(&path, |p| printed.push(p.to_owned()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.font_size, 15.0);
+        assert_eq!(problems, ["line 2: expected `key = value`, got `not a setting`", "line 3: bogus: unknown option"]);
+        let prefix = format!("config {}: ", path.display());
+        assert_eq!(printed, problems.iter().map(|p| format!("{prefix}{p}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_unreadable_config_is_a_problem_too() {
+        // A directory cannot be read as text, whoever runs the test.
+        let (cfg, problems) = Config::load_with_problems_from(&std::env::temp_dir(), |_| {});
+        assert_eq!(cfg, Config::default());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("cannot read config "), "{problems:?}");
+    }
 
     #[test]
     fn a_leading_bom_is_ignored() {

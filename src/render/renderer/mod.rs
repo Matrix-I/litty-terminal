@@ -621,6 +621,12 @@ impl Renderer {
         ui::history_popup::geometry(cols, total_rows)
     }
 
+    /// Whether the box of config problems is open and fits the window.
+    pub fn config_notice_fits(&self, lines: &[String], bands: usize) -> bool {
+        let (cols, rows) = self.grid_size_for_tabs(bands);
+        ui::config_notice::geometry(lines, cols, bands, rows + bands).is_some()
+    }
+
     pub fn hit_test_tab_bar(&self, x_px: f64, y_px: f64, titles: &[String]) -> Option<TabBarAction> {
         let col = ((x_px - self.origin().0 as f64).max(0.0) as u32 / self.atlas.cell_w.max(1)) as usize;
         TabBarHit {

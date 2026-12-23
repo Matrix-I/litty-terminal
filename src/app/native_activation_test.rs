@@ -292,6 +292,7 @@ pub(crate) fn run() {
             waker: Waker::new(proxy), activation: None, _notification_router: None,
             startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
             scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+            shown_config_problems: Default::default(),
         },
         endpoint: None,
     });

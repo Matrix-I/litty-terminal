@@ -41,6 +41,8 @@ pub(super) struct State {
     /// the global scheme (`switch_system_appearance`).
     pub(super) color_scheme_dark: bool,
     pub(super) config_mtime: Option<std::time::SystemTime>,
+    /// What the last config load found wrong, until the event loop took it.
+    pub(super) config_problems: Option<Vec<String>>,
     /// Keys whose press Litty handled itself (shortcuts, search box), so their
     /// release is not reported to a Kitty-protocol application either.
     pub(super) consumed_keys: Vec<PhysicalKey>,
@@ -62,6 +64,8 @@ pub(super) struct State {
     pub(super) background_resize: super::winch::BackgroundResize,
     /// `cols × rows` labels of the panes the last user resize changed.
     pub(super) resize_overlay: super::resize_overlay::ResizeOverlay,
+    /// The box that lists the config lines Litty skipped.
+    pub(super) config_notice: super::config_notice::ConfigNotice,
     /// When tab titles were last recomputed (they also refresh on OSC 0/2/7).
     pub(super) titles_refreshed_at: std::time::Instant,
     /// The tab whose title the window title currently shows.

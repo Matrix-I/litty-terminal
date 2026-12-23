@@ -110,6 +110,15 @@ struct OverlayInputs<'a> {
     inspector: Option<&'a [String]>,
     /// Panes showing their size after a user resize.
     resize_labels: &'a [u64],
+    /// Lines of the box of config problems; empty when it is closed.
+    config_notice: &'a [String],
+}
+
+/// Whether an overlay is open that a fractional scroll offset would shift. The
+/// box of config problems counts only when it is really drawn: in a window too
+/// small for it, snapping every frame would block slow trackpad scrolling.
+fn overlays_pin_scroll(search_open: bool, inspector: bool, notice_fits: bool) -> bool {
+    search_open || inspector || notice_fits
 }
 
 /// Cell-based overlays stay fixed while open; drop any fractional scroll offset.
@@ -134,6 +143,7 @@ impl Renderer {
         preedit: &str,
         inspector: Option<&[String]>,
         resize_labels: &[u64],
+        config_notice: &[String],
     ) -> bool {
         let capture_start = self.frame_capture.as_ref().map(|_| std::time::Instant::now());
         let is_search_open = history_search.is_some_and(|h| h.is_open) || search.is_open;
@@ -145,10 +155,12 @@ impl Renderer {
         self.note_overlay_inputs(inspector.is_some(), preedit, hovered_link);
         // Overlays are redrawn every frame on top of the cells.
         // Cell-based overlays stay fixed while open; snap once when opening them.
-        if is_search_open || inspector.is_some() {
+        let bands = tab_bar.map_or(0, |view| view.bands());
+        let notice_fits = self.config_notice_fits(config_notice, bands);
+        if overlays_pin_scroll(is_search_open, inspector.is_some(), notice_fits) {
             snap_fractional_scroll(panes);
         }
-        let layout = self.frame_layout(panes, tab_bar.map_or(0, |view| view.bands()));
+        let layout = self.frame_layout(panes, bands);
         let active_pane = panes.iter().find(|p| p.is_active).unwrap_or(&panes[0]);
         let active = self.read_active_pane(active_pane, layout.top_rows);
         self.note_active_changes(&active, active_pane.id);
@@ -178,7 +190,7 @@ impl Renderer {
         let mut dirty = DirtyRows::NONE;
         let ctx = FrameCtx {
             layout,
-            bands: tab_bar.map_or(0, |view| view.bands()),
+            bands,
             tab_bar,
             hovered_link,
             defaults: active.defaults,
@@ -198,7 +210,7 @@ impl Renderer {
         self.force_full = false;
         self.last_cursor = active.cursor;
 
-        let overlays = OverlayInputs { preedit, search, history_search, inspector, resize_labels };
+        let overlays = OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice };
         let cursor = self.collect_overlays(panes, &ctx, active.cursor, &overlays, &mut dirty);
         // Every grid lock is released: open the fallback fonts glyphs drawn
         // above were waiting for and redraw those glyphs in place.
@@ -461,7 +473,7 @@ impl Renderer {
             }
     }
 
-    /// Size labels, link preview, find box, history popup, IME preedit and inspector; returns the cursor to draw.
+    /// Size labels, config problems, link preview, find box, history popup, IME preedit and inspector; returns the cursor to draw.
     fn collect_overlays(
         &mut self,
         panes: &[RenderPane],
@@ -472,11 +484,12 @@ impl Renderer {
     ) -> Option<(usize, usize)> {
         let FrameLayout { cols, top_rows, total_rows, .. } = ctx.layout;
         let hovered_link = ctx.hovered_link;
-        let OverlayInputs { preedit, search, history_search, inspector, resize_labels } = *overlays;
+        let OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice } = *overlays;
         // Drawn first: the interactive overlays below cover them.
         for rect in ui::resize_label::labelled(panes, resize_labels) {
             ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty);
         }
+        ui::config_notice::build(&mut self.cells(cols), top_rows, total_rows, config_notice, dirty);
 
         if let Some((_, link)) = hovered_link
             && total_rows > 0 && cols > 0 {
@@ -712,6 +725,14 @@ pub(super) fn output_alpha(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_drawn_overlay_pins_the_fractional_scroll() {
+        assert!(!super::overlays_pin_scroll(false, false, false));
+        assert!(super::overlays_pin_scroll(true, false, false), "find box or history popup");
+        assert!(super::overlays_pin_scroll(false, true, false), "inspector");
+        assert!(super::overlays_pin_scroll(false, false, true), "box of config problems");
+    }
+
     #[test]
     fn the_bar_anchor_survives_a_frame_start_only_while_a_bar_is_open() {
         use super::bar_anchor_at_frame_start;
