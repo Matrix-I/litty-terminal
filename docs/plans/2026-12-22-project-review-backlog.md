@@ -43,7 +43,7 @@ was not checked.
 | 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 5 | 2 |
-| 11 | Low priority | Low | S–M | 49 | 5 |
+| 11 | Low priority | Low | S–M | 50 | 5 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -52,8 +52,9 @@ was not checked.
   layout's character or act as Meta? Proposed: type the character, plus a
   `macos-option-as-alt` key (`true`, `false`, `left`, `right`, as in Ghostty).
   Decided 2026-12-22 (maintainer): as proposed; the default is `false`.
-- [ ] **D2** — RV-18: when the Linux binary passes 5,000,000 bytes, shrink or
+- [x] **D2** — RV-18: when the Linux binary passes 5,000,000 bytes, shrink or
   drop `naga` (custom shaders, about 1.4 MB), or raise the budget?
+  Not needed (2026-12-23): shrinking `naga` with `opt-level = "s"` was enough.
 - [ ] **D3** — RV-16: answer an OSC 52 read with an empty reply, or stop
   advertising `Ms`? Reading the clipboard stays refused either way.
 - [x] **D4** — RV-20: when a deleted entry belongs to another shell's history
@@ -175,6 +176,11 @@ was not checked.
 - [ ] **RV-18** (Medium, S, **D2 only if shrinking fails**) — the Linux binary
   has 8,088 bytes left of its 5,000,000-byte budget and `release.yml` never
   checks it. Fail the job above the budget; try `opt-level = "s"` for `naga`.
+  Fix on branch `fix/linux-binary-size`. Measured locally on 2026-12-23, not on
+  a CI build (zig 0.17.1, cargo-zigbuild 0.24.1, rustc 1.100.1,
+  `x86_64-unknown-linux-gnu.2.34`): `a409172` 5,069,440 bytes, with `naga` at
+  `opt-level = "s"` 4,736,080. The same setup gives 4,990,000 for v0.15.2,
+  whose CI-built asset is 4,991,912.
 - [ ] **RV-19** (Low, S) — the Linux release job runs no test on the binary it
   ships. Add at least a `--version` smoke run.
 
@@ -456,6 +462,13 @@ Found while doing group 13:
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
 - [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
   template leaves out fish, nushell and elvish (`TEMPLATE`, `src/config.rs`).
+- [ ] **RV-103** (S-M, run) — the 16 MiB budget of #234 bounds only the visited
+  bitset, not the job stack
+  (`src/terminal/regex_lite/backtrack.rs:107,154,196`): Find with `[^"]*` on
+  output without a `"` peaks at 24 MiB on 0.83 MB of text (12 MiB before) and
+  at 389 MiB on 12 MB (`scrollback-limit` = 100 MB; 12 MiB before). The memory
+  is freed when the search ends. Found by the independent review of #234, which
+  found no release blocker.
 
 ## 13. Improvements
 
@@ -527,3 +540,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Added RV-94 to RV-102, found during those changes | Not started |
 | 2026-12-23 | Merged RV-94 (#233) with an independent review; QA in the app covered the errors, not the look | `cargo test` on macOS: 1,258 passed, 0 failed, 21 ignored; CI passed on Linux (no macOS runner) |
 | 2026-12-23 | Merged RV-95 (#234) with a QA run, without an independent review; dropped RV-89 | `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored; CI passed on Linux (macOS still pending) |
+| 2026-12-23 | Independent review of #234; added RV-103 | 6.3M random pattern/text cases, old against new: 0 differences; no release blocker |
