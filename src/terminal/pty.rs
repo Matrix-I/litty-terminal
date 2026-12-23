@@ -2087,6 +2087,36 @@ mod tests {
         assert!(g.display_row(1).iter().any(|c| c.codepoint == b'Z' as u32));
     }
 
+    /// Each `a=c` may walk a whole image (up to 4096x4096), and hundreds fit in
+    /// one 8 KB chunk: the reader must release the grid between them, or
+    /// hostile output freezes the UI thread waiting for the lock.
+    #[test]
+    fn kitty_compositions_release_the_grid_lock_one_by_one() {
+        const COMPOSITIONS: usize = 8;
+        // A 9x1 image, red at x=0. Command `k` copies that pixel to x=k, so the
+        // number of red pixels tells how many compositions have been applied.
+        let applied = |g: &Grid| g.graphics.image(1).map_or(0, |i| i.rgba.chunks(4).skip(1).filter(|p| p[0] == 255).count());
+        let mut stream = format!("\x1b_Ga=t,i=1,f=32,s=9,v=1;/wAA/wAA{}\x1b\\", "AAAA".repeat(10));
+        for x in 1..=COMPOSITIONS {
+            stream.push_str(&format!("\x1b_Ga=c,i=1,r=1,c=1,X=0,x={x},w=1,h=1,C=1\x1b\\"));
+        }
+        assert!(stream.len() <= 8192, "one PTY feed chunk");
+        let grid = Mutex::new(Grid::new(80, 24));
+        let (mut seen, mut most_per_hold) = (0, 0);
+        let mut reply = Vec::new();
+        feed_output(&grid, &mut vte::Parser::new(), stream.as_bytes(), &mut reply, |job| {
+            let now = applied(&grid.try_lock().expect("grid is free during image work"));
+            most_per_hold = most_per_hold.max(now - seen);
+            seen = now;
+            job.decode()
+        });
+        let total = applied(&grid.lock());
+        most_per_hold = most_per_hold.max(total - seen);
+        assert_eq!(total, COMPOSITIONS, "every composition is applied");
+        assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=1;OK\x1b\\".repeat(COMPOSITIONS + 1));
+        assert!(most_per_hold <= 1, "{most_per_hold} compositions ran under one grid lock hold");
+    }
+
     #[test]
     fn kitty_decodes_are_deferred_and_ui_clear_cancels_inflight_image() {
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
@@ -2123,6 +2153,30 @@ mod tests {
         });
         assert!(grid.lock().graphics.image(10).is_none());
         assert!(reply.is_empty());
+    }
+
+    #[test]
+    fn ui_clear_cancels_an_inflight_kitty_composition() {
+        for cmd in ["a=c,i=1,r=1,c=1,x=1,w=1,h=1", "a=f,i=1,r=1,f=32,s=1,v=1,x=1;/wAA/w=="] {
+            let grid = Mutex::new(Grid::new(80, 24));
+            let mut parser = vte::Parser::new();
+            let mut reply = Vec::new();
+            // A red pixel, then a transparent one; the command paints it red.
+            feed_output(&grid, &mut parser, b"\x1b_Ga=t,i=1,q=2,f=32,s=2,v=1;/wAA/wAAAAA=\x1b\\", &mut reply, |job| job.decode());
+            let image = Arc::clone(&grid.lock().graphics.image(1).unwrap().rgba);
+            let mut jobs = 0;
+            feed_output(&grid, &mut parser, format!("\x1b_G{cmd}\x1b\\Z").as_bytes(), &mut reply, |job| {
+                jobs += 1;
+                let result = job.decode();
+                grid.lock().clear_screen_and_history();
+                result
+            });
+            assert_eq!(jobs, 1, "{cmd}");
+            assert!(reply.is_empty(), "{cmd}");
+            let g = grid.lock();
+            assert!(g.graphics.image(1).is_none_or(|i| Arc::ptr_eq(&i.rgba, &image)), "{cmd}: the cancelled frame was stored");
+            assert_eq!(g.display_row(0)[0].codepoint, b'Z' as u32, "{cmd}: parsing goes on");
+        }
     }
 
     #[test]

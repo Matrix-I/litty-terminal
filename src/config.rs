@@ -553,10 +553,10 @@ impl Config {
             }
             "confirm-close-surface" => {
                 self.confirm_close_surface = match value {
-                    "" | "true" => ConfirmClose::Running,
-                    "false" => ConfirmClose::Never,
+                    "" | "true" | "running" => ConfirmClose::Running,
+                    "false" | "never" => ConfirmClose::Never,
                     "always" => ConfirmClose::Always,
-                    v => return Err(format!("expected true, false or always, got `{v}`")),
+                    v => return Err(format!("expected true (running), false (never) or always, got `{v}`")),
                 }
             }
             "grapheme-width-method" => {
@@ -1247,6 +1247,13 @@ mod tests {
         assert!(Config::parse("custom-shader = /a\ncustom-shader =\n").0.custom_shaders.is_empty());
         assert_eq!(Config::parse("confirm-close-surface = always\n").0.confirm_close_surface, ConfirmClose::Always);
         assert_eq!(Config::parse("confirm-close-surface = false\n").0.confirm_close_surface, ConfirmClose::Never);
+        assert_eq!(Config::parse("confirm-close-surface = never\n").0.confirm_close_surface, ConfirmClose::Never);
+        // After `always`, so that `Running` comes from the value and not from the default.
+        for value in ["true", "running"] {
+            let text = format!("confirm-close-surface = always\nconfirm-close-surface = {value}\n");
+            assert_eq!(Config::parse(&text).0.confirm_close_surface, ConfirmClose::Running, "{value}");
+        }
+        assert_eq!(Config::parse("confirm-close-surface = sometimes\n").1.len(), 1);
         let (cfg, errors) = Config::parse("adjust-cell-height = 20%\nadjust-cell-width = -1\nfont-thicken = true\n");
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(cfg.adjust_cell_height, crate::render::atlas::MetricAdjust::Percent(20.0));
@@ -1457,6 +1464,19 @@ shell-integration-features = no-cursor,sudo
         assert_eq!(parse_color("#fff").unwrap(), 0xFFFF_FF00);
         assert_eq!(parse_color("slate blue").unwrap(), 0x6A5A_CD00);
         assert_eq!(parse_color("gray50").unwrap(), 0x8080_8000);
+    }
+
+    #[test]
+    fn documented_confirm_close_surface_values_parse() {
+        let page = include_str!("../docs/guide/configuration.md");
+        let row = page.lines().find(|l| l.contains("| `confirm-close-surface` |")).expect("table row");
+        // Cells 3 and 4 are the accepted values and the default.
+        let listed = row.split('|').skip(3).take(2).flat_map(|cell| cell.split('`').skip(1).step_by(2));
+        let mut errors: Vec<String> =
+            listed.flat_map(|v| Config::parse(&format!("confirm-close-surface = {v}\n")).1).collect();
+        let example = page.lines().find(|l| l.starts_with("# confirm-close-surface ")).expect("example line");
+        errors.extend(Config::parse(example.trim_start_matches("# ")).1);
+        assert!(errors.is_empty(), "{errors:#?}");
     }
 
     #[test]

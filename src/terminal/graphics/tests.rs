@@ -19,6 +19,74 @@ fn sixel_rejects_cumulative_overpainting() {
 }
 
 #[test]
+fn sixel_canvas_growth_near_the_pixel_cap_is_geometric() {
+    // Raster hints whose next power-of-two canvas is over `MAX_PIXELS`. Each
+    // input then needs 64 more columns, 64 more bands, or 32 of both. The last
+    // band goes past `MAX_SIDE`, so the input is refused without the cost of
+    // converting 8 million pixels.
+    let skip = |bands: usize| "-".repeat(bands);
+    let columns = format!("\"1;1;2049;4097!{}~", 2049 + 64);
+    let rows = format!("\"1;1;2049;4096{}{}", skip(683), "~-".repeat(64));
+    let both: String = (1..=32).map(|k| format!("!{}~-", 2049 + k)).collect();
+    let both = format!("\"1;1;2049;4097{}{both}", skip(683));
+    let growths = [columns, rows, both].map(|input| {
+        GROWTHS.set(0);
+        let refused = input + &skip(1366) + "~";
+        assert!(decode_sixel(refused.as_bytes(), true).is_none());
+        GROWTHS.get()
+    });
+    assert!(growths.iter().all(|&n| n <= 14), "reallocations for [columns, rows, both]: {growths:?}");
+}
+
+#[test]
+fn sixel_pixels_survive_growth_near_the_pixel_cap() {
+    // On the canvas itself: decoding would convert 8 million pixels to RGBA.
+    let (w, h) = (2049, 4098);
+    let mut canvas = SixelCanvas::with_size(w, h);
+    let mut put = |x, band, color| {
+        GROWTHS.set(0);
+        canvas.put(x, band, 0b1, color).unwrap();
+        GROWTHS.get()
+    };
+    // The old corners, then a new column, then a band past the new allocation.
+    assert_eq!([put(0, 0, 1), put(w - 1, 0, 2), put(0, 682, 3), put(w - 1, 682, 4)], [0; 4]);
+    assert_eq!(put(w, 1, 5), 1, "column reallocates");
+    assert_eq!(put(w + 1, 2, 6), 0, "column fits the allocation");
+    assert_eq!(put(2, 1000, 7), 1, "band reallocates");
+    assert_eq!(put(3, 1001, 8), 0, "band fits the allocation");
+    let drawn = [
+        (0, 0, 1),
+        (w - 1, 0, 2),
+        (0, 4092, 3),
+        (w - 1, 4092, 4),
+        (w, 6, 5),
+        (w + 1, 12, 6),
+        (2, 6000, 7),
+        (3, 6006, 8),
+    ];
+    // Every row and column holding a drawn pixel is otherwise untouched.
+    let color_at = |x, y| drawn.iter().find(|d| (d.0, d.1) == (x, y)).map_or(0, |d| d.2 + 1);
+    for (dx, dy, _) in drawn {
+        for x in 0..w + 2 {
+            assert_eq!(canvas.at(x, dy), color_at(x, dy), "pixel {x},{dy}");
+        }
+        for y in 0..6012 {
+            assert_eq!(canvas.at(dx, y), color_at(dx, y), "pixel {dx},{y}");
+        }
+    }
+}
+
+#[test]
+fn sixel_past_the_pixel_cap_is_refused() {
+    // 4095 x 4097 is one pixel under the cap.
+    let mut canvas = SixelCanvas::with_size(2049, 4097);
+    assert!(canvas.put(4094, 0, 0b1, 0).is_some());
+    assert!(canvas.put(4095, 0, 0b1, 0).is_none());
+    assert!(canvas.put(0, 683, 0b1, 0).is_none());
+    assert!(decode_sixel(b"\"1;1;2049;4097!4096~", true).is_none());
+}
+
+#[test]
 #[ignore = "manual performance measurement"]
 fn benchmark_sixel_legitimate_image() {
     let image = b"#1;2;100;0;0!800~$#2;2;0;100;0!800@-".repeat(100);
@@ -138,6 +206,165 @@ fn kitty_compose_checks_frame_byte_lengths_before_indexing() {
     // pixel indexing, even though normal decoding validates these lengths.
     store.insert(1, u32::MAX, u32::MAX, vec![0; 4]);
     assert_eq!(run(&mut store, "Ga=c,i=1,r=1,c=1,w=1,h=1").as_deref(), Some("i=1;EINVAL:invalid frame dimensions"));
+}
+
+/// The unlocked work of a command that must have some.
+fn kitty_job(store: &mut Store, cmd: &str) -> KittyJob {
+    let (c, p) = parse_kitty(cmd.as_bytes()).unwrap();
+    match store.prepare_kitty(c, p, false) {
+        KittyPreparation::Job(job) => job,
+        KittyPreparation::Complete(_, reply) => panic!("{cmd} ran under the grid lock: {reply:?}"),
+    }
+}
+
+/// A 2x1 image with a red and a blue pixel, and a green second frame.
+fn two_frame_store() -> Store {
+    let mut store = Store::default();
+    store.insert(1, 2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    assert_eq!(run(&mut store, "Ga=f,i=1,f=24;AP8AAP8A").as_deref(), Some("i=1;OK"));
+    store
+}
+
+/// Pixel work under the grid lock blocks the UI thread. Preparing may only
+/// share the stored frames, and completing may only swap in the job's buffer.
+#[test]
+fn kitty_frames_are_composed_by_the_job_and_not_under_the_lock() {
+    // Command, frame it builds on, frame it writes (0-based), composed pixels.
+    let cases: [(&str, Option<usize>, usize, [u8; 8]); 4] = [
+        ("Ga=c,i=1,r=2,c=1,w=1,h=1", Some(0), 0, [0, 255, 0, 255, 0, 0, 255, 255]),
+        ("Ga=f,i=1,r=1,f=24,s=1;AP8A", Some(0), 0, [0, 255, 0, 255, 0, 0, 255, 255]),
+        ("Ga=f,i=1,c=1,f=24,s=1;AP8A", Some(0), 2, [0, 255, 0, 255, 0, 0, 255, 255]),
+        ("Ga=f,i=1,f=24,s=1;AP8A", None, 2, [0, 255, 0, 255, 0, 0, 0, 0]),
+    ];
+    for (cmd, base, target, composed) in cases {
+        let mut store = two_frame_store();
+        let stored = |s: &Store| {
+            let img = s.image(1).unwrap();
+            (0..img.frame_count()).map(|i| (img.frame(i).0, Arc::clone(img.frame(i).1))).collect::<Vec<_>>()
+        };
+        let before = stored(&store);
+        let job = kitty_job(&mut store, cmd);
+        let shared = match &job.work {
+            KittyWork::Compose(source, frame) => {
+                assert!(Arc::ptr_eq(source, &before[1].1), "{cmd}: source copied under the lock");
+                &frame.rgba
+            }
+            KittyWork::Frame(_, frame) => &frame.rgba,
+            KittyWork::Decode(_) => panic!("{cmd}: no frame"),
+        };
+        assert_eq!(shared.as_ref().map(Arc::as_ptr), base.map(|i| Arc::as_ptr(&before[i].1)), "{cmd}: base copied under the lock");
+
+        let (command, result) = job.run();
+        let Ok(KittyPixels::Frame(mut frame)) = result else { panic!("{cmd}: no composed frame") };
+        assert_eq!(frame.rgba[..], composed, "{cmd}");
+        let after = stored(&store);
+        assert!(after.len() == before.len() && after.iter().zip(&before).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1)), "{cmd}: stored before completion");
+
+        // Pixels no composition would give: they must arrive as they are.
+        frame.rgba = Arc::from([9u8; 8]);
+        let marker = Arc::clone(&frame.rgba);
+        let reply = store.finish_kitty(command, Ok(KittyPixels::Frame(frame)), false).1;
+        assert_eq!(reply.as_deref(), Some("i=1;OK"), "{cmd}");
+        let (key, rgba) = &stored(&store)[target];
+        assert!(Arc::ptr_eq(rgba, &marker), "{cmd}: composed or copied under the lock");
+        assert!(before.iter().all(|(old, _)| old != key), "{cmd}: the renderer needs a new key");
+        assert_eq!(store.bytes, store.image(1).unwrap().bytes(), "{cmd}");
+    }
+}
+
+/// An invalid command is answered at once: it must not copy or decode pixels
+/// only to be refused when it completes.
+#[test]
+fn invalid_kitty_frame_commands_are_refused_without_a_job() {
+    for (cmd, expected) in [
+        ("Ga=f,i=1,r=9,f=24;AP8AAP8A", "i=1;EINVAL:no such frame"),
+        ("Ga=f,i=7,f=24;AP8AAP8A", "i=7;ENOENT:image not found"),
+        ("Ga=c,i=1,r=9,c=1", "i=1;ENOENT:no such frame"),
+        ("Ga=c,i=1,r=2,c=1,x=1,w=2,h=1", "i=1;EINVAL:rectangle out of bounds"),
+    ] {
+        let mut store = two_frame_store();
+        let (c, p) = parse_kitty(cmd.as_bytes()).unwrap();
+        match store.prepare_kitty(c, p, false) {
+            KittyPreparation::Complete(outcome, reply) => {
+                assert!(matches!(outcome, KittyOutcome::None), "{cmd}");
+                assert_eq!(reply.as_deref(), Some(expected), "{cmd}");
+            }
+            KittyPreparation::Job(_) => panic!("{cmd} was queued as a job"),
+        }
+    }
+}
+
+/// The grid is unlocked while a job runs, so its image may be gone or another
+/// one by the time it completes.
+#[test]
+fn kitty_frame_completion_rechecks_the_image() {
+    let gone: fn(&mut Store) = |s| s.remove_image(1, true);
+    let no_frame: fn(&mut Store) = |s| { s.insert(1, 2, 1, vec![7; 8]); };
+    // As many bytes as the 2x1 image, in another shape.
+    let resized: fn(&mut Store) = |s| {
+        s.insert(1, 1, 2, vec![7; 8]);
+        run(s, "Ga=f,i=1,f=24;AP8AAP8A");
+    };
+    for (cmd, change, error) in [
+        ("Ga=c,i=1,r=1,c=2,w=1,h=1", gone, "ENOENT:image not found"),
+        ("Ga=c,i=1,r=1,c=2,w=1,h=1", no_frame, "ENOENT:no such frame"),
+        ("Ga=c,i=1,r=1,c=2,w=1,h=1", resized, "EINVAL:invalid frame dimensions"),
+        ("Ga=f,i=1,r=2,f=24;AP8AAP8A", gone, "ENOENT:image not found"),
+        ("Ga=f,i=1,r=2,f=24;AP8AAP8A", no_frame, "EINVAL:no such frame"),
+        ("Ga=f,i=1,r=2,f=24;AP8AAP8A", resized, "EINVAL:invalid frame dimensions"),
+        ("Ga=f,i=1,f=24;AP8AAP8A", resized, "EINVAL:invalid frame dimensions"),
+    ] {
+        let mut store = two_frame_store();
+        let (command, result) = kitty_job(&mut store, cmd).run();
+        change(&mut store);
+        let pixels = |s: &Store| s.image(1).map(|img| (0..img.frame_count()).map(|i| img.frame(i).1.to_vec()).collect::<Vec<_>>());
+        let (before, bytes) = (pixels(&store), store.bytes);
+        let reply = store.finish_kitty(command, result, false).1;
+        assert_eq!(reply, Some(format!("i=1;{error}")), "{cmd}");
+        assert_eq!((pixels(&store), store.bytes), (before, bytes), "{cmd}: {error}");
+    }
+}
+
+#[test]
+fn kitty_frame_limit_holds_at_completion() {
+    let mut store = two_frame_store();
+    let (command, result) = kitty_job(&mut store, "Ga=f,i=1,f=24;AP8AAP8A").run();
+    while store.image(1).unwrap().frames.len() < MAX_ANIMATION_FRAMES {
+        assert_eq!(run(&mut store, "Ga=f,i=1,f=24;AP8AAP8A").as_deref(), Some("i=1;OK"));
+    }
+    let bytes = store.bytes;
+    assert_eq!(store.finish_kitty(command, result, false).1.as_deref(), Some("i=1;EBIG:too many animation frames"));
+    assert_eq!((store.image(1).unwrap().frames.len(), store.bytes), (MAX_ANIMATION_FRAMES, bytes));
+}
+
+/// Overlapping rectangles of one frame: every pixel read is the original one,
+/// not one this command already wrote.
+#[test]
+fn kitty_compose_within_a_frame_reads_the_original_pixels() {
+    let mut store = Store::default();
+    let grey = |values: [u8; 9]| values.into_iter().flat_map(|v| [v, v, v, 255]).collect::<Vec<u8>>();
+    for (rectangles, moved) in [
+        ("X=0,Y=0,x=1,y=1", [1, 2, 3, 4, 1, 2, 7, 4, 5]),
+        ("X=1,Y=1,x=0,y=0", [5, 6, 3, 8, 9, 6, 7, 8, 9]),
+    ] {
+        for mode in ["C=1", "C=0"] {
+            store.insert(1, 3, 3, grey([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+            assert_eq!(run(&mut store, &format!("Ga=c,i=1,r=1,c=1,{rectangles},w=2,h=2,{mode}")).as_deref(), Some("i=1;OK"));
+            assert_eq!(store.image(1).unwrap().rgba[..], grey(moved), "{rectangles},{mode}");
+        }
+    }
+}
+
+#[test]
+fn kitty_frame_data_is_clipped_to_the_image() {
+    let mut store = two_frame_store();
+    let original = store.image(1).unwrap().rgba.to_vec();
+    for outside in ["x=2", "x=4294967295", "y=1", "y=4294967295", "x=4294967295,y=4294967295"] {
+        assert_eq!(run(&mut store, &format!("Ga=f,i=1,r=1,f=24,{outside};AP8AAP8A")).as_deref(), Some("i=1;OK"), "{outside}");
+        assert_eq!(store.image(1).unwrap().rgba[..], original, "{outside}");
+    }
+    assert_eq!(run(&mut store, "Ga=f,i=1,r=1,f=24,x=1;AP8AAP8A").as_deref(), Some("i=1;OK"));
+    assert_eq!(store.image(1).unwrap().rgba[..], [255, 0, 0, 255, 0, 255, 0, 255]);
 }
 
 #[test]
@@ -1002,4 +1229,32 @@ fn a_virtual_placement_on_one_screen_keeps_the_other_screens() {
     assert_eq!(store.virtuals.len(), 2);
     store.place_virtual(virt(true));
     assert_eq!(store.virtuals.len(), 2, "same id on the same screen still replaces");
+}
+
+#[test]
+fn next_scroll_frees_an_image_orphaned_by_a_placement_cap() {
+    let mut store = Store::default();
+    let shown = store.insert(1, 1, 1, vec![0; 4]);
+    let regular = store.insert(0, 1, 1, vec![0; 4]);
+    let virtual_only = store.insert(0, 1, 1, vec![0; 4]);
+    let at = |image_id| Placement { image_id, placement_id: 0, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false };
+    let virtual_of = |image_id, placement_id| VirtualPlacement { image_id, placement_id, cols: 1, rows: 1, z: 0, alt: false };
+    // Oldest entries of both lists, so the next cap drain drops them.
+    store.place(at(regular));
+    store.place_virtual(virtual_of(virtual_only, 1));
+    for _ in 1..MAX_PLACEMENTS {
+        store.place(at(shown));
+    }
+    for i in 1..MAX_VIRTUALS {
+        store.place_virtual(virtual_of(shown, i as u32 + 1));
+    }
+    // `prune(0)` is a scroll on which nothing expires.
+    store.prune(0);
+    store.place(at(shown));
+    store.prune(0);
+    assert!(store.image(regular).is_none(), "regular cap");
+    assert!(store.image(virtual_only).is_some(), "still has its virtual placement");
+    store.place_virtual(virtual_of(shown, 0));
+    store.prune(0);
+    assert!(store.image(virtual_only).is_none(), "virtual cap");
 }

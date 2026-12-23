@@ -111,6 +111,12 @@ pub struct Store {
     pub(super) next_auto_id: u32,
     /// A chunked Kitty transmission in progress (`m=1`), with last activity timestamp.
     pub(super) pending: Option<(KittyCommand, Vec<u8>, Instant)>,
+    /// An auto-id image may have lost its last placement outside a full
+    /// prune, so the next scroll has to look for it.
+    pub(super) orphans: bool,
+    /// Test-only: searches run for dead auto-id images.
+    #[cfg(test)]
+    pub(crate) scans: usize,
 }
 
 impl Store {
@@ -133,6 +139,8 @@ impl Store {
         img.auto = is_auto;
         self.images.insert(id, img);
         self.order.push(id);
+        // Nothing shows it yet, and it may never be placed.
+        self.orphans |= is_auto;
         self.evict();
         id
     }
@@ -194,6 +202,7 @@ impl Store {
         if self.placements.len() >= MAX_PLACEMENTS {
             // Drop the oldest in one batch so a flood stays amortized O(1).
             self.placements.drain(..MAX_PLACEMENTS / 8);
+            self.orphans = true;
         }
         self.placements.push(p);
     }
@@ -204,6 +213,7 @@ impl Store {
         self.virtuals.retain(|q| !(q.image_id == v.image_id && q.placement_id == v.placement_id && q.alt == v.alt));
         if self.virtuals.len() >= MAX_VIRTUALS {
             self.virtuals.drain(..MAX_VIRTUALS / 8);
+            self.orphans = true;
         }
         self.virtuals.push(v);
     }
@@ -218,10 +228,7 @@ impl Store {
     /// Free the images transmitted on screen `alt` (only image `only`, if
     /// given) that no placement or virtual placement shows.
     pub(super) fn free_unshown(&mut self, alt: bool, only: Option<u32>) {
-        // Sorted once so the check stays O(n log n) under the grid lock.
-        let mut shown: Vec<u32> = self.placements.iter().map(|p| p.image_id).chain(self.virtuals.iter().map(|v| v.image_id)).collect();
-        shown.sort_unstable();
-        shown.dedup();
+        let shown = self.shown_ids();
         let unused: Vec<u32> = self
             .images
             .iter()
@@ -243,26 +250,46 @@ impl Store {
         self.prune_dead_auto_ids();
     }
 
+    /// Ids some placement or virtual placement shows, sorted so that looking
+    /// images up stays O(n log n) under the grid lock.
+    fn shown_ids(&self) -> Vec<u32> {
+        let mut shown: Vec<u32> = self.placements.iter().map(|p| p.image_id).chain(self.virtuals.iter().map(|v| v.image_id)).collect();
+        shown.sort_unstable();
+        shown.dedup();
+        shown
+    }
+
     /// Prune any auto-assigned images that have no remaining regular or
     /// virtual placements.
     pub fn prune_dead_auto_ids(&mut self) {
-        let dead: Vec<u32> = self
-            .images
-            .iter()
-            .filter(|(_, img)| img.auto)
-            .map(|(&id, _)| id)
-            .filter(|&id| !self.placements.iter().any(|p| p.image_id == id) && !self.virtuals.iter().any(|v| v.image_id == id))
-            .collect();
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        self.orphans = false;
+        let shown = self.shown_ids();
+        let dead: Vec<u32> =
+            self.images.iter().filter(|&(id, img)| img.auto && shown.binary_search(id).is_err()).map(|(&id, _)| id).collect();
         for id in dead {
             self.remove_image(id, false);
+        }
+    }
+
+    /// [`Self::prune_dead_auto_ids`] for scrolls and screen clears, which can
+    /// run on every line of output: it only searches if the caller removed a
+    /// placement, or an image was orphaned earlier.
+    fn prune_if_orphaned(&mut self, removed: bool) {
+        if removed || self.orphans {
+            self.prune_dead_auto_ids();
         }
     }
 
     /// Drop placements that scrolled out of the scrollback, and images no
     /// placement shows that were only ever meant for display.
     pub fn prune(&mut self, first_line: usize) {
+        let before = self.placements.len();
         self.placements.retain(|p| p.alt || p.line + p.rows > first_line);
-        self.prune_dead_auto_ids();
+        self.prune_if_orphaned(self.placements.len() != before);
     }
 
     /// Placements visible in `top..top + rows` on the current screen.
@@ -292,8 +319,9 @@ impl Store {
 
     /// Remove the placements covering any of `lines` (screen clears).
     pub fn delete_lines(&mut self, lines: std::ops::Range<usize>, alt: bool) {
+        let before = self.placements.len();
         self.placements.retain(|p| p.alt != alt || p.line + p.rows <= lines.start || p.line >= lines.end);
-        self.prune_dead_auto_ids();
+        self.prune_if_orphaned(self.placements.len() != before);
     }
 
     /// Scroll alternate-screen placements in region `top_line..=bot_line` up by `n` lines.
@@ -302,6 +330,7 @@ impl Store {
         if n == 0 {
             return;
         }
+        let before = self.placements.len();
         self.placements.retain_mut(|p| {
             if !p.alt {
                 return true;
@@ -328,7 +357,7 @@ impl Store {
                 true
             }
         });
-        self.prune_dead_auto_ids();
+        self.prune_if_orphaned(self.placements.len() != before);
     }
 
     /// Scroll alternate-screen placements in region `top_line..=bot_line` down by `n` lines.
@@ -336,6 +365,7 @@ impl Store {
         if n == 0 {
             return;
         }
+        let before = self.placements.len();
         self.placements.retain_mut(|p| {
             if !p.alt {
                 return true;
@@ -358,6 +388,6 @@ impl Store {
             }
             p.rows > 0 && p.src[3] > 0
         });
-        self.prune_dead_auto_ids();
+        self.prune_if_orphaned(self.placements.len() != before);
     }
 }

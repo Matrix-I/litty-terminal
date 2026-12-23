@@ -1,6 +1,6 @@
 //! Inline images: Kitty graphics APC dispatch, Sixel completion, placements,
 //! Unicode placeholders (virtual placements) and per-frame visible draws.
-//! Decoding runs off the grid lock (`ImageJob::decode`, see `pty::feed_output`).
+//! Decoding and frame composition run off the grid lock (`ImageJob::decode`, see `pty::feed_output`).
 
 use super::*;
 use super::colors::palette_with;
@@ -9,21 +9,21 @@ use super::colors::palette_with;
 /// bytes. No grid reference is retained while decoding.
 pub(crate) enum ImageJob {
     Sixel(Vec<u8>, bool),
-    Kitty(crate::terminal::graphics::KittyCommand, Vec<u8>),
+    Kitty(crate::terminal::graphics::KittyJob),
 }
 
 pub(crate) enum ImageCompletion {
     Sixel(Option<(u32, u32, Vec<u8>)>),
-    Kitty(crate::terminal::graphics::KittyCommand, crate::terminal::graphics::DecodedImage),
+    Kitty(crate::terminal::graphics::KittyCommand, crate::terminal::graphics::KittyResult),
 }
 
 impl ImageJob {
     pub(crate) fn decode(self) -> ImageCompletion {
         match self {
             Self::Sixel(data, transparent) => ImageCompletion::Sixel(crate::terminal::graphics::decode_sixel(&data, transparent)),
-            Self::Kitty(cmd, data) => {
-                let decoded = crate::terminal::graphics::decode_kitty(&cmd, &data);
-                ImageCompletion::Kitty(cmd, decoded)
+            Self::Kitty(job) => {
+                let (cmd, result) = job.run();
+                ImageCompletion::Kitty(cmd, result)
             }
         }
     }
@@ -35,7 +35,7 @@ impl Grid {
         if let Some((cmd, payload)) = crate::terminal::graphics::parse_kitty(&body) {
             match self.graphics.prepare_kitty(cmd.clone(), payload, self.alt_active) {
                 crate::terminal::graphics::KittyPreparation::Complete(outcome, reply) => self.apply_kitty(&cmd, outcome, reply),
-                crate::terminal::graphics::KittyPreparation::Decode(cmd, data) => self.queue_image(ImageJob::Kitty(cmd, data)),
+                crate::terminal::graphics::KittyPreparation::Job(job) => self.queue_image(ImageJob::Kitty(job)),
             }
         }
         // Keep the buffer's capacity only for ordinary-sized chunks.
@@ -58,8 +58,8 @@ impl Grid {
                 self.place_image(id, [0, 0, w, h], 0, 0, 0, 0, false, true);
             }
             ImageCompletion::Sixel(None) => {},
-            ImageCompletion::Kitty(cmd, decoded) => {
-                let (outcome, reply) = self.graphics.finish_kitty(cmd.clone(), decoded, self.alt_active);
+            ImageCompletion::Kitty(cmd, result) => {
+                let (outcome, reply) = self.graphics.finish_kitty(cmd.clone(), result, self.alt_active);
                 self.apply_kitty(&cmd, outcome, reply);
             }
         }

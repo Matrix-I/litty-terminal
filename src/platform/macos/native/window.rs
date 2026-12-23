@@ -10,7 +10,7 @@ use crate::platform::gui::{
     CursorIcon, LogicalPosition, LogicalSize, Monitor, PhysicalPosition, PhysicalSize,
     RawHandle, ResizeDirection, Theme, Unsupported, WindowEvent, WindowId, WindowSpec,
 };
-use super::view::ensure_litty_view_class;
+use super::view::{ensure_litty_view_class, set_ime_area};
 
 static DELEGATE_CLASS_REGISTERED: Once = Once::new();
 static mut SHARED_DELEGATE: Id = std::ptr::null_mut();
@@ -683,7 +683,13 @@ impl NativeWindow {
 
     pub fn set_ime_allowed(&self, _allowed: bool) {}
 
-    pub fn set_ime_cursor_area(&self, _position: PhysicalPosition<f64>, _size: PhysicalSize<f64>) {}
+    /// `position` and `size` are the text cursor's cell in buffer pixels, top-left
+    /// origin of the content view.
+    pub fn set_ime_cursor_area(&self, position: PhysicalPosition<f64>, size: PhysicalSize<f64>) {
+        let area = ime_area_in_points(position, size, self.scale_factor());
+        // SAFETY: self.inner.ns_view is the live LittyView (released only in Drop), messaged on the main thread.
+        unsafe { set_ime_area(self.inner.ns_view, area) }
+    }
 
     pub fn request_attention(&self, requested: bool) {
         let Some(kind) = attention_request_kind(requested) else { return };
@@ -802,9 +808,103 @@ pub fn allocate_window_id() -> WindowId {
     WindowId::from_raw(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Buffer pixels to view points; `LittyView` is flipped, so the origin stays top-left.
+fn ime_area_in_points(position: PhysicalPosition<f64>, size: PhysicalSize<f64>, scale: f64) -> NSRect {
+    NSRect { x: position.x / scale, y: position.y / scale, w: size.width / scale, h: size.height / scale }
+}
+
+/// Run by the `native_activation` executable: `NSWindow` needs the main thread.
+/// The window is never shown.
+#[cfg(test)]
+pub(crate) fn assert_the_ime_candidate_rect_follows_the_cursor() {
+    use super::view::{NSRange, NS_NOT_FOUND};
+    // SAFETY: main thread per the harness; sharedApplication takes no arguments.
+    unsafe { shared_application() }.expect("NSApplication");
+    let window = NativeWindow::create(&WindowSpec {
+        title: "ime",
+        decorations: true,
+        visible: false,
+        transparent: false,
+        inner_size: LogicalSize::new(600.0, 400.0),
+        position: Some(LogicalPosition::new(120.0, 90.0)),
+    })
+    .expect("window");
+    let scale = window.scale_factor();
+    let (ns_window, ns_view) = (window.inner.ns_window, window.inner.ns_view);
+    let first_rect = |view: Id, actual: *mut NSRange| {
+        // SAFETY: the view is a live LittyView, on the main thread; the signature matches its method, and `actual` is NULL or a range that outlives the call.
+        unsafe {
+            msg_send!(
+                view,
+                c"firstRectForCharacterRange:actualRange:",
+                NSRange { location: 3, length: 2 } => NSRange,
+                actual => *mut NSRange
+                ; -> NSRect
+            )
+        }
+    };
+    let frame = || {
+        // SAFETY: the window is live, on the main thread.
+        unsafe { msg_send!(ns_window, c"frame"; -> NSRect) }
+    };
+    let assert_rect = |when: &str, want: NSRect, got: NSRect| {
+        let want = [want.x, want.y, want.w, want.h];
+        let got = [got.x, got.y, got.w, got.h];
+        assert!(
+            want.iter().zip(got).all(|(a, b)| (a - b).abs() < 0.01),
+            "IME candidate rect {when} (scale {scale}): want [x, y, w, h] {want:?}, got {got:?}"
+        );
+    };
+    assert_rect("before any area is set", frame(), first_rect(ns_view, std::ptr::null_mut()));
+
+    // A cell in buffer pixels, top-left origin, as `render_active` passes it.
+    let check = |when: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+        // SAFETY: the window is live, on the main thread; the signature matches AppKit's.
+        let content = unsafe { msg_send!(ns_window, c"contentRectForFrameRect:", frame() => NSRect; -> NSRect) };
+        // Screen coordinates are in points with a bottom-left origin.
+        let want = NSRect { x: content.x + x / scale, y: content.y + content.h - (y + h) / scale, w: w / scale, h: h / scale };
+        let mut actual = NSRange { location: NS_NOT_FOUND, length: 0 };
+        assert_rect(when, want, first_rect(ns_view, &mut actual));
+        assert_eq!((actual.location, actual.length), (3, 2), "actualRange {when}");
+        assert_rect(when, want, first_rect(ns_view, std::ptr::null_mut()));
+    };
+    let set = |(x, y, w, h): (f64, f64, f64, f64)| {
+        window.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
+    };
+    let first = (36.0, 74.0, 18.0, 36.0);
+    set(first);
+    check("after set_ime_cursor_area", first);
+    let second = (90.0, 146.0, 36.0, 36.0);
+    set(second);
+    check("after the cursor moved", second);
+    // SAFETY: the window is live, on the main thread.
+    unsafe { msg_send!(ns_window, c"setFrameOrigin:", NSPoint { x: 200.0, y: 150.0 } => NSPoint) };
+    check("after the window moved", second);
+
+    // A view in no window has no place on the screen.
+    // SAFETY: LittyView is registered (NativeWindow::create); alloc/init gives an owned view, released once after its last use.
+    unsafe {
+        let detached = msg_send!(msg_send!(class(c"LittyView").expect("LittyView"), c"alloc"; -> Id), c"init"; -> Id);
+        assert_rect("without a window", NSRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, first_rect(detached, std::ptr::null_mut()));
+        msg_send!(detached, c"release");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ime_area_is_converted_from_pixels_to_points() {
+        for scale in [1.0, 1.5, 2.0] {
+            let got = ime_area_in_points(PhysicalPosition::new(36.0, 75.0), PhysicalSize::new(18.0, 36.0), scale);
+            assert_eq!(
+                (got.x, got.y, got.w, got.h),
+                (36.0 / scale, 75.0 / scale, 18.0 / scale, 36.0 / scale),
+                "scale {scale}"
+            );
+        }
+    }
 
     #[test]
     fn concurrent_callers_all_see_the_window_delegate_registered() {

@@ -3,8 +3,10 @@
 //! (`t=d`) transmission is accepted; file, temporary file and shared memory
 //! media are refused (see `UNSUPPORTED_MEDIUM`).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::animation::{BaseFrame, ComposedFrame};
 use super::store::Store;
 use super::{MAX_PIXELS, MAX_SIDE, STORE_LIMIT};
 
@@ -100,11 +102,51 @@ pub enum KittyOutcome {
     Place { id: u32 },
 }
 
-pub(crate) type DecodedImage = Result<(u32, u32, Vec<u8>), String>;
+type DecodedImage = Result<(u32, u32, Vec<u8>), String>;
 
 pub(crate) enum KittyPreparation {
     Complete(KittyOutcome, Option<String>),
-    Decode(KittyCommand, Vec<u8>),
+    Job(KittyJob),
+}
+
+/// The pixel work of a command, which runs without the grid lock.
+pub(crate) struct KittyJob {
+    pub(super) cmd: KittyCommand,
+    pub(super) work: KittyWork,
+}
+
+pub(super) enum KittyWork {
+    /// `a=t`, `a=T`, `a=q`: decode the payload.
+    Decode(Vec<u8>),
+    /// `a=f`: decode the payload and put it on the frame.
+    Frame(Vec<u8>, BaseFrame),
+    /// `a=c`: copy a rectangle of these pixels to the frame.
+    Compose(Arc<[u8]>, BaseFrame),
+}
+
+/// What a [`KittyJob`] made, or its error reply.
+pub(crate) type KittyResult = Result<KittyPixels, String>;
+
+pub(crate) enum KittyPixels {
+    /// Width, height and RGBA of a transmitted image.
+    Image(u32, u32, Vec<u8>),
+    Frame(ComposedFrame),
+}
+
+impl KittyJob {
+    pub(crate) fn run(self) -> (KittyCommand, KittyResult) {
+        let KittyJob { mut cmd, work } = self;
+        let result = match work {
+            KittyWork::Decode(data) => decode_kitty(&cmd, &data).map(|(w, h, rgba)| KittyPixels::Image(w, h, rgba)),
+            KittyWork::Frame(data, base) => {
+                if cmd.width == 0 { cmd.width = base.width; }
+                if cmd.height == 0 { cmd.height = base.height; }
+                decode_kitty(&cmd, &data).map(|decoded| KittyPixels::Frame(base.overlay(&cmd, decoded)))
+            }
+            KittyWork::Compose(source, base) => Ok(KittyPixels::Frame(base.copy_from(&cmd, &source))),
+        };
+        (cmd, result)
+    }
 }
 
 fn kitty_reply(c: &KittyCommand, msg: &str) -> Option<String> {
@@ -135,14 +177,15 @@ impl Store {
     pub fn kitty_on(&mut self, cmd: KittyCommand, payload: &[u8], alt: bool) -> (KittyOutcome, Option<String>) {
         match self.prepare_kitty(cmd, payload, alt) {
             KittyPreparation::Complete(outcome, reply) => (outcome, reply),
-            KittyPreparation::Decode(cmd, data) => {
-                let decoded = decode_kitty(&cmd, &data);
-                self.finish_kitty(cmd, decoded, alt)
+            KittyPreparation::Job(job) => {
+                let (cmd, result) = job.run();
+                self.finish_kitty(cmd, result, alt)
             }
         }
     }
 
-    /// Assemble chunks under the grid lock; the returned decode runs without it.
+    /// Assemble chunks and check the command under the grid lock; the returned
+    /// job runs without it.
     /// `alt`: the alternate screen is active (scopes deletions).
     pub(crate) fn prepare_kitty(&mut self, cmd: KittyCommand, payload: &[u8], alt: bool) -> KittyPreparation {
         // Abandoned chunked transmission timeout: free buffers if sender stalled > 5s.
@@ -175,68 +218,69 @@ impl Store {
             }
             _ => (cmd, payload.to_vec()),
         };
-        if matches!(cmd.action, b't' | b'T' | b'q' | b'f') {
-            let mut cmd = cmd;
-            if cmd.action == b'f' {
-                let Some(img) = self.images.get(&cmd.id) else {
-                    return KittyPreparation::Complete(KittyOutcome::None, kitty_reply(&cmd, "ENOENT:image not found"));
-                };
-                if cmd.width == 0 { cmd.width = img.width; }
-                if cmd.height == 0 { cmd.height = img.height; }
+        let work = match cmd.action {
+            b't' | b'T' | b'q' => Ok(KittyWork::Decode(data)),
+            b'f' => self.prepare_frame(&cmd).map(|base| KittyWork::Frame(data, base)),
+            b'c' => self.prepare_compose(&cmd).map(|(source, base)| KittyWork::Compose(source, base)),
+            _ => {
+                let (outcome, reply) = self.run_kitty(&cmd, alt);
+                return KittyPreparation::Complete(outcome, reply);
             }
-            return KittyPreparation::Decode(cmd, data);
+        };
+        match work {
+            Ok(work) => KittyPreparation::Job(KittyJob { cmd, work }),
+            Err(e) => KittyPreparation::Complete(KittyOutcome::None, kitty_reply(&cmd, &e)),
         }
-        let (outcome, reply) = self.finish_kitty(cmd, Err(String::new()), alt);
-        KittyPreparation::Complete(outcome, reply)
     }
 
-    pub(crate) fn finish_kitty(&mut self, cmd: KittyCommand, decoded: DecodedImage, alt: bool) -> (KittyOutcome, Option<String>) {
-        match cmd.action {
-            b't' | b'T' | b'q' => match decoded {
-                Ok((w, h, rgba)) => {
-                    if cmd.action == b'q' {
-                        return (KittyOutcome::None, kitty_reply(&cmd, "OK"));
-                    }
-                    let id = self.insert(cmd.id, w, h, rgba);
-                    if let Some(img) = self.images.get_mut(&id) {
-                        img.alt = alt;
-                    }
-                    let out = if cmd.action == b'T' { KittyOutcome::Place { id } } else { KittyOutcome::None };
-                    let mut reply_cmd = cmd;
-                    if reply_cmd.number != 0 {
-                        reply_cmd.id = id;
-                    }
-                    (out, kitty_reply(&reply_cmd, "OK"))
+    /// Store what a [`KittyJob`] made, under the grid lock.
+    pub(crate) fn finish_kitty(&mut self, cmd: KittyCommand, result: KittyResult, alt: bool) -> (KittyOutcome, Option<String>) {
+        match result {
+            Ok(KittyPixels::Image(w, h, rgba)) => {
+                if cmd.action == b'q' {
+                    return (KittyOutcome::None, kitty_reply(&cmd, "OK"));
                 }
+                let id = self.insert(cmd.id, w, h, rgba);
+                if let Some(img) = self.images.get_mut(&id) {
+                    img.alt = alt;
+                }
+                let out = if cmd.action == b'T' { KittyOutcome::Place { id } } else { KittyOutcome::None };
+                let mut reply_cmd = cmd;
+                if reply_cmd.number != 0 {
+                    reply_cmd.id = id;
+                }
+                (out, kitty_reply(&reply_cmd, "OK"))
+            }
+            Ok(KittyPixels::Frame(frame)) => match self.finish_frame(&cmd, frame) {
+                Ok(()) => (KittyOutcome::None, kitty_reply(&cmd, "OK")),
                 Err(e) => (KittyOutcome::None, kitty_reply(&cmd, &e)),
             },
+            Err(e) => (KittyOutcome::None, kitty_reply(&cmd, &e)),
+        }
+    }
+
+    /// The commands without pixel work, run at once under the grid lock.
+    fn run_kitty(&mut self, cmd: &KittyCommand, alt: bool) -> (KittyOutcome, Option<String>) {
+        match cmd.action {
             b'p' => {
                 if self.images.contains_key(&cmd.id) {
-                    (KittyOutcome::Place { id: cmd.id }, kitty_reply(&cmd, "OK"))
+                    (KittyOutcome::Place { id: cmd.id }, kitty_reply(cmd, "OK"))
                 } else {
-                    (KittyOutcome::None, kitty_reply(&cmd, "ENOENT:image not found"))
+                    (KittyOutcome::None, kitty_reply(cmd, "ENOENT:image not found"))
                 }
             }
             b'd' => {
                 if !matches!(cmd.delete, 0 | b'a' | b'A' | b'i' | b'I') {
-                    return (KittyOutcome::None, kitty_reply(&cmd, "EINVAL:unsupported delete selector"));
+                    return (KittyOutcome::None, kitty_reply(cmd, "EINVAL:unsupported delete selector"));
                 }
-                self.kitty_delete(&cmd, alt);
+                self.kitty_delete(cmd, alt);
                 (KittyOutcome::None, None)
             }
-            b'f' => match self.kitty_frame(&cmd, decoded) {
-                Ok(()) => (KittyOutcome::None, kitty_reply(&cmd, "OK")),
-                Err(e) => (KittyOutcome::None, kitty_reply(&cmd, &e)),
+            b'a' => match self.kitty_animate(cmd, Instant::now()) {
+                Ok(()) => (KittyOutcome::None, kitty_reply(cmd, "OK")),
+                Err(e) => (KittyOutcome::None, kitty_reply(cmd, &e)),
             },
-            b'c' => match self.kitty_compose(&cmd) {
-                Ok(()) => (KittyOutcome::None, kitty_reply(&cmd, "OK")),
-                Err(e) => (KittyOutcome::None, kitty_reply(&cmd, &e)),
-            },
-            b'a' => match self.kitty_animate(&cmd, Instant::now()) {
-                Ok(()) => (KittyOutcome::None, kitty_reply(&cmd, "OK")),
-                Err(e) => (KittyOutcome::None, kitty_reply(&cmd, &e)),
-            },
-            _ => (KittyOutcome::None, kitty_reply(&cmd, "EINVAL:unsupported action")),
+            _ => (KittyOutcome::None, kitty_reply(cmd, "EINVAL:unsupported action")),
         }
     }
 
@@ -254,6 +298,8 @@ impl Store {
         };
         self.placements.retain(|p| p.alt != alt || !hit(p.image_id, p.placement_id));
         self.virtuals.retain(|v| v.alt != alt || !hit(v.image_id, v.placement_id));
+        // Lowercase leaves auto-id images for the next scroll to collect.
+        self.orphans = true;
         if selector.is_ascii_uppercase() {
             self.free_unshown(alt, (selector == b'I').then_some(id));
         }
