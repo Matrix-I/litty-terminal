@@ -77,6 +77,11 @@ impl Perform for Grid {
         };
         let private = intermediates.first() == Some(&b'?');
         let (rows, cols) = (self.rows, self.cols);
+        // Before the reset below: REP continues from a pending wrap.
+        if action == 'b' && intermediates.is_empty() {
+            self.repeat_previous(arg(0, 1));
+            return;
+        }
         self.wrap_pending = false;
 
         match action {

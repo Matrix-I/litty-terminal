@@ -105,6 +105,11 @@ fn colors_links_and_modes_match() {
 }
 
 #[test]
+fn repeated_characters_match_across_chunks() {
+    check("ab\x1b[3bcdefgh\x1b[30b\r\n中\x1b[12bxyz\x1b[0b plain tail text");
+}
+
+#[test]
 fn overwriting_wide_glyphs_clears_the_orphaned_half() {
     for n in 1..=7 {
         check(&format!("漢字漢字漢字\r{}", "a".repeat(n)));
