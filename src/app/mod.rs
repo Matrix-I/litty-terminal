@@ -344,7 +344,7 @@ impl EventHandler<AppEvent> for App {
                 eprintln!("litty: cannot run the -e program: {error}");
                 std::process::exit(126);
             }
-            Err(error) => { eprintln!("litty: cannot create initial window: {}", error.kind()); std::process::exit(1); }
+            Err(error) => { eprintln!("litty: cannot create initial window: {error}"); std::process::exit(1); }
         };
         self.windows.push(state);
 

@@ -139,6 +139,17 @@ fn wait_gui(mut command: Command) -> std::process::Output {
 }
 
 #[test]
+fn a_window_that_cannot_open_says_why() {
+    let sandbox = sandbox("no-display");
+    let mut command = gui_command(&sandbox, &sandbox.0.join("work"), &["true"]);
+    command.env_remove("DISPLAY");
+    let out = wait_gui(command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("litty: cannot create initial window: could not open an X11 window"), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+}
+
+#[test]
 #[ignore = "needs a display; CI runs it under Xvfb"]
 fn the_program_runs_in_the_launch_directory_and_litty_exits_after_it() {
     let sandbox = sandbox("run");
