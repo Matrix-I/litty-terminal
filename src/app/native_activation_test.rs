@@ -282,6 +282,7 @@ pub(crate) fn run() {
             std::process::exit(2);
         }
     });
+    platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
     assert_terminate_keeps_the_exec_status();
     assert_an_exec_run_ends_with_its_program();
     platform::capture_startup_activation();
