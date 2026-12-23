@@ -261,12 +261,26 @@ fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
 }
 
 /// Rule 5: `(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{4,})`
+///
+/// A quoted name, as in JSON, matches only with a quoted value on the same line:
+/// `(?i)(?<q>\\?["'])<name>\k<q>[ \t]*[=:][ \t]*<value>`, where `<value>` is quoted
+/// with `"` or `'` and escaped like the name (`\"` is JSON inside a shell string).
+/// Bare values are left out: `null`, `true` and numbers are not secrets, and
+/// taking `{password:` as the value of `"secret"` would leave the nested one.
+///
+/// Escaped quotes do not end a quoted value. That reading, and the quoted name,
+/// only add to what the regex above removes: `resume` moves as it would without
+/// them, and overlapping values merge into one replacement. Quoted names are
+/// looked for before `resume` too, since `secrets:` takes the `"db_password"` on
+/// the next line as its value.
 fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
     let mut last_copy = 0;
     let mut hits = 0;
     let mut i = 0;
+    // Unquoted names before this are part of a value.
+    let mut resume = 0;
 
     let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
 
@@ -278,27 +292,39 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 key_end += 1;
             }
             if has_secret_keyword(&bytes[key_start..key_end]) {
+                let mut replace = |start: usize, end: usize| {
+                    if start < last_copy {
+                        last_copy = last_copy.max(end);
+                        return;
+                    }
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[last_copy..start]);
+                    buf.push_str("[REDACTED:secret]");
+                    last_copy = end;
+                    hits += 1;
+                };
+                if let Some((start, end)) = quoted_name_value(text, key_start, key_end)
+                    && !is_replaced(&text[start..end])
+                {
+                    replace(start, end);
+                }
                 let mut sep = key_end;
                 while sep < bytes.len() && bytes[sep].is_ascii_whitespace() {
                     sep += 1;
                 }
-                if sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
+                if key_start >= resume && sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
                     sep += 1;
                     while sep < bytes.len() && bytes[sep].is_ascii_whitespace() {
                         sep += 1;
                     }
-                    if let Some(val_end) = parse_assignment_value(text, sep) {
-                        let full_match = &text[key_start..val_end];
-                        if !full_match.contains("[REDACTED:") {
-                            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                            buf.push_str(&text[last_copy..sep]);
-                            buf.push_str("[REDACTED:secret]");
-                            last_copy = val_end;
-                            hits += 1;
-                        }
-                        i = val_end;
-                        continue;
+                    let plain_end = parse_assignment_value(text, sep);
+                    let full_end = plain_end.max(quoted_value_end(text, sep, false));
+                    if let Some(end) = full_end
+                        && !text[key_start..plain_end.unwrap_or(end)].contains("[REDACTED:")
+                    {
+                        replace(sep, end);
                     }
+                    resume = plain_end.unwrap_or(resume);
                 }
             }
             i = key_end;
@@ -326,6 +352,86 @@ fn has_secret_keyword(ident: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// The range of the quoted value assigned to the name at `key_start..key_end`
+/// when that name is itself quoted.
+fn quoted_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+    const QUOTES: [&[u8]; 4] = [b"\"", b"'", b"\\\"", b"\\'"];
+    let bytes = text.as_bytes();
+    let quote = QUOTES
+        .into_iter()
+        .find(|q| bytes[..key_start].ends_with(q) && bytes[key_end..].starts_with(q))?;
+    let skip_blanks = |mut at: usize| {
+        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+        at
+    };
+    let sep = skip_blanks(key_end + quote.len());
+    if !matches!(bytes.get(sep), Some(b'=' | b':')) {
+        return None;
+    }
+    let start = skip_blanks(sep + 1);
+    Some((start, quoted_value_end(text, start, quote.len() == 2)?))
+}
+
+/// Whether an earlier rule left nothing of this quoted value but its marker,
+/// after `Bearer ` for that rule.
+fn is_replaced(value: &str) -> bool {
+    let inner = value.trim_matches(['\\', '"', '\'']);
+    let inner = match inner.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim_ascii_start(),
+        _ => inner,
+    };
+    inner
+        .strip_prefix("[REDACTED:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+}
+
+/// End of the quoted value at `start`, which has at least four characters and
+/// closes on its line. Escaped quotes inside it are skipped, unless that finds
+/// no end (`"C:\dir\"`): then the first of them closes it. With `escaped`, the
+/// whole value is inside another string: `\"` delimits it and `\\\"` is a quote.
+fn quoted_value_end(text: &str, start: usize, escaped: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let prefix = usize::from(escaped);
+    if escaped && bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let quote = *bytes.get(start + prefix).filter(|b| matches!(b, b'"' | b'\''))?;
+    let is_delimiter =
+        |at: usize| bytes.get(at + prefix) == Some(&quote) && (!escaped || bytes[at] == b'\\');
+    let next_char = |at: usize| match text[at..].chars().next() {
+        Some(c) if c != '\n' => at + c.len_utf8(),
+        _ => at,
+    };
+
+    let mut first_escaped = None;
+    let mut chars = 0usize;
+    let mut pos = start + prefix + 1;
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        if is_delimiter(pos) {
+            return (chars >= 4).then_some(pos + prefix + 1);
+        }
+        let mut next = next_char(pos);
+        // One backslash, which is itself escaped (`\\`) inside another string.
+        if bytes[pos..].starts_with(if escaped { br"\\" } else { br"\" }) {
+            let target = pos + prefix + 1;
+            next = next_char(target);
+            if is_delimiter(target) {
+                next = target + prefix + 1;
+                let before = chars + prefix + 1;
+                first_escaped = first_escaped.or((before >= 4).then_some(next));
+            } else if escaped && bytes[target..].starts_with(br"\\") {
+                next = target + 2;
+            }
+        }
+        chars += text[pos..next].chars().count();
+        pos = next;
+    }
+    first_escaped
 }
 
 fn parse_assignment_value(text: &str, start: usize) -> Option<usize> {
@@ -409,6 +515,182 @@ mod tests {
             "password=[REDACTED:secret]\nAPI_KEY: [REDACTED:secret]\nmy-token = [REDACTED:secret]"
         );
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn json_members_with_a_quoted_name_drop_the_value() {
+        // The unquoted name is the control: only the quotes around it differ.
+        assert_eq!(clean(r#"{api_key: "FAKE_VALUE_0123"}"#), (r#"{api_key: [REDACTED:secret]}"#.into(), 1));
+        for (text, expected) in [
+            (r#"{"api_key": "FAKE_VALUE_0123"}"#, r#"{"api_key": [REDACTED:secret]}"#),
+            (r#"{"api_key":"FAKE_VALUE_0123"}"#, r#"{"api_key":[REDACTED:secret]}"#),
+            (r#"{"api_key" : "FAKE_VALUE_0123"}"#, r#"{"api_key" : [REDACTED:secret]}"#),
+        ] {
+            assert_eq!(clean(text), (expected.into(), 1), "{text}");
+        }
+    }
+
+    /// Checks each `(input, output, replacements)` row.
+    fn check(rows: &[(&str, &str, usize)]) {
+        for &(text, expected, hits) in rows {
+            assert_eq!(clean(text), (expected.into(), hits), "{text}");
+        }
+    }
+
+    #[test]
+    fn quoted_names_match_in_every_notation() {
+        check(&[
+            ("{'api_key': 'FAKE_VALUE_0123'}", "{'api_key': [REDACTED:secret]}", 1),
+            (r#"{"api_key": 'FAKE_VALUE_0123'}"#, r#"{"api_key": [REDACTED:secret]}"#, 1),
+            ("\"api_key\"\t=\t\"FAKE_VALUE_0123\"", "\"api_key\"\t=\t[REDACTED:secret]", 1),
+            (r#"{"apiKey": "FAKE_VALUE_0123"}"#, r#"{"apiKey": [REDACTED:secret]}"#, 1),
+            (r#"{"accessToken": "FAKE_VALUE_0123"}"#, r#"{"accessToken": [REDACTED:secret]}"#, 1),
+            (r#"{"openai_api_key": "FAKE_VALUE_0123"}"#, r#"{"openai_api_key": [REDACTED:secret]}"#, 1),
+            (r#"é"token": "FAKE_é_0123"é"#, r#"é"token": [REDACTED:secret]é"#, 1),
+            (r#"{"password": "éééé"}"#, r#"{"password": [REDACTED:secret]}"#, 1),
+            (
+                r#"{"password":"FAKE_VALUE_0123","token":"FAKE_VALUE_4567"}"#,
+                r#"{"password":[REDACTED:secret],"token":[REDACTED:secret]}"#,
+                2,
+            ),
+            (
+                "{\n  \"user\": \"bob\",\n  \"password\": \"FAKE_VALUE_0123\",\n  \"n\": 1\n}",
+                "{\n  \"user\": \"bob\",\n  \"password\": [REDACTED:secret],\n  \"n\": 1\n}",
+                1,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn json_inside_a_shell_string_is_covered() {
+        check(&[
+            (
+                r#"curl -d "{\"user\": \"bob\", \"password\": \"FAKE_VALUE_0123\"}""#,
+                r#"curl -d "{\"user\": \"bob\", \"password\": [REDACTED:secret]}""#,
+                1,
+            ),
+            (r"'{\'token\':\'FAKE_VALUE_0123\'}'", r"'{\'token\':[REDACTED:secret]}'", 1),
+            (r#""{\"token\": \"ab\\\"FAKETAIL\"}""#, r#""{\"token\": [REDACTED:secret]}""#, 1),
+            (r#""{\"token\": \"abcd\\\\\", \"n\": 1}""#, r#""{\"token\": [REDACTED:secret], \"n\": 1}""#, 1),
+            (r#""{\"token\": \"C:\\dir\\\"}""#, r#""{\"token\": [REDACTED:secret]}""#, 1),
+            (r#""{\"token\": \"abc\"}""#, r#""{\"token\": \"abc\"}""#, 0),
+            // The name and the value must be escaped alike.
+            (r#""token": \"FAKE_VALUE_0123\""#, r#""token": \"FAKE_VALUE_0123\""#, 0),
+        ]);
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_a_value() {
+        check(&[
+            (r#"{"password": "ab\"FAKETAIL"}"#, r#"{"password": [REDACTED:secret]}"#, 1),
+            (r#"{"password": "abcd\"FAKETAIL"}"#, r#"{"password": [REDACTED:secret]}"#, 1),
+            (r#"{"password": "abcd\\", "n": 1}"#, r#"{"password": [REDACTED:secret], "n": 1}"#, 1),
+            (r#"password: "abcd\"FAKETAIL""#, "password: [REDACTED:secret]", 1),
+            (r#"password: "ab\"FAKETAIL""#, "password: [REDACTED:secret]", 1),
+            // No other end: the backslash belongs to the value.
+            (r#"password="C:\dir\""#, "password=[REDACTED:secret]", 1),
+            (r#"{"password": "C:\dir\"}"#, r#"{"password": [REDACTED:secret]}"#, 1),
+            // A later quote on the line looks like the end: more is hidden, never less.
+            (r#"password="C:\dir\" user="bob" path="x""#, r#"password=[REDACTED:secret]bob" path="x""#, 1),
+            ("password=\"C:\\dir\\\"\n\"x\"", "password=[REDACTED:secret]\n\"x\"", 1),
+        ]);
+    }
+
+    #[test]
+    fn quoted_names_without_a_quoted_secret_are_left_alone() {
+        for text in [
+            r#"{"token": null, "password": true, "secret": false}"#,
+            r#"{"max_tokens": 4096, "token": 12345678}"#,
+            r#"{"secret": {"name": "bob"}}"#,
+            r#"{"tokens": ["a", "b"]}"#,
+            r#"{"password": "abc", "token": ""}"#,
+            r#"{"name": "FAKE_VALUE_0123"}"#,
+            r#"the "secret": nothing to see"#,
+            r#"the "password" prompt"#,
+            r#""api_key': "FAKE_VALUE_0123""#,
+            "\"api_key\":\n\"FAKE_VALUE_0123\"",
+            r#"{"password": "unterminated"#,
+            r#""token":"#,
+            r#""token": "\"#,
+            r#"\"token\": \"abcd\\"#,
+        ] {
+            assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_name_never_hides_an_assignment_nested_after_it() {
+        check(&[
+            ("\"secret\":\n  password: FAKE_VALUE_0123", "\"secret\":\n  password: [REDACTED:secret]", 1),
+            (r#"{"secret":{password:"FAKE_VALUE_0123"}}"#, r#"{"secret":{password:[REDACTED:secret]}}"#, 1),
+            (r#"{"secret":{"password":"FAKE_VALUE_0123"}}"#, r#"{"secret":{"password":[REDACTED:secret]}}"#, 1),
+            // Values that overlap merge instead of leaving the end of the second.
+            (r#""secret": "password="FAKE_VALUE_0123""#, r#""secret": [REDACTED:secret]"#, 1),
+            (r#"password: "abcd\" token="FAKE_VALUE_0123""#, "password: [REDACTED:secret]", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_quoted_name_inside_the_value_of_another_name_is_still_found() {
+        check(&[
+            (
+                "secrets:\n  \"db_password\": \"FAKE_VALUE_0123\"",
+                "secrets:\n  [REDACTED:secret]: [REDACTED:secret]",
+                2,
+            ),
+            (
+                "secrets:\n  'db_password': 'FAKE_VALUE_0123'",
+                "secrets:\n  [REDACTED:secret]: [REDACTED:secret]",
+                2,
+            ),
+            (
+                r#"invalid token: "api_key": "FAKE_VALUE_0123""#,
+                "invalid token: [REDACTED:secret]: [REDACTED:secret]",
+                2,
+            ),
+            // The bare value ends at the quote before the name.
+            (
+                r#"token={abc,"api_key":"FAKE_VALUE_0123"}"#,
+                r#"token=[REDACTED:secret]"api_key":[REDACTED:secret]}"#,
+                2,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn quoted_values_replaced_only_in_part_are_replaced_whole() {
+        for (text, expected, hits) in [
+            (
+                r#"{"password": "FAKEHEAD AKIAIOSFODNN7EXAMPLE FAKETAIL"}"#,
+                r#"{"password": [REDACTED:secret]}"#,
+                2,
+            ),
+            (
+                r#"{"aws_access_key": "AKIAIOSFODNN7EXAMPLE:FAKE_SECOND_HALF"}"#,
+                r#"{"aws_access_key": [REDACTED:secret]}"#,
+                2,
+            ),
+            (
+                r#"{"token": "AKIAIOSFODNN7EXAMPLE AKIAIOSFODNN7EXAMPLE"}"#,
+                r#"{"token": [REDACTED:secret]}"#,
+                3,
+            ),
+            (r#"{"auth_token": "Bearer FAKEFAKE1:FAKETAIL"}"#, r#"{"auth_token": [REDACTED:secret]}"#, 2),
+            // Nothing is left to hide in these.
+            (r#"{"auth_token": "Bearer FAKEFAKE1"}"#, r#"{"auth_token": "Bearer [REDACTED:bearer]"}"#, 1),
+            (r#""{\"token\": \"bearer FAKEFAKE1\"}""#, r#""{\"token\": \"bearer [REDACTED:bearer]\"}""#, 1),
+        ] {
+            assert_eq!(clean(text), (expected.into(), hits), "{text}");
+            assert_eq!(clean(expected), (expected.into(), 0), "second pass: {text}");
+        }
+    }
+
+    #[test]
+    fn quoted_values_already_replaced_are_not_counted_again() {
+        let (once, n) = clean(r#"{"token": "AKIAIOSFODNN7EXAMPLE", "password": "FAKE_VALUE_0123"}"#);
+        assert_eq!(once, r#"{"token": "[REDACTED:aws-key]", "password": [REDACTED:secret]}"#);
+        assert_eq!(n, 2);
+        assert_eq!(clean(&once), (once.clone(), 0));
     }
 
     #[test]
