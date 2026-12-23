@@ -106,6 +106,8 @@ pub fn decode_sixel(data: &[u8], transparent: bool) -> Option<(u32, u32, Vec<u8>
     if max_w == 0 || max_h == 0 {
         return None;
     }
+    #[cfg(test)]
+    crate::test_cost::charge(max_w * max_h);
     let mut rgba = Vec::with_capacity(max_w * max_h * 4);
     for y in 0..max_h {
         for x in 0..max_w {
@@ -162,6 +164,8 @@ impl SixelCanvas {
 
     /// Set the six pixels of one sixel, growing the canvas geometrically when needed.
     pub(super) fn put(&mut self, x: usize, band: usize, bits: u8, color: usize) -> Option<()> {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
         let need_w = x + 1;
         let need_h = band * 6 + 6;
         let side = MAX_SIDE as usize;
@@ -204,6 +208,8 @@ impl SixelCanvas {
     fn reallocate(&mut self, stride: usize, rows: usize) {
         #[cfg(test)]
         GROWTHS.set(GROWTHS.get() + 1);
+        #[cfg(test)]
+        crate::test_cost::charge(stride * rows);
         let mut grown = vec![0u16; stride * rows];
         for y in 0..self.max_h {
             grown[y * stride..y * stride + self.max_w]

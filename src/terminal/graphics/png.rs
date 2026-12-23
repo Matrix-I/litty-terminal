@@ -34,6 +34,8 @@ pub(crate) fn zlib_decompress_with_limit(data: &[u8], limit: usize) -> Result<Ve
                 }
                 let slice = bits.read_bytes(len)?;
                 out.extend_from_slice(slice);
+                #[cfg(test)]
+                crate::test_cost::charge(slice.len());
             }
             1 => {
                 let (lit_tree, dist_tree) = fixed_trees();
@@ -281,6 +283,8 @@ fn decode_huffman_block(
                 return Err("EINVAL:bad zlib data");
             }
             out.push(sym as u8);
+            #[cfg(test)]
+            crate::test_cost::charge(1);
         } else if sym == 256 {
             break;
         } else {
@@ -304,6 +308,8 @@ fn decode_huffman_block(
             for _ in 0..length {
                 let b = out[out.len() - distance];
                 out.push(b);
+                #[cfg(test)]
+                crate::test_cost::charge(1);
             }
         }
     }
@@ -595,6 +601,8 @@ fn decode_png_scanlines(
 
 /// Reverse one scanline filter (RFC 2083 §6) into `out`.
 fn unfilter(filter: u8, line: &[u8], prev: &[u8], out: &mut [u8], bpp: usize) -> Result<(), String> {
+    #[cfg(test)]
+    crate::test_cost::charge(line.len());
     for i in 0..line.len() {
         let a = if i >= bpp { out[i - bpp] } else { 0 };
         let b = prev[i];

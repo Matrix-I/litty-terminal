@@ -2,6 +2,7 @@
 //! byte-at-a-time `feed_byte` path does, whatever the chunk boundaries.
 
 use super::*;
+use crate::test_rng::{rounds, Rng};
 
 fn snapshot(g: &Grid) -> impl PartialEq + std::fmt::Debug {
     let mut active_cells = Vec::with_capacity((g.history + g.rows) * g.cols * std::mem::size_of::<Cell>());
@@ -315,20 +316,6 @@ fn grapheme_joiner_state_is_respected() {
     }
 }
 
-/// Small deterministic xorshift so failures are reproducible.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
 fn random_token(r: &mut Rng) -> Vec<u8> {
     const WORDS: [&str; 10] = ["hello", "the quick brown fox ", "x", "0123456789", "   ", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop", "~!@#$%^&*()", "word ", "Việt Nam đẹp ", "─┼─│ é"];
     const FINALS: [char; 12] = ['m', 'H', 'J', 'K', 'h', 'l', 'r', 'A', 'B', 'C', 'D', 'G'];
@@ -379,8 +366,8 @@ fn random_stream(r: &mut Rng, min_tokens: usize, extra_tokens: usize) -> Vec<u8>
 
 #[test]
 fn random_streams_match_the_byte_at_a_time_path() {
-    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-    let iters: u64 = std::env::var("LITTY_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+    let mut r = Rng::new(0x9E37_79B9_7F4A_7C15);
+    let iters = rounds(4000);
     for iter in 0..iters {
         let cols = 2 + r.below(23);
         let rows = 2 + r.below(7);
@@ -401,7 +388,7 @@ fn random_streams_match_the_byte_at_a_time_path() {
             got.feed_byte(&mut pg, b);
         }
         reset_dirty(&mut got);
-        let mut cr = Rng(iter + 1);
+        let mut cr = Rng::new(iter + 1);
         feed_chunked(&mut got, &mut pg, &tail, || 1 + cr.below(48));
         assert_eq!(snapshot(&want), snapshot(&got), "iter={iter} {cols}x{rows} prefix={prefix:?} tail={tail:?}");
     }

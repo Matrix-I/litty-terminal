@@ -10,7 +10,7 @@
 use std::path::Path;
 
 /// Crate-root modules any layer may use from `#[cfg(test)]` code.
-const TEST_INFRA: &[&str] = &["test_alloc", "test_window"];
+const TEST_INFRA: &[&str] = &["test_alloc", "test_cost", "test_rng", "test_window"];
 
 /// `(layer, used crate module, why it is still allowed)`.
 const TOLERATED: &[(&str, &str, &str)] = &[];
