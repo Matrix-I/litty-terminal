@@ -1,6 +1,6 @@
 //! Find box and history search popup key handling.
 
-use super::history_ui::typed_text;
+use super::history_ui::{HistorySearch, typed_text};
 use super::state::State;
 use super::terminal_io::write_pane_input;
 
@@ -110,7 +110,6 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
     let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
     let hs = &mut s.history_search;
     match history_bar_command(key, m) {
-        HistoryCmd::Close => hs.close(),
         HistoryCmd::Accept { run } => {
             let cmd = hs.selected_command().map(str::to_string);
             hs.close();
@@ -120,6 +119,21 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
                     write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, run, bracketed));
                 }
         }
+        HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),
+        HistoryCmd::Shortcut => return HistoryKey::Shortcut,
+        cmd => run_in_history_bar(hs, cmd, key, m, visible_rows),
+    }
+    s.renderer.invalidate();
+    s.window.request_redraw();
+    HistoryKey::Consumed
+}
+
+/// Run a command that only changes the bar; the others are the caller's.
+fn run_in_history_bar(hs: &mut HistorySearch, cmd: HistoryCmd, key: &Key, m: keymap::Mods, visible_rows: usize) {
+    // The notice may be about an entry deleted earlier: another deletion keeps it.
+    if cmd != HistoryCmd::Delete { hs.dismiss_notice(); }
+    match cmd {
+        HistoryCmd::Close => hs.close(),
         HistoryCmd::Delete => {
             hs.delete_selected();
         }
@@ -133,12 +147,8 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
         HistoryCmd::ToggleSort => hs.toggle_sort(),
         HistoryCmd::ClearQuery => hs.clear_query(),
         HistoryCmd::Type => hs.type_key(key, m),
-        HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),
-        HistoryCmd::Shortcut => return HistoryKey::Shortcut,
+        HistoryCmd::Accept { .. } | HistoryCmd::Pass | HistoryCmd::Shortcut => {}
     }
-    s.renderer.invalidate();
-    s.window.request_redraw();
-    HistoryKey::Consumed
 }
 
 /// What the find box does with a key (pure decision; see `handle_search_key`).
@@ -403,5 +413,55 @@ mod tests {
     #[test]
     fn history_bar_ctrl_shift_r_toggles_sort() {
         assert_eq!(history_bar_command(&ch("R"), CTRL_SHIFT), HistoryCmd::ToggleSort);
+    }
+
+    /// A bar over `cmd 0..20` with a pending outcome of an earlier deletion.
+    fn bar_with_notice() -> HistorySearch {
+        use crate::terminal::history::{DeletionNotice, HistoryStore};
+        let mut store = HistoryStore::isolated();
+        for i in 0..20 { store.add_session_command(&format!("cmd {i}")); }
+        store.report_deletion(Some(DeletionNotice::StillElsewhere));
+        let mut hs = HistorySearch::with_store(store);
+        hs.is_open = true;
+        hs.append_str("cmd");
+        hs.poll();
+        assert!(hs.view().notice.is_some());
+        hs
+    }
+
+    fn press(hs: &mut HistorySearch, key: &Key, m: keymap::Mods) {
+        run_in_history_bar(hs, history_bar_command(key, m), key, m, 5);
+    }
+
+    #[test]
+    fn a_handled_key_dismisses_the_deletion_notice_once_it_was_drawn() {
+        let keys = [
+            (named(NamedKey::ArrowDown), NONE), (named(NamedKey::ArrowUp), NONE), (named(NamedKey::PageDown), NONE),
+            (named(NamedKey::PageUp), NONE), (named(NamedKey::End), NONE), (named(NamedKey::Home), NONE),
+            (ch("r"), CTRL), (ch("c"), NONE), (named(NamedKey::Backspace), NONE), (ch("u"), CTRL),
+        ];
+        for (key, m) in keys {
+            let mut hs = bar_with_notice();
+            press(&mut hs, &key, m);
+            assert!(hs.view().notice.is_some(), "{key:?} before the first frame");
+            hs.mark_notice_drawn();
+            press(&mut hs, &key, m);
+            assert_eq!(hs.view().notice, None, "{key:?}");
+        }
+        let mut hs = bar_with_notice();
+        hs.mark_notice_drawn();
+        press(&mut hs, &named(NamedKey::Escape), NONE);
+        assert!(!hs.is_open && hs.view().notice.is_none());
+    }
+
+    #[test]
+    fn deleting_another_entry_keeps_the_deletion_notice() {
+        for (key, m) in [(ch("d"), CTRL), (named(NamedKey::Delete), SHIFT)] {
+            let mut hs = bar_with_notice();
+            hs.mark_notice_drawn();
+            press(&mut hs, &key, m);
+            assert_eq!(hs.view().match_count(), 19, "{key:?} deleted an entry");
+            assert!(hs.view().notice.is_some(), "{key:?}: the earlier entry is still on disk");
+        }
     }
 }

@@ -65,6 +65,38 @@ pub struct MatchResult {
     pub match_indices: Vec<usize>,
 }
 
+/// What a deletion that met no I/O error left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionNotice {
+    /// None of the files Litty reads held the command. It may still be in a file
+    /// Litty does not know, or in the memory of a shell that saves it later.
+    NotFound,
+    /// A history file that deletions do not touch still holds the command.
+    StillElsewhere,
+    /// Several deletions: one left `NotFound`, another `StillElsewhere`.
+    Both,
+}
+
+impl DeletionNotice {
+    /// Combine the outcomes of several deletions, so that none hides another.
+    /// `None` is a complete deletion.
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) if a != b => Some(Self::Both),
+            _ => a.or(b),
+        }
+    }
+
+    /// Never names the command: it may be a password.
+    pub const fn text(self) -> &'static str {
+        match self {
+            DeletionNotice::NotFound => "Not found in the files Litty reads; your shell may save it",
+            DeletionNotice::StillElsewhere => "Another history file still has deleted commands",
+            DeletionNotice::Both => "Some deleted commands are still in a file or may be saved",
+        }
+    }
+}
+
 /// Commands loaded from the shell history files plus those run in this session.
 /// Headless: it holds no popup state, so it can be filtered and edited without a UI.
 #[derive(Debug, Default)]
@@ -75,6 +107,7 @@ pub struct HistoryStore {
     worker: Option<HistoryWorker>,
     revision: u64,
     error: Option<&'static str>,
+    notice: Option<DeletionNotice>,
 }
 
 impl HistoryStore {
@@ -84,7 +117,18 @@ impl HistoryStore {
 
     #[cfg(test)]
     pub(crate) fn isolated() -> Self {
-        Self { worker: Some(HistoryWorker::start_with(Arc::new(|| {}), Vec::new, Vec::new).unwrap()), ..Self::default() }
+        Self::isolated_with_wake(Arc::new(|| {}))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self { worker: Some(HistoryWorker::start_with(wake, Vec::new, Vec::new).unwrap()), ..Self::default() }
+    }
+
+    /// Queue the result of a deletion, as the worker does.
+    #[cfg(test)]
+    pub(crate) fn report_deletion(&self, outcome: Option<DeletionNotice>) {
+        self.worker.as_ref().unwrap().reply.send(HistoryResult::Delete(Ok(outcome))).unwrap();
     }
 
     /// Record a newly executed command from the active shell session.
@@ -163,21 +207,31 @@ impl HistoryStore {
 
     pub fn take_error(&mut self) -> Option<&'static str> { self.error.take() }
 
+    pub fn take_notice(&mut self) -> Option<DeletionNotice> { self.notice.take() }
+
+    /// Give back a taken notice nobody saw, and wake the consumer to look again.
+    pub fn return_notice(&mut self, notice: DeletionNotice) {
+        self.notice = DeletionNotice::merge(self.notice, Some(notice));
+        if let Some(worker) = &self.worker { (worker.wake)(); }
+    }
+
     /// Apply only current snapshots, retaining commands recorded since the request.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Some(result) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
             match result {
                 HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
-                    if snapshot.read_failed { self.error = Some("Some shell history files could not be read."); }
+                    if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }
                     let mut seen = HashSet::new();
                     self.items = self.session_commands.iter().cloned().chain(snapshot.items)
                         .filter(|c| seen.insert(c.clone())).take(MAX_HISTORY_ITEMS).collect();
                     changed = true;
                 }
-                HistoryResult::Reload(_, Err(())) => self.error = Some("Unable to read shell history."),
+                // A deletion error is more urgent than a reload error of the same poll.
+                HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
                 HistoryResult::Delete(Err(())) => self.error = Some("Unable to save the history deletion. Reopen history to refresh."),
-                _ => {}
+                HistoryResult::Delete(Ok(notice)) => self.notice = DeletionNotice::merge(self.notice, notice),
+                HistoryResult::Reload(_, Ok(_)) => {}
             }
         }
         changed
@@ -220,7 +274,11 @@ impl HistoryStore {
 const HISTORY_QUEUE_CAPACITY: usize = 16;
 
 enum HistoryRequest { Reload(u64), Delete(String) }
-enum HistoryResult { Reload(u64, Result<HistorySnapshot, ()>), Delete(Result<(), ()>) }
+enum HistoryResult {
+    Reload(u64, Result<HistorySnapshot, ()>),
+    /// `Ok(None)`: the command is gone from every file Litty reads.
+    Delete(Result<Option<DeletionNotice>, ()>),
+}
 #[derive(Clone)]
 struct HistorySnapshot {
     items: VecDeque<String>,
@@ -284,8 +342,7 @@ impl HistoryWorker {
                     HistoryRequest::Reload(revision) => HistoryResult::Reload(revision, load_history(discover(), &mut cache).map_err(|_| ())),
                     HistoryRequest::Delete(command) => {
                         cache = None;
-                        let result = deletion_files().iter().try_for_each(|path| remove_command_from_file(path, &command).map(|_| ()));
-                        HistoryResult::Delete(result.map_err(|_| ()))
+                        HistoryResult::Delete(delete_command(&command, &deletion_files(), &discover).map_err(|_| ()))
                     }
                 };
                 if operation.results.send(result).is_ok() { (operation.wake)(); }
@@ -659,10 +716,35 @@ fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Option<Vec<u8>
     Some(out)
 }
 
+/// Remove `cmd` from `targets`, then look for it in the other `discover`ed files,
+/// which are only read. One that is missing or unreadable does not count as
+/// holding the command.
+fn delete_command(cmd: &str, targets: &[PathBuf], discover: impl Fn() -> Vec<PathBuf>) -> std::io::Result<Option<DeletionNotice>> {
+    let mut removed = false;
+    for path in targets {
+        removed |= remove_command_from_file(path, cmd)?;
+    }
+    let still_elsewhere = discover().iter().filter(|path| !targets.contains(path))
+        .any(|path| std::fs::read(path).is_ok_and(|bytes| strip_command_entries(path, &bytes, cmd).is_some()));
+    Ok(if still_elsewhere {
+        Some(DeletionNotice::StillElsewhere)
+    } else if removed {
+        None
+    } else {
+        Some(DeletionNotice::NotFound)
+    })
+}
+
 /// Remove `cmd` from one history file: write the result to a private temp file in
 /// the same directory and atomically `rename` it over the original. If the shell
-/// appends to the file meanwhile, start over from the newer content.
+/// appends to the file meanwhile, start over from the newer content; fail if that
+/// keeps happening. `Ok(false)`: the file does not hold `cmd`.
 fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
+    remove_command_from_file_using(path, cmd, || {})
+}
+
+/// `before_check` runs before each check for a concurrent write.
+fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl FnMut()) -> std::io::Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // Rewrite the real file, not a symlink pointing at it (e.g. dotfiles repos).
@@ -697,6 +779,7 @@ fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
             return Err(e);
         }
 
+        before_check();
         let after = std::fs::metadata(&path)?;
         if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
             let _ = std::fs::remove_file(&tmp);
@@ -708,10 +791,12 @@ fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
         }
         return Ok(true);
     }
-    Ok(false)
+    Err(std::io::Error::other("the history file kept changing"))
 }
 
-/// Resolve the history file(s) owned by the current active shell.
+/// The history files deletions may edit: an existing `$HISTFILE`, else the ones
+/// the running shell writes. Empty when that shell has none yet or is one Litty
+/// does not know (e.g. nushell): another shell's file is never a substitute.
 fn active_shell_history_files() -> Vec<PathBuf> {
     if let Ok(histfile) = std::env::var("HISTFILE") {
         let p = PathBuf::from(histfile.trim());
@@ -719,7 +804,7 @@ fn active_shell_history_files() -> Vec<PathBuf> {
             return vec![p];
         }
     }
-    let Some(h) = std::env::var("HOME").ok().map(PathBuf::from) else { return candidate_history_files(); };
+    let Some(h) = std::env::var("HOME").ok().map(PathBuf::from) else { return Vec::new(); };
     let shell = crate::terminal::pty::running_shell().unwrap_or_default();
     let mut files = Vec::new();
     if shell.ends_with("zsh") {
@@ -744,11 +829,6 @@ fn active_shell_history_files() -> Vec<PathBuf> {
             files.push(p);
         }
     }
-
-    if files.is_empty()
-        && let Some(f) = candidate_history_files().into_iter().find(|p| p.exists()) {
-            files.push(f);
-        }
     files
 }
 
@@ -1344,6 +1424,150 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// What a deletion reported and left in the files.
+    struct Deleted {
+        error: Option<&'static str>,
+        notice: Option<DeletionNotice>,
+        zsh: Vec<u8>,
+        bash: Vec<u8>,
+    }
+
+    /// Delete `command` through a worker that lists `.zsh_history` (the deletion
+    /// target) and `.bash_history`.
+    fn delete_with_zsh_active(zsh: &[u8], bash: &[u8], command: &str) -> Deleted {
+        let zsh_path = temp_history(".zsh_history", zsh);
+        let bash_path = zsh_path.with_file_name(".bash_history");
+        std::fs::write(&bash_path, bash).unwrap();
+        // Neither a missing nor an unreadable (directory) candidate says anything about the entry.
+        let candidates = vec![zsh_path.clone(), zsh_path.with_file_name("missing"), zsh_path.parent().unwrap().to_owned(), bash_path.clone()];
+        let target = zsh_path.clone();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut store = HistoryStore::new();
+        store.worker = Some(HistoryWorker::start_with(Arc::new(move || { let _ = wake_tx.send(()); }), move || candidates.clone(), move || vec![target.clone()]).unwrap());
+        store.add_session_command(command);
+        assert_eq!(store.remove(0).as_deref(), Some(command));
+        wake_rx.recv().unwrap();
+        store.poll();
+        assert!(store.items.is_empty(), "the entry leaves the list whatever the outcome");
+        let deleted = Deleted { error: store.take_error(), notice: store.take_notice(), zsh: std::fs::read(&zsh_path).unwrap(), bash: std::fs::read(&bash_path).unwrap() };
+        std::fs::remove_dir_all(zsh_path.parent().unwrap()).unwrap();
+        deleted
+    }
+
+    #[test]
+    fn deleting_an_entry_the_shell_has_not_written_yet_is_not_reported_as_success() {
+        let deleted = delete_with_zsh_active(b": 1:0;ls\n", b"pwd\n", "echo unwritten");
+        assert_eq!(deleted.error, None, "nothing failed");
+        assert_eq!(deleted.notice, Some(DeletionNotice::NotFound), "no file held the command, so nothing was removed");
+        assert_eq!((deleted.zsh.as_slice(), deleted.bash.as_slice()), (&b": 1:0;ls\n"[..], &b"pwd\n"[..]));
+    }
+
+    #[test]
+    fn deleting_another_shells_entry_reports_that_it_stays() {
+        let deleted = delete_with_zsh_active(b": 1:0;ls\n", b"#1\necho other shell\n", "echo other shell");
+        assert_eq!(deleted.error, None, "nothing failed");
+        assert_eq!(deleted.notice, Some(DeletionNotice::StillElsewhere), "the entry is still on disk");
+        assert_eq!(deleted.bash, b"#1\necho other shell\n", "another shell's file is never changed");
+        assert_eq!(deleted.zsh, b": 1:0;ls\n");
+    }
+
+    #[test]
+    fn deleting_an_entry_of_both_shells_removes_one_and_reports_the_other() {
+        let deleted = delete_with_zsh_active(b": 1:0;ls\n: 2:0;echo both\n", b"echo both\npwd\n", "echo both");
+        assert_eq!(deleted.error, None, "nothing failed");
+        assert_eq!(deleted.notice, Some(DeletionNotice::StillElsewhere), "the entry comes back at the next reload");
+        assert_eq!(deleted.zsh, b": 1:0;ls\n");
+        assert_eq!(deleted.bash, b"echo both\npwd\n", "another shell's file is never changed");
+    }
+
+    #[test]
+    fn deleting_an_entry_of_the_active_shell_reports_no_error() {
+        // The other file holds a longer command: only whole entries count.
+        let deleted = delete_with_zsh_active(b": 1:0;ls\n: 2:0;echo gone\n", b"echo gone too\n", "echo gone");
+        assert_eq!((deleted.error, deleted.notice), (None, None));
+        assert_eq!(deleted.zsh, b": 1:0;ls\n");
+        assert_eq!(deleted.bash, b"echo gone too\n");
+    }
+
+    #[test]
+    fn deletion_texts_say_only_what_litty_knows() {
+        assert_eq!(DeletionNotice::StillElsewhere.text(), "Another history file still has deleted commands");
+        assert_eq!(DeletionNotice::NotFound.text(), "Not found in the files Litty reads; your shell may save it");
+        assert_eq!(DeletionNotice::Both.text(), "Some deleted commands are still in a file or may be saved");
+    }
+
+    #[test]
+    fn deletion_outcomes_merge_without_hiding_one() {
+        use DeletionNotice::{Both, NotFound, StillElsewhere};
+        let cases = [
+            ([Some(StillElsewhere), Some(NotFound)], Some(Both)),
+            ([Some(NotFound), Some(StillElsewhere)], Some(Both)),
+            ([Some(StillElsewhere), Some(StillElsewhere)], Some(StillElsewhere)),
+            ([Some(NotFound), Some(NotFound)], Some(NotFound)),
+            ([Some(Both), Some(NotFound)], Some(Both)),
+            ([Some(StillElsewhere), Some(Both)], Some(Both)),
+            ([Some(Both), None], Some(Both)),
+            ([None, Some(NotFound)], Some(NotFound)),
+            ([Some(StillElsewhere), None], Some(StillElsewhere)),
+            ([Some(NotFound), None], Some(NotFound)),
+            ([None, None], None),
+        ];
+        for (outcomes, expected) in cases {
+            let mut store = HistoryStore::isolated();
+            outcomes.into_iter().for_each(|outcome| store.report_deletion(outcome));
+            store.poll();
+            assert_eq!(store.take_notice(), expected, "one poll: {outcomes:?}");
+            // The first one was taken but not seen, and comes back after the second.
+            store.report_deletion(outcomes[1]);
+            store.poll();
+            if let Some(unseen) = outcomes[0] { store.return_notice(unseen); }
+            assert_eq!(store.take_notice(), expected, "handed back: {outcomes:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_error_does_not_replace_a_deletion_error() {
+        let unread = HistorySnapshot { items: VecDeque::new(), read_failed: true };
+        for (reload, reload_error) in [(Err(()), "Unable to read shell history."), (Ok(unread), "Some shell history files could not be read.")] {
+            for deletion_first in [true, false] {
+                let mut store = HistoryStore::isolated();
+                let reply = store.worker.as_ref().unwrap().reply.clone();
+                let mut results = vec![HistoryResult::Delete(Err(())), HistoryResult::Reload(store.revision, reload.clone())];
+                if !deletion_first { results.reverse(); }
+                results.into_iter().for_each(|result| reply.send(result).unwrap());
+                store.poll();
+                assert!(store.take_error().unwrap().contains("save the history deletion"), "{reload_error} deletion first: {deletion_first}");
+                reply.send(HistoryResult::Reload(store.revision, reload.clone())).unwrap();
+                store.poll();
+                assert_eq!(store.take_error(), Some(reload_error), "alone, a reload error is reported");
+            }
+        }
+    }
+
+    fn append(path: &Path, line: &[u8]) {
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(line).unwrap();
+    }
+
+    #[test]
+    fn deleting_from_a_file_that_keeps_changing_is_an_error() {
+        let path = temp_history(".bash_history", b"echo gone\n");
+        let result = remove_command_from_file_using(&path, "echo gone", || append(&path, b"new\n"));
+        assert!(result.is_err(), "the command is still in the file: {result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"echo gone\nnew\nnew\nnew\n", "the other writer's lines survive");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file stays behind");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deleting_retries_after_a_concurrent_append() {
+        let path = temp_history(".bash_history", b"echo gone\n");
+        let mut appends = 1..=1;
+        let result = remove_command_from_file_using(&path, "echo gone", || if appends.next().is_some() { append(&path, b"new\n") });
+        assert!(result.unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn parse_fzf_query_tokens() {
         let terms = parse_fzf_query("^git 'status !commit feat$");
@@ -1561,13 +1785,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// The history file the shell at `path` writes, by the shell's name.
-    fn history_file_of(home: &Path, shell: &str) -> PathBuf {
+    /// The history file `shell` writes, by the shell's name; `None` for one
+    /// whose history Litty does not know.
+    fn history_file_of(home: &Path, shell: &str) -> Option<PathBuf> {
         match Path::new(shell).file_name().and_then(|n| n.to_str()) {
-            Some("zsh") => home.join(".zsh_history"),
-            Some("fish") => home.join(".local/share/fish/fish_history"),
-            // bash, and any other shell, fall back to the bash file first.
-            _ => home.join(".bash_history"),
+            Some("zsh") => Some(home.join(".zsh_history")),
+            Some("fish") => Some(home.join(".local/share/fish/fish_history")),
+            Some("bash") => Some(home.join(".bash_history")),
+            _ => None,
         }
     }
 
@@ -1590,7 +1815,7 @@ mod tests {
         let running = documented_fallback_shell();
         // The AI context names this shell too (`app::ai_bridge`).
         assert_eq!(crate::terminal::pty::running_shell().as_deref(), Some(running.as_str()));
-        assert_eq!(active_shell_history_files(), [history_file_of(&home, &running)], "running shell {running}");
+        assert_eq!(active_shell_history_files(), Vec::from_iter(history_file_of(&home, &running)), "running shell {running}");
         let histfile = home.join("custom_history");
         assert_eq!(is_zsh_history(&histfile), running.ends_with("zsh"), "HISTFILE format for running shell {running}");
         std::fs::write(home.with_extension("ran"), b"").unwrap();
@@ -1623,6 +1848,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(status.success(), "child failed: {status}");
         assert!(ran, "child test did not run (wrong --exact path?)");
+    }
+
+    /// Child of `a_shell_without_a_history_file_has_no_deletion_target`: deletes
+    /// through the real worker, with the parent's `SHELL`, `HOME` and `HISTFILE`.
+    #[test]
+    #[ignore = "run in a child process by a_shell_without_a_history_file_has_no_deletion_target"]
+    fn no_own_history_file_child() {
+        let Some(marker) = std::env::var_os("LITTY_NO_OWN_HISTORY_MARKER") else { return };
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut store = HistoryStore::new();
+        store.set_wake(Arc::new(move || { let _ = wake_tx.send(()); })).unwrap();
+        store.add_session_command("echo hi");
+        assert_eq!(store.remove(0).as_deref(), Some("echo hi"));
+        wake_rx.recv().unwrap();
+        store.poll();
+        assert_eq!(store.take_error(), None);
+        assert_eq!(active_shell_history_files(), Vec::<PathBuf>::new());
+        std::fs::write(marker, store.take_notice().expect("nothing was deleted").text()).unwrap();
+    }
+
+    #[test]
+    fn a_shell_without_a_history_file_has_no_deletion_target() {
+        const CONTENT: &[u8] = b"echo hi\npwd\n";
+        let elsewhere = DeletionNotice::StillElsewhere;
+        // Without HOME no history file is known, so none can hold the entry.
+        let cases = [
+            ("/bin/zsh", ".bash_history", true, elsewhere),
+            ("/bin/bash", ".zsh_history", true, elsewhere),
+            ("/opt/homebrew/bin/nu", ".zsh_history", true, elsewhere),
+            ("/bin/zsh", ".bash_history", false, DeletionNotice::NotFound),
+        ];
+        for (shell, others_file, with_home, expected) in cases {
+            let other = temp_history(others_file, CONTENT);
+            let home = other.parent().unwrap();
+            let marker = home.join("notice");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "terminal::history::tests::no_own_history_file_child", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("LITTY_NO_OWN_HISTORY_MARKER", &marker)
+                .env("SHELL", shell)
+                .env("HOME", home)
+                .env("HISTFILE", home.join("not_written_yet"))
+                .env_remove("XDG_DATA_HOME")
+                .stdout(std::process::Stdio::null());
+            if !with_home { child.env_remove("HOME"); }
+            let status = child.status().unwrap();
+            let case = format!("{shell}, HOME set: {with_home}");
+            assert_eq!(std::fs::read(&other).unwrap(), CONTENT, "{case}: another shell's file is never changed");
+            assert!(status.success(), "{case}: child failed: {status}");
+            let notice = std::fs::read_to_string(&marker).expect("child test did not run (wrong --exact path?)");
+            assert_eq!(notice, expected.text(), "{case}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     fn highlight(query: &str, text: &str) -> Option<Vec<usize>> {

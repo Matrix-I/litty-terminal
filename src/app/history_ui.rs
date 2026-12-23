@@ -3,7 +3,7 @@
 //! in `terminal::history`; the renderer only sees a borrowed [`HistoryView`].
 
 use crate::render::HistoryView;
-use crate::terminal::history::{HistoryStore, MatchResult, SortMode};
+use crate::terminal::history::{DeletionNotice, HistoryStore, MatchResult, SortMode};
 
 /// The text `key` types into the query: a character key or Space without
 /// Ctrl, Cmd or Alt.
@@ -28,6 +28,10 @@ pub(super) struct HistorySearch {
     sort_mode: SortMode,
     pub(super) filtered: Vec<MatchResult>,
     store: HistoryStore,
+    /// What deletions left behind.
+    notice: Option<DeletionNotice>,
+    /// A frame has shown `notice`. Until then no key dismisses it.
+    notice_drawn: bool,
 }
 
 impl HistorySearch {
@@ -39,18 +43,48 @@ impl HistorySearch {
         Self::with_store(store)
     }
 
-    fn show_error(&mut self) {
+    fn show_alerts(&mut self) {
+        while let Some((title, text)) = self.next_alert() {
+            crate::platform::alert(title, text);
+        }
+    }
+
+    /// The next modal alert `(title, text)`. A deletion notice needs one only when
+    /// the popup is closed; an open popup shows it itself.
+    fn next_alert(&mut self) -> Option<(&'static str, &'static str)> {
         if let Some(error) = self.store.take_error() {
-            crate::platform::alert("History operation failed", error);
+            return Some(("History operation failed", error));
+        }
+        let notice = self.store.take_notice()?;
+        if !self.is_open {
+            return Some(("History deletion", notice.text()));
+        }
+        let merged = DeletionNotice::merge(self.notice, Some(notice));
+        if merged != self.notice {
+            self.notice = merged;
+            self.notice_drawn = false;
+        }
+        None
+    }
+
+    /// A frame has shown the popup.
+    pub(super) fn mark_notice_drawn(&mut self) {
+        self.notice_drawn = self.notice.is_some();
+    }
+
+    /// Drop the notice if it was seen.
+    pub(super) fn dismiss_notice(&mut self) {
+        if std::mem::take(&mut self.notice_drawn) {
+            self.notice = None;
         }
     }
 
     pub(super) fn poll(&mut self) {
         if self.store.poll() { self.refilter(); }
-        self.show_error();
+        self.show_alerts();
     }
 
-    fn with_store(store: HistoryStore) -> Self {
+    pub(super) fn with_store(store: HistoryStore) -> Self {
         Self {
             is_open: false,
             query: String::new(),
@@ -59,6 +93,8 @@ impl HistorySearch {
             sort_mode: SortMode::Relevance,
             filtered: Vec::new(),
             store,
+            notice: None,
+            notice_drawn: false,
         }
     }
 
@@ -72,6 +108,7 @@ impl HistorySearch {
             sort_mode: self.sort_mode,
             items: &self.store.items,
             filtered: &self.filtered,
+            notice: self.notice.map(DeletionNotice::text),
         }
     }
 
@@ -81,7 +118,8 @@ impl HistorySearch {
     /// the search query is pre-populated and filtered immediately, matching fzf's `--query`.
     pub(super) fn open(&mut self, initial_query: Option<&str>) {
         self.store.reload_if_changed();
-        self.show_error();
+        self.show_alerts();
+        self.dismiss_notice();
         self.is_open = true;
         self.query = initial_query.unwrap_or("").trim().to_string();
         self.selected = 0;
@@ -89,11 +127,16 @@ impl HistorySearch {
         self.refilter();
     }
 
-    /// Close the history search popup.
+    /// Close the history search popup. A notice it had no frame to show becomes
+    /// an alert at the next poll.
     pub(super) fn close(&mut self) {
         self.is_open = false;
         self.query.clear();
         self.filtered = Vec::new();
+        self.dismiss_notice();
+        if let Some(notice) = self.notice.take() {
+            self.store.return_notice(notice);
+        }
     }
 
     /// Toggle visibility of the history search popup.
@@ -124,7 +167,7 @@ impl HistorySearch {
     pub(super) fn delete_selected(&mut self) -> Option<String> {
         let item_idx = self.filtered.get(self.selected)?.item_index;
         let result = self.store.remove(item_idx);
-        self.show_error();
+        self.show_alerts();
         let removed_cmd = result?;
         self.refilter();
         if self.selected >= self.filtered.len() {
@@ -144,8 +187,9 @@ impl HistorySearch {
         self.refilter();
     }
 
-    /// Append committed text: only its first line, without control characters.
+    /// Append committed text (paste, IME): only its first line, without control characters.
     pub(super) fn append_str(&mut self, text: &str) {
+        self.dismiss_notice();
         self.query.extend(text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()));
         self.selected = 0;
         self.scroll_offset = 0;
@@ -442,6 +486,117 @@ mod tests {
         s.close();
         assert!(!s.is_open && s.query.is_empty() && s.filtered.is_empty());
         assert!(!s.view().is_open);
+    }
+
+    const NOT_FOUND: &str = DeletionNotice::NotFound.text();
+    const ELSEWHERE: &str = DeletionNotice::StillElsewhere.text();
+
+    /// A search whose first deletion found the entry in no history file; its
+    /// result has arrived but was not looked at yet.
+    fn search_after_unwritten_delete() -> HistorySearch {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let mut store = HistoryStore::isolated_with_wake(std::sync::Arc::new(move || { let _ = wake_tx.send(()); }));
+        store.add_session_command("ls");
+        store.add_session_command("echo unwritten");
+        let mut s = HistorySearch::with_store(store);
+        s.is_open = true;
+        s.refilter();
+        s.delete_selected().unwrap();
+        wake_rx.recv().unwrap();
+        s
+    }
+
+    #[test]
+    fn a_deletion_notice_shows_in_the_open_popup_without_an_alert() {
+        let mut s = search_after_unwritten_delete();
+        assert_eq!(s.view().notice, None);
+        s.store.poll();
+        assert_eq!(s.next_alert(), None);
+        assert_eq!(s.view().notice, Some(NOT_FOUND));
+        assert_eq!(s.selected_command(), Some("ls"));
+    }
+
+    #[test]
+    fn a_deletion_notice_for_a_closed_popup_is_an_alert() {
+        let mut s = search_after_unwritten_delete();
+        s.close();
+        s.store.poll();
+        assert_eq!(s.next_alert(), Some(("History deletion", NOT_FOUND)));
+        assert_eq!(s.next_alert(), None, "shown once");
+        s.open(None);
+        assert_eq!(s.view().notice, None);
+    }
+
+    /// Deliver a deletion result to `s` without showing an alert.
+    fn receive(s: &mut HistorySearch, outcome: Option<DeletionNotice>) {
+        s.store.report_deletion(outcome);
+        s.store.poll();
+        assert_eq!(s.next_alert(), None);
+    }
+
+    #[test]
+    fn reopening_and_committed_text_dismiss_a_drawn_notice_only() {
+        let dismissals: [fn(&mut HistorySearch); 2] = [|s| s.open(None), |s| s.append_str("l")];
+        for (i, dismiss) in dismissals.iter().enumerate() {
+            let mut s = search(&["ls"]);
+            receive(&mut s, Some(DeletionNotice::NotFound));
+            dismiss(&mut s);
+            assert_eq!(s.view().notice, Some(NOT_FOUND), "not drawn yet, dismissal {i}");
+            s.mark_notice_drawn();
+            dismiss(&mut s);
+            assert_eq!(s.view().notice, None, "dismissal {i}");
+        }
+    }
+
+    #[test]
+    fn a_later_different_outcome_joins_the_notice_and_must_be_drawn_again() {
+        use DeletionNotice::{NotFound, StillElsewhere};
+        for (first, second) in [(StillElsewhere, NotFound), (NotFound, StillElsewhere)] {
+            let mut s = search(&["ls"]);
+            receive(&mut s, Some(first));
+            s.mark_notice_drawn();
+            receive(&mut s, Some(second));
+            assert_eq!(s.view().notice, Some(DeletionNotice::Both.text()), "{first:?}, {second:?}");
+            s.dismiss_notice();
+            assert_eq!(s.view().notice, Some(DeletionNotice::Both.text()), "only {first:?} was drawn");
+            s.mark_notice_drawn();
+            receive(&mut s, Some(second));
+            s.dismiss_notice();
+            assert_eq!(s.view().notice, None, "the same text was already seen");
+        }
+    }
+
+    #[test]
+    fn an_equal_or_complete_outcome_leaves_the_drawn_notice_as_it_is() {
+        for outcome in [Some(DeletionNotice::StillElsewhere), None] {
+            let mut s = search(&["ls"]);
+            receive(&mut s, Some(DeletionNotice::StillElsewhere));
+            s.mark_notice_drawn();
+            receive(&mut s, outcome);
+            assert_eq!(s.view().notice, Some(ELSEWHERE), "{outcome:?}");
+            s.dismiss_notice();
+            assert_eq!(s.view().notice, None, "{outcome:?}: already seen");
+        }
+    }
+
+    #[test]
+    fn a_notice_that_was_never_drawn_is_an_alert_after_close() {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let mut s = HistorySearch::with_store(HistoryStore::isolated_with_wake(std::sync::Arc::new(move || { let _ = wake_tx.send(()); })));
+        s.is_open = true;
+        receive(&mut s, Some(DeletionNotice::StillElsewhere));
+        s.close();
+        assert!(wake_rx.try_recv().is_ok(), "the event loop must run for the alert");
+        assert_eq!(s.view().notice, None);
+        assert_eq!(s.next_alert(), Some(("History deletion", ELSEWHERE)));
+        assert_eq!(s.next_alert(), None, "shown once");
+        s.is_open = true;
+        receive(&mut s, Some(DeletionNotice::StillElsewhere));
+        s.mark_notice_drawn();
+        s.close();
+        assert!(wake_rx.try_recv().is_err());
+        assert_eq!(s.view().notice, None);
+        assert_eq!(s.next_alert(), None, "already seen in the popup");
     }
 
     #[test]

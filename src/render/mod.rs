@@ -28,6 +28,8 @@ pub struct HistoryView<'a> {
     /// Commands, newest first; `filtered[i].item_index` indexes this.
     pub items: &'a std::collections::VecDeque<String>,
     pub filtered: &'a [crate::terminal::history::MatchResult],
+    /// Drawn on the separator below the query.
+    pub notice: Option<&'a str>,
 }
 
 impl<'a> HistoryView<'a> {
