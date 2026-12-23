@@ -401,3 +401,67 @@ fn one_char_patterns_are_recognized() {
     assert!(Regex::with_options("é", true, false).unwrap().matches_one_char());
     assert!(!Regex::with_options("\\s", true, false).unwrap().matches_one_char(), "a literal backslash and s");
 }
+
+/// A stack overflow aborts the whole process, so the pattern is compiled in a
+/// second run of this binary, on a stack the size of the main thread's (the
+/// find bar compiles there).
+#[test]
+fn deeply_nested_pattern_is_refused() {
+    const CHILD: &str = "LITTY_REGEX_NESTING_CHILD";
+    const DEPTH: usize = 20_000;
+    if std::env::var_os(CHILD).is_some() {
+        let pattern = format!("{}a{}", "(".repeat(DEPTH), ")".repeat(DEPTH));
+        let thread = std::thread::Builder::new().stack_size(8 << 20).spawn(move || Regex::new(&pattern).is_err());
+        assert!(thread.expect("spawn").join().expect("join"), "a pattern nested {DEPTH} deep was accepted");
+        return;
+    }
+    let name = "terminal::regex_lite::tests::deeply_nested_pattern_is_refused";
+    let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([name, "--exact"])
+        .env(CHILD, "1")
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"), "child: {}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+/// `open` and `close` wrapped around `a`, `depth` groups deep.
+fn nested(open: &str, close: &str, depth: usize) -> String {
+    format!("{}a{}", open.repeat(depth), close.repeat(depth))
+}
+
+#[test]
+fn group_nesting_stops_at_the_limit() {
+    for open in ["(", "(?:", "(?i:"] {
+        let accepted = Regex::new(&nested(open, ")", 250)).unwrap_or_else(|e| panic!("{open} 250 deep: {e}"));
+        assert!(accepted.find_iter("a").next().is_some(), "{open} 250 deep matches");
+        assert_eq!(Regex::new(&nested(open, ")", 251)).err(), Some("regex nested too deeply"), "{open} 251 deep");
+    }
+}
+
+#[test]
+fn only_open_groups_count_towards_the_nesting_limit() {
+    let siblings = "(a)".repeat(251);
+    let siblings = Regex::new(&siblings).expect("groups side by side");
+    assert!(siblings.find_iter(&"a".repeat(251)).next().is_some());
+    let flags = format!("{}a", "(?i)".repeat(251));
+    assert!(Regex::new(&flags).expect("bare flags open no group").find_iter("A").next().is_some());
+}
+
+/// The parser, compiler, prefilter and `Drop` recurse per level. A 2 MB thread
+/// is a quarter of the main thread's stack, and an overflow aborts this run.
+#[test]
+fn patterns_at_the_nesting_limit_fit_a_small_stack() {
+    let shapes = [("(", ")"), ("(", ")*"), ("(", ")+"), ("(", "){1}"), ("(", "){0}"), ("(a", ")"), ("(", "b)"), ("(b|", ")"), ("(", "|b)"), ("(b|x", "){1}"), ("(x(?:b|", "){1}y){1}")];
+    let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(move || {
+        for (open, close) in shapes {
+            // The last shape opens two groups per repeat.
+            let depth = 250 / open.matches('(').count();
+            // Compiling, matching or refusing as too complex are all fine.
+            if let Ok(re) = Regex::new(&nested(open, close, depth)) {
+                re.find_iter("abxbxay").for_each(drop);
+            }
+        }
+    });
+    thread.expect("spawn").join().expect("join");
+}
