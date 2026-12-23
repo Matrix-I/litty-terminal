@@ -273,13 +273,20 @@ fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
 /// them, and overlapping values merge into one replacement. Quoted names are
 /// looked for before `resume` too, since `secrets:` takes the `"db_password"` on
 /// the next line as its value.
+///
+/// So are unquoted names. A bare value ends at a blank or a quote, so in
+/// `{secrets: {password:"..."}}` it is `{password:`, and the value of the name
+/// inside it starts where it ends: that value is replaced as well.
 fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
     let mut last_copy = 0;
     let mut hits = 0;
     let mut i = 0;
-    // Unquoted names before this are part of a value.
+    // End of the last value of an unquoted name. A name before it is part of that
+    // value, and only counts when its own value starts at or after this. It never
+    // moves this: a name inside its value can have a longer one (`token` in
+    // `secret: password: 'abc token="..." x"`), whose end would then be kept.
     let mut resume = 0;
 
     let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
@@ -308,23 +315,25 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 {
                     replace(start, end);
                 }
-                let mut sep = key_end;
-                while sep < bytes.len() && bytes[sep].is_ascii_whitespace() {
-                    sep += 1;
-                }
-                if key_start >= resume && sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
-                    sep += 1;
-                    while sep < bytes.len() && bytes[sep].is_ascii_whitespace() {
-                        sep += 1;
-                    }
-                    let plain_end = parse_assignment_value(text, sep);
-                    let full_end = plain_end.max(quoted_value_end(text, sep, false));
+                // Comparing with `resume` before parsing keeps the scan linear: names in
+                // one long value would each parse it to its end. The end of that value
+                // can still be the opening quote of the next one: in
+                // `"token:"; password="..."` it pairs with the quote after `token:`.
+                if let Some(start) = assigned_value_start(bytes, key_end)
+                    && start + opening_quote_len(&bytes[start..]) >= resume
+                {
+                    let plain_end = parse_assignment_value(text, start);
+                    let full_end = plain_end
+                        .max(quoted_value_end(text, start, false))
+                        .max(quoted_value_end(text, start, true));
                     if let Some(end) = full_end
-                        && !text[key_start..plain_end.unwrap_or(end)].contains("[REDACTED:")
+                        && !is_replaced(&text[start..end])
                     {
-                        replace(sep, end);
+                        replace(start, end);
                     }
-                    resume = plain_end.unwrap_or(resume);
+                    if key_start >= resume {
+                        resume = plain_end.unwrap_or(resume);
+                    }
                 }
             }
             i = key_end;
@@ -354,6 +363,27 @@ fn has_secret_keyword(ident: &[u8]) -> bool {
     false
 }
 
+/// Where the value assigned to the unquoted name ending at `key_end` starts.
+fn assigned_value_start(bytes: &[u8], key_end: usize) -> Option<usize> {
+    let skip_whitespace = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let sep = skip_whitespace(key_end);
+    matches!(bytes.get(sep), Some(b'=' | b':')).then(|| skip_whitespace(sep + 1))
+}
+
+/// Length of the quote, plain or escaped, that `value` opens with; 0 if none.
+fn opening_quote_len(value: &[u8]) -> usize {
+    match value {
+        [b'\\', b'"' | b'\'', ..] => 2,
+        [b'"' | b'\'', ..] => 1,
+        _ => 0,
+    }
+}
+
 /// The range of the quoted value assigned to the name at `key_start..key_end`
 /// when that name is itself quoted.
 fn quoted_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
@@ -376,18 +406,36 @@ fn quoted_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(us
     Some((start, quoted_value_end(text, start, quote.len() == 2)?))
 }
 
-/// Whether an earlier rule left nothing of this quoted value but its marker,
-/// after `Bearer ` for that rule.
+/// Whether earlier rules left nothing of this value to hide: a quoted one is
+/// just a marker, after `Bearer ` for that rule, and a bare one has no letter or
+/// digit outside its markers (it can hold the brackets that follow the value).
 fn is_replaced(value: &str) -> bool {
-    let inner = value.trim_matches(['\\', '"', '\'']);
-    let inner = match inner.split_once(|c: char| c.is_ascii_whitespace()) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim_ascii_start(),
-        _ => inner,
+    let after_marker = |text: &str| -> Option<usize> {
+        let kind = text.strip_prefix("[REDACTED:")?;
+        let end = kind.bytes().position(|b| !b.is_ascii_lowercase() && b != b'-')?;
+        (kind.as_bytes()[end] == b']').then_some(text.len() - kind.len() + end + 1)
     };
-    inner
-        .strip_prefix("[REDACTED:")
-        .and_then(|rest| rest.strip_suffix(']'))
-        .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    if value.trim_start_matches('\\').starts_with(['"', '\'']) {
+        let inner = value.trim_matches(['\\', '"', '\'']);
+        let inner = match inner.split_once(|c: char| c.is_ascii_whitespace()) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim_ascii_start(),
+            _ => inner,
+        };
+        return after_marker(inner) == Some(inner.len());
+    }
+    let mut rest = value;
+    let mut found = false;
+    while let Some(next) = rest.chars().next() {
+        if let Some(end) = after_marker(rest) {
+            found = true;
+            rest = &rest[end..];
+        } else if next.is_alphanumeric() {
+            return false;
+        } else {
+            rest = &rest[next.len_utf8()..];
+        }
+    }
+    found
 }
 
 /// End of the quoted value at `start`, which has at least four characters and
@@ -530,10 +578,60 @@ mod tests {
         }
     }
 
-    /// Checks each `(input, output, replacements)` row.
+    /// Checks each `(input, output, replacements)` row, and a second pass over it.
     fn check(rows: &[(&str, &str, usize)]) {
         for &(text, expected, hits) in rows {
             assert_eq!(clean(text), (expected.into(), hits), "{text}");
+            check_second_pass(text);
+        }
+    }
+
+    /// Text right after a removed quoted value joins its marker as one bare value,
+    /// which has more in it than the marker: a second pass hides that text too.
+    const SECOND_PASS_HIDES_MORE: [&str; 4] = [
+        r#"password="C:\dir\" user="bob" path="x""#,
+        "token:'FAKE_VALUE_0123'xx",
+        r#"echo "Enter token:"; echo "done""#,
+        r#"password="abcd token="; echo "done""#,
+    ];
+
+    fn check_second_pass(text: &str) {
+        let (once, _) = clean(text);
+        let (twice, hits) = clean(&once);
+        if SECOND_PASS_HIDES_MORE.contains(&text) {
+            assert_ne!(twice, once, "{text}");
+            let once = without_markers(&once);
+            let mut left = once.chars();
+            assert!(without_markers(&twice).chars().all(|c| left.any(|l| l == c)), "{text} -> {twice}");
+        } else {
+            assert_eq!((twice, hits), (once, 0), "second pass: {text}");
+        }
+    }
+
+    fn without_markers(text: &str) -> String {
+        let mut parts = text.split("[REDACTED:");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |kept, part| kept + part.split_once(']').map_or(part, |(_, after)| after))
+    }
+
+    #[test]
+    fn a_second_pass_never_brings_text_back() {
+        check(&[("token:'FAKE_VALUE_0123'xx", "token:[REDACTED:secret]xx", 1)]);
+        // The inputs of the tests that do not use `check`.
+        for text in [
+            "key AKIAIOSFODNN7EXAMPLE and ghp_abcdefghijklmnopqrstuvwxyz0123456789 end",
+            "github_pat_11ABCDEFG0123456789_abcdefghij",
+            "curl -H 'Authorization: Bearer eyJhbGciOi.abc-def_123'",
+            "password=LITTY_FAKE_PROBE_074\nAPI_KEY: \"abc def ghi\"\nmy-token = 's3cr3t!'",
+            r#"{api_key: "FAKE_VALUE_0123"}"#,
+            r#"{"api_key": "FAKE_VALUE_0123"}"#,
+            r#"{"api_key":"FAKE_VALUE_0123"}"#,
+            r#"{"api_key" : "FAKE_VALUE_0123"}"#,
+            "password=abc",
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nIBAAKC\n-----END RSA PRIVATE KEY-----\nafter",
+            "x\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r",
+        ] {
+            check_second_pass(text);
         }
     }
 
@@ -654,6 +752,192 @@ mod tests {
                 r#"token=[REDACTED:secret]"api_key":[REDACTED:secret]}"#,
                 2,
             ),
+        ]);
+    }
+
+    #[test]
+    fn an_unquoted_name_inside_the_value_of_another_name_is_still_found() {
+        check(&[
+            (
+                r#"{secrets: {password:"FAKE_VALUE_0123"}}"#,
+                "{secrets: [REDACTED:secret][REDACTED:secret]}}",
+                2,
+            ),
+            (
+                "{secrets: {password: 'FAKE_VALUE_0123'}}",
+                "{secrets: [REDACTED:secret] [REDACTED:secret]}}",
+                2,
+            ),
+            (r#"token=abcd,secret:"FAKE_VALUE_0123""#, "token=[REDACTED:secret][REDACTED:secret]", 2),
+            ("token=abcd,secret='FAKE_é_0123' é", "token=[REDACTED:secret][REDACTED:secret] é", 2),
+            ("token=abcd,secret = FAKE_VALUE_0123", "token=[REDACTED:secret] = [REDACTED:secret]", 2),
+            (
+                "secret:\n  password: FAKE_VALUE_0123\n  n: 1",
+                "secret:\n  [REDACTED:secret] [REDACTED:secret]\n  n: 1",
+                2,
+            ),
+            (
+                "secret:\r\n\tpassword: FAKE_VALUE_0123\r\n",
+                "secret:\r\n\t[REDACTED:secret] [REDACTED:secret]\r\n",
+                2,
+            ),
+            // The value of a nested name can be a third name.
+            (
+                "secret: token: password: FAKE_VALUE_0123",
+                "secret: [REDACTED:secret] [REDACTED:secret] [REDACTED:secret]",
+                3,
+            ),
+            (
+                r#"{a_secret:{b_secret:{password:"FAKE_VALUE_0123"}}}"#,
+                "{a_secret:[REDACTED:secret][REDACTED:secret]}}}",
+                2,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_that_ends_after_the_nested_one_it_starts_in_is_replaced_to_its_end() {
+        check(&[(
+            r#"secret: password: 'abc token="FAKE' x""#,
+            "secret: [REDACTED:secret] [REDACTED:secret]",
+            2,
+        )]);
+    }
+
+    #[test]
+    fn a_value_an_earlier_rule_replaced_only_in_part_is_replaced_whole() {
+        check(&[
+            (
+                "https://host/?access_key=AKIAIOSFODNN7EXAMPLE&secret_key=FAKE_VALUE_0123 next",
+                "https://host/?access_key=[REDACTED:secret] next",
+                2,
+            ),
+            (
+                "AccessKeyId=AKIAIOSFODNN7EXAMPLE;SecretAccessKey=FAKE_VALUE_0123;Region=x",
+                "AccessKeyId=[REDACTED:secret]",
+                2,
+            ),
+            ("token=AKIAIOSFODNN7EXAMPLE,secret=FAKE_VALUE_0123", "token=[REDACTED:secret]", 2),
+            ("password: FAKE_VALUE,AKIAIOSFODNN7EXAMPLE", "password: [REDACTED:secret]", 2),
+            ("password=AKIAIOSFODNN7EXAMPLE:FAKE_VALUE_0123", "password=[REDACTED:secret]", 2),
+            (r#"password="AKIAIOSFODNN7EXAMPLE FAKE_VALUE_0123""#, "password=[REDACTED:secret]", 2),
+            // A marker typed into the text hides nothing either.
+            ("password=[REDACTED:x],token=FAKE_VALUE_0123", "password=[REDACTED:secret]", 1),
+            ("password=FAKE_VALUE_0123[REDACTED:x]", "password=[REDACTED:secret]", 1),
+            ("password=[REDACTED:FAKE_VALUE_0123", "password=[REDACTED:secret]", 1),
+            (
+                "secret: password: [REDACTED:aws-key],token=FAKE_VALUE_0123",
+                "secret: [REDACTED:secret] [REDACTED:secret]",
+                2,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_with_nothing_left_beside_its_markers_is_kept() {
+        check(&[
+            ("{a: {token:AKIAIOSFODNN7EXAMPLE}}", "{a: {token:[REDACTED:aws-key]}}", 1),
+            ("token=[REDACTED:secret][REDACTED:secret]}}", "token=[REDACTED:secret][REDACTED:secret]}}", 0),
+            ("token=AKIAIOSFODNN7EXAMPLE, next", "token=[REDACTED:aws-key], next", 1),
+            (r#"token="AKIAIOSFODNN7EXAMPLE""#, r#"token="[REDACTED:aws-key]""#, 1),
+            (r#"token="Bearer FAKEFAKE1""#, r#"token="Bearer [REDACTED:bearer]""#, 1),
+            ("token: Bearer FAKEFAKE1", "token: [REDACTED:secret] [REDACTED:bearer]", 2),
+            // Without a marker, punctuation is a value like any other.
+            ("password=!!!!", "password=[REDACTED:secret]", 1),
+        ]);
+    }
+
+    #[test]
+    fn an_unquoted_name_with_an_escaped_quoted_value_is_covered() {
+        check(&[
+            // The bare value of the first name takes the backslash: one replacement.
+            (r#"{secrets: {password:\"FAKE_VALUE_0123\"}}"#, "{secrets: [REDACTED:secret]}}", 1),
+            (r#"token=abcd,secret:\"FAKE_VALUE_0123\""#, "token=[REDACTED:secret]", 1),
+            (r"token=abcd,secret:\'FAKE_VALUE_0123\'", "token=[REDACTED:secret]", 1),
+            (
+                r#"{secrets: {password: \"FAKE_VALUE_0123\"}}"#,
+                "{secrets: [REDACTED:secret] [REDACTED:secret]}}",
+                2,
+            ),
+            (r#"curl -d "{password:\"FAKE_VALUE_0123\"}""#, r#"curl -d "{password:[REDACTED:secret]}""#, 1),
+            (r"curl -d $'{password:\'FAKE VALUE\'}'", r"curl -d $'{password:[REDACTED:secret]}'", 1),
+            (
+                r#"bash -c "export API_TOKEN=\"FAKE_VALUE_0123\"""#,
+                r#"bash -c "export API_TOKEN=[REDACTED:secret]""#,
+                1,
+            ),
+            (
+                r"bash -c $'export API_TOKEN=\'FAKE_VALUE_0123\''",
+                r"bash -c $'export API_TOKEN=[REDACTED:secret]'",
+                1,
+            ),
+            // Only a backslash which is the whole start of the nested value counts.
+            (r#"password=abc\ token="FAKE_VALUE_0123""#, "password=[REDACTED:secret] token=[REDACTED:secret]", 2),
+            (r#"secret=C:\dir\"FAKE_VALUE_0123""#, r#"secret=[REDACTED:secret]"FAKE_VALUE_0123""#, 1),
+            (r#"secret=C:\token:\dir\"FAKE_VALUE_0123""#, r#"secret=[REDACTED:secret]"FAKE_VALUE_0123""#, 1),
+            // A backslash that escapes no quote starts a bare value.
+            (r"password=\abcd next", "password=[REDACTED:secret] next", 1),
+            (r#"password=\"abc\""#, r#"password=\"abc\""#, 0),
+        ]);
+    }
+
+    #[test]
+    fn a_quoted_string_that_ends_in_a_name_does_not_hide_the_next_value() {
+        check(&[
+            // The quote after `token:` pairs with the one that opens the secret, so
+            // the text between the two strings is hidden with it.
+            (
+                r#"echo "Enter token:"; export API_PASSWORD="FAKE_VALUE_0123""#,
+                r#"echo "Enter token:[REDACTED:secret]"#,
+                1,
+            ),
+            (
+                "printf 'Password: '; PASSWORD='FAKE_VALUE_0123' ./run",
+                "printf 'Password: [REDACTED:secret] ./run",
+                1,
+            ),
+            (
+                r#"{hint: "enter token:", password: "FAKE_VALUE_0123"}"#,
+                r#"{hint: "enter token:[REDACTED:secret]}"#,
+                1,
+            ),
+            (r#"token: "password: "FAKE_VALUE_0123""#, "token: [REDACTED:secret]", 1),
+            (
+                r#"sh -c "echo \"Enter token:\"; password=\"FAKE_VALUE_0123\"""#,
+                r#"sh -c "echo \"Enter token:[REDACTED:secret]""#,
+                1,
+            ),
+            (r#""Enter token:"secret:\"FAKE_VALUE_0123\""#, r#""Enter token:[REDACTED:secret]"#, 1),
+            (r#"{hint: "token:", secret = \"FAKE_VALUE_0123\""#, r#"{hint: "token:[REDACTED:secret]"#, 1),
+            // Names after the hidden part are found as usual.
+            (
+                r#"echo "token:"; A_SECRET="FAKE_VALUE_0123"; B_SECRET="FAKE_VALUE_4567""#,
+                r#"echo "token:[REDACTED:secret]; B_SECRET=[REDACTED:secret]"#,
+                2,
+            ),
+            (r#"echo "Enter token:"; echo "done""#, r#"echo "Enter token:[REDACTED:secret]done""#, 1),
+            // A name at the end of a value takes the text up to the next quote.
+            (r#"password="abcd token="; echo "done""#, r#"password=[REDACTED:secret]done""#, 1),
+            (r#"password="abcd token="; echo done"#, "password=[REDACTED:secret]; echo done", 1),
+        ]);
+    }
+
+    #[test]
+    fn separators_inside_a_value_do_not_split_it() {
+        check(&[
+            ("password=ab:cd=ef next", "password=[REDACTED:secret] next", 1),
+            ("password=a,b=c next", "password=[REDACTED:secret] next", 1),
+            ("password=\"ab: token: cd\" next", "password=[REDACTED:secret] next", 1),
+            ("token=RkFLRVZBTFVF== next", "token=[REDACTED:secret] next", 1),
+            ("token=abcd,secret=FAKE_VALUE_0123 next", "token=[REDACTED:secret] next", 1),
+            (
+                "token_url=https://bob:FAKEPASS@host/p?token=abcd&x=1 next",
+                "token_url=[REDACTED:secret] next",
+                1,
+            ),
+            ("https://host/?token=abcd&secret=efgh next", "https://host/?token=[REDACTED:secret] next", 1),
+            ("https://bob:FAKEPASS@host/ next", "https://bob:FAKEPASS@host/ next", 0),
+            ("secret: tokens: 5", "secret: [REDACTED:secret] 5", 1),
         ]);
     }
 
