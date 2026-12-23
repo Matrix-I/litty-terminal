@@ -3374,3 +3374,42 @@ fn image_is_freed_at_once_when_a_clear_or_reverse_scroll_removes_its_placement()
         assert!(g.graphics.image(id).is_none(), "{name}");
     }
 }
+
+#[test]
+fn input_pos_follows_a_visible_and_a_hidden_cursor() {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "\x1b[3;7H");
+    assert_eq!((g.cursor_pos(), g.input_pos()), (Some((6, 2)), (6, 2)));
+    // Full-screen programs hide the cursor and draw their own; text still goes there.
+    feed(&mut g, "\x1b[?25l\x1b[4;2H");
+    assert_eq!((g.cursor_pos(), g.input_pos()), (None, (1, 3)));
+}
+
+#[test]
+fn input_pos_stays_in_the_viewport_when_scrolled_back() {
+    let mut g = scrolled_back_grid();
+    feed(&mut g, "\x1b[1;3H");
+    g.display_offset = 1;
+    assert_eq!(g.input_pos(), (2, 1));
+    g.display_offset = g.rows;
+    assert_eq!(g.cursor_pos(), None);
+    assert_eq!(g.input_pos(), (2, g.rows - 1));
+}
+
+#[test]
+fn input_pos_ignores_the_scroll_offset_on_the_alternate_screen() {
+    let mut g = scrolled_back_grid();
+    g.display_offset = 2;
+    feed(&mut g, "\x1b[?1049h\x1b[?25l\x1b[2;4H");
+    g.display_offset = 2;
+    assert_eq!(g.input_pos(), (3, 1));
+}
+
+#[test]
+fn input_pos_stays_on_the_last_column_while_a_wrap_is_pending() {
+    let mut g = Grid::new(4, 3);
+    feed(&mut g, "abcd");
+    assert_eq!(g.input_pos(), (3, 0));
+    feed(&mut g, "\x1b[?25l");
+    assert_eq!(g.input_pos(), (3, 0));
+}
