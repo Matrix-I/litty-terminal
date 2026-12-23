@@ -222,7 +222,7 @@ CPU usage, or replace the outstanding Linux manual checks in ROADMAP.md.
 - **1 Window, 3 Tabs**: Measures memory scaling when opening multiple tabs in a single window.
 - **2 Windows, 6 Tabs (3 tabs per window)**: Measures multi-window scalability and multi-GPU swapchains.
 - **Post-cleanup (Tabs closed)**: Checks retained footprint growth (delta $\le$ 10 MB).
-- **Suite footprint budgets**: 85 MB (1w/1t), 95 MB (1w/3t), 145 MB (2w/6t).
+- **Suite footprint budgets**: 85 MB (1w/1t), 95 MB (1w/3t), 145 MB (2w/6t), with 100x30 windows and the default config.
 - **Status**: **$RAM_PASSED**
 
 ## 2. Interactive Latency & I/O

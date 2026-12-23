@@ -447,6 +447,17 @@ impl EventHandler<AppEvent> for App {
         platform::release_free_memory();
 
         if self.bench_ram_mode {
+            // Display scale and a small screen still change what is measured.
+            let s = &self.windows[0];
+            if let Some(pane) = s.tabs[s.active].active_pane() {
+                let (cols, rows) = {
+                    let g = pane.grid.lock();
+                    (g.cols, g.rows)
+                };
+                let size = s.window.inner_size();
+                outln!("RAM benchmark window: {cols}x{rows} grid, {}x{} px, scale factor {}",
+                    size.width, size.height, s.window.scale_factor());
+            }
             bench::run_ram_benchmark_thread(self.waker.proxy.clone());
         }
     }

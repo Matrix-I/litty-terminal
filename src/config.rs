@@ -12,6 +12,7 @@
 //! automatically when the window regains focus after the file changed.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 pub use crate::update::{AutoUpdateChannel, AutoUpdateMode};
@@ -180,6 +181,24 @@ pub struct Config {
 
 pub const DEFAULT_FONT_PT: f32 = 14.0;
 
+/// Grid of every window in a `+bench-ram` run: the GPU surfaces, and so the
+/// footprint, grow with the window.
+const BENCHMARK_COLUMNS: u32 = 100;
+const BENCHMARK_ROWS: u32 = 30;
+
+/// Set once by a `+bench-ram` run, before anything loads the config.
+static BENCHMARK_RUN: AtomicBool = AtomicBool::new(false);
+
+/// Make every later load return [`Config::benchmark`] without reading the
+/// user's config file.
+pub fn use_benchmark_config() {
+    BENCHMARK_RUN.store(true, Ordering::Relaxed);
+}
+
+fn pinned_config() -> Option<Config> {
+    BENCHMARK_RUN.load(Ordering::Relaxed).then(Config::benchmark)
+}
+
 impl Default for Config {
     fn default() -> Self {
         let font_size = std::env::var("LITTY_FONT_SIZE")
@@ -265,6 +284,21 @@ pub fn config_mtime() -> Option<SystemTime> {
 }
 
 impl Config {
+    /// The fixed config of the RAM benchmark, so that its budgets do not
+    /// depend on the config of whoever runs it. No update check: the user's
+    /// `auto-update = off` is not read, and a benchmark should not use the
+    /// network.
+    pub fn benchmark() -> Config {
+        Config {
+            window_width: Some(BENCHMARK_COLUMNS),
+            window_height: Some(BENCHMARK_ROWS),
+            // Not the default's, which `LITTY_FONT_SIZE` changes.
+            font_size: DEFAULT_FONT_PT,
+            auto_update: AutoUpdateMode::Off,
+            ..Config::default()
+        }
+    }
+
     /// Shell integration settings for a new pane, including the AI trigger word.
     pub fn shell_setup(&self) -> crate::terminal::shell_integration::ShellSetup {
         (self.shell_integration, self.shell_integration_features, self.ai.trigger().to_owned())
@@ -274,20 +308,25 @@ impl Config {
     /// are reported on stderr and skipped (like Ghostty, a bad line never
     /// prevents the terminal from starting).
     pub fn load() -> Config {
-        Config::load_from(&active_config_path(), |problem| eprintln!("litty: {problem}"))
+        pinned_config().unwrap_or_else(|| {
+            Config::load_from(&active_config_path(), |problem| eprintln!("litty: {problem}"))
+        })
     }
 
     /// [`Config::load`] without reporting problems, for the early read at
     /// startup that only warms caches; the first window's own load reports
     /// them, so they are printed once.
     pub fn load_quiet() -> Config {
-        Config::load_from(&active_config_path(), |_| {})
+        pinned_config().unwrap_or_else(|| Config::load_from(&active_config_path(), |_| {}))
     }
 
     /// [`Config::load`] that also returns the problems, for the box in the
     /// window. They leave out the file's path, which stderr names on each line.
     pub fn load_with_problems() -> (Config, Vec<String>) {
-        Config::load_with_problems_from(&active_config_path(), |problem| eprintln!("litty: {problem}"))
+        pinned_config().map_or_else(
+            || Config::load_with_problems_from(&active_config_path(), |problem| eprintln!("litty: {problem}")),
+            |config| (config, Vec::new()),
+        )
     }
 
     fn load_with_problems_from(path: &Path, mut print: impl FnMut(&str)) -> (Config, Vec<String>) {
@@ -1122,6 +1161,14 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_benchmark_config_fixes_what_the_ram_budgets_depend_on() {
+        let cfg = Config::benchmark();
+        assert_eq!((cfg.window_width, cfg.window_height), (Some(100), Some(30)));
+        assert_eq!(cfg.font_size, DEFAULT_FONT_PT);
+        assert_eq!(cfg.auto_update, AutoUpdateMode::Off);
+    }
 
     #[test]
     fn problems_for_the_window_leave_out_the_path_that_stderr_names() {

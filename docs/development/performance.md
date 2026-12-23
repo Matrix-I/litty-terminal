@@ -29,6 +29,11 @@ Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
 See [v0.15.2 validation](../validation/release-0.15.2.md) for coverage and gaps.
 
+`+bench-ram` now opens fixed 100x30 windows with the default config. Up to
+v0.15.2 it read the config under `HOME`: the suite figures above come from a
+fresh `HOME`, so from the default 960x600 pt window, and are not directly
+comparable with later ones.
+
 ### Historical v0.12.0 measurements
 
 Measured on 2026-11-13: Litty 0.12.0 release build (`cargo build --release`),
@@ -46,6 +51,7 @@ Apple M1 Pro, macOS 27.2, one 2590 × 1492 px Retina window.
 
 Two drawables at Retina size (15 MB each) make up about half of the
 1-window footprint; they are freed when the window is occluded or closed.
+Drawables grow with the window, which is why `+bench-ram` now fixes its size.
 Startup is dominated by `init` (~175–189 ms p50 under load: font loading and the Metal
 device, overlapped). Comparisons with other terminals are not listed: they
 have not been measured on this setup (macOS); see the Linux section for Ptyxis.
