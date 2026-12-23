@@ -1550,9 +1550,9 @@ shell-integration-features = no-cursor,sudo
     }
 
     /// A documented value as it could stand in a config file: placeholders get
-    /// an example value, `None` when the text names no value.
-    fn sample(key: &str, value: &'static str) -> Option<String> {
-        Some(match (key, value) {
+    /// an example value, anything else is taken as written.
+    fn sample(key: &str, value: &'static str) -> String {
+        match (key, value) {
             (_, "#rrggbb") => "#102030".into(),
             ("palette", "N=color") => "1=#ff0000".into(),
             ("theme", "light:X,dark:Y") => "light:Dracula,dark:Dracula".into(),
@@ -1563,39 +1563,70 @@ shell-integration-features = no-cursor,sudo
             ("keybind", "trigger=text:<val>") => "ctrl+shift+h=text:hello".into(),
             ("keybind", "unbind") => "cmd+d=unbind".into(),
             _ => value.into(),
-        })
+        }
     }
 
     #[test]
     fn documented_values_are_accepted() {
         let mut errors = Vec::new();
         for row in doc_rows() {
-            for value in ticked(row.accepted).filter_map(|v| sample(row.key, v)) {
+            for value in ticked(row.accepted).map(|v| sample(row.key, v)) {
                 errors.extend(Config::parse(&format!("{} = {value}\n", row.key)).1);
             }
         }
         assert!(errors.is_empty(), "{errors:#?}");
     }
 
+    /// The config after `value` on top of the defaults. `bell-features` and
+    /// `shell-integration-features` add to what is already on, so theirs start
+    /// with every feature off: the documented value has to name each default.
+    fn with_documented_value(key: &str, value: &str) -> (Config, Vec<String>) {
+        let mut config = match key {
+            "bell-features" => Config {
+                bell_features: BellFeatures { system: false, attention: false, title: false, audio: false, border: false },
+                ..Config::default()
+            },
+            "shell-integration-features" => Config {
+                shell_integration_features: ShellFeatures { cursor: false, sudo: false, title: false },
+                ..Config::default()
+            },
+            _ => return Config::parse(&format!("{key} = {value}\n")),
+        };
+        let errors = config.set(key, value).err().into_iter().collect();
+        (config, errors)
+    }
+
     #[test]
     fn documented_defaults_are_the_defaults() {
-        // What the page may say in words for a setting whose default is "unset".
-        const UNSET: [&str; 9] = [
-            "None", "`None` (auto)", "`None`", "Shell CWD / Title", "System monospace", "Default 16-color",
-            "Default blue", "Default light", "Background",
+        // The rows that say in words that nothing is set.
+        const UNSET: [(&str, &str); 17] = [
+            ("window-width", "`None` (auto)"),
+            ("window-height", "`None` (auto)"),
+            ("title", "Shell CWD / Title"),
+            ("font-family", "System monospace"),
+            ("adjust-cell-width", "`None`"),
+            ("adjust-cell-height", "`None`"),
+            ("font-feature", "None"),
+            ("theme", "`None`"),
+            ("palette", "Default 16-color"),
+            ("cursor-color", "`foreground`"),
+            ("selection-background", "Default blue"),
+            ("selection-foreground", "Default light"),
+            ("cursor-style-blink", "Unset (app-set)"),
+            ("unfocused-split-fill", "Background"),
+            ("bell-audio-path", "`None`"),
+            ("custom-shader", "None"),
+            ("keybind", "Defaults"),
         ];
         let mut wrong = Vec::new();
         for row in doc_rows() {
-            let unset = UNSET.contains(&row.default)
-                || (row.key, row.default) == ("cursor-color", "`foreground`")
-                || (row.key, row.default) == ("cursor-style-blink", "Unset (app-set)")
-                || (row.key, row.default) == ("keybind", "Defaults");
+            let unset = UNSET.contains(&(row.key, row.default));
             let value = if unset { Some("") } else { ticked(row.default).next() };
             let Some(value) = value else {
                 wrong.push(format!("{}: `{}` names no default", row.key, row.default));
                 continue;
             };
-            let (parsed, errors) = Config::parse(&format!("{} = {value}\n", row.key));
+            let (parsed, errors) = with_documented_value(row.key, value);
             let mut default = Config { font_size: DEFAULT_FONT_PT, ..Config::default() };
             let parsed = Config { font_size: if row.key == "font-size" { parsed.font_size } else { DEFAULT_FONT_PT }, ..parsed };
             if row.key == "scrollback-limit" {
@@ -1624,13 +1655,31 @@ shell-integration-features = no-cursor,sudo
         keys
     }
 
+    /// The `ai-*` keys are not part of this test: a prefix arm matches them and
+    /// they are documented on their own page (`ai-assistant.md`).
     #[test]
     fn every_key_is_documented() {
+        // Another name for a key with a row: it has to be named on the page.
+        const ALIASES: [&str; 1] = ["background-blur-radius"];
+        // Ghostty keys without an effect here: named in the sentence that says so.
+        const IGNORED: [&str; 4] =
+            ["link-url", "adjust-cursor-thickness", "window-inherit-working-directory", "alpha-blending"];
         // Only refused with an explanation, so there is nothing to document.
         const REMOVED: [&str; 1] = ["quick-terminal-autohide"];
+        let ignored = GUIDE.lines().find(|l| l.contains("have no effect")).expect("sentence on ignored keys");
+        let rows = doc_rows();
         let missing: Vec<&str> = parser_keys()
             .into_iter()
-            .filter(|key| !REMOVED.contains(key) && !GUIDE.contains(&format!("`{key}`")))
+            .filter(|&key| {
+                let tick = format!("`{key}`");
+                if ALIASES.contains(&key) {
+                    !GUIDE.contains(&tick)
+                } else if IGNORED.contains(&key) {
+                    !ignored.contains(&tick)
+                } else {
+                    !REMOVED.contains(&key) && !rows.iter().any(|row| row.key == key)
+                }
+            })
             .collect();
         assert!(missing.is_empty(), "not in docs/guide/configuration.md: {missing:?}");
     }
@@ -1656,6 +1705,18 @@ shell-integration-features = no-cursor,sudo
             value.find(' ').is_some_and(|end| value[end..].contains(" #"))
         };
         wrong.extend(settings.iter().copied().filter(trailing_comment).map(|s| format!("comment behind a value: {s}")));
+        // Parsed together, only the last `theme` line and one variant of it are
+        // looked up. Theme files of the host are left out on purpose.
+        for (key, value) in settings.iter().copied().filter_map(parse_line).filter_map(Result::ok) {
+            if key != "theme" {
+                continue;
+            }
+            for theme in [false, true].map(|dark| theme_variant(value, dark)) {
+                if bundled_theme(theme).is_none() && lookup_theme(theme).is_none() {
+                    wrong.push(format!("unknown theme: {theme}"));
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{name}: {wrong:#?}");
     }
 

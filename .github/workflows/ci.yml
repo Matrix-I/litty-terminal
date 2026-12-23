@@ -56,7 +56,7 @@ jobs:
         run: |
           # Anything cargo compiles, embeds (include_str!/include_bytes!) or
           # is configured by; this workflow itself so CI edits get tested.
-          pattern='(\.rs$|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^src/|^assets/|^resources/|^patches/|^tests/|^examples/|^\.github/workflows/ci\.yml$)'
+          pattern='(\.rs$|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^src/|^assets/|^resources/|^patches/|^tests/|^examples/|^docs/guide/|^\.github/workflows/ci\.yml$)'
           # New branch, force-push or missing base: run everything.
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
             || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
