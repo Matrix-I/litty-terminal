@@ -53,7 +53,7 @@ Litty reads its configuration from:
 | **Splits & Scrollback** | `scrollback-limit` | Integer (bytes) | `10000000` | Scrollback memory per terminal in bytes, as in Ghostty (about 10,400 lines at 80 columns) |
 | | `unfocused-split-opacity` | Float `0.15` .. `1.0` | `0.7` | Opacity/dim factor applied to inactive split panes |
 | | `unfocused-split-fill` | `#rrggbb` | Background | Color inactive splits fade toward |
-| | `confirm-close-surface` | `true` (`running`), `false` (`never`), `always` | `running` | Ask confirmation before closing a pane with running child process |
+| | `confirm-close-surface` | `true` (alias `running`), `false` (alias `never`), `always` | `true` | When to ask before closing: `true` only while a program other than the shell is running, `always` every time, `false` not at all |
 | **Bell & Notifications** | `bell-features` | Comma-separated: `system`, `attention`, `title`, `audio`, `border` | `attention,title` | Actions triggered on terminal `BEL` (`\a`) |
 | | `bell-audio-path` | Path to audio file | System Glass | Custom audio sound file for bell alerts |
 | | `bell-audio-volume` | Float `0.0` .. `1.0` | `0.5` | Bell audio playback volume |
@@ -119,7 +119,8 @@ window-padding-balance = true
 # grapheme-width-method = unicode # unicode (DEC mode 2027) or legacy
 # custom-shader = ~/.litty/shaders/crt.glsl   # Ghostty/Shadertoy GLSL; repeat to chain
 # macos-native-tabs = false      # Cmd+T opens native macOS window tabs
-# confirm-close-surface = running # running (default), never, always
+# ask before closing: true (default, alias running), false (alias never), always
+# confirm-close-surface = true
 # scrollback-limit = 10000000    # bytes, as in Ghostty (default)
 # unfocused-split-opacity = 0.7  # fade inactive splits (0.15 - 1.0)
 # unfocused-split-fill = #000000

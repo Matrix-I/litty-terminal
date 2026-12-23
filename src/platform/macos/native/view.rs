@@ -15,7 +15,9 @@ static CLASS_REGISTERED: Once = Once::new();
 static TAG_KEY: u8 = 0;
 /// Length (UTF-16 units) of the view's marked text; 0 when nothing is being composed.
 static MARKED_LEN_KEY: u8 = 0;
-
+/// The text cursor's rect in view points, in an `NSMutableData` the view owns
+/// (released with it); absent until `set_ime_area`.
+static IME_AREA_KEY: u8 = 0;
 
 /// What the input method did while `keyDown:` ran `interpretKeyEvents:`.
 #[derive(Default)]
@@ -61,6 +63,55 @@ unsafe fn set_marked_len(view: Id, len: usize) {
     // SAFETY: view is live per this fn's contract; the key is a static's address; ASSIGN stores the integer without retaining it, so it is never treated as an object.
     // OBJC_ASSOCIATION_ASSIGN (0): the value is a plain integer, not an object.
     unsafe { objc_setAssociatedObject(view, &MARKED_LEN_KEY as *const u8 as *const c_void, len as Id, 0) }
+}
+
+/// The rect last given to `set_ime_area`.
+///
+/// # Safety
+/// `view` is a live Objective-C object.
+unsafe fn ime_area(view: Id) -> Option<NSRect> {
+    // SAFETY: view is live per this fn's contract; the key is a static's address; the only value stored under it is set_ime_area's NSMutableData of size_of::<NSRect>() bytes, read unaligned.
+    unsafe {
+        let data = objc_getAssociatedObject(view, &IME_AREA_KEY as *const u8 as *const c_void);
+        if data.is_null() {
+            return None;
+        }
+        Some(msg_send!(data, c"bytes"; -> *const NSRect).read_unaligned())
+    }
+}
+
+/// Where the input method shows its candidates: `area` is the text cursor's
+/// rect in `view`'s coordinates.
+///
+/// # Safety
+/// `view` is a live `LittyView`, on the main thread.
+pub(super) unsafe fn set_ime_area(view: Id, area: NSRect) {
+    // SAFETY: view is live on the main thread per this fn's contract, which also meets marked_len's; dataWithLength: returns nil (checked) or an autoreleased NSMutableData of that many bytes, which RETAIN_NONATOMIC keeps until the view is freed, so mutableBytes has room for one NSRect (written unaligned); inputContext returns nil (checked) or a live NSTextInputContext, whose invalidateCharacterCoordinates takes no arguments and returns nothing.
+    unsafe {
+        let key = &IME_AREA_KEY as *const u8 as *const c_void;
+        // The buffer is reused: this runs from the render loop on every cursor move.
+        let mut data = objc_getAssociatedObject(view, key);
+        if data.is_null() {
+            let Some(data_cls) = class(c"NSMutableData") else { return };
+            data = msg_send!(data_cls, c"dataWithLength:", std::mem::size_of::<NSRect>() => usize; -> Id);
+            if data.is_null() {
+                return;
+            }
+            // OBJC_ASSOCIATION_RETAIN_NONATOMIC (1): only the main thread touches it.
+            objc_setAssociatedObject(view, key, data, 1);
+        }
+        msg_send!(data, c"mutableBytes"; -> *mut NSRect).write_unaligned(area);
+        // The input method asks for the rect when a composition starts, so only
+        // one already going on has to be told that it moved. AppKit allocates in
+        // this call, and the cursor moves all the time in the render loop.
+        if marked_len(view) == 0 {
+            return;
+        }
+        let context = msg_send!(view, c"inputContext"; -> Id);
+        if !context.is_null() {
+            msg_send!(context, c"invalidateCharacterCoordinates");
+        }
+    }
 }
 
 /// Accept the text being composed in `view` as it is, and make the input method
@@ -435,17 +486,26 @@ fn register_litty_view_class() {
         class_addMethod(cls, sel(c"characterIndexForPoint:"), character_index_for_point as *const (), c"Q@:{CGPoint=dd}".as_ptr() as *const _);
 
         // - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange
+        // In screen coordinates. A terminal has one place where input goes, so every
+        // range maps to the text cursor's cell; the window frame until one is set.
         /// # Safety
         /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
-        unsafe extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, _range: NSRange, _actual: *mut c_void) -> NSRect {
-            // SAFETY: this is a live LittyView; a nil window is checked; frame returns an NSRect, which msg_send! routes through objc_msgSend_stret on x86_64.
+        unsafe extern "C" fn first_rect_for_character_range(this: Id, _cmd: Id, range: NSRange, actual: *mut NSRange) -> NSRect {
+            // SAFETY: this is a live LittyView, meeting ime_area's contract; actual is NULL (checked by as_mut) or a writable NSRange (NSTextInputClient contract); a nil window is checked; frame, convertRect:toView: and convertRectToScreen: take and return NSRect, which msg_send! routes through objc_msgSend_stret on x86_64.
             unsafe {
-                let win = msg_send!(this, c"window"; -> Id);
-                if !win.is_null() {
-                    msg_send!(win, c"frame"; -> NSRect)
-                } else {
-                    NSRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                if let Some(actual) = actual.as_mut() {
+                    *actual = range;
                 }
+                let win = msg_send!(this, c"window"; -> Id);
+                if win.is_null() {
+                    return NSRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+                }
+                let Some(area) = ime_area(this) else {
+                    return msg_send!(win, c"frame"; -> NSRect);
+                };
+                // A nil view means window coordinates; AppKit handles the flipped axis.
+                let in_window = msg_send!(this, c"convertRect:toView:", area => NSRect, std::ptr::null_mut() => Id; -> NSRect);
+                msg_send!(win, c"convertRectToScreen:", in_window => NSRect; -> NSRect)
             }
         }
         class_addMethod(cls, sel(c"firstRectForCharacterRange:actualRange:"), first_rect_for_character_range as *const (), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^v".as_ptr() as *const _);
@@ -464,6 +524,7 @@ fn register_litty_view_class() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -573,5 +634,43 @@ mod tests {
         }).collect();
         assert_eq!(events, [Ime::Preedit("chào".into()), Ime::Accept, Ime::Preedit(String::new())]);
         assert!(KEY_DOWN.with(|k| !k.borrow().active && k.borrow().inserted.is_none()), "the guard is dropped");
+    }
+
+    static INVALIDATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn count_invalidation(_this: Id, _cmd: Id) {
+        INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_input_method_is_told_about_a_new_area_only_while_composing() {
+        ensure_litty_view_class();
+        autoreleasepool(|| {
+            // SAFETY: the class pair is registered once, by this test only; each method has the C signature of its type encoding. The instance stands in for a view: it is never initialized as an NSView, only receives messages this subclass implements and carries associated objects, and is never released. Marked text is set directly, so no event reaches the process-wide callback.
+            unsafe {
+                let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), c"LittyViewCountingInvalidations".as_ptr(), 0);
+                class_addMethod(cls, sel(c"inputContext"), own_input_context as *const (), c"@@:".as_ptr() as *const _);
+                class_addMethod(cls, sel(c"invalidateCharacterCoordinates"), count_invalidation as *const (), c"v@:".as_ptr() as *const _);
+                objc_registerClassPair(cls);
+                let view = msg_send!(cls, c"alloc"; -> Id);
+                let count = || INVALIDATIONS.load(Ordering::Relaxed);
+                let area = |x| NSRect { x, y: 2.0, w: 9.0, h: 18.0 };
+
+                set_ime_area(view, area(1.0));
+                assert_eq!(count(), 0, "nothing is being composed");
+                assert_eq!(ime_area(view).map(|a| a.x), Some(1.0), "stored all the same");
+
+                set_marked_len(view, 2);
+                set_ime_area(view, area(10.0));
+                assert_eq!(count(), 1);
+                set_ime_area(view, area(19.0));
+                assert_eq!(count(), 2);
+                assert_eq!(ime_area(view).map(|a| a.x), Some(19.0));
+
+                set_marked_len(view, 0);
+                set_ime_area(view, area(28.0));
+                assert_eq!(count(), 2, "the composition ended");
+            }
+        });
     }
 }
