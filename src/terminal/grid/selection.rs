@@ -62,11 +62,19 @@ pub enum SearchHit {
     Current,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hyperlink {
+/// The columns of one visible row that a link covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkSpan {
     pub row: usize,
     pub start_col: usize,
+    /// Last column of the link on this row (inclusive).
     pub end_col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hyperlink {
+    /// One entry per visible row of the link, top to bottom.
+    pub spans: Vec<LinkSpan>,
     pub url: String,
     pub is_path: bool,
 }
@@ -77,11 +85,23 @@ pub struct Hyperlink {
 pub enum HyperlinkCandidate {
     Resolved(Hyperlink),
     ImplicitPath {
-        row: usize,
-        start_col: usize,
-        end_col: usize,
+        spans: Vec<LinkSpan>,
         token: String,
     },
+    /// A path that may continue across line breaks the program wrote. That is
+    /// a guess, so a `joined` reading counts only if the file exists; `soft`
+    /// is what the rows say without the guess.
+    HardWrappedPath {
+        joined: Vec<Hyperlink>,
+        soft: Option<Box<HyperlinkCandidate>>,
+    },
+}
+
+impl Hyperlink {
+    /// First and last column of the link on visible row `row`.
+    pub fn cols_on(&self, row: usize) -> Option<(usize, usize)> {
+        self.spans.iter().find(|s| s.row == row).map(|s| (s.start_col, s.end_col))
+    }
 }
 
 impl HyperlinkCandidate {
@@ -90,7 +110,7 @@ impl HyperlinkCandidate {
     pub fn resolve(self, cwd: Option<&std::path::Path>) -> Option<Hyperlink> {
         match self {
             HyperlinkCandidate::Resolved(link) => Some(link),
-            HyperlinkCandidate::ImplicitPath { row, start_col, end_col, token } => {
+            HyperlinkCandidate::ImplicitPath { spans, token } => {
                 let is_valid_path = if token.starts_with("~/") || token == "~" {
                     if let Ok(home) = std::env::var("HOME") {
                         let rest = token.strip_prefix("~/").unwrap_or("");
@@ -101,17 +121,13 @@ impl HyperlinkCandidate {
                     }
                 } else if token.starts_with('/') {
                     token.len() > 1 || std::path::Path::new(&token).exists()
-                } else if let Some(base) = cwd {
-                    base.join(&token).exists() || std::path::Path::new(&token).exists()
                 } else {
-                    std::path::Path::new(&token).exists()
+                    path_exists(&token, cwd)
                 };
 
                 if is_valid_path {
                     Some(Hyperlink {
-                        row,
-                        start_col,
-                        end_col,
+                        spans,
                         url: token,
                         is_path: true,
                     })
@@ -119,8 +135,23 @@ impl HyperlinkCandidate {
                     None
                 }
             }
+            HyperlinkCandidate::HardWrappedPath { joined, soft } => joined
+                .into_iter()
+                .find(|link| path_exists(&link.url, cwd))
+                .or_else(|| soft?.resolve(cwd)),
         }
     }
+}
+
+/// Whether `token` names a file: `~/` is the home directory, and a relative
+/// path is tried in `cwd` and then in the process directory.
+fn path_exists(token: &str, cwd: Option<&std::path::Path>) -> bool {
+    let path = std::path::Path::new(token);
+    if token == "~" || token.starts_with("~/") {
+        let rest = token.strip_prefix("~/").unwrap_or("");
+        return std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).join(rest).exists());
+    }
+    cwd.is_some_and(|base| base.join(path).exists()) || path.exists()
 }
 
 

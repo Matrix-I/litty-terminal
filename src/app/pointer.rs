@@ -143,34 +143,20 @@ pub(super) fn alt_screen_scroll(s: &mut State, lines: isize) -> bool {
     true
 }
 
+/// Whether `cand`, found under the pointer, reads as the link already hovered,
+/// so it needs no new filesystem check.
 pub(super) fn matches_cached_hover_candidate(
     cached: &grid::Hyperlink,
-    row: usize,
-    col: usize,
     cand: &grid::HyperlinkCandidate,
 ) -> bool {
-    cached.row == row
-        && col >= cached.start_col
-        && col <= cached.end_col
-        && match cand {
-            grid::HyperlinkCandidate::Resolved(l) => {
-                l.start_col == cached.start_col
-                    && l.end_col == cached.end_col
-                    && l.url == cached.url
-                    && l.is_path == cached.is_path
-            }
-            grid::HyperlinkCandidate::ImplicitPath {
-                start_col,
-                end_col,
-                token,
-                ..
-            } => {
-                *start_col == cached.start_col
-                    && *end_col == cached.end_col
-                    && *token == cached.url
-                    && cached.is_path
-            }
+    match cand {
+        grid::HyperlinkCandidate::Resolved(link) => link == cached,
+        grid::HyperlinkCandidate::ImplicitPath { spans, token } => {
+            cached.is_path && *token == cached.url && *spans == cached.spans
         }
+        // A cached `soft` reading is not matched: the joined file may exist by now.
+        grid::HyperlinkCandidate::HardWrappedPath { joined, .. } => joined.contains(cached),
+    }
 }
 
 pub(super) fn update_hovered_link(s: &mut State) {
@@ -205,17 +191,17 @@ pub(super) fn update_hovered_link(s: &mut State) {
             }) {
                 if let Some(pane) = s.tabs[s.active].pane_mut(target.id) {
                     let top = s.renderer.cell_origin_px(target.row, target.col, bands).1;
-                    let (pane_row, pane_col, candidate) = {
+                    let candidate = {
                         let g = pane.grid.lock();
                         let pane_row = g.viewport_row(s.pointer.mouse_pos.1 - top, s.renderer.cell_size().1 as f64);
                         let lcol = g.logical_col(pane_row, cell_col - target.col);
-                        (pane_row, lcol, g.find_hyperlink_candidate_at(pane_row, lcol))
+                        g.find_hyperlink_candidate_at(pane_row, lcol)
                     };
                     match candidate {
                         Some(cand) => {
                             if let Some(existing) = s.pointer.hovered_link.as_ref().filter(|h| {
                                 h.pane_id == target.id
-                                    && matches_cached_hover_candidate(&h.link, pane_row, pane_col, &cand)
+                                    && matches_cached_hover_candidate(&h.link, &cand)
                             }) {
                                 Some(existing.clone())
                             } else {
@@ -266,7 +252,7 @@ mod tests {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let cand1 = g.find_hyperlink_candidate_at(0, 6).expect("initial candidate");
         let resolved1 = cand1.clone().resolve(Some(manifest_dir)).expect("resolved ./Cargo.toml");
-        assert!(super::matches_cached_hover_candidate(&resolved1, 0, 10, &cand1));
+        assert!(super::matches_cached_hover_candidate(&resolved1, &cand1));
 
         // Overwrite row 0 in place with a different path of the same length
         for &b in b"\rOpen ./src/tab.rs now" {
@@ -274,7 +260,7 @@ mod tests {
         }
         let cand2 = g.find_hyperlink_candidate_at(0, 10).expect("new candidate after overwrite");
         assert!(
-            !super::matches_cached_hover_candidate(&resolved1, 0, 10, &cand2),
+            !super::matches_cached_hover_candidate(&resolved1, &cand2),
             "cached link must not match after underlying terminal row text changes"
         );
         let resolved2 = cand2.resolve(Some(manifest_dir)).expect("resolved ./src/tab.rs");
@@ -285,5 +271,17 @@ mod tests {
             g.feed_byte(&mut p, b);
         }
         assert!(g.find_hyperlink_candidate_at(0, 10).is_none());
+    }
+
+    #[test]
+    fn test_cached_hover_candidate_matches_from_another_row_of_the_link() {
+        let mut g = crate::terminal::grid::Grid::new(20, 5);
+        let mut p = vte::Parser::new();
+        for &b in b"https://example.com/abcdefghij" {
+            g.feed_byte(&mut p, b);
+        }
+        let link = g.find_hyperlink_at(0, 3, None).expect("soft-wrapped link");
+        let below = g.find_hyperlink_candidate_at(1, 3).expect("same link from its second row");
+        assert!(super::matches_cached_hover_candidate(&link, &below));
     }
 }

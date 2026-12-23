@@ -408,7 +408,7 @@ fn osc8_hyperlink_spans_its_cells() {
     let mut g = Grid::new(20, 1);
     feed(&mut g, "\x1b]8;id=x;https://example.com/a;b\x1b\\link\x1b]8;;\x1b\\ plain");
     let link = g.find_hyperlink_at(0, 2, None).expect("osc 8 link");
-    assert_eq!((link.start_col, link.end_col), (0, 3));
+    assert_eq!(link.cols_on(0), Some((0, 3)));
     assert_eq!(link.url, "https://example.com/a;b");
     assert!(!link.is_path);
     assert_eq!(g.find_hyperlink_at(0, 6, None), None);
@@ -493,9 +493,9 @@ fn osc8_survives_sgr_reset_and_adjacent_links_stay_apart() {
     let mut g = Grid::new(20, 1);
     feed(&mut g, "\x1b]8;;http://a.test\x07a\x1b[0;1mb\x1b]8;;http://b.test\x07c\x1b]8;;\x07d");
     let a = g.find_hyperlink_at(0, 1, None).expect("link a");
-    assert_eq!((a.start_col, a.end_col, a.url.as_str()), (0, 1, "http://a.test"));
+    assert_eq!((a.cols_on(0), a.url.as_str()), (Some((0, 1)), "http://a.test"));
     let b = g.find_hyperlink_at(0, 2, None).expect("link b");
-    assert_eq!((b.start_col, b.end_col, b.url.as_str()), (2, 2, "http://b.test"));
+    assert_eq!((b.cols_on(0), b.url.as_str()), (Some((2, 2)), "http://b.test"));
     assert_eq!(g.find_hyperlink_at(0, 3, None), None);
 }
 
@@ -1847,11 +1847,11 @@ fn plain_text_links_use_the_osc8_schemes() {
          bare mailto: here",
     );
     let mail = g.find_hyperlink_at(0, 10, None).expect("mailto link");
-    assert_eq!((mail.url.as_str(), mail.start_col, mail.end_col, mail.is_path), ("mailto:someone@example.com", 5, 30, false));
+    assert_eq!((mail.url.as_str(), mail.cols_on(0), mail.is_path), ("mailto:someone@example.com", Some((5, 30)), false));
     let ftp = g.find_hyperlink_at(1, 10, None).expect("ftp link");
-    assert_eq!((ftp.url.as_str(), ftp.start_col, ftp.end_col, ftp.is_path), ("ftp://ftp.example.com/file", 4, 29, false));
+    assert_eq!((ftp.url.as_str(), ftp.cols_on(1), ftp.is_path), ("ftp://ftp.example.com/file", Some((4, 29)), false));
     let ftps = g.find_hyperlink_at(1, 40, None).expect("ftps link");
-    assert_eq!((ftps.url.as_str(), ftps.start_col, ftps.end_col), ("ftps://x.example/f", 35, 52));
+    assert_eq!((ftps.url.as_str(), ftps.cols_on(1)), ("ftps://x.example/f", Some((35, 52))));
     // A scheme with nothing after it is not a link (`mailto:` has no `/`,
     // so no path is found either).
     assert_eq!(g.find_hyperlink_at(2, 7, None), None);
@@ -1868,8 +1868,7 @@ fn url_detection() {
     );
     let link1 = g.find_hyperlink_at(0, 15, None).expect("find https url");
     assert_eq!(link1.url, "https://ghostty.org/docs");
-    assert_eq!(link1.start_col, 8);
-    assert_eq!(link1.end_col, 31);
+    assert_eq!(link1.cols_on(0), Some((8, 31)));
     assert!(!link1.is_path);
 
     let link2 = g.find_hyperlink_at(0, 50, None).expect("find http url");
@@ -1879,8 +1878,7 @@ fn url_detection() {
     // Path detection on prompt
     let path1 = g.find_hyperlink_at(1, 10, None).expect("find path");
     assert_eq!(path1.url, "~/Desktop/personal/litty-terminal");
-    assert_eq!(path1.start_col, 0);
-    assert_eq!(path1.end_col, 32);
+    assert_eq!(path1.cols_on(1), Some((0, 32)));
     assert!(path1.is_path);
 
     // Relative path detection
@@ -3105,15 +3103,16 @@ fn soft_wrapped_links_are_found_whole_from_every_row() {
     feed(&mut g, &format!("{path}\r\n{url}\r\n/tmp/a\r\nb/c"));
     for (row, col, span) in [(0, 3, (0, 29)), (1, 10, (0, 29)), (2, 5, (0, path.len() - 61))] {
         match g.find_hyperlink_candidate_at(row, col) {
-            Some(HyperlinkCandidate::ImplicitPath { row: r, start_col, end_col, token }) => {
-                assert_eq!((r, start_col, end_col, token.as_str()), (row, span.0, span.1, path.as_str()), "row {row}");
+            Some(HyperlinkCandidate::ImplicitPath { spans, token }) => {
+                let on_row = spans.iter().find(|s| s.row == row).map(|s| (s.start_col, s.end_col));
+                assert_eq!((on_row, token.as_str()), (Some(span), path.as_str()), "row {row}");
             }
             other => panic!("row {row}: {other:?}"),
         }
     }
     for (row, col, span) in [(3, 0, (0, 29)), (4, 12, (0, 29)), (5, 4, (0, 9))] {
         let link = g.find_hyperlink_at(row, col, None).unwrap_or_else(|| panic!("url row {row}"));
-        assert_eq!((link.row, link.start_col, link.end_col, link.url.as_str()), (row, span.0, span.1, url.as_str()));
+        assert_eq!((link.cols_on(row), link.url.as_str()), (Some(span), url.as_str()));
     }
     // A hard line break still ends a path.
     match g.find_hyperlink_candidate_at(7, 0) {
@@ -3542,4 +3541,217 @@ fn rep_count_is_capped_at_one_screen() {
     // 1 + 4 * 3 characters: three wraps, of which only the last one scrolls.
     assert_eq!(g.lines_pushed, 1);
     assert_eq!((g.cur.row, g.cur.col), (2, 1));
+}
+
+// ----------------------------------------------------------------------
+// Links that continue on the next row
+// ----------------------------------------------------------------------
+
+/// A directory for the files a wrapped path must name, removed on drop.
+struct LinkDir(std::path::PathBuf);
+
+impl LinkDir {
+    fn new(name: &str) -> LinkDir {
+        let dir = std::env::temp_dir().join(format!("litty-link-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        LinkDir(dir)
+    }
+
+    /// Create `relative` and return its absolute path.
+    fn file(&self, relative: &str) -> String {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("parent directory");
+        std::fs::write(&path, b"").expect("temporary file");
+        path.to_str().expect("UTF-8 temporary path").to_string()
+    }
+}
+
+impl Drop for LinkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A link's URL and its `(row, start_col, end_col)` spans.
+type FoundLink = (String, Vec<(usize, usize, usize)>);
+
+fn link_at(g: &Grid, row: usize, col: usize) -> Option<FoundLink> {
+    let link = g.find_hyperlink_at(row, col, None)?;
+    Some((link.url, link.spans.iter().map(|s| (s.row, s.start_col, s.end_col)).collect()))
+}
+
+const SCREENSHOT_PREFIX: &str = "- Xem S02 bản nháp (chưa audit): ";
+
+/// The screenshot of the report: a path broken after `manim/me` by the program,
+/// continued behind a two-space indent. The grid is `margin` columns wider than
+/// the first row's text.
+fn screenshot_grid(path: &str, rows: usize, margin: usize) -> (Grid, usize, usize) {
+    let split = path.find("/manim/me").expect("split point") + "/manim/me".len();
+    let (head, tail) = path.split_at(split);
+    let start = SCREENSHOT_PREFIX.chars().count();
+    let cols = start + head.chars().count() + margin;
+    let mut g = Grid::new(cols, rows);
+    feed(&mut g, &format!("{SCREENSHOT_PREFIX}{head}\r\n  {tail}"));
+    (g, start, tail.chars().count())
+}
+
+#[test]
+fn hard_wrapped_path_is_one_link_from_both_rows() {
+    let dir = LinkDir::new("screenshot");
+    let path = dir.file("egg-spin/manim/media_vi/videos/scene/540p30/S02_Result.mp4");
+    for margin in 0..=2 {
+        let (g, start, tail) = screenshot_grid(&path, 5, margin);
+        let want = Some((path.clone(), vec![(0, start, g.cols - 1 - margin), (1, 2, 1 + tail)]));
+        assert_eq!(link_at(&g, 0, start + 3), want, "upper row, margin {margin}");
+        assert_eq!(link_at(&g, 1, 5), want, "lower row, margin {margin}");
+        assert_eq!(link_at(&g, 1, 0), None, "the indent is not part of the link");
+    }
+}
+
+#[test]
+fn hard_wrap_far_from_the_edge_is_not_joined() {
+    let dir = LinkDir::new("far");
+    let path = dir.file("egg-spin/manim/media_vi/S02_Result.mp4");
+    let (g, start, _) = screenshot_grid(&path, 5, 3);
+    let (url, spans) = link_at(&g, 0, start + 3).expect("first half, as before");
+    assert!(url.ends_with("/manim/me"), "{url}");
+    assert_eq!(spans, [(0, start, g.cols - 4)]);
+    assert_eq!(link_at(&g, 1, 5), None);
+}
+
+#[test]
+fn missing_hard_wrapped_path_reads_as_before() {
+    let path = "/litty-no-such-dir/manim/media_vi/S02_Result.mp4";
+    let (g, start, _) = screenshot_grid(path, 5, 0);
+    let first_half = Some(("/litty-no-such-dir/manim/me".to_string(), vec![(0, start, g.cols - 1)]));
+    assert_eq!(link_at(&g, 0, start + 3), first_half);
+    assert_eq!(link_at(&g, 1, 5), None);
+
+    let mut g = Grid::new(16, 4);
+    feed(&mut g, "~/litty-no-such-\r\n  dir/x");
+    assert_eq!(link_at(&g, 0, 4), Some(("~/litty-no-such-".to_string(), vec![(0, 0, 15)])));
+    assert_eq!(link_at(&g, 1, 3), None);
+}
+
+#[test]
+fn path_hard_wrapped_over_three_rows_is_one_link() {
+    let dir = LinkDir::new("three");
+    let path = dir.file(&format!("{}/file.txt", "d".repeat(40)));
+    let cols = path.len() / 3 + 4;
+    let (first, rest) = path.split_at(cols);
+    let (second, third) = rest.split_at(cols - 2);
+    let mut g = Grid::new(cols, 5);
+    feed(&mut g, &format!("{first}\r\n  {second}\r\n  {third}"));
+    let want = Some((path.clone(), vec![(0, 0, cols - 1), (1, 2, cols - 1), (2, 2, 1 + third.len())]));
+    for row in 0..3 {
+        assert_eq!(link_at(&g, row, 4), want, "row {row}");
+    }
+}
+
+#[test]
+fn text_filling_the_row_above_a_wrapped_path_does_not_hide_it() {
+    let dir = LinkDir::new("prose");
+    let path = dir.file("media/videos/S02_Result.mp4");
+    let split = path.len() - 6;
+    let cols = split + 2;
+    let intro = format!("{:>cols$}", "output was written to");
+    let mut g = Grid::new(cols, 5);
+    feed(&mut g, &format!("{intro}\r\n  {}\r\n  {}", &path[..split], &path[split..]));
+    let want = Some((path.clone(), vec![(1, 2, cols - 1), (2, 2, 7)]));
+    assert_eq!(link_at(&g, 1, 4), want);
+    assert_eq!(link_at(&g, 2, 4), want);
+}
+
+#[test]
+fn text_below_a_wrapped_path_ending_at_the_edge_is_not_part_of_it() {
+    let dir = LinkDir::new("below");
+    let path = dir.file("media/videos/S02_Result.mp4");
+    let split = path.len() / 2 + 1;
+    let (head, tail) = path.split_at(split);
+    // Both rows of the path end at the right edge.
+    let cols = split.max(tail.len() + 2);
+    let (pad, start) = (cols - split, cols - tail.len());
+    let mut g = Grid::new(cols, 5);
+    feed(&mut g, &format!("{head:>cols$}\r\n{tail:>cols$}\r\n  done"));
+    let want = Some((path.clone(), vec![(0, pad, cols - 1), (1, start, cols - 1)]));
+    assert_eq!(link_at(&g, 0, pad + 2), want);
+    assert_eq!(link_at(&g, 1, start + 2), want);
+}
+
+#[test]
+fn two_paths_on_consecutive_rows_stay_two_links() {
+    let dir = LinkDir::new("two");
+    let first = dir.file("aaaa.txt");
+    let second = dir.file("bbbb.txt");
+    let mut g = Grid::new(first.len(), 4);
+    feed(&mut g, &format!("{first}\r\n{second}"));
+    assert_eq!(link_at(&g, 0, 2), Some((first.clone(), vec![(0, 0, first.len() - 1)])));
+    assert_eq!(link_at(&g, 1, 2), Some((second.clone(), vec![(1, 0, second.len() - 1)])));
+}
+
+#[test]
+fn soft_wrapped_links_span_every_row() {
+    let url = format!("https://example.com/{}", "u".repeat(30)); // 50 chars
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, &url);
+    let want = Some((url.clone(), vec![(0, 0, 19), (1, 0, 19), (2, 0, 9)]));
+    for row in 0..3 {
+        assert_eq!(link_at(&g, row, 3), want, "row {row}");
+    }
+}
+
+#[test]
+fn hard_wrapped_url_is_one_link_but_prose_after_a_url_is_not() {
+    let head = "see https://example.com/abc";
+    let mut g = Grid::new(head.len(), 4);
+    feed(&mut g, &format!("{head}\r\n  def/gh?k=1."));
+    let url = "https://example.com/abcdef/gh?k=1".to_string();
+    let want = Some((url, vec![(0, 4, head.len() - 1), (1, 2, 11)]));
+    assert_eq!(link_at(&g, 0, 8), want);
+    assert_eq!(link_at(&g, 1, 4), want);
+
+    for below in ["  and more", "  more.", "  https://example.org/x"] {
+        let mut g = Grid::new(head.len(), 4);
+        feed(&mut g, &format!("{head}\r\n{below}"));
+        let alone = Some(("https://example.com/abc".to_string(), vec![(0, 4, head.len() - 1)]));
+        assert_eq!(link_at(&g, 0, 8), alone, "{below}");
+    }
+}
+
+#[test]
+fn link_partly_outside_the_viewport_covers_its_visible_rows() {
+    let dir = LinkDir::new("scrolled");
+    let path = dir.file("egg-spin/manim/media_vi/S02_Result.mp4");
+    let (mut g, start, tail) = screenshot_grid(&path, 3, 0);
+    feed(&mut g, "\r\nx\r\ny"); // The first row of the link moves into scrollback.
+    assert_eq!(link_at(&g, 0, 4), Some((path.clone(), vec![(0, 2, 1 + tail)])));
+
+    g.scroll_display(2);
+    let whole = Some((path.clone(), vec![(0, start, g.cols - 1), (1, 2, 1 + tail)]));
+    assert_eq!(link_at(&g, 1, 4), whole, "scrolled back");
+
+    // Between two lines the view shows one row more than `rows`.
+    let cols = g.cols;
+    let mut g = Grid::new(cols, 2);
+    feed(&mut g, &format!("a\r\nb\r\n{SCREENSHOT_PREFIX}{}\r\n  {}", &path[..cols - start], &path[cols - start..]));
+    g.scroll_display(1);
+    g.scroll_fraction = 0.5;
+    let extra = Some((path.clone(), vec![(1, start, cols - 1), (2, 2, 1 + tail)]));
+    assert_eq!(link_at(&g, 2, 4), extra);
+}
+
+#[test]
+fn osc8_link_continues_on_the_adjacent_row() {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "see \x1b]8;;https://e.test/a\x07a long\x1b]8;;\x07\r\n  \x1b]8;;https://e.test/a\x07link\x1b]8;;\x07 end");
+    let want = Some(("https://e.test/a".to_string(), vec![(0, 4, 9), (1, 2, 5)]));
+    assert_eq!(link_at(&g, 0, 5), want);
+    assert_eq!(link_at(&g, 1, 3), want);
+
+    // Text after the link on its row, or another target below, ends it.
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "\x1b]8;;https://e.test/a\x07one\x1b]8;;\x07 .\r\n\x1b]8;;https://e.test/a\x07two\x1b]8;;\x07\r\n\x1b]8;;https://e.test/b\x07three\x1b]8;;\x07");
+    assert_eq!(link_at(&g, 0, 1), Some(("https://e.test/a".to_string(), vec![(0, 0, 2)])));
+    assert_eq!(link_at(&g, 1, 1), Some(("https://e.test/a".to_string(), vec![(1, 0, 2)])));
+    assert_eq!(link_at(&g, 2, 1), Some(("https://e.test/b".to_string(), vec![(2, 0, 4)])));
 }
