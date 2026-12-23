@@ -21,6 +21,8 @@ pub mod simd;
 mod perf_probe;
 #[cfg(test)]
 mod ascii_run_tests;
+#[cfg(test)]
+mod fuzz_tests;
 
 mod colors;
 mod clusters;
