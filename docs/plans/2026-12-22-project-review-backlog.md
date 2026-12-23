@@ -5,10 +5,11 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-84: AI redaction can send most of a private key.
+**Next up:** RV-89: a private key pasted into a tall zsh command line can be
+sent to the AI.
 **State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30, RV-69, RV-70
-and RV-77 to RV-80. RV-24 is closed: a re-run showed it was machine load.
+RV-01 to RV-05, RV-12, RV-15, RV-17, RV-20, RV-21, RV-27, RV-30, RV-67 to
+RV-70, RV-77 to RV-80 and RV-84. RV-24 is closed: a re-run showed it was machine load.
 
 ## How to use
 
@@ -38,10 +39,10 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 0 |
-| 8 | Privacy: history and AI | Medium | S–M | 13 | 7 |
+| 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 4 | 1 |
-| 11 | Low priority | Low | S–M | 37 | 2 |
+| 11 | Low priority | Low | S–M | 41 | 4 |
 | 13 | Improvements | — | S–M | 5 | 0 |
 
 ## Decisions
@@ -209,20 +210,22 @@ was not checked.
   secret in escaped quotes in the assistant's own reply was sent again.
   Merged 2026-12-23 (#220).
 - [ ] **RV-81** (Low, S, run) — a private key without its end line is sent when
-  a `[REDACTED:...]` marker follows it (`redact_private_keys`).
-- [ ] **RV-84** (Medium, S, run) — a private key is sent without its first line
+  a `[REDACTED:...]` marker follows it (`redact_private_keys`). A key with both
+  lines is sent too when such a marker stands between them.
+- [x] **RV-84** (Medium, S, run) — a private key is sent without its first line
   when the line limit cuts that line off: the limit comes before the redaction
   (`extract_scrollback_lines`, `src/terminal/grid/prompt.rs:76`), and the rest
-  is not recognised. Fix: also treat an `END ... PRIVATE KEY` line without a
-  start as a key, back to the start of the text.
+  is not recognised.
+  Merged 2026-12-23 (#225): in terminal output, an `END ... PRIVATE KEY` line
+  without a start counts as a key. The PR lists what is still sent.
 - [ ] **RV-85** (Low, S, run) — the working directory goes into the system prompt
   without redaction, and so do the assistant's earlier replies in a follow-up
   question, while `docs/guide/ai-assistant.md` says that everything sent is
   filtered. Signed reasoning blocks must stay as they are.
 - [ ] **RV-86** (Low, S, run) — a `BEGIN ... PRIVATE KEY` line without an end,
   even one only mentioned in prose, removes the rest of the conversation from
-  the summary of a compaction. Many of them without line breaks also take
-  quadratic time: about 13 s for 500 KB (`redact_private_keys`).
+  the summary of a compaction (`redact_private_keys`). The quadratic time noted
+  here before is gone since #225: 512 KB of such lines took 23 µs.
 - [ ] **RV-87** (Low, M, run) — ordinary code is replaced without need, so the
   model misses it: `src/token.rs:12:5` in compiler output,
   `let token_count = 12345;`, `secretName:` and
@@ -236,6 +239,13 @@ was not checked.
   separate blocks. Named there: names with a space (`API KEY = ...`), two joined
   strings that both hold a space, and what follows a literal `\n`, `\r` or `\t`
   in some values. Fix the common ones, name the others in the guide.
+- [ ] **RV-89** (Medium, S, run) — a private key pasted into a zsh command line
+  that is taller than the pane is sent without its first line: zsh hides the
+  top of the line, and the command is read from the grid (`full_prompt_input`,
+  `src/terminal/grid/prompt.rs`). With an AI suggestion pending it goes into
+  the history and the next request (`record_execution`, `continuation_query`
+  in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
+  bash and fish were not tried. The guide names it as not covered.
 
 ## 9. Performance guards
 
@@ -347,12 +357,15 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   program hides the cursor (`src/render/renderer/frame.rs`).
 - [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
   opens at the logical column, not the drawn one (`src/app/window.rs`).
-- [ ] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
+- [x] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
   behind if reading its metadata fails just before the rename
   (`remove_command_from_file_using`, `src/terminal/history.rs`).
-- [ ] **RV-68** (S, code) — an existing `$HISTFILE` is edited whatever shell
+  Merged 2026-12-23 (#224). Copies left by older versions stay.
+- [x] **RV-68** (S, code) — an existing `$HISTFILE` is edited whatever shell
   runs in the pane, so an inherited one can belong to another shell. This is
   the one way left around D4.
+  Merged 2026-12-23 (#226): it is edited only when the running shell uses the
+  variable and the name does not point to another shell. The rest is RV-92.
 
 Found while fixing RV-15, RV-21, RV-27 and RV-30:
 
@@ -387,6 +400,22 @@ Found while fixing RV-70:
 - [ ] **RV-83** (S, run) — a pasted find pattern has no length limit: a 16 MiB
   line costs 118 ms at each refresh, and the compile time is not counted in
   the find pacing (`last_cost`).
+
+Found while fixing RV-67, RV-68 and RV-84:
+
+- [ ] **RV-90** (S, code) — a failed copy of the new binary, for example on a
+  full disk, can leave `<exe>.new` behind until the next update: the clean-up
+  guard is created after the copy (`src/update/install.rs:469`).
+- [ ] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
+  given, and each run adds three lines to the `.bash_history` there: on a
+  developer's machine, the real one. Give these tests a `HOME` of their own.
+- [ ] **RV-92** (S, run) — what RV-68 leaves: in bash, `~/.zsh/cache/history` is
+  still edited, since only the last directory is checked, and rbash, ksh93 and
+  mksh no longer edit their own `$HISTFILE` (`is_own_histfile`,
+  `src/terminal/history.rs`).
+- [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
+  showed no error after a history deletion failed; the last 8 all did. The
+  file never changed. The cause was not investigated.
 
 ## 13. Improvements
 
@@ -442,3 +471,5 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Made the Linux smoke tests stable in CI: Xvfb no longer resets between clients (#218) | 0 of 600 runs failed, 5 of 640 before |
 | 2026-12-23 | Merged RV-78, -80 and -79 (#219 to #222), each with an independent review | `cargo test` on macOS with all of them: 1,228 passed, 0 failed, 20 ignored; CI passed on Linux (no macOS runner); QA against a local stub server: passed, except one contrived form that is now in RV-88 |
 | 2026-12-23 | Added RV-84 to RV-88, found during those fixes | Not started |
+| 2026-12-23 | Merged RV-67, -84 and -68 (#224 to #226), each with an independent review and a QA run in the app | `cargo test` on macOS with all three: 1,221 passed, 0 failed, 20 ignored; CI passed on Linux for all, on macOS for #226 (no runner in time for the others) |
+| 2026-12-23 | Added RV-89 to RV-93, found during those fixes; widened RV-81, narrowed RV-86 | Not started |
