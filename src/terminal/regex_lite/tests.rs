@@ -465,3 +465,74 @@ fn patterns_at_the_nesting_limit_fit_a_small_stack() {
     });
     thread.expect("spawn").join().expect("join");
 }
+
+/// Each repeat copies the class and rescans all its members, so compile time
+/// grows with class length times repeats: seconds for a pasted class, on the
+/// main thread, at every find refresh.
+#[test]
+fn oversized_repeated_class_is_refused() {
+    assert!(Regex::new("[a-zA-Z0-9_]{256}").is_ok());
+    let pattern = format!("[{}]{{256}}", "!".repeat(4096));
+    assert_eq!(Regex::new(&pattern).err(), Some("regex pattern too complex"));
+}
+
+/// A class of `members` single chars, `!` among them.
+fn class_of(members: usize) -> String {
+    format!("[{}]", "!".repeat(members))
+}
+
+#[track_caller]
+fn assert_too_complex(pattern: &str) {
+    assert_eq!(Regex::new(pattern).err(), Some("regex pattern too complex"));
+}
+
+#[test]
+fn class_members_stop_at_the_limit() {
+    // 64 members, 256 copies: 16,384, for a bounded and an open repeat.
+    for repeat in ["{256}", "{0,256}", "{255,}"] {
+        let at_limit = class_of(64) + repeat;
+        assert!(Regex::new(&at_limit).is_ok(), "{repeat} at the limit");
+        assert_too_complex(&(at_limit + "[a]"));
+    }
+}
+
+#[test]
+fn class_members_add_up_across_classes_and_branches() {
+    let half = class_of(64) + "{128}";
+    for joint in ["", "|"] {
+        let at_limit = format!("{half}{joint}{half}");
+        assert!(Regex::new(&at_limit).is_ok(), "joined by {joint:?}");
+        assert_too_complex(&format!("{at_limit}{joint}[a]"));
+    }
+}
+
+#[test]
+fn class_under_a_zero_repeat_counts_once() {
+    assert!(Regex::new(&(class_of(16_384) + "{0}")).is_ok());
+    assert_too_complex(&(class_of(16_385) + "{0}"));
+}
+
+/// Ten levels of `{256}` multiply to 2^80, past `usize`.
+#[test]
+fn nested_repeats_overflowing_the_member_count_are_refused() {
+    for repeat in ["{256}", "{256,}"] {
+        let pattern = format!("{}[ab]{}", "(".repeat(10), format!("){repeat}").repeat(10));
+        assert_too_complex(&pattern);
+        assert_too_complex(&format!("{pattern}{pattern}|{pattern}"));
+    }
+}
+
+#[test]
+fn ordinary_class_patterns_are_accepted_and_match() {
+    let long = "a".repeat(256);
+    let cases = [
+        ("[a-zA-Z0-9_]{256}", long.as_str()),
+        (r"\w{256}", long.as_str()),
+        (r"[\w.+-]+@[\w-]+\.[\w.]{2,}", "first.last+tag@mail-host.example.org"),
+        ("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", "123e4567-e89b-12d3-a456-426614174000"),
+    ];
+    for (pattern, text) in cases {
+        let re = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        assert_eq!(re.find_iter(text).next().map(|m| m.as_str()), Some(text), "{pattern}");
+    }
+}
