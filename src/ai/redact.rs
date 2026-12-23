@@ -16,6 +16,8 @@ use crate::terminal::regex_lite::find_literal_cs;
 
 type RedactPass = fn(&str) -> Option<(String, usize)>;
 
+const BEARER_MARKER: &str = "[REDACTED:bearer]";
+
 /// `text` with every recognised secret replaced by `[REDACTED:kind]`, and how
 /// many replacements were made. Unchanged text is returned without copying.
 pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
@@ -43,6 +45,11 @@ pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
 #[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_ident_char(b: u8) -> bool {
+    is_word_byte(b) || matches!(b, b'.' | b'-')
 }
 
 #[inline]
@@ -217,6 +224,11 @@ fn redact_github_tokens(text: &str) -> Option<(String, usize)> {
 }
 
 /// Rule 4: `(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`
+///
+/// The token can be a name, as in `token_type: bearer\npassword: ...`. Names are
+/// not told apart, since a real token can contain `token` too: rule 5 takes the
+/// marker for a name instead. A token such as `password=p@...` ends at the name, so
+/// that rule 5 finds the whole value.
 fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
@@ -243,11 +255,14 @@ fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
                 if !matched.contains("[REDACTED:") {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     buf.push_str(&text[last_copy..ws_end]);
-                    buf.push_str("[REDACTED:bearer]");
-                    last_copy = tok_end;
+                    buf.push_str(BEARER_MARKER);
+                    last_copy = assigned_name_end(text, ws_end, tok_end).unwrap_or(tok_end);
                     hits += 1;
                 }
-                i = tok_end;
+                // The token can end in the `Bearer` of the next one: `AUTHORIZATION=Bearer`.
+                let word = tok_end - b"bearer".len();
+                let is_scheme = at_word_start(bytes, word) && bytes[word..tok_end].eq_ignore_ascii_case(b"bearer");
+                i = if is_scheme { word } else { tok_end };
                 continue;
             }
         }
@@ -258,6 +273,27 @@ fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
         buf.push_str(&text[last_copy..]);
         (buf, hits)
     })
+}
+
+/// End of the first secret name in `text[start..end]` that is followed by `=` and
+/// a value rule 5 replaces. The `=` of base64 padding has no such value.
+fn assigned_name_end(text: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut name_start = start;
+    for at in start..end {
+        if bytes[at] == b'='
+            && has_secret_keyword(&bytes[name_start..at])
+            && let Some(value) = assigned_value_start(bytes, at)
+            && let (_, Some(value_end)) = unquoted_name_value_ends(text, value)
+            && !is_replaced(&text[value..value_end])
+        {
+            return Some(at);
+        }
+        if !is_ident_char(bytes[at]) {
+            name_start = at + 1;
+        }
+    }
+    None
 }
 
 /// Rule 5: `(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{4,})`
@@ -277,6 +313,8 @@ fn redact_bearer_tokens(text: &str) -> Option<(String, usize)> {
 /// So are unquoted names. A bare value ends at a blank or a quote, so in
 /// `{secrets: {password:"..."}}` it is `{password:`, and the value of the name
 /// inside it starts where it ends: that value is replaced as well.
+///
+/// The marker of rule 4 counts as an unquoted name, since it can stand for one.
 fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
@@ -288,17 +326,20 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
     // moves this: a name inside its value can have a longer one (`token` in
     // `secret: password: 'abc token="..." x"`), whose end would then be kept.
     let mut resume = 0;
-
-    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    // The same for markers, apart from `resume` so that they never move it.
+    let mut marker_resume = 0;
 
     while i < bytes.len() {
-        if at_word_start(bytes, i) && is_ident_char(bytes[i]) {
+        let is_marker = bytes[i..].starts_with(BEARER_MARKER.as_bytes());
+        if is_marker || at_word_start(bytes, i) && is_ident_char(bytes[i]) {
             let key_start = i;
-            let mut key_end = i;
-            while key_end < bytes.len() && is_ident_char(bytes[key_end]) {
-                key_end += 1;
-            }
-            if has_secret_keyword(&bytes[key_start..key_end]) {
+            let key_end = if is_marker {
+                i + BEARER_MARKER.len()
+            } else {
+                bytes[i..].iter().position(|&b| !is_ident_char(b)).map_or(bytes.len(), |len| i + len)
+            };
+            if is_marker || has_secret_keyword(&bytes[key_start..key_end]) {
+                let resume = if is_marker { &mut marker_resume } else { &mut resume };
                 let mut replace = |start: usize, end: usize| {
                     if start < last_copy {
                         last_copy = last_copy.max(end);
@@ -320,19 +361,16 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 // can still be the opening quote of the next one: in
                 // `"token:"; password="..."` it pairs with the quote after `token:`.
                 if let Some(start) = assigned_value_start(bytes, key_end)
-                    && start + opening_quote_len(&bytes[start..]) >= resume
+                    && start + opening_quote_len(&bytes[start..]) >= *resume
                 {
-                    let plain_end = parse_assignment_value(text, start);
-                    let full_end = plain_end
-                        .max(quoted_value_end(text, start, false))
-                        .max(quoted_value_end(text, start, true));
+                    let (plain_end, full_end) = unquoted_name_value_ends(text, start);
                     if let Some(end) = full_end
                         && !is_replaced(&text[start..end])
                     {
                         replace(start, end);
                     }
-                    if key_start >= resume {
-                        resume = plain_end.unwrap_or(resume);
+                    if key_start >= *resume {
+                        *resume = plain_end.unwrap_or(*resume);
                     }
                 }
             }
@@ -373,6 +411,16 @@ fn assigned_value_start(bytes: &[u8], key_end: usize) -> Option<usize> {
     };
     let sep = skip_whitespace(key_end);
     matches!(bytes.get(sep), Some(b'=' | b':')).then(|| skip_whitespace(sep + 1))
+}
+
+/// Ends of the value at `start` of an unquoted name: as the regex of rule 5 has it,
+/// and with escaped quotes read as part of the value or as its delimiters.
+fn unquoted_name_value_ends(text: &str, start: usize) -> (Option<usize>, Option<usize>) {
+    let plain_end = parse_assignment_value(text, start);
+    let full_end = plain_end
+        .max(quoted_value_end(text, start, false))
+        .max(quoted_value_end(text, start, true));
+    (plain_end, full_end)
 }
 
 /// Length of the quote, plain or escaped, that `value` opens with; 0 if none.
@@ -588,11 +636,12 @@ mod tests {
 
     /// Text right after a removed quoted value joins its marker as one bare value,
     /// which has more in it than the marker: a second pass hides that text too.
-    const SECOND_PASS_HIDES_MORE: [&str; 4] = [
+    const SECOND_PASS_HIDES_MORE: [&str; 5] = [
         r#"password="C:\dir\" user="bob" path="x""#,
         "token:'FAKE_VALUE_0123'xx",
         r#"echo "Enter token:"; echo "done""#,
         r#"password="abcd token="; echo "done""#,
+        "curl -H 'Authorization: Bearer FAKEtoken=' https://host/ -d 'x'",
     ];
 
     fn check_second_pass(text: &str) {
@@ -919,6 +968,163 @@ mod tests {
             // A name at the end of a value takes the text up to the next quote.
             (r#"password="abcd token="; echo "done""#, r#"password=[REDACTED:secret]done""#, 1),
             (r#"password="abcd token="; echo done"#, "password=[REDACTED:secret]; echo done", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_name_the_bearer_rule_took_for_a_token_still_hides_its_value() {
+        check(&[
+            (
+                "token_type: bearer\naccess_token: FAKE_VALUE_0123",
+                "token_type: [REDACTED:secret]\n[REDACTED:bearer]: [REDACTED:secret]",
+                3,
+            ),
+            (
+                "auth: Bearer\npassword: FAKE_VALUE_0123",
+                "auth: Bearer\n[REDACTED:bearer]: [REDACTED:secret]",
+                2,
+            ),
+            (
+                "auth:\r\n  type: bearer\r\n  access_token: 'FAKE VALUE'\r\n  n: 1\r\n",
+                "auth:\r\n  type: bearer\r\n  [REDACTED:bearer]: [REDACTED:secret]\r\n  n: 1\r\n",
+                2,
+            ),
+            (r#"Bearer access_token="FAKE_VALUE_0123""#, "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            (r#"Bearer access_token=\"FAKE_VALUE_0123\""#, "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            ("Bearer access_token= FAKE_VALUE_0123", "Bearer [REDACTED:bearer]= [REDACTED:secret]", 2),
+            ("Bearer access_token = FAKE_VALUE_0123", "Bearer [REDACTED:bearer] = [REDACTED:secret]", 2),
+            ("Bearer x/access_token='FAKE_VALUE_0123'", "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            (
+                "bearer\nbearer\naccess_token: FAKE_VALUE_0123",
+                "bearer\nbearer\n[REDACTED:bearer]: [REDACTED:secret]",
+                2,
+            ),
+            (
+                "Bearer access_token: Bearer FAKEFAKE1",
+                "Bearer [REDACTED:bearer]: [REDACTED:secret] [REDACTED:bearer]",
+                3,
+            ),
+            (
+                r#"Bearer access_token="Bearer FAKEFAKE1""#,
+                r#"Bearer [REDACTED:bearer]="Bearer [REDACTED:bearer]""#,
+                2,
+            ),
+            // A name in the hidden value can have a longer one, as after a plain name.
+            (
+                r#"Bearer FAKEFAKE1: 'abc token="FAKE' x""#,
+                "Bearer [REDACTED:bearer]: [REDACTED:secret]",
+                2,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_value_the_bearer_rule_took_only_the_start_of_is_replaced_whole() {
+        check(&[
+            ("Bearer password=p@FAKE_VALUE next", "Bearer [REDACTED:bearer]=[REDACTED:secret] next", 2),
+            ("auth: Bearer\npassword=p@FAKE_VALUE", "auth: Bearer\n[REDACTED:bearer]=[REDACTED:secret]", 2),
+            ("Bearer x/password=p!FAKE_VALUE'", "Bearer [REDACTED:bearer]=[REDACTED:secret]'", 2),
+            ("Bearer n=1/password=p:FAKE_VALUE", "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            ("Bearer password==p,FAKE_VALUE", "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            ("Bearer access_token=FAKE_VALUE_0123 next", "Bearer [REDACTED:bearer]=[REDACTED:secret] next", 2),
+            // A name in the rest of the value keeps its own value hidden.
+            (
+                r#"Bearer password=ab,token:"FAKE_VALUE_0123""#,
+                "Bearer [REDACTED:bearer]=[REDACTED:secret][REDACTED:secret]",
+                3,
+            ),
+            (r#"Bearer password=ab,token=\"FAKE_VALUE_0123\""#, "Bearer [REDACTED:bearer]=[REDACTED:secret]", 2),
+            // Known limit, the same without `Bearer`: the value of a third name ends
+            // after the one it starts in, and its end is kept.
+            (
+                r#"Bearer access_token=ab/password: 'abc token="V1'FAKETAIL""#,
+                r#"Bearer [REDACTED:bearer]=[REDACTED:secret] [REDACTED:secret]FAKETAIL""#,
+                3,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_token_that_ends_in_bearer_does_not_hide_the_token_after_it() {
+        check(&[
+            (
+                "AUTH_TYPE=bearer\nAUTHORIZATION=Bearer FAKE_VALUE_0123",
+                "AUTH_TYPE=bearer\n[REDACTED:bearer] [REDACTED:bearer]",
+                2,
+            ),
+            (
+                "AUTH_TYPE=bearer\nACCESS_TOKEN=Bearer FAKE_VALUE_0123",
+                "AUTH_TYPE=bearer\n[REDACTED:bearer]=[REDACTED:secret] [REDACTED:bearer]",
+                3,
+            ),
+            (
+                "Bearer access_token=Bearer FAKE_VALUE_0123",
+                "Bearer [REDACTED:bearer]=[REDACTED:secret] [REDACTED:bearer]",
+                3,
+            ),
+            (
+                "scheme: bearer\r\nauth-scheme=bearer FAKE_VALUE_0123\r\n",
+                "scheme: bearer\r\n[REDACTED:bearer] [REDACTED:bearer]\r\n",
+                2,
+            ),
+            ("a=Bearer b_c=Bearer d_e=Bearer FAKEFAKE1", "a=Bearer [REDACTED:bearer] [REDACTED:bearer] [REDACTED:bearer]", 3),
+            (
+                "Bearer access_token=bearer\n-=Bearer FAKEFAKE1",
+                "Bearer [REDACTED:bearer]=[REDACTED:secret]\n[REDACTED:bearer] [REDACTED:bearer]",
+                4,
+            ),
+            // Not the scheme word: only the end of another one.
+            ("Bearer FAKEbearer next_word", "Bearer [REDACTED:bearer] next_word", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_real_bearer_token_is_removed_with_its_padding_and_little_else() {
+        check(&[
+            ("Bearer FAKE.token.secret-0123 next", "Bearer [REDACTED:bearer] next", 1),
+            ("Bearer RkFLRVZBTFVF= next", "Bearer [REDACTED:bearer] next", 1),
+            ("Bearer FAKEtoken0== next", "Bearer [REDACTED:bearer] next", 1),
+            ("Bearer FAKE_token=", "Bearer [REDACTED:bearer]", 1),
+            ("Bearer FAKEtoken0==, next", "Bearer [REDACTED:bearer], next", 1),
+            // Too short for a value, so it goes with the token.
+            ("Bearer access_token=abc next", "Bearer [REDACTED:bearer] next", 1),
+            (
+                r#"{"Authorization": "Bearer FAKEFAKE1", "x": 1}"#,
+                r#"{"Authorization": "Bearer [REDACTED:bearer]", "x": 1}"#,
+                1,
+            ),
+            (
+                r#"curl -H "Authorization: Bearer FAKEFAKE1" https://host/"#,
+                r#"curl -H "Authorization: Bearer [REDACTED:bearer]" https://host/"#,
+                1,
+            ),
+            // A separator after the token: the next word goes if it is long enough.
+            ("Bearer FAKEFAKE1: 401 Unauthorized", "Bearer [REDACTED:bearer]: 401 Unauthorized", 1),
+            ("Bearer FAKEFAKE1: Unauthorized", "Bearer [REDACTED:bearer]: [REDACTED:secret]", 2),
+            // More than the token goes: the value can be on the next line, and the
+            // quote after a token that ends like a name is read as an opening one.
+            (
+                "Bearer FAKEFAKE1:\nHost: example.org",
+                "Bearer [REDACTED:bearer]:\n[REDACTED:secret] example.org",
+                2,
+            ),
+            (
+                "curl -H 'Authorization: Bearer FAKEtoken=' https://host/ -d 'x'",
+                "curl -H 'Authorization: Bearer [REDACTED:bearer]=[REDACTED:secret]x'",
+                2,
+            ),
+            // `bearer` is not followed by a blank here.
+            (
+                r#"{"token_type":"bearer","access_token":"FAKE_VALUE_0123"}"#,
+                r#"{"token_type":[REDACTED:secret],"access_token":[REDACTED:secret]}"#,
+                2,
+            ),
+            (
+                r#""{\"token_type\":\"bearer\",\"access_token\":\"FAKE_VALUE_0123\"}""#,
+                r#""{\"token_type\":[REDACTED:secret],\"access_token\":[REDACTED:secret]}""#,
+                2,
+            ),
+            ("token_type=bearer&access_token=FAKE_VALUE_0123", "token_type=[REDACTED:secret]", 1),
         ]);
     }
 
