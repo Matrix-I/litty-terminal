@@ -3413,3 +3413,121 @@ fn input_pos_stays_on_the_last_column_while_a_wrap_is_pending() {
     feed(&mut g, "\x1b[?25l");
     assert_eq!(g.input_pos(), (3, 0));
 }
+
+/// RV-15: ncurses 6.6 sends these bytes for `xterm-256color` in the C locale:
+/// forty `=` as `=CSI 39 b`, and a 20-column `ACS_HLINE` in DEC graphics.
+#[test]
+fn rep_repeats_the_preceding_graphic_character() {
+    let mut g = Grid::new(80, 4);
+    let mut parser = vte::Parser::new();
+    let mut rest: &[u8] = b"=\x1b[39b\r\n\x1b(0q\x1b[19b\x1b(B";
+    while !rest.is_empty() {
+        let n = g.feed_bytes(&mut parser, rest);
+        rest = &rest[n..];
+    }
+    let row = |g: &mut Grid, r: usize| -> String {
+        g.row_mut(r).iter().filter_map(|c| char::from_u32(c.codepoint).filter(|&ch| ch != '\0')).collect()
+    };
+    assert_eq!((row(&mut g, 0), row(&mut g, 1)), ("=".repeat(40), "─".repeat(20)));
+}
+
+/// A row as text: clusters spelled out, the right half of a wide glyph
+/// skipped, empty cells as `.`.
+fn rep_row(g: &mut Grid, r: usize) -> String {
+    let cells: Vec<u32> = g.row_mut(r).iter().map(|c| c.codepoint).collect();
+    let mut out = String::new();
+    for (i, &cp) in cells.iter().enumerate() {
+        match g.cluster(cp) {
+            Some(text) => out.push_str(text),
+            None if cp != 0 => out.push(char::from_u32(cp).unwrap_or('?')),
+            None if i > 0 && is_wide_cp(cells[i - 1]) => {}
+            None => out.push('.'),
+        }
+    }
+    out
+}
+
+/// (columns, input, both rows, cursor, first row wrapped)
+type RepCase = (usize, &'static str, [&'static str; 2], (usize, usize), bool);
+
+#[test]
+fn rep_counts_wraps_and_widths() {
+    let cases: &[RepCase] = &[
+        (6, "a\x1b[b", ["aa....", "......"], (0, 2), false),
+        (6, "a\x1b[0b", ["aa....", "......"], (0, 2), false),
+        (6, "ab\x1b[3b", ["abbbb.", "......"], (0, 5), false),
+        // Pending wrap: the repeat continues on the next row.
+        (4, "abcd\x1b[2b", ["abcd", "dd.."], (1, 2), true),
+        // Autowrap off at the last column: nothing is repeated there, but a
+        // repeat that starts earlier stops at the margin.
+        (4, "\x1b[?7labcd\x1b[9b", ["abcd", "...."], (0, 3), false),
+        (4, "\x1b[?7lab\x1b[9b", ["abbb", "...."], (0, 3), false),
+        // Insert mode pushes the rest of the line right.
+        (6, "abcd\x1b[1;2H\x1b[4h\x1b[2b", ["aaabcd", "......"], (0, 3), false),
+        (6, "中\x1b[2b", ["中中中", "......"], (0, 5), false),
+        // A wide repeat that does not fit at the margin wraps.
+        (5, "中\x1b[2b", ["中中.", "中..."], (1, 2), true),
+        (4, "\x1b[?7l中\x1b[5b", ["中中", "...."], (0, 3), false),
+        // One column cannot hold both halves of a wide glyph.
+        (1, "中\x1b[b", ["中", "中"], (1, 0), true),
+        // A precomposed mark and a cluster are repeated whole.
+        (6, "e\u{301}\x1b[2b", ["ééé...", "......"], (0, 3), false),
+        (6, "x\u{301}\x1b[2b", ["x\u{301}x\u{301}x\u{301}...", "......"], (0, 3), false),
+        (
+            6,
+            "\x1b[?2027h👩\u{200d}💻\x1b[b",
+            ["👩\u{200d}💻👩\u{200d}💻..", "......"],
+            (0, 4),
+            false,
+        ),
+        // After a cursor movement: the character left of the cursor.
+        (6, "ab\x1b[1;2H\x1b[2b", ["aaa...", "......"], (0, 3), false),
+    ];
+    for &(cols, input, rows, cursor, wrapped) in cases {
+        let mut g = Grid::new(cols, 2);
+        feed(&mut g, input);
+        assert_eq!([rep_row(&mut g, 0), rep_row(&mut g, 1)], rows, "{input:?}");
+        assert_eq!((g.cur.row, g.cur.col), cursor, "{input:?}");
+        // The one-column case scrolls nothing, so row 0 is still the first line.
+        assert_eq!(g.line_wrapped(g.lines_pushed), wrapped, "{input:?}");
+    }
+}
+
+#[test]
+fn rep_does_nothing_without_a_character_to_repeat() {
+    let cases = [
+        "\x1b[5b",                  // column 0
+        "\x1b[1;4H\x1b[5b",         // empty cell
+        "ab\r\x1b[5b",              // column 0 of a written row
+        "\u{10EEEE}\x1b[5b",        // image placeholder
+        "a\x1b[?5b\x1b[>5b\x1b[=5b", // private markers
+        "a\x1b[5 b\x1b[5$b",        // intermediates
+    ];
+    for input in cases {
+        let mut with_rep = Grid::new(8, 2);
+        feed(&mut with_rep, input);
+        let mut without = Grid::new(8, 2);
+        feed(&mut without, &input[..input.find("\x1b[5").or_else(|| input.find("\x1b[?")).unwrap()]);
+        assert_eq!(rep_row(&mut with_rep, 0), rep_row(&mut without, 0), "{input:?}");
+        assert_eq!((with_rep.cur.row, with_rep.cur.col), (without.cur.row, without.cur.col), "{input:?}");
+    }
+}
+
+#[test]
+fn rep_uses_the_current_pen() {
+    let mut g = Grid::new(8, 2);
+    feed(&mut g, "a\x1b[31m\x1b[b");
+    let row = g.row_mut(0);
+    assert_eq!((row[0].codepoint, row[1].codepoint), ('a' as u32, 'a' as u32));
+    assert_eq!(row[0].fg, 0);
+    assert_ne!(row[1].fg, 0);
+}
+
+#[test]
+fn rep_count_is_capped_at_one_screen() {
+    let mut g = Grid::new(4, 3);
+    feed(&mut g, "a\x1b[65535b");
+    // 1 + 4 * 3 characters: three wraps, of which only the last one scrolls.
+    assert_eq!(g.lines_pushed, 1);
+    assert_eq!((g.cur.row, g.cur.col), (2, 1));
+}
