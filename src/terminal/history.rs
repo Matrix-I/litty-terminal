@@ -793,18 +793,43 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
     Err(std::io::Error::other("the history file kept changing"))
 }
 
-/// The history files deletions may edit: an existing `$HISTFILE`, else the ones
-/// the running shell writes. Empty when that shell has none yet or is one Litty
-/// does not know (e.g. nushell): another shell's file is never a substitute.
+/// Whether `shell` keeps its history in `path` when `$HISTFILE` names it. The
+/// variable can be inherited from another shell, so the shell must be one that
+/// uses it, and neither the file name nor its directory may name only others.
+fn is_own_histfile(shell: &str, path: &Path) -> bool {
+    let text = |name: Option<&std::ffi::OsStr>| name.unwrap_or_default().to_string_lossy().into_owned();
+    let shell = text(Path::new(shell).file_name());
+    if !matches!(shell.as_str(), "zsh" | "bash" | "sh" | "ksh") {
+        return false;
+    }
+    let file = text(path.file_name());
+    let dir = text(path.parent().and_then(Path::file_name));
+    // Whole words only: a home directory can be called `bashir` or `fisher`.
+    let dir_names = |name: &str| dir.split(|c: char| !c.is_alphanumeric()).any(|word| word == name);
+    let mut named: Vec<&str> = ["zsh", "bash", "ksh", "fish"].into_iter()
+        .filter(|&name| file.contains(name) || dir_names(name) || (name == "zsh" && file.contains("zhistory")))
+        .collect();
+    // The default name of ksh, and the one POSIX gives for `sh`. Compared whole:
+    // `.bash_history` and `.zsh_history` contain `sh_history`.
+    if file == ".sh_history" {
+        named.extend(["sh", "ksh"]);
+    }
+    named.is_empty() || named.contains(&shell.as_str())
+}
+
+/// The history files deletions may edit: an existing `$HISTFILE` that is the
+/// running shell's own (`is_own_histfile`), else the default ones that shell
+/// writes. Empty when it has none yet or is one Litty does not know (e.g.
+/// nushell): another shell's file is never a substitute.
 fn active_shell_history_files() -> Vec<PathBuf> {
+    let shell = crate::terminal::pty::running_shell().unwrap_or_default();
     if let Ok(histfile) = std::env::var("HISTFILE") {
         let p = PathBuf::from(histfile.trim());
-        if !histfile.trim().is_empty() && p.exists() {
+        if !histfile.trim().is_empty() && p.exists() && is_own_histfile(&shell, &p) {
             return vec![p];
         }
     }
     let Some(h) = std::env::var("HOME").ok().map(PathBuf::from) else { return Vec::new(); };
-    let shell = crate::terminal::pty::running_shell().unwrap_or_default();
     let mut files = Vec::new();
     if shell.ends_with("zsh") {
         let p = h.join(".zsh_history");
@@ -1859,12 +1884,14 @@ mod tests {
         assert!(ran, "child test did not run (wrong --exact path?)");
     }
 
-    /// Child of `a_shell_without_a_history_file_has_no_deletion_target`: deletes
-    /// through the real worker, with the parent's `SHELL`, `HOME` and `HISTFILE`.
+    /// Child of `a_shell_without_a_history_file_has_no_deletion_target` and, through
+    /// `delete_in_child`, of the `HISTFILE` tests: deletes through the real worker,
+    /// with the parent's `SHELL`, `HOME` and `HISTFILE`, and writes the notice (empty
+    /// for none) to the marker. `LITTY_DELETION_TARGET` is the only file it may edit.
     #[test]
-    #[ignore = "run in a child process by a_shell_without_a_history_file_has_no_deletion_target"]
-    fn no_own_history_file_child() {
-        let Some(marker) = std::env::var_os("LITTY_NO_OWN_HISTORY_MARKER") else { return };
+    #[ignore = "run in a child process by a_shell_without_a_history_file_has_no_deletion_target and the HISTFILE tests"]
+    fn history_deletion_child() {
+        let Some(marker) = std::env::var_os("LITTY_DELETION_MARKER") else { return };
         let (wake_tx, wake_rx) = mpsc::channel();
         let mut store = HistoryStore::new();
         store.set_wake(Arc::new(move || { let _ = wake_tx.send(()); })).unwrap();
@@ -1873,8 +1900,8 @@ mod tests {
         wake_rx.recv().unwrap();
         store.poll();
         assert_eq!(store.take_error(), None);
-        assert_eq!(active_shell_history_files(), Vec::<PathBuf>::new());
-        std::fs::write(marker, store.take_notice().expect("nothing was deleted").text()).unwrap();
+        assert_eq!(active_shell_history_files(), Vec::from_iter(std::env::var_os("LITTY_DELETION_TARGET").map(PathBuf::from)));
+        std::fs::write(marker, store.take_notice().map_or("", |notice| notice.text())).unwrap();
     }
 
     #[test]
@@ -1893,8 +1920,8 @@ mod tests {
             let home = other.parent().unwrap();
             let marker = home.join("notice");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "terminal::history::tests::no_own_history_file_child", "--ignored", "--nocapture", "--test-threads=1"])
-                .env("LITTY_NO_OWN_HISTORY_MARKER", &marker)
+            child.args(["--exact", "terminal::history::tests::history_deletion_child", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("LITTY_DELETION_MARKER", &marker)
                 .env("SHELL", shell)
                 .env("HOME", home)
                 .env("HISTFILE", home.join("not_written_yet"))
@@ -1909,6 +1936,112 @@ mod tests {
             assert_eq!(notice, expected.text(), "{case}");
             std::fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    /// Delete `echo hi` in a child running `shell` with this `HISTFILE`; `target` is
+    /// the one file it may edit. Returns whether the child passed, and its notice.
+    fn delete_in_child(shell: &str, home: &Path, histfile: &Path, target: Option<&Path>) -> (bool, Option<String>) {
+        let marker = home.join("notice");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "terminal::history::tests::history_deletion_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("LITTY_DELETION_MARKER", &marker)
+            .env("SHELL", shell)
+            .env("HOME", home)
+            .env("HISTFILE", histfile)
+            .env_remove("XDG_DATA_HOME")
+            .stdout(std::process::Stdio::null());
+        if let Some(target) = target { child.env("LITTY_DELETION_TARGET", target); }
+        let passed = child.status().unwrap().success();
+        (passed, std::fs::read_to_string(marker).ok())
+    }
+
+    /// `HISTFILE` can be inherited from a shell other than the one in the pane.
+    #[test]
+    fn an_inherited_histfile_of_another_shell_is_only_reported() {
+        const CONTENT: &[u8] = b"echo hi\npwd\n";
+        let cases = [
+            ("/opt/homebrew/bin/fish", ".zsh_history", None),
+            ("/opt/homebrew/bin/nu", ".zsh_history", None),
+            ("/bin/zsh", ".bash_history", None),
+            ("/bin/bash", ".zsh_history", None),
+            // The running shell's own default file is edited instead.
+            ("/bin/zsh", ".bash_history", Some(".zsh_history")),
+            ("/bin/bash", ".zsh_history", Some(".bash_history")),
+        ];
+        let mut edited = Vec::new();
+        for (shell, others_file, own_file) in cases {
+            let other = temp_history(others_file, CONTENT);
+            let home = other.parent().unwrap();
+            let own = own_file.map(|name| home.join(name));
+            if let Some(own) = &own { std::fs::write(own, CONTENT).unwrap(); }
+            let (passed, notice) = delete_in_child(shell, home, &other, own.as_deref());
+            let case = format!("{shell} with HISTFILE={others_file}, own file: {own_file:?}");
+            if std::fs::read(&other).unwrap() != CONTENT {
+                edited.push(case);
+            } else {
+                assert!(passed, "{case}: child failed");
+                assert_eq!(notice.as_deref(), Some(DeletionNotice::StillElsewhere.text()), "{case}");
+                if let Some(own) = &own { assert_eq!(std::fs::read(own).unwrap(), b"pwd\n", "{case}"); }
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+        assert_eq!(edited, Vec::<String>::new(), "another shell's file is never changed");
+    }
+
+    #[test]
+    fn a_custom_histfile_of_the_running_shell_is_edited() {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let histfile = temp_history(".histfile", b"echo hi\npwd\n");
+            let home = histfile.parent().unwrap();
+            let (passed, notice) = delete_in_child(shell, home, &histfile, Some(&histfile));
+            assert!(passed, "{shell}: child failed");
+            assert_eq!(notice.as_deref(), Some(""), "{shell}: nothing is left to report");
+            assert_eq!(std::fs::read(&histfile).unwrap(), b"pwd\n", "{shell}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_histfile_is_the_running_shells_own_unless_it_names_another() {
+        let cases = [
+            ("/bin/zsh", "/home/u/.histfile", true),
+            ("/bin/bash", "/home/u/.histfile", true),
+            ("/bin/sh", "/home/u/.histfile", true),
+            ("/bin/ksh", "/home/u/.histfile", true),
+            ("/bin/zsh", "/home/u/.cache/zsh/history", true),
+            ("/bin/zsh", "/home/u/.zhistory", true),
+            ("/bin/zsh", "/home/u/.zsh_history", true),
+            ("/bin/bash", "/home/u/.bash_history", true),
+            ("/bin/bash", "/home/u/.bash_sessions/x.history", true),
+            ("/bin/ksh", "/home/u/.ksh_history", true),
+            ("/bin/ksh", "/home/u/.sh_history", true),
+            ("/bin/sh", "/home/u/.sh_history", true),
+            // Names both: its own.
+            ("/bin/zsh", "/home/u/.config/zsh/bash_history", true),
+            // Only whole words in the directory name count.
+            ("/bin/zsh", "/home/bashir/.histfile", true),
+            ("/bin/bash", "/home/fisher/.histfile", true),
+            ("/bin/bash", "/home/u/.zsh_history", false),
+            ("/bin/bash", "/home/u/.zhistory", false),
+            ("/bin/bash", "/home/u/.cache/zsh/history", false),
+            ("/bin/bash", "/home/u/fish_history", false),
+            ("/bin/zsh", "/home/u/.bash_history", false),
+            ("/bin/zsh", "/home/u/.bash_sessions/x.history", false),
+            ("/bin/bash", "/home/u/.ksh_history", false),
+            ("/bin/zsh", "/home/u/.ksh_history", false),
+            ("/bin/bash", "/home/u/.config/ksh/history", false),
+            ("/bin/bash", "/home/u/.sh_history", false),
+            ("/bin/zsh", "/home/u/.sh_history", false),
+            ("/bin/sh", "/home/u/.bash_history", false),
+            ("/bin/ksh", "/home/u/.bash_history", false),
+            // These do not use the variable.
+            ("/opt/homebrew/bin/fish", "/home/u/.histfile", false),
+            ("/opt/homebrew/bin/fish", "/home/u/fish_history", false),
+            ("/opt/homebrew/bin/nu", "/home/u/.histfile", false),
+            ("", "/home/u/.histfile", false),
+        ];
+        let wrong: Vec<_> = cases.into_iter().filter(|(shell, path, own)| is_own_histfile(shell, Path::new(path)) != *own).collect();
+        assert_eq!(wrong, [], "(shell, HISTFILE, expected)");
     }
 
     fn highlight(query: &str, text: &str) -> Option<Vec<usize>> {
