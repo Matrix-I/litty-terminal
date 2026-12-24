@@ -189,6 +189,10 @@ pub struct Renderer {
     images: crate::render::image_layer::ImageLayer,
     image_draws: Vec<crate::terminal::graphics::ImageDraw>,
     placed: Vec<crate::render::image_layer::Placed>,
+    /// Where this frame's overlays must not be hidden by `placed`.
+    covers: Vec<crate::render::image_layer::Cover>,
+    /// Cell the composition was last anchored at in the shell.
+    last_composing_at: Option<(usize, usize)>,
     /// `custom-shader` passes, if any.
     postfx: Option<crate::render::postfx::PostFx>,
     /// Shaders animate (`iTime`) and `custom-shader-animation` allows it.
@@ -303,6 +307,8 @@ impl Renderer {
             images,
             image_draws: Vec::new(),
             placed: Vec::new(),
+            covers: Vec::new(),
+            last_composing_at: None,
             postfx: None,
             animate: false,
             mouse_px: (0.0, 0.0),

@@ -407,8 +407,10 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 - [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
-- [ ] **RV-65** (S, code) — the text being composed is not drawn while the
+- [x] **RV-65** (S, code) — the text being composed is not drawn while the
   program hides the cursor (`src/render/renderer/frame.rs`).
+  Fixed 2026-12-24 (`fix/images-under-popups`). Left: not tried with a real
+  input method; a cursor scrolled out of view still takes no composition.
 - [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
   opens at the logical column, not the drawn one (`src/app/window.rs`).
 - [x] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
@@ -493,8 +495,11 @@ Found while doing group 13:
 - [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
   with `…`, so a dialog that contains one cannot open. The progress window
   already sends `...`.
-- [ ] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
+- [x] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
   popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
+  Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the
+  scrollbar, progress bar, split dividers and bell outline, and the `yo`
+  answer, which is terminal text; not drawn on Linux.
 - [ ] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
 - [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
@@ -506,6 +511,11 @@ Found while doing group 13:
   at 389 MiB on 12 MB (`scrollback-limit` = 100 MB; 12 MiB before). The memory
   is freed when the search ends. Found by the independent review of #234, which
   found no release blocker.
+- [ ] **RV-106** (S, code) — images in an unfocused split are not faded like
+  its cells: the cell shader fades by `unfocused_dim`
+  (`src/render/shaders/shader.metal:695`), the image shaders only sample
+  (`src/render/shaders/shader.metal:757`,
+  `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
 
 ## 13. Improvements
 

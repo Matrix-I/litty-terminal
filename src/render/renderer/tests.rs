@@ -675,6 +675,11 @@ mod custom_shader_pixels {
     fn draw(renderer: &mut Renderer, panes: &[RenderPane]) -> Frame {
         let search = SearchBar::new();
         assert!(renderer.render_panes(panes, None, None, true, None, &search, "", None, &[], &[]));
+        Frame(read_back(renderer, W, H))
+    }
+
+    /// The pixels of the `width` x `height` frame just drawn.
+    fn read_back(renderer: &mut Renderer, width: usize, height: usize) -> Vec<u8> {
         assert!(renderer.surface.wait_gpu_idle(std::time::Duration::from_secs(5)), "the GPU failed the frame");
         let texture = DRAWN.swap(std::ptr::null_mut(), Ordering::SeqCst);
         assert!(!texture.is_null(), "the frame took no drawable");
@@ -684,8 +689,8 @@ mod custom_shader_pixels {
             origin: [usize; 3],
             size: [usize; 3],
         }
-        let mut pixels = vec![0u8; W * H * 4];
-        // SAFETY: the texture is `W` x `H` BGRA8 and `pixels` holds all of it.
+        let mut pixels = vec![0u8; width * height * 4];
+        // SAFETY: the texture is `width` x `height` BGRA8 and `pixels` holds all of it.
         unsafe {
             let f: unsafe extern "C" fn(Id, Id, *mut c_void, usize, Region, usize) =
                 std::mem::transmute(objc_msgSend as *const ());
@@ -693,13 +698,13 @@ mod custom_shader_pixels {
                 texture,
                 sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
                 pixels.as_mut_ptr().cast(),
-                W * 4,
-                Region { origin: [0; 3], size: [W, H, 1] },
+                width * 4,
+                Region { origin: [0; 3], size: [width, height, 1] },
                 0,
             );
             objc_release(texture);
         }
-        Frame(pixels)
+        pixels
     }
 
     #[test]
@@ -783,5 +788,415 @@ mod custom_shader_pixels {
         drop(window);
         // SAFETY: the renderer, the view's last user, is gone.
         unsafe { objc_release(view) };
+    }
+
+    /// What `Renderer::submit` puts over what: overlays over inline images,
+    /// and the IME composition with a hidden cursor.
+    mod overlays {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        use base64_payload::{clear, payload};
+
+        use super::super::super::{ui, RenderPane, Renderer, TabBarView};
+        use super::{objc_getClass, objc_release, read_back, send, watch_layer, Id};
+        use crate::render::window::{RawHandle, RenderWindow};
+        use crate::render::{HistoryView, PaneRect};
+        use crate::terminal::graphics::Z_BELOW_BG;
+        use crate::terminal::grid::{Grid, Hyperlink};
+        use crate::terminal::history::SortMode;
+        use crate::terminal::search::SearchBar;
+
+        const WIDTH: usize = 640;
+        const HEIGHT: usize = 384;
+        /// The image's color, as BGR(A) is symmetric for magenta.
+        const MAGENTA: [u8; 3] = [255, 0, 255];
+
+        mod base64_payload {
+            /// Base64 of four opaque magenta RGBA pixels (a 2x2 image).
+            pub(super) fn payload() -> &'static str {
+                "/wD///8A////AP///wD//w=="
+            }
+
+            /// The same, fully transparent.
+            pub(super) fn clear() -> &'static str {
+                "AAAAAAAAAAAAAAAAAAAAAA=="
+            }
+        }
+
+        struct View(Id);
+        // SAFETY: the test uses the view on its own thread only.
+        unsafe impl Send for View {}
+        unsafe impl Sync for View {}
+
+        impl RenderWindow for View {
+            fn raw_handle(&self) -> Option<RawHandle> {
+                Some(RawHandle::AppKit { ns_view: self.0 })
+            }
+            fn scale_factor(&self) -> f64 {
+                1.0
+            }
+            fn inner_size(&self) -> (u32, u32) {
+                (WIDTH as u32, HEIGHT as u32)
+            }
+            fn pre_present_notify(&self) {}
+            fn present_skipped(&self) {}
+        }
+
+        /// Cells `(col, row, width, height)`.
+        type Cells = (usize, usize, usize, usize);
+
+        #[derive(Clone, Copy, Default)]
+        struct Shown<'a> {
+            preedit: &'a str,
+            find: bool,
+            history: bool,
+            inspector: bool,
+            resize: bool,
+            config: bool,
+            link: bool,
+            tabs: bool,
+        }
+
+        struct Stage {
+            renderer: Renderer,
+            view: Id,
+            _window: Arc<dyn RenderWindow>,
+            cols: usize,
+            rows: usize,
+        }
+
+        impl Drop for Stage {
+            fn drop(&mut self) {
+                // SAFETY: the view came from `[NSView new]`; its layer keeps what it needs.
+                unsafe { objc_release(self.view) };
+            }
+        }
+
+        fn lines(title: &str) -> Vec<String> {
+            vec![title.to_string(), "first line of text".to_string(), "second".to_string()]
+        }
+
+        fn link() -> Hyperlink {
+            Hyperlink { spans: Vec::new(), url: "https://example.org/a".to_string(), is_path: false }
+        }
+
+        impl Stage {
+            fn new() -> Self {
+                // SAFETY: `[NSView new]` returns a view this stage owns and releases.
+                let view = unsafe { send(objc_getClass(c"NSView".as_ptr()), c"new") };
+                let window: Arc<dyn RenderWindow> = Arc::new(View(view));
+                let font = crate::render::atlas::load_font(&[]);
+                let renderer = Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
+                watch_layer(view);
+                let (cols, rows) = renderer.grid_size_for_tabs(0);
+                Stage { renderer, view, _window: window, cols, rows }
+            }
+
+            /// One pane filling the window, showing `text`.
+            fn full_pane(&self, text: &str) -> [RenderPane; 1] {
+                let mut grid = Grid::new(self.cols, self.rows);
+                feed(&mut grid, text);
+                let rect = PaneRect { id: 1, col: 0, row: 0, cols: self.cols, rows: self.rows, has_border_right: false, has_border_bottom: false };
+                [RenderPane { id: 1, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: true }]
+            }
+
+            /// A full redraw of `panes` with the overlays of `shown`.
+            fn draw(&mut self, panes: &[RenderPane], shown: Shown) -> Vec<u8> {
+                self.renderer.invalidate();
+                self.redraw(panes, shown)
+            }
+
+            /// The frame the app would draw now.
+            fn redraw(&mut self, panes: &[RenderPane], shown: Shown) -> Vec<u8> {
+                let mut search = SearchBar::new();
+                search.is_open = shown.find;
+                let items = VecDeque::new();
+                let history = HistoryView {
+                    is_open: true, query: "ls", selected: 0, scroll_offset: 0,
+                    sort_mode: SortMode::Relevance, items: &items, filtered: &[], notice: None,
+                };
+                let inspector = lines("Inspector");
+                let config = if shown.config { lines("1 config problem") } else { Vec::new() };
+                let link = link();
+                let titles = ["one".to_string(), "two".to_string()];
+                assert!(self.renderer.render_panes(
+                    panes,
+                    shown.tabs.then_some(TabBarView::new(&titles, 0)),
+                    shown.link.then_some((1, &link)),
+                    true,
+                    shown.history.then_some(history),
+                    &search,
+                    shown.preedit,
+                    shown.inspector.then_some(&inspector[..]),
+                    if shown.resize { &[1] } else { &[] },
+                    &config,
+                ));
+                read_back(&mut self.renderer, WIDTH, HEIGHT)
+            }
+
+            /// The cells the one box or label of `shown` covers.
+            fn covered(&self, panes: &[RenderPane], shown: Shown) -> Cells {
+                let (cols, rows) = (self.cols, self.rows);
+                if shown.find {
+                    let (x, y, w) = ui::search_box::geometry(cols, 0, rows).expect("find box fits");
+                    (x, y, w, 3)
+                } else if shown.history {
+                    let (x, y, w, h, _) = ui::history_popup::geometry(cols, rows).expect("history popup fits");
+                    (x, y, w, h)
+                } else if shown.inspector {
+                    ui::inspector::geometry(&lines("Inspector"), cols, 0, rows).expect("inspector fits")
+                } else if shown.config {
+                    ui::config_notice::geometry(&lines("1 config problem"), cols, 0, rows).expect("config box fits")
+                } else if shown.resize {
+                    let text = ui::resize_label::text(&panes[0].rect);
+                    let (x, y, w) = ui::resize_label::geometry(&panes[0].rect, 0, text.as_str().chars().count()).expect("label fits");
+                    (x, y, w, 1)
+                } else {
+                    assert!(shown.link);
+                    (0, rows - 1, link().url.len(), 1)
+                }
+            }
+
+            /// The pixels of `cells` in `frame`.
+            fn pixels(&self, frame: &[u8], (col, row, w, h): Cells) -> Vec<u8> {
+                let (cw, ch) = self.renderer.cell_size();
+                let (x, y) = self.renderer.cell_origin_px(row, col, 0);
+                let (x, y, w, h) = (x as usize, y as usize, w * cw as usize, h * ch as usize);
+                (y..y + h).flat_map(|y| frame[(y * WIDTH + x) * 4..][..w * 4].to_vec()).collect()
+            }
+
+            /// The color in the middle of cell `(col, row)`.
+            fn middle(&self, frame: &[u8], col: usize, row: usize) -> [u8; 3] {
+                let (cw, ch) = self.renderer.cell_size();
+                let (x, y) = self.renderer.cell_origin_px(row, col, 0);
+                let i = ((y as usize + ch as usize / 2) * WIDTH + x as usize + cw as usize / 2) * 4;
+                [frame[i], frame[i + 1], frame[i + 2]]
+            }
+        }
+
+        fn feed(grid: &mut Grid, text: &str) {
+            let mut parser = vte::Parser::new();
+            for byte in text.bytes() {
+                grid.feed_byte(&mut parser, byte);
+            }
+        }
+
+        /// The escape sequence placing a magenta image of `cols` x `rows`
+        /// cells at column `col` of the top row, under the text for `z < 0`.
+        fn image(id: u32, col: usize, cols: usize, rows: usize, z: i32) -> String {
+            placed(payload(), id, col, cols, rows, z)
+        }
+
+        /// The same image with nothing to see: a frame with it is drawn in the
+        /// same passes, so only the image's pixels differ.
+        fn unseen(id: u32, col: usize, cols: usize, rows: usize, z: i32) -> String {
+            placed(clear(), id, col, cols, rows, z)
+        }
+
+        fn placed(data: &str, id: u32, col: usize, cols: usize, rows: usize, z: i32) -> String {
+            format!("\x1b[1;{}H\x1b_Ga=T,f=32,s=2,v=2,i={id},c={cols},r={rows},z={z},C=1,q=2;{data}\x1b\\", col + 1)
+        }
+
+        /// Every box and label of the app, one at a time.
+        fn boxes() -> [(&'static str, Shown<'static>); 5] {
+            let none = Shown::default();
+            [
+                ("find box", Shown { find: true, ..none }),
+                ("history popup", Shown { history: true, ..none }),
+                ("inspector", Shown { inspector: true, ..none }),
+                ("config box", Shown { config: true, ..none }),
+                ("resize label", Shown { resize: true, ..none }),
+            ]
+        }
+
+        #[test]
+        fn an_image_keeps_its_order_with_the_text_without_a_popup() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let text = "\x1b[?25lMMMM\r\n";
+            let plain = stage.full_pane(text);
+            let plain = stage.draw(&plain, Shown::default());
+            let over = stage.full_pane(&format!("{text}{}", image(1, 0, cols, rows, 0)));
+            let over = stage.draw(&over, Shown::default());
+            let under = stage.full_pane(&format!("{text}{}", image(1, 0, cols, rows, -1)));
+            let under = stage.draw(&under, Shown::default());
+            let line = (0, 0, 4, 1);
+            assert!(stage.pixels(&over, line).chunks(4).all(|p| p[..3] == MAGENTA), "z = 0 covers the text");
+            assert_ne!(stage.pixels(&under, line), stage.pixels(&plain, line), "the image is under the text");
+            assert!(stage.pixels(&under, line).chunks(4).any(|p| p[..3] != MAGENTA), "z < 0 leaves the text on top");
+            assert_eq!(stage.middle(&under, 10, 2), MAGENTA);
+        }
+
+        #[test]
+        fn every_box_of_the_app_covers_an_image() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let mut failed = Vec::new();
+            for z in [0, -1, Z_BELOW_BG - 1] {
+                let with = stage.full_pane(&format!("\x1b[?25l{}", image(1, 0, cols, rows, z)));
+                // Ids of its own: textures are cached by image, across grids.
+                let without = stage.full_pane(&format!("\x1b[?25l{}", unseen(9, 0, cols, rows, z)));
+                for (name, shown) in boxes() {
+                    let cells = stage.covered(&with, shown);
+                    let want = stage.draw(&without, shown);
+                    let got = stage.draw(&with, shown);
+                    if stage.pixels(&got, cells) != stage.pixels(&want, cells) {
+                        failed.push(format!("{name} at z = {z}"));
+                    }
+                    assert_eq!(stage.middle(&got, 0, 0), MAGENTA, "{name}: the image stays around the box");
+                }
+            }
+            assert!(failed.is_empty(), "drawn over or under the image: {failed:?}");
+        }
+
+        #[test]
+        fn a_box_below_the_tab_bar_covers_an_image() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = stage.renderer.grid_size_for_tabs(1);
+            stage.rows = rows;
+            let shown = Shown { find: true, tabs: true, ..Shown::default() };
+            let with = stage.full_pane(&format!("\x1b[?25l{}", image(1, 0, cols, rows, 0)));
+            let without = stage.full_pane(&format!("\x1b[?25l{}", unseen(9, 0, cols, rows, 0)));
+            let want = stage.draw(&without, shown);
+            let got = stage.draw(&with, shown);
+            let (x, y, w) = ui::search_box::geometry(cols, 1, rows + 1).expect("find box fits");
+            // In cells below the band: `pixels` counts rows from the terminal.
+            let (cw, ch) = stage.renderer.cell_size();
+            let (px, py) = stage.renderer.cell_origin_px(y - 1, x, 1);
+            let boxed = |frame: &[u8]| -> Vec<u8> {
+                (py as usize..py as usize + 3 * ch as usize)
+                    .flat_map(|y| frame[(y * WIDTH + px as usize) * 4..][..w * cw as usize * 4].to_vec())
+                    .collect()
+            };
+            assert!(boxed(&got) == boxed(&want), "the image is over the find box");
+        }
+
+        #[test]
+        fn a_label_scrolled_by_part_of_a_row_covers_an_image_where_it_is_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let history = "\r\n".repeat(rows * 2);
+            let shown = Shown { resize: true, ..Shown::default() };
+            let mut frames = [image(1, 0, cols, rows, 0), unseen(9, 0, cols, rows, 0)].map(|placed| {
+                let panes = stage.full_pane(&format!("\x1b[?25l{history}{placed}"));
+                {
+                    let mut grid = panes[0].grid.lock();
+                    grid.scroll_display(2);
+                    grid.scroll_fraction = 0.5;
+                }
+                (stage.draw(&panes, shown), panes)
+            });
+            let (col, row, w, _) = stage.covered(&frames[0].1, shown);
+            let (cw, ch) = stage.renderer.cell_size();
+            let (x, y) = stage.renderer.cell_origin_px(row, col, 0);
+            let (x, top, width) = (x as usize, y as usize - ch as usize / 2, w * cw as usize);
+            let line = |frame: &[u8], y: usize| frame[(y * WIDTH + x) * 4..][..width * 4].to_vec();
+            let [(got, _), (want, _)] = &mut frames;
+            for y in top..top + ch as usize {
+                assert!(line(got, y) == line(want, y), "the image is over the label at y = {y}");
+            }
+            for y in [top - 1, top + ch as usize] {
+                assert_eq!(line(got, y)[..3], MAGENTA, "the image is cut outside the label at y = {y}");
+            }
+        }
+
+        #[test]
+        fn images_of_both_signs_are_cut_by_the_same_box() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let shown = Shown { history: true, ..Shown::default() };
+            let half = cols / 2;
+            let with = stage.full_pane(&format!(
+                "\x1b[?25l{}{}",
+                image(1, 0, half, rows, -1),
+                image(2, half, cols - half, rows, 0)
+            ));
+            let without = stage.full_pane(&format!(
+                "\x1b[?25l{}{}",
+                unseen(9, 0, half, rows, -1),
+                unseen(8, half, cols - half, rows, 0)
+            ));
+            let cells = stage.covered(&with, shown);
+            let want = stage.draw(&without, shown);
+            let got = stage.draw(&with, shown);
+            assert!(stage.pixels(&got, cells) == stage.pixels(&want, cells), "an image shows in the popup");
+            assert_eq!(stage.middle(&got, 0, rows - 1), MAGENTA);
+            assert_eq!(stage.middle(&got, cols - 1, rows - 1), MAGENTA);
+        }
+
+        #[test]
+        fn text_over_the_default_background_stays_readable_over_an_image() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let none = Shown::default();
+            let with = stage.full_pane(&format!("\x1b[?25l{}\x1b[2;3H", image(1, 0, cols, rows, 0)));
+            let without = stage.full_pane("\x1b[?25l\x1b[2;3H");
+            for (name, shown, cells) in [
+                ("link preview", Shown { link: true, ..none }, (0, rows - 1, link().url.len(), 1)),
+                ("composition", Shown { preedit: "xin", ..none }, (2, 1, 3, 1)),
+            ] {
+                let want = stage.draw(&without, shown);
+                let got = stage.draw(&with, shown);
+                assert!(stage.pixels(&got, cells) == stage.pixels(&want, cells), "{name} is under the image");
+                assert_eq!(stage.middle(&got, cols - 1, rows - 1), MAGENTA, "{name}: the rest keeps the image");
+            }
+        }
+
+        #[test]
+        fn a_composition_is_drawn_while_the_cursor_is_hidden() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let composing = Shown { preedit: "xin", ..Shown::default() };
+            let visible = stage.full_pane("ab\r\ncd");
+            let hidden = stage.full_pane("ab\r\ncd\x1b[?25l");
+            let cells = (2, 1, 3, 1);
+            let cursor = (2, 1, 1, 1);
+
+            let blank = stage.draw(&hidden, Shown::default());
+            let block = stage.draw(&visible, Shown::default());
+            assert_ne!(stage.pixels(&block, cursor), stage.pixels(&blank, cursor), "a visible cursor is a block");
+            assert_eq!(stage.pixels(&blank, cursor), stage.pixels(&blank, (10, 1, 1, 1)), "a hidden cursor is not drawn");
+
+            let want = stage.draw(&visible, composing);
+            let got = stage.draw(&hidden, composing);
+            assert!(stage.pixels(&got, cells) == stage.pixels(&want, cells), "the composition is not drawn");
+            // The cursor moves to the composition's end; hidden, it draws no
+            // block there.
+            assert_eq!(stage.pixels(&got, (5, 1, 1, 1)), stage.pixels(&blank, (10, 1, 1, 1)));
+        }
+
+        #[test]
+        fn a_composition_follows_a_hidden_cursor() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let composing = Shown { preedit: "xin", ..Shown::default() };
+            let panes = stage.full_pane("\x1b[?25l");
+            let empty = stage.draw(&panes, Shown::default());
+            stage.redraw(&panes, composing);
+            // The cursor moves and no cell is written.
+            feed(&mut panes[0].grid.lock(), "\x1b[3;5H");
+            let moved = stage.redraw(&panes, composing);
+            assert!(stage.pixels(&moved, (0, 0, 3, 1)) == stage.pixels(&empty, (0, 0, 3, 1)), "left behind");
+            assert!(stage.pixels(&moved, (4, 2, 3, 1)) != stage.pixels(&empty, (4, 2, 3, 1)), "not moved");
+        }
+
+        #[test]
+        fn a_cursor_scrolled_out_of_view_takes_no_composition() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let text = format!("{}\x1b[?25l", "line\r\n".repeat(stage.rows * 2));
+            let panes = stage.full_pane(&text);
+            panes[0].grid.lock().scroll_display(stage.rows as isize);
+            let empty = stage.draw(&panes, Shown::default());
+            let got = stage.draw(&panes, Shown { preedit: "xin", ..Shown::default() });
+            assert!(empty == got, "a composition was drawn without a cursor in view");
+        }
     }
 }

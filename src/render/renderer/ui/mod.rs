@@ -220,7 +220,7 @@ fn warm_overlay_builders_do_not_allocate() {
     assert_eq!(crate::test_alloc::allocations(|| inspector::build(&mut cells, 2, 40, &inspector_lines, &mut dirty)), 0);
     let link = crate::terminal::grid::Hyperlink { url: "https://example.com/".to_string() + &"a/very/long/path/".repeat(12), spans: Vec::new(), is_path: false };
     for _ in 0..3 { link_preview::build(&mut cells, 40, &link, &mut dirty); }
-    assert_eq!(crate::test_alloc::allocations(|| link_preview::build(&mut cells, 40, &link, &mut dirty)), 0);
+    assert_eq!(crate::test_alloc::allocations(|| { link_preview::build(&mut cells, 40, &link, &mut dirty); }), 0);
     // Preedit: drawn with the given colours, never at or past `limit` (`日` would straddle it).
     const SENTINEL: Instance = Instance { glyph: 7, fg: 0x1111_1180, bg: 0x2222_2280 };
     let row = 30 * 160;
@@ -255,7 +255,7 @@ fn resize_label_draws_the_size_centred_in_its_pane() {
     for _ in 0..3 {
         resize_label::build(&mut cells, 1, 40, &rect, &mut dirty);
     }
-    assert_eq!(crate::test_alloc::allocations(|| resize_label::build(&mut cells, 1, 40, &rect, &mut dirty)), 0);
+    assert_eq!(crate::test_alloc::allocations(|| { resize_label::build(&mut cells, 1, 40, &rect, &mut dirty); }), 0);
 
     let glyph = |cells: &mut Cells, ch: char| u32::from(cells.atlas.glyph_slots(cells.queue, ch as u32, 1, GlyphStyle::default()).0);
     let at = |cells: &Cells, x: usize, y: usize| { let i = cells.instances[y * 160 + x]; (i.glyph, i.fg, i.bg) };
