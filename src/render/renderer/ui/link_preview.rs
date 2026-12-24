@@ -4,7 +4,8 @@ use super::super::Instance;
 use super::{Cells, DirtyRows, prefix};
 use crate::terminal::grid::Hyperlink;
 
-pub(in crate::render::renderer) fn build(cells: &mut Cells, total_rows: usize, link: &Hyperlink, dirty: &mut DirtyRows) {
+/// Draws `link`'s URL; returns how many columns its text takes.
+pub(in crate::render::renderer) fn build(cells: &mut Cells, total_rows: usize, link: &Hyperlink, dirty: &mut DirtyRows) -> usize {
     let cols = cells.cols;
     let max_chars = cols.saturating_sub(2).min(120);
     let url = link.url.as_str();
@@ -40,4 +41,5 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, total_rows: usize, l
         }
     }
     dirty.mark(preview_row, preview_row);
+    end_col.min(cols)
 }

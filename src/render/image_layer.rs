@@ -37,6 +37,24 @@ pub struct Placed {
     pub clip: [u32; 4],
 }
 
+/// A box or text of the app, drawn in the cells, that images must not hide.
+#[derive(Clone, Copy)]
+pub struct Cover {
+    /// x, y, width, height in px.
+    pub rect: [u32; 4],
+    /// A filled box, which hides images under the text too. Bare text only
+    /// needs to be clear of the images over it.
+    pub boxed: bool,
+}
+
+/// One scissored draw of a quad; a covered image takes one per visible part.
+struct Draw {
+    key: u64,
+    clip: [u32; 4],
+    z: i32,
+    quad: u32,
+}
+
 struct TextureEntry {
     texture: Texture,
     last_frame: u64,
@@ -51,8 +69,8 @@ pub struct ImageLayer {
     /// Image key → GPU texture, last frame, and timestamp.
     textures: HashMap<u64, TextureEntry>,
     frame: u64,
-    /// This frame's draws: image key, scissor rectangle and z, in quad order.
-    batch: Vec<(u64, [u32; 4], i32)>,
+    /// This frame's draws, in quad order.
+    batch: Vec<Draw>,
 }
 
 impl ImageLayer {
@@ -76,7 +94,8 @@ impl ImageLayer {
     }
 
     /// Upload new images and this frame's quads. `screen` is the target size.
-    pub fn prepare(&mut self, device: &Device, queue: &Queue, placed: &[Placed], screen: (u32, u32), flip: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(&mut self, device: &Device, queue: &Queue, placed: &[Placed], covers: &[Cover], screen: (u32, u32), flip: bool) {
         self.frame += 1;
         self.batch.clear();
         self.quad_data.clear();
@@ -99,7 +118,7 @@ impl ImageLayer {
                 entry.last_frame = self.frame;
                 entry.last_seen = now;
             }
-            push_quad(p, screen, &mut self.quad_data, &mut self.batch);
+            push_quad(p, covers, screen, &mut self.quad_data, &mut self.batch);
         }
         self.quads.write(device, &self.quad_data);
         self.textures.retain(|_, entry| {
@@ -124,11 +143,11 @@ impl ImageLayer {
 
     /// Draw the prepared quads whose z is in `z` (inside the cell render pass).
     pub fn draw(&self, pass: &mut RenderPass, device: &Device, flip: bool, target: (u32, u32), z: std::ops::Range<i32>) {
-        if !self.batch.iter().any(|b| z.contains(&b.2)) {
+        if !self.batch.iter().any(|d| z.contains(&d.z)) {
             return;
         }
         let sampler = device.linear_sampler();
-        for (i, (key, clip, zi)) in self.batch.iter().enumerate() {
+        for Draw { key, clip, z: zi, quad } in &self.batch {
             let Some(entry) = self.textures.get(key) else { continue };
             if !z.contains(zi) {
                 continue;
@@ -137,7 +156,7 @@ impl ImageLayer {
                 continue;
             };
             pass.set_scissor_rect(sx, sy, sw, sh);
-            pass.draw_image_quad(&self.pipeline, &self.quads, &self.uniforms, &entry.texture, sampler, i as u32);
+            pass.draw_image_quad(&self.pipeline, &self.quads, &self.uniforms, &entry.texture, sampler, *quad);
         }
         // Restore full-target scissor rect for subsequent cell passes.
         pass.set_scissor_rect(0, 0, target.0.max(1), target.1.max(1));
@@ -164,16 +183,60 @@ pub(crate) fn compute_scissor_rect([x, y, w, h]: [u32; 4], flip: bool, height: u
 }
 
 /// CPU geometry preparation shares the retained frame buffers.
-fn push_quad(p: &Placed, screen: (u32, u32), quads: &mut Vec<Quad>, batch: &mut Vec<(u64, [u32; 4], i32)>) {
+fn push_quad(p: &Placed, covers: &[Cover], screen: (u32, u32), quads: &mut Vec<Quad>, batch: &mut Vec<Draw>) {
     let d = &p.draw;
     let (w, h) = (d.width as f32, d.height as f32);
     let [sx, sy, sw, sh] = d.src;
+    let quad = quads.len() as u32;
     quads.push(Quad { rect: p.rect, uv: [sx / w, sy / h, (sx + sw) / w, (sy + sh) / h] });
     // Clip to the pane and the target.
     let [cx, cy, cw, ch] = p.clip;
     let (x, y) = (cx.min(screen.0), cy.min(screen.1));
     let clip = [x, y, cw.min(screen.0 - x), ch.min(screen.1 - y)];
-    batch.push((d.key, clip, d.z));
+    let first = batch.len();
+    batch.push(Draw { key: d.key, clip, z: d.z, quad });
+    // The pixels the image touches: a cover elsewhere splits nothing.
+    let [x, y, w, h] = p.rect;
+    let (left, top) = (x.floor().max(0.0) as u32, y.floor().max(0.0) as u32);
+    let image = [left, top, ((x + w).ceil().max(0.0) as u32).saturating_sub(left), ((y + h).ceil().max(0.0) as u32).saturating_sub(top)];
+    let mut cut = false;
+    for cover in covers.iter().filter(|c| c.boxed || d.z >= 0) {
+        for i in first..batch.len() {
+            let piece = batch[i].clip;
+            if !overlaps(piece, cover.rect) || !overlaps(image, cover.rect) {
+                continue;
+            }
+            cut = true;
+            batch[i].clip = [0; 4];
+            for part in subtract(piece, cover.rect) {
+                if overlaps(part, image) {
+                    batch.push(Draw { key: d.key, clip: part, z: d.z, quad });
+                }
+            }
+        }
+    }
+    if cut {
+        batch.retain(|d| d.clip[2] > 0 && d.clip[3] > 0);
+    }
+}
+
+/// Whether two `[x, y, width, height]` rectangles share a pixel.
+fn overlaps([ax, ay, aw, ah]: [u32; 4], [bx, by, bw, bh]: [u32; 4]) -> bool {
+    aw > 0 && ah > 0 && bw > 0 && bh > 0 && ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+/// What is left of `piece` outside `hole`, which overlaps it: the bands above
+/// and below, then the sides between them. Unused parts are empty.
+fn subtract([x, y, w, h]: [u32; 4], [hx, hy, hw, hh]: [u32; 4]) -> [[u32; 4]; 4] {
+    let (right, bottom) = (x + w, y + h);
+    let (top, low) = (hy.max(y), (hy + hh).min(bottom));
+    let (left, far) = (hx.max(x), (hx + hw).min(right));
+    [
+        [x, y, w, top - y],
+        [x, low, w, bottom - low],
+        [x, top, left - x, low - top],
+        [far, top, right - far, low - top],
+    ]
 }
 
 #[cfg(test)]
@@ -195,19 +258,76 @@ mod tests {
         for count in [1, 4, 16] {
             quads.clear();
             batch.clear();
-            for _ in 0..count { push_quad(&placed, (100, 100), &mut quads, &mut batch); }
+            for _ in 0..count { push_quad(&placed, &[], (100, 100), &mut quads, &mut batch); }
             let allocations = crate::test_alloc::allocations(|| {
                 for _ in 0..1000 {
                     quads.clear();
                     batch.clear();
-                    for _ in 0..count { push_quad(&placed, (100, 100), &mut quads, &mut batch); }
+                    for _ in 0..count { push_quad(&placed, &[], (100, 100), &mut quads, &mut batch); }
                 }
             });
             assert_eq!(allocations, 0, "steady CPU image geometry");
             assert_eq!(quads.len(), count);
             assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
-            assert_eq!(batch[0].1, [90, 95, 10, 5]);
+            assert_eq!(batch[0].clip, [90, 95, 10, 5]);
         }
+    }
+
+    /// The draws of a 40x40 image at z = `z` under `covers`, as scissors.
+    fn parts(z: i32, covers: &[Cover]) -> Vec<[u32; 4]> {
+        let placed = Placed {
+            draw: ImageDraw {
+                key: 1, width: 1, height: 1, rgba: vec![0; 4].into(),
+                src: [0.0, 0.0, 1.0, 1.0], row: 0, col: 0, cols: 1, rows: 1,
+                fit: false, z, px: None,
+            },
+            rect: [10.0, 10.0, 40.0, 40.0], clip: [0, 0, 100, 100],
+        };
+        let (mut quads, mut batch) = (Vec::new(), Vec::new());
+        push_quad(&placed, covers, (100, 100), &mut quads, &mut batch);
+        assert_eq!(quads.len(), 1, "parts share one quad");
+        batch.iter().map(|d| d.clip).collect()
+    }
+
+    #[test]
+    fn a_cover_cuts_an_image_into_the_parts_around_it() {
+        let boxed = |rect| Cover { rect, boxed: true };
+        let whole = vec![[0, 0, 100, 100]];
+        assert_eq!(parts(0, &[]), whole);
+        assert_eq!(parts(0, &[boxed([60, 60, 10, 10])]), whole, "a box beside the image adds no draw");
+        // The parts that miss the image are not drawn.
+        assert_eq!(parts(0, &[boxed([20, 20, 10, 10])]), [[0, 0, 100, 20], [0, 30, 100, 70], [0, 20, 20, 10], [30, 20, 70, 10]]);
+        assert_eq!(parts(0, &[boxed([0, 0, 100, 30])]), [[0, 30, 100, 70]]);
+        assert!(parts(0, &[boxed([0, 0, 100, 100])]).is_empty());
+        // Two boxes: the second cuts what the first left.
+        assert_eq!(parts(0, &[boxed([0, 0, 100, 30]), boxed([0, 30, 100, 10])]), [[0, 40, 100, 60]]);
+        let text = Cover { rect: [0, 0, 100, 30], boxed: false };
+        assert_eq!(parts(0, &[text]), [[0, 30, 100, 70]]);
+        assert_eq!(parts(-1, &[text]), whole, "bare text is already over an image under the text");
+        assert_eq!(parts(-1, &[boxed([0, 0, 100, 30])]), [[0, 30, 100, 70]]);
+    }
+
+    #[test]
+    fn cutting_images_reuses_the_frame_buffers() {
+        let placed = Placed {
+            draw: ImageDraw {
+                key: 1, width: 1, height: 1, rgba: vec![0; 4].into(),
+                src: [0.0, 0.0, 1.0, 1.0], row: 0, col: 0, cols: 1, rows: 1,
+                fit: false, z: 0, px: None,
+            },
+            rect: [0.0, 0.0, 90.0, 90.0], clip: [0, 0, 100, 100],
+        };
+        let covers = [Cover { rect: [10, 10, 10, 10], boxed: true }, Cover { rect: [40, 40, 10, 10], boxed: true }];
+        let (mut quads, mut batch) = (Vec::new(), Vec::new());
+        push_quad(&placed, &covers, (100, 100), &mut quads, &mut batch);
+        let allocations = crate::test_alloc::allocations(|| {
+            for _ in 0..1000 {
+                quads.clear();
+                batch.clear();
+                push_quad(&placed, &covers, (100, 100), &mut quads, &mut batch);
+            }
+        });
+        assert_eq!(allocations, 0);
     }
 
     #[test]
@@ -257,7 +377,7 @@ mod tests {
         };
 
         // Prepare once: texture uploaded
-        layer.prepare(&device, &queue, &[placed], (100, 100), false);
+        layer.prepare(&device, &queue, &[placed], &[], (100, 100), false);
         assert_eq!(layer.textures.len(), 1);
 
         let now = Instant::now();
