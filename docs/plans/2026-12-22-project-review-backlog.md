@@ -301,9 +301,10 @@ was not checked.
 
 ## 10. Structure and small features
 
-- [ ] **RV-26** (Low, S, code) — pane removal exists twice with different
+- [x] **RV-26** (Low, S, code) — pane removal exists twice with different
   focus rules (`src/app/tabs.rs:298`, `src/app/user_event.rs:36`), so closing
   by shortcut and by `exit` focus different panes. Fix: one `Tab::remove_pane`.
+  Fixed 2026-12-24 (`fix/pane-close-focus`). Left: a manual check in the app.
 - [x] **RV-27** (Medium, S) — no bindable `toggle_fullscreen` action, and no
   way to enter full screen from Litty on Linux.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a

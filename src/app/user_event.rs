@@ -2,6 +2,7 @@
 
 use super::tabs::duplicate_active_tab;
 use super::tabs::open_fresh_tab;
+use super::tabs::remove_split_pane;
 use super::window::apply_system_appearance;
 use super::window::record_exec_exit;
 use super::window::refresh_tab_titles;
@@ -31,39 +32,8 @@ impl App {
         // Only a pane still open ended by itself; a closed one was ended by the user.
         record_exec_exit(exec_code);
         if let Some(tab_pos) = s.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == exited_id)) {
-            let tab = &mut s.tabs[tab_pos];
-            if tab.panes.len() > 1 {
-                let mut ids = Vec::new();
-                tab.layout.all_pane_ids(&mut ids);
-                let cur_idx = ids.iter().position(|&id| id == exited_id);
-                let prev_in_order = cur_idx.and_then(|idx| {
-                    if idx > 0 {
-                        Some(ids[idx - 1])
-                    } else if ids.len() > 1 {
-                        Some(ids[1])
-                    } else {
-                        None
-                    }
-                });
-
-                tab.panes.retain(|p| p.id != exited_id);
-                tab.layout.remove_pane(exited_id);
-                if tab.zoomed_pane_id == Some(exited_id) {
-                    tab.zoomed_pane_id = None;
-                }
-                if tab.active_pane_id == exited_id {
-                    if let Some(pid) = prev_in_order.filter(|id| tab.panes.iter().any(|p| p.id == *id)) {
-                        tab.active_pane_id = pid;
-                    } else if let Some(p) = tab.panes.first() {
-                        tab.active_pane_id = p.id;
-                    }
-                }
-                s.invalidate_pane_state(exited_id);
-                sync_size(s);
-                refresh_tab_titles(s);
-                s.renderer.invalidate();
-                s.window.request_redraw();
-                platform::release_free_memory();
+            if s.tabs[tab_pos].panes.len() > 1 {
+                remove_split_pane(s, tab_pos, exited_id);
                 return;
             }
 
