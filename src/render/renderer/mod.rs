@@ -619,12 +619,12 @@ impl Renderer {
     }
 
     /// Position and size of the history search popup `(x0, y0, width, height, visible_rows)`.
-    pub fn history_popup_geometry(&self, search: &HistoryView<'_>) -> Option<(usize, usize, usize, usize, usize)> {
+    pub fn history_popup_geometry(&self, search: &HistoryView<'_>, bands: usize) -> Option<(usize, usize, usize, usize, usize)> {
         if !search.is_open {
             return None;
         }
-        let (cols, total_rows) = self.grid_size();
-        ui::history_popup::geometry(cols, total_rows)
+        let (cols, rows) = self.grid_size_for_tabs(bands);
+        ui::history_popup::geometry(cols, bands, rows + bands)
     }
 
     /// Whether the box of config problems is open and fits the window.
@@ -640,7 +640,7 @@ impl Renderer {
         let total_rows = rows + bands;
         ui::config_notice::text_seen(
             ui::config_notice::geometry(lines, cols, bands, total_rows),
-            self.history_popup_geometry(history).is_some(),
+            self.history_popup_geometry(history, bands).is_some(),
             inspector.and_then(|lines| ui::inspector::geometry(lines, cols, bands, total_rows)),
         )
     }

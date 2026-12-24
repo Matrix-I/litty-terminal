@@ -323,7 +323,7 @@ fn warm_overlay_builders_do_not_allocate() {
     let items:std::collections::VecDeque<String>=(0..9).map(|_|format!("echo {}", "x".repeat(200))).collect();
     let filtered:Vec<MatchResult>=(0..9).map(|i|MatchResult{item_index:i,score:0,match_indices:vec![0,1,2,3]}).collect();
     let mut history=crate::render::HistoryView{is_open:true,query:"echo",selected:0,scroll_offset:0,sort_mode:SortMode::Relevance,items:&items,filtered:&filtered,notice:Some("Not found in the files Litty reads; your shell may save it")};
-    let geometry=history_popup::geometry(160,40).unwrap();
+    let geometry=history_popup::geometry(160,0,40).unwrap();
     for _ in 0..3 {history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty);}
     assert_eq!(crate::test_alloc::allocations(||{ history_popup::build(&mut cells,geometry,40,&history,0,&mut dirty); }), 0);
     let wide = "é日本😀".repeat(40);
@@ -594,7 +594,7 @@ mod cluster_tests {
                 is_open: true, query: &command, selected: 0, scroll_offset: 0,
                 sort_mode: SortMode::Relevance, items: &items, filtered: &filtered, notice: None,
             };
-            let geometry = history_popup::geometry(COLS, ROWS).expect("the popup fits");
+            let geometry = history_popup::geometry(COLS, 0, ROWS).expect("the popup fits");
             frame(name, &mut |c, d| { history_popup::build(c, geometry, ROWS, &view, 0, d); });
         }
         for (name, url) in [("link preview", format!("{text}|")), ("link preview, cut", text.repeat(60))] {
