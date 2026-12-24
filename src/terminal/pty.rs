@@ -2310,22 +2310,42 @@ mod tests {
 
     #[test]
     fn dropping_pty_never_blocks_and_reaps_the_shell() {
-        let pty = spawn_hermetic_login_shell();
+        // Long enough for any load; a hung step fails the test, not the run.
+        const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(60);
+        // The child never reads its input, so a `write` that waits for the
+        // child cannot return. Raw mode: a cooked tty would drop the excess
+        // instead of pushing back.
+        let script = "stty raw -echo; printf %s%s REA DY; exec sleep 600";
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (80, 24), (8, 16)).expect("spawn sh");
         let pid = pty.pid;
+        let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
+        let (output_tx, output) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
-        pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |_| {
+        let notify_grid = grid.clone();
+        pty.spawn_reader(grid, move || {
+            let ready = notify_grid.lock().display_row(0).iter().take(5).map(|c| c.codepoint).eq("READY".chars().map(u32::from));
+            if ready { let _ = output_tx.send(()); }
+        }, move |_| {
             let _ = tx.send(());
         })
         .expect("spawn reader");
+        output.recv_timeout(GIVE_UP).expect("the child is in raw mode");
 
         // Far more than the kernel PTY buffer: must be queued, not block the caller.
-        let payload = vec![b'x'; 4 << 20];
-        let start = std::time::Instant::now();
-        pty.write(&payload).unwrap();
-        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        let (written_tx, written) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = pty.write(&vec![b'x'; 4 << 20]);
+            let _ = written_tx.send((pty, result));
+        });
+        let Ok((pty, result)) = written.recv_timeout(GIVE_UP) else {
+            // SAFETY: plain FFI; the child is ours and not yet reaped.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("write blocked on a child which does not read");
+        };
+        result.unwrap();
 
         drop(pty);
-        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reader thread exits");
+        rx.recv_timeout(GIVE_UP).expect("reader thread exits");
         // Reaped: the pid no longer exists as our child (not even as a zombie).
         let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
         assert_eq!(r, -1);
