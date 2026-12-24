@@ -31,7 +31,10 @@ set edit:before-readline = [$@edit:before-readline {
     set running = $false
   }
   var clean_pwd = (re:replace '[[:cntrl:]]+' '' $pwd)
-  print "\e]7;file://"(re:replace '[[:cntrl:]]+' '' (platform:hostname))(str:replace ' ' '%20' $clean_pwd)"\a"
+  # `%` goes first so the later escapes are not encoded again; `;` would split
+  # the sequence.
+  var url_path = (str:replace ';' '%3B' (str:replace ' ' '%20' (str:replace '%' '%25' $clean_pwd)))
+  print "\e]7;file://"(re:replace '[[:cntrl:]]+' '' (platform:hostname))$url_path"\a"
   if (has-value $features cursor) { print "\e[5 q" }
   if (has-value $features title) { print "\e]2;"(re:replace '[[:cntrl:]]+' '' (tilde-abbr $pwd))"\a" }
   print "\e]133;A\a"

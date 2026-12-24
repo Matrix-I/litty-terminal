@@ -1,11 +1,15 @@
 //! `vte::Perform` implementation: translates ANSI / VT escape sequences
 //! into state mutations on the Grid.
 
+use std::borrow::Cow;
 use std::io::Write;
 use vte::{Params, Perform};
 
 use super::*;
 use super::control::{MAX_TITLE_BYTES, cut_at_char, decode_base64, is_local_host, lossy_join, parse_osc7_path, split_file_uri};
+
+/// The parameters vte splits an OSC into at most (its `MAX_OSC_PARAMS`).
+const MAX_OSC_PARAMS: usize = 16;
 
 impl Perform for Grid {
     fn print(&mut self, c: char) {
@@ -415,13 +419,23 @@ impl Perform for Grid {
                 }
             }
             b"7" => {
-                let Some((host, _)) = std::str::from_utf8(params[1]).ok().and_then(split_file_uri) else { return };
+                // vte splits the path at every ';'. With all its parameters in
+                // use it has also dropped separators, so what is left may name
+                // another directory.
+                if params.len() >= MAX_OSC_PARAMS {
+                    return;
+                }
+                let payload = match &params[1..] {
+                    [whole] => Cow::Borrowed(*whole),
+                    parts => Cow::Owned(parts.join(&b';')),
+                };
+                let Some((host, _)) = std::str::from_utf8(&payload).ok().and_then(split_file_uri) else { return };
                 // A directory on another machine (SSH, a container) is not one
                 // here. Forget the last local report too, so new tabs ask the OS
                 // where the local side is; keeping it would go stale if a local
                 // shell's host name were ever refused.
                 let cwd = if is_local_host(host) {
-                    let Some(path) = parse_osc7_path(params[1]) else { return };
+                    let Some(path) = parse_osc7_path(&payload) else { return };
                     Some(path)
                 } else {
                     None

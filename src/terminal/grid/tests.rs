@@ -1370,6 +1370,33 @@ fn file_hosts_match_across_the_forms_of_one_name() {
     }
 }
 
+/// vte splits an OSC on ';', and other programs do not encode it in their
+/// reports, so the path must be put back together.
+#[test]
+fn osc_7_keeps_a_semicolon_in_the_directory() {
+    let mut g = Grid::new(20, 2);
+    feed(&mut g, "\x1b]7;file:///tmp/b;c;;d%20e;\x07");
+    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/b;c;;d e;"));
+}
+
+/// vte keeps 16 parameters and drops the separators of the rest, so a path
+/// that fills them may be cut short: it is not taken for a directory.
+#[test]
+fn osc_7_split_into_too_many_parts_keeps_the_last_directory() {
+    let mut g = Grid::new(20, 2);
+    feed(&mut g, "\x1b]7;file:///tmp\x07");
+    feed(&mut g, &format!("\x1b]7;file:///a{}\x07", ";b".repeat(20)));
+    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"));
+}
+
+/// What Litty's own scripts send for `/tmp/a%41 b;c`.
+#[test]
+fn osc_7_decodes_an_encoded_percent_sign_once() {
+    let mut g = Grid::new(20, 2);
+    feed(&mut g, "\x1b]7;file:///tmp/a%2541%20b%3Bc\x07");
+    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a%41 b;c"));
+}
+
 /// A report that names no usable path changes nothing, as before.
 #[test]
 fn osc_7_without_a_readable_local_path_keeps_the_last_directory() {
