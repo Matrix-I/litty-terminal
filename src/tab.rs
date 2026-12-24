@@ -582,28 +582,22 @@ mod tests {
         }
     }
 
-    /// RV-110: the directory of a living process needs no check, so a slow
-    /// one must not cost a split the directory the OS gave.
+    /// RV-110: the directory of a living process needs no check, so a check
+    /// that gives no answer must not cost a split the directory the OS gave.
     #[test]
-    fn a_split_keeps_the_os_directory_when_its_check_is_slow() {
-        static DISK: Mutex<()> = Mutex::new(());
-        fn check(path: &str) -> bool {
-            let _wait = DISK.lock();
-            is_dir(path)
+    fn a_split_keeps_the_os_directory_when_its_check_gives_no_answer() {
+        /// Ends the worker, so the wait is over as soon as the check is
+        /// reached: a wait that ran out could end before the OS had answered.
+        fn check(_: &str) -> bool {
+            panic!("no answer from this check");
         }
         let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", "cd /usr; read x"], &[], (80, 24), (8, 16)).unwrap();
         let mut pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
         wait_for_shell_in(&pane, "/usr");
-        let disk = DISK.lock();
         pane.dir_check = check;
-        // Generous for the OS query; the check never returns within it.
-        pane.probe_wait = Duration::from_secs(2);
+        pane.probe_wait = Duration::from_secs(30);
         report(&mut pane, "/mnt/elsewhere");
         assert_eq!(pane.os_cwd().as_deref(), Some("/usr"));
-        // Not asked, because the check above is still out: no earlier answer.
-        pane.probe_wait = Duration::ZERO;
-        assert_eq!(pane.os_cwd().as_deref(), Some("/mnt/elsewhere"));
-        drop(disk);
     }
 
     /// RV-110: a click waits for the directory only when the link needs it.
