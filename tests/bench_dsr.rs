@@ -6,6 +6,7 @@ use std::process::Command;
 fn dsr_benchmark_completes_on_a_real_pty() {
     let out = Command::new(env!("CARGO_BIN_EXE_litty"))
         .args(["+bench-dsr", "50"])
+        .env("HOME", "/nonexistent/litty-test-home")
         .output()
         .expect("run litty +bench-dsr");
     let stdout = String::from_utf8_lossy(&out.stdout);

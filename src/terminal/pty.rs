@@ -896,6 +896,16 @@ struct LoginReap {
     shells: RecordedShells,
 }
 
+/// The environment of a test's shell: no startup file of the host runs, and
+/// neither history nor cache reaches its home. The home does not exist; an
+/// empty `HISTFILE` and the other variables override inherited ones.
+#[cfg(test)]
+const HERMETIC_LOGIN_ENV: [(&str, &str); 9] = {
+    const HOME: &str = "/nonexistent/litty-test-home";
+    [("HOME", HOME), ("ZDOTDIR", HOME), ("XDG_CONFIG_HOME", HOME), ("XDG_DATA_HOME", HOME),
+     ("XDG_CACHE_HOME", HOME), ("XDG_STATE_HOME", HOME), ("HISTFILE", ""), ("ENV", ""), ("INPUTRC", "/dev/null")]
+};
+
 impl Pty {
     /// A requested activation directory must not silently fall back to home.
     pub(crate) fn spawn_in_checked(
@@ -924,7 +934,11 @@ impl Pty {
         // Unit tests never run the real setuid `login`: it resets HOME and
         // records a session. Fake-login tests call `spawn_first_shell`.
         let login = if cfg!(test) { None } else { LoginWrapper::for_current_user() };
-        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, &[], (cols, rows), (cell_w, cell_h), cwd, integration, strict, login.as_ref(), |warning| {
+        #[cfg(test)]
+        let env: &[(&str, &str)] = &HERMETIC_LOGIN_ENV;
+        #[cfg(not(test))]
+        let env: &[(&str, &str)] = &[];
+        let (pty, shell) = Self::spawn_first_shell(env_shell.as_deref(), passwd_shell, env, (cols, rows), (cell_w, cell_h), cwd, integration, strict, login.as_ref(), |warning| {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("{warning}"));
         })?;
@@ -1067,6 +1081,12 @@ impl Pty {
         let setup_read = setup.as_ref().map_or(-1, |s| s.read.as_raw_fd());
         let setup_dir = setup.as_ref().and_then(|s| s.directory.as_ref()).map_or(-1, |d| d.as_raw_fd());
         let shell_name = shell.as_bytes().rsplit(|&b| b == b'/').next().map_or_else(|| "sh".into(), |name| String::from_utf8_lossy(name).into_owned());
+
+        // An interactive shell writes history into its home on exit.
+        #[cfg(test)]
+        assert!(!argv_override.is_none_or(|argv| argv.len() == 1 && shell_name.ends_with("sh"))
+            || extra_env.iter().any(|(key, _)| *key == "HOME"),
+            "a test's interactive shell needs its own HOME: pass HERMETIC_LOGIN_ENV");
 
         // Everything the child needs is prepared before fork(): after fork only
         // async-signal-safe calls are allowed.
@@ -2424,10 +2444,6 @@ mod tests {
         assert!(is_executable_file(script.path()));
     }
 
-    /// A login `/bin/sh` runs `$ENV` and `$HOME/.profile`: tests keep the host's
-    /// out with an empty `ENV` and a `HOME` that does not exist.
-    const HERMETIC_LOGIN_ENV: [(&str, &str); 2] = [("ENV", ""), ("HOME", "/nonexistent/litty-test-home")];
-
     #[test]
     fn an_account_lock_shell_env_still_consults_the_login_shell() {
         use std::os::unix::fs::PermissionsExt;
@@ -2581,8 +2597,9 @@ mod tests {
     /// Spawns a non-login POSIX `/bin/sh`, which reads only `$ENV`; `ENV` is
     /// passed empty, so a host `ENV` never runs a startup file, and tests that
     /// type into it do not depend on `$SHELL`, `HOME` or `ENV` (ISSUE-012).
+    /// Its history stays out of the host's home.
     fn spawn_test_shell() -> Pty {
-        Pty::spawn_program("/bin/sh", &["sh"], &[("ENV", "")], (80, 24), (8, 16)).expect("spawn /bin/sh")
+        Pty::spawn_program("/bin/sh", &["sh"], &HERMETIC_LOGIN_ENV, (80, 24), (8, 16)).expect("spawn /bin/sh")
     }
 
     #[test]
@@ -2611,6 +2628,17 @@ mod tests {
             }
         }
         assert!(last.contains("env=[]"), "the test shell must get ENV set and empty:\n{last}");
+    }
+
+    #[test]
+    fn a_test_shell_never_gets_the_developers_home() {
+        let spawned = Pty::spawn_in(80, 24, 8, 16, None, None).expect("spawn $SHELL");
+        for pty in [spawned, spawn_test_shell()] {
+            // `%s` keeps the marker out of the echoed command line.
+            pty.write(b"printf 'home%s=[%s]\\n' '' \"$HOME\"\r").unwrap();
+            assert!(pty_output_contains(&pty, b"home=[/nonexistent/litty-test-home]"));
+            pty.write(b"exit\r").ok();
+        }
     }
 
     #[test]
@@ -2780,7 +2808,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             // Isolated test subprocess: never close the test runner's stdio.
             unsafe { libc::alarm(5); libc::close(0); libc::close(1); libc::close(2); }
-            let result = Pty::spawn_command("/litty/nonexistent-shell", None, &[], 80, 24, 8, 16, Some("/tmp"), None, true);
+            let result = Pty::spawn_command("/litty/nonexistent-shell", None, &HERMETIC_LOGIN_ENV, 80, 24, 8, 16, Some("/tmp"), None, true);
             let failed = result.is_err();
             drop(result);
             if !failed { std::process::exit(1); }
@@ -2811,7 +2839,7 @@ mod tests {
 
     #[test]
     fn strict_setup_reports_child_exec_errors() {
-        let result = Pty::spawn_command("/litty/nonexistent-shell", None, &[], 80, 24, 8, 16, Some("/tmp"), None, true);
+        let result = Pty::spawn_command("/litty/nonexistent-shell", None, &HERMETIC_LOGIN_ENV, 80, 24, 8, 16, Some("/tmp"), None, true);
         assert!(result.is_err(), "a failed exec must not acknowledge a running shell");
     }
 

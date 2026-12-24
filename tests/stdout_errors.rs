@@ -17,6 +17,7 @@ fn a_full_stdout_is_reported_and_fails_the_command() {
     let full = OpenOptions::new().write(true).open("/dev/full").expect("open /dev/full");
     let out = Command::new(env!("CARGO_BIN_EXE_litty"))
         .args(["+bench-pty-throughput", "1"])
+        .env("HOME", "/nonexistent/litty-test-home")
         .stdout(full)
         .output()
         .expect("run litty +bench-pty-throughput");
