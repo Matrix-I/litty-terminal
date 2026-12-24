@@ -455,9 +455,9 @@ impl Renderer {
         if self.placed.is_empty() {
             return;
         }
-        let (cw, ch) = self.cell_size();
-        let (x, y) = self.cell_origin_px(row - ctx.bands, col, ctx.bands);
-        let (mut top, mut bottom) = (y as f32, y as f32 + (h as u32 * ch) as f32);
+        let cw = self.cell_size().0;
+        let x = self.cell_origin_px(0, col, ctx.bands).0;
+        let (mut top, mut bottom) = (self.instance_row_top(row, ctx.bands), self.instance_row_top(row + h, ctx.bands));
         // Cells of a pane scrolled by a fraction of a row move with it, as in
         // the shader. Boxes and labels stay where they are.
         let first = self.instances.as_slice().get(row * ctx.layout.cols + col);
@@ -472,6 +472,17 @@ impl Renderer {
             }
         let rect = [x as u32, top.round() as u32, w as u32 * cw, (bottom - top).max(0.0).round() as u32];
         self.covers.push(Cover { rect, boxed });
+    }
+
+    /// Top in pixels of row `row` of the instance grid, as the shaders place it.
+    /// A band (title bar, tab strip) is one instance row drawn two cells high,
+    /// the first one over the top padding too.
+    fn instance_row_top(&self, row: usize, bands: usize) -> f32 {
+        match row.checked_sub(bands) {
+            Some(cell_row) => self.cell_origin_px(cell_row, 0, bands).1 as f32,
+            None if row == 0 => 0.0,
+            None => (self.origin().1 + self.atlas.cell_h * 2 * row as u32) as f32,
+        }
     }
 
     /// Redraw everything after the atlas evicted glyphs (growing it first), up to three times.
