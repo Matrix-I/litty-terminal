@@ -39,6 +39,13 @@ use exec::Scratch;
 pub use simd::find_literal_cs;
 use simd::LiteralFinder;
 
+/// Longest pattern accepted, in chars. The find box compiles on the main thread
+/// at every refresh, and parsing, or copying a literal, takes time in proportion
+/// to the length. The longest pattern of use is a class at its member limit:
+/// 16,384 ranges such as `a-z` take 49,154 chars. A literal other than a plain
+/// substring stops at 2,048 instructions, far below.
+pub const MAX_PATTERN_CHARS: usize = 65_536;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Match<'t> {
     text: &'t str,
@@ -94,6 +101,10 @@ impl Regex {
     /// Compile `pattern` as a regex (`regex_mode`) or as a literal string,
     /// optionally case-insensitive.
     pub fn with_options(pattern: &str, case_insensitive: bool, regex_mode: bool) -> Result<Self, &'static str> {
+        // Stops at the limit, however long the pattern is.
+        if pattern.chars().nth(MAX_PATTERN_CHARS).is_some() {
+            return Err("regex pattern too long");
+        }
         let literal = if regex_mode { unescape_literal(pattern) } else { Some(pattern.to_string()) };
         // The SIMD substring engine folds ASCII only; other case-insensitive
         // literals go through the NFA, which folds Unicode.

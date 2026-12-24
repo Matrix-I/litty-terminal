@@ -1,5 +1,7 @@
+use super::compile::Class;
 use super::prefilter::Prefilter;
 use super::simd::ByteSet;
+use super::syntax::{is_word_char, lower, upper, ClassItem};
 use super::*;
 use crate::test_rng::{rounds, Rng};
 
@@ -557,8 +559,125 @@ fn ordinary_class_patterns_are_accepted_and_match() {
     }
 }
 
-/// A random pattern of ordinary syntax. Groups nest at most three deep: eight
-/// levels of `{256}` overflow the prefilter in debug builds (RV-71).
+/// The prefilter adds and multiplies the byte widths of nodes, also below a
+/// `{0}`, where nothing bounds the repeats: nothing is emitted for them.
+#[test]
+fn widths_under_a_zero_repeat_do_not_overflow() {
+    let levels = |repeat: &str, n: usize| format!("{}a{}", "(".repeat(n), format!("){repeat}").repeat(n));
+    // 256^8 = 2^64, past `usize`, as a product.
+    let product = format!("({}){{0}}b", levels("{256}", 8));
+    // Two halves of 2^63 each, past `usize` as a sum.
+    let half = format!("({}){{128}}", levels("{256}", 7));
+    let sum = format!("({half}{half}){{0}}b");
+    for pattern in [product, sum] {
+        let re = Regex::new(&pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        let found: Vec<_> = re.find_iter("aaab ab").map(|m| m.range()).collect();
+        assert_eq!(found, [3..4, 6..7], "{pattern}");
+    }
+}
+
+/// `count` non-ASCII chars with a gap after each, so no two of them merge.
+fn spaced_chars(count: u32) -> impl Iterator<Item = char> {
+    (0..count).map(|i| char::from_u32(0x4E00 + 2 * i).expect("a CJK ideograph"))
+}
+
+/// Matching one char against a class must not scan its members. Instructions
+/// are counted too, so the lookup's steps are what a large class costs on top of
+/// a one-member one. The lower bound fails a lookup that is not counted.
+#[test]
+fn class_membership_takes_logarithmic_time() {
+    let large: String = spaced_chars(16_000).collect();
+    let last = spaced_chars(16_000).last().expect("members");
+    let text = "é".repeat(100) + &last.to_string();
+    for (negated, ci) in [(false, false), (false, true), (true, false), (true, true)] {
+        let cost = |members: &str| {
+            let pattern = format!("[{}{members}]", if negated { "^" } else { "" });
+            let re = Regex::with_options(&pattern, ci, true).expect("within the member limit");
+            let (found, cost) = crate::test_cost::measure(|| re.find_iter(&text).count());
+            assert_eq!(found, if negated { 100 } else { 1 }, "negated {negated}, ci {ci}");
+            cost
+        };
+        let extra = cost(&large).saturating_sub(cost(&last.to_string()));
+        // A binary search of 16,000 ranges takes 14 steps, one of a single
+        // range 1, and each char is looked up in at most three case variants.
+        assert!((101 * 10..101 * 100).contains(&extra), "{extra} extra steps for 101 chars, negated {negated}, ci {ci}");
+    }
+}
+
+/// What `Class` must match: each member tried in turn, as written.
+fn scan_matches(items: &[ClassItem], negated: bool, ci: bool, c: char) -> bool {
+    let listed = |c: char| {
+        items.iter().any(|item| match *item {
+            ClassItem::Range(lo, hi) => (lo..=hi).contains(&c),
+            ClassItem::Digit => c.is_ascii_digit(),
+            ClassItem::NotDigit => !c.is_ascii_digit(),
+            ClassItem::Word => is_word_char(c),
+            ClassItem::NotWord => !is_word_char(c),
+            ClassItem::Space => c.is_whitespace(),
+            ClassItem::NotSpace => !c.is_whitespace(),
+        })
+    };
+    (listed(c) || (ci && (listed(lower(c)) || listed(upper(c))))) != negated
+}
+
+/// Sorting and merging the ranges must not change what a class matches.
+#[test]
+fn merged_class_ranges_match_what_the_members_match() {
+    use ClassItem::{Digit, NotSpace, NotWord, Range, Space, Word};
+    let one = |c| Range(c, c);
+    let classes: &[&[ClassItem]] = &[
+        // Nested, and nested with the same start or end.
+        &[Range('a', 'z'), one('c')],
+        &[Range('é', 'ý'), one('ê')],
+        &[one('é'), Range('é', 'ý'), one('ý')],
+        // Overlapping, adjacent and duplicate, listed out of order.
+        &[Range('è', 'þ'), Range('à', 'ð'), Range('h', 'z'), Range('a', 'm')],
+        &[Range('ã', 'å'), Range('à', 'â'), Range('d', 'f'), Range('a', 'c')],
+        &[Range('α', 'ω'), one('é'), Range('α', 'ω'), one('é')],
+        // Around the surrogate gap and at the last char.
+        &[Range('\u{E000}', '\u{E001}'), Range('\u{D7FE}', '\u{D7FF}')],
+        &[Range('\u{D000}', '\u{F000}'), one('\u{D7FF}'), one('\u{E000}')],
+        &[Range('\u{10FFF0}', char::MAX), one(char::MAX), one('\u{10FFF8}')],
+        // Escapes among the ranges.
+        &[Word, Range('é', 'ý'), Digit, Word],
+        &[one('a'), NotWord, one('é')],
+        &[Space, Range('\u{2000}', '\u{3000}'), one('\u{a0}')],
+        &[NotSpace, one(' '), Range('\u{2028}', '\u{2029}')],
+    ];
+    for items in classes {
+        for (negated, ci) in [(false, false), (false, true), (true, false), (true, true)] {
+            let class = Class::new(items.to_vec(), negated, ci);
+            let wrong = ('\0'..=char::MAX).find(|&c| class.matches(c) != scan_matches(items, negated, ci, c));
+            assert_eq!(wrong, None, "{items:?}, negated {negated}, ci {ci}");
+        }
+    }
+}
+
+/// The find box compiles at every refresh, on the main thread, so a pasted
+/// line must not cost its whole length each time.
+#[test]
+fn an_overlong_pattern_is_refused_in_every_mode() {
+    const LIMIT: usize = 65_536;
+    // Bare flags emit nothing, so only the length can refuse this one.
+    let flags = "(?i)".repeat(LIMIT / 4 - 1) + "abcd";
+    assert_eq!(flags.len(), LIMIT);
+    assert!(Regex::new(&flags).is_ok(), "regex at the limit");
+    let literal = "a".repeat(LIMIT);
+    assert!(Regex::with_options(&literal, false, false).is_ok(), "literal at the limit");
+    // The limit counts chars, not bytes.
+    assert!(Regex::with_options(&"é".repeat(LIMIT), false, false).is_ok(), "two bytes a char");
+    for regex_mode in [false, true] {
+        for ci in [false, true] {
+            for long in [literal.clone() + "a", "é".repeat(LIMIT + 1), "a".repeat(8 * LIMIT)] {
+                let refused = Regex::with_options(&long, ci, regex_mode).err();
+                assert_eq!(refused, Some("regex pattern too long"), "{} bytes, regex {regex_mode}, ci {ci}", long.len());
+            }
+        }
+    }
+    assert_eq!(Regex::new(&(flags + "a")).err(), Some("regex pattern too long"));
+}
+
+/// A random pattern of ordinary syntax.
 fn random_pattern(r: &mut Rng, depth: usize) -> String {
     const ATOMS: [&str; 16] = ["a", "b", "ab", "é", "日", ".", "[ab]", "[^a]", r"\w", r"\d", r"\b", "^", "$", "[a-z]", r"\s", "(?:a|b)"];
     const REPEATS: [&str; 12] = ["", "", "", "", "*", "+", "?", "*?", "+?", "{2}", "{0,3}", "{1,}"];

@@ -7,7 +7,7 @@
 //! on their text while output scrolls.
 
 use crate::terminal::grid::Selection;
-use crate::terminal::regex_lite::Regex;
+use crate::terminal::regex_lite::{Regex, MAX_PATTERN_CHARS};
 
 /// Most bytes a find box retains in its snapshot while open. It bounds what a
 /// non-ASCII-heavy 100 MB scrollback would hold (~437 MB: every such cell adds
@@ -60,11 +60,12 @@ impl SearchBar {
     }
 
     /// `copy`: how long the grid lock was held to copy the scrollback; `find`:
-    /// how long matching the copy took. Both delay the next live refresh.
+    /// how long matching the copy took. Both delay the next live refresh, as
+    /// does the time of the `compile` before them.
     pub fn mark_refreshed(&mut self, output_seq: u64, now: std::time::Instant, copy: std::time::Duration, find: std::time::Duration) {
         self.seen_output = output_seq;
         self.refreshed_at = Some(now);
-        self.last_cost = copy.saturating_add(find);
+        self.last_cost = self.compile_cost.saturating_add(copy).saturating_add(find);
     }
 }
 
@@ -86,13 +87,15 @@ pub struct SearchBar {
     seen_output: u64,
     /// When the query last ran, for the live refresh throttle.
     refreshed_at: Option<std::time::Instant>,
-    /// Grid lock time of the last scrollback copy, for the live refresh backoff.
+    /// Cost of the last refresh, for the live refresh backoff.
     last_cost: std::time::Duration,
+    /// How long the last `compile` took, part of that cost.
+    compile_cost: std::time::Duration,
 }
 
 impl SearchBar {
     pub fn new() -> Self {
-        SearchBar { is_open: false, query: String::new(), regex: true, invalid: false, pane_id: None, current: None, total: 0, snapshot: None, seen_output: u64::MAX, refreshed_at: None, last_cost: std::time::Duration::ZERO }
+        SearchBar { is_open: false, query: String::new(), regex: true, invalid: false, pane_id: None, current: None, total: 0, snapshot: None, seen_output: u64::MAX, refreshed_at: None, last_cost: std::time::Duration::ZERO, compile_cost: std::time::Duration::ZERO }
     }
 
     pub fn open(&mut self) {
@@ -131,6 +134,7 @@ impl SearchBar {
         self.refreshed_at = None;
         self.seen_output = u64::MAX;
         self.last_cost = std::time::Duration::ZERO;
+        self.compile_cost = std::time::Duration::ZERO;
     }
 
     pub fn append_char(&mut self, c: char) {
@@ -142,6 +146,11 @@ impl SearchBar {
     /// Append pasted text: only its first line, without control characters.
     pub fn append_str(&mut self, text: &str) {
         text.lines().next().unwrap_or("").chars().for_each(|c| self.append_char(c));
+    }
+
+    /// The query is over `MAX_PATTERN_CHARS`, so `compile` refuses it.
+    pub fn is_too_long(&self) -> bool {
+        self.query.chars().nth(MAX_PATTERN_CHARS).is_some()
     }
 
     pub fn backspace(&mut self) {
@@ -159,11 +168,19 @@ impl SearchBar {
     /// Compile the query. Smart case: case-insensitive unless the query has an
     /// uppercase letter. Returns `None` for an empty or invalid query.
     pub fn compile(&mut self) -> Option<Regex> {
+        let start = std::time::Instant::now();
+        let re = self.compile_query();
+        self.compile_cost = start.elapsed();
+        re
+    }
+
+    fn compile_query(&mut self) -> Option<Regex> {
         self.invalid = false;
         if self.query.is_empty() {
             return None;
         }
-        let case_insensitive = !self.query.chars().any(char::is_uppercase);
+        // A longer query is refused whatever its case, so do not read it all.
+        let case_insensitive = !self.query.chars().take(MAX_PATTERN_CHARS).any(char::is_uppercase);
         let re = Regex::with_options(&self.query, case_insensitive, self.regex);
         self.invalid = re.is_err();
         re.ok()
@@ -512,6 +529,39 @@ mod tests {
         bar.query = format!("[{}]{{256}}", "!".repeat(65));
         assert!(bar.compile().is_none());
         assert!(bar.invalid);
+    }
+
+    #[test]
+    fn an_overlong_paste_is_kept_whole_and_reported() {
+        for regex in [true, false] {
+            let mut bar = SearchBar::new();
+            bar.regex = regex;
+            bar.append_str(&"a".repeat(100_000));
+            assert_eq!(bar.query.len(), 100_000, "never cut");
+            assert!(bar.compile().is_none(), "regex {regex}");
+            assert!(bar.invalid, "regex {regex}");
+            // Typing on keeps the error; clearing ends it.
+            bar.append_char('b');
+            assert!(bar.compile().is_none() && bar.invalid);
+            bar.clear_query();
+            assert!(bar.compile().is_none() && !bar.invalid);
+        }
+    }
+
+    #[test]
+    fn live_refresh_waits_for_the_compile_time_too() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut bar = SearchBar::new();
+        bar.open();
+        // `compile` replaces the time of the one before.
+        bar.compile_cost = std::time::Duration::from_secs(3600);
+        bar.query = "a+".into();
+        assert!(bar.compile().is_some());
+        assert!(bar.compile_cost < std::time::Duration::from_secs(3600));
+        bar.compile_cost = ms(50);
+        bar.mark_refreshed(1, t0, ms(10), ms(20));
+        assert_eq!(bar.live_refresh(2, t0 + ms(200)), LiveRefresh::At(t0 + ms(800)));
     }
 
     #[test]
