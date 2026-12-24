@@ -4866,6 +4866,16 @@ fn a_partly_scrolled_row_of_placeholders_keeps_the_timer() {
 }
 
 #[test]
+fn a_placement_only_in_the_partly_scrolled_row_runs_the_timer() {
+    let mut g = animated_virtual_grid();
+    // History above the placement, which is on the bottom row.
+    feed(&mut g, "\r\n\r\n\r\n\x1b_Ga=p,i=7,c=1,r=1,q=2\x1b\\");
+    assert!(g.scroll_pixels(5.0, 20.0), "a quarter row up");
+    assert!(g.scroll_fraction > 0.0);
+    assert_plays(&g, "partial row");
+}
+
+#[test]
 fn overwritten_animated_placeholders_stop_the_timer_until_printed_again() {
     let mut g = animated_virtual_grid();
     feed(&mut g, &animated_placeholder());
