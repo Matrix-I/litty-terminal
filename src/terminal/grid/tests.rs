@@ -1417,13 +1417,31 @@ fn osc_7_keeps_a_semicolon_in_the_directory() {
     assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/b;c;;d e;"));
 }
 
-/// vte keeps 16 parameters and drops the separators of the rest, so a path
-/// that fills them may be cut short: it is not taken for a directory.
+/// More `;` than vte has parameters for, in a directory name: the grid gets
+/// every part, however the string is opened and ended.
 #[test]
-fn osc_7_split_into_too_many_parts_keeps_the_last_directory() {
+fn osc_7_keeps_every_part_of_a_path_with_many_semicolons() {
+    for separators in [13, 14, 15, 40] {
+        let path = format!("/a{}", ";b".repeat(separators));
+        for end in ["\x07", "\x1b\\"] {
+            let mut g = Grid::new(20, 2);
+            feed(&mut g, &format!("\x1b]7;file://{path}{end}"));
+            assert_eq!(g.reported_cwd.as_ref(), Some(&path), "{separators} {end:?}");
+        }
+    }
+    let path = format!("/a{}", ";b".repeat(40));
+    for opening in OSC_OPENINGS {
+        let stream = [opening, format!("7;file://{path}\x07").as_bytes()].concat();
+        feed_cut_everywhere(&stream, |g| assert_eq!(g.reported_cwd.as_ref(), Some(&path), "{opening:?}"));
+    }
+}
+
+/// The start of an over-long report is a directory too, so none of it counts.
+#[test]
+fn osc_7_over_the_limit_keeps_the_last_directory() {
     let mut g = Grid::new(20, 2);
     feed(&mut g, "\x1b]7;file:///tmp\x07");
-    feed(&mut g, &format!("\x1b]7;file:///a{}\x07", ";b".repeat(20)));
+    feed(&mut g, &format!("\x1b]7;file:///a{}\x07", ";b".repeat(super::control::MAX_OSC_BYTES / 2)));
     assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"));
 }
 
