@@ -1,5 +1,5 @@
-//! Entry point: `winit` event loop in `ControlFlow::Wait` mode (0% idle CPU),
-//! coalesced PTY redraw wakeups, and keyboard-to-ANSI translation.
+//! Entry point: command-line dispatch. The app's native event loop sleeps while
+//! idle (`Flow::Wait`, 0% idle CPU) and PTY redraw wakeups are coalesced.
 
 mod ai;
 mod app;

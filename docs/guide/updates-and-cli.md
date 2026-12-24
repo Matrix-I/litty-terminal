@@ -8,6 +8,8 @@ Litty includes a built-in, zero-dependency self-updater that checks for releases
   - `litty +update` (or `--update`): Download and install the newest release directly in your terminal (use `--force` to reinstall current version).
   - `litty --version` (or `-V`, `+version`): Print the version and exit.
   - `litty --help` (or `-h`, `+help`): Print the list of commands and exit.
+  - `litty +list-themes` (or `--list-themes`): Print the names of the bundled themes, one per line.
+  - `litty +bench-*` (or `--bench-*`): Developer benchmarks (see [Benchmarks](#benchmarks)).
   - `litty -e PROGRAM [ARGS...]`: Open a window whose first pane runs PROGRAM instead of your shell (see [Run a program](#run-a-program--e)).
   - Any other argument is an error: Litty prints `litty: unknown option '<arg>'` and exits with status 2 instead of opening a window.
 - **Install folder must be writable**: if Litty's install folder is not writable by you (for example a `.deb` / `.rpm` install in `/usr/bin`), `litty +update` refuses before downloading (a system package install under `/usr` is pointed to its package manager; other folders are told to update manually), and `auto-update = download` only notifies. A binary under `/usr` outside `/usr/local` is refused the same way even when the folder is writable (for example `sudo litty +update`), so the updater never overwrites a file the package manager owns.
@@ -95,6 +97,24 @@ interpreter) makes Litty print `litty: cannot run the -e program: <error>`
 and exit with status 126. `-e` with nothing after it exits with status 2.
 `-e` is only recognised as the first argument and always starts a new
 process (`+reuse` does not take it).
+
+## Benchmarks
+
+These are for development; run them on a release build. See
+[benchmark commands](../development/performance.md#benchmark-commands).
+
+| Command | What it runs |
+| :--- | :--- |
+| `+bench-ram` | Idle memory with windows and tabs |
+| `+bench-all` | The latency, render and feature benchmarks, then `+bench-ram` |
+| `+bench-perf` | The latency, render and feature benchmarks |
+| `+bench-stress [LINES]` | Render stress benchmark |
+| `+bench-features` | Critical features benchmark |
+| `+bench-dsr [N]` | Device status report round trips |
+| `+bench-input-latency [N]` | Keystroke to GPU-completed frame |
+| `+bench-first-frame [N]` | Launch to first GPU-completed frame |
+| `+bench-pty-throughput [MIB] [--find QUERY]` | Bytes per second through PTY, parser and drawing |
+| `+bench-scroll-fps` | Scrolling frame rate in a window |
 
 ## Reuse an existing process
 

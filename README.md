@@ -9,7 +9,7 @@
 [![Binary Size](https://img.shields.io/badge/binary-%3C%205MB-informational.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Litty** is an ultra-fast, lightweight, GPU-accelerated terminal emulator written in Rust. It delivers ~4 ms keystroke-to-frame latency, silky-smooth 120Hz ProMotion rendering, and an exceptionally small memory footprint without sacrificing modern developer ergonomics.
+**Litty** is an ultra-fast, lightweight, GPU-accelerated terminal emulator written in Rust. It aims for low input latency and a small memory footprint without sacrificing modern developer ergonomics. On macOS, a synthetic keystroke to GPU-completed frame took 6.6–7.1 ms (median, machine under load) when last measured, on v0.11.1; see [Performance](docs/development/performance.md).
 
 ---
 
@@ -17,7 +17,7 @@
 
 - **Native GPU rendering** on Metal (macOS) and Vulkan (Linux): the whole grid in a single instanced draw call.
 - **12-byte cells in a zero-allocation ring buffer**, so heavy output never thrashes the heap.
-- **0.0% idle CPU** and 78 MB idle footprint with one window, 30 MB with all windows closed (`ControlFlow::Wait`, event-driven; macOS figures. On Linux: ~67 MB RSS / ~21 MB PSS with one window; see [Performance](docs/development/performance.md) for how each number is measured).
+- **0.0% idle CPU** and 78 MB idle footprint with one window, 30 MB with all windows closed (event-driven; macOS figures. On Linux: ~67 MB RSS / ~21 MB PSS with one window; see [Performance](docs/development/performance.md) for how each number is measured).
 - **Ghostty-compatible configuration** with live reload. Extreme cell adjustments are automatically capped at 2,048 pixels per dimension to keep the glyph atlas valid.
 - **Tabs, windows and splits** that inherit the working directory; on macOS each new pane starts its shell through `login(1)` and shows `Last login`, as in Terminal.app (silence it with `~/.hushlogin`; see [Shell](docs/guide/updates-and-cli.md#shell) for exceptions). Drag a tab title left or right to reorder tabs within a window, or drag it away from the tab bar to pull it out into a new window that follows the pointer, and move it over another window's tab bar to merge it there, as in Chrome.
 - **Opt-in process reuse on macOS and Linux**: `litty +reuse` (or `--reuse`) opens a new window in the newest eligible Litty process at the invoking directory. Ordinary launches remain independent. On Wayland the launcher's activation token is passed along so the compositor can focus the new window. See [CLI commands](docs/guide/updates-and-cli.md).
@@ -32,8 +32,8 @@
 - **Safer paste and updates**: clipboard LF/CRLF line endings become terminal Enter bytes, multi-line pastes, and pastes with control characters such as Ctrl-C or Ctrl-D (TAB excepted), into programs without bracketed paste ask first (`paste-confirm`), while escape filtering remains active. Input-method text with a line break, escape or control character (e.g. an IME clipboard addon) is pasted the same way. Updates require a signed manifest bound to the exact release tag; macOS app updates stage and sign the complete bundle before an atomic swap. See [Updates](docs/guide/updates-and-cli.md).
 
 
-See [Features](docs/guide/features.md) for the full list. All features have been tested
-on Linux and run stably, as [confirmed by the user on 2026-11-04](docs/validation/linux-status-2026-11-04.md).
+See [Features](docs/guide/features.md) for the full list. macOS is the primary platform;
+the maintainer reports that [Linux is not yet stable](ROADMAP.md#current-platform-priority-2026-11-16).
 
 ---
 
