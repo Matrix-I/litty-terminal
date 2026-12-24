@@ -42,7 +42,7 @@ fn next_key() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub use animation::any_animation;
+pub use animation::{any_animation, take_dropped_bytes};
 #[cfg(test)]
 pub(crate) use kitty::decode_kitty;
 pub(crate) use kitty::{KittyJob, KittyPreparation, KittyResult};

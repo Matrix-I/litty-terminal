@@ -673,6 +673,7 @@ fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
         startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
         scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
         shown_config_problems: Default::default(),
+        image_release: Default::default(),
     }
 }
 
