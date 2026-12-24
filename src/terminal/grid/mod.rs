@@ -369,10 +369,14 @@ impl Grid {
     /// Same result as `n` calls of `put_char(codepoint, w)`, with the work done
     /// once per row instead of once per character.
     fn write_repeated(&mut self, codepoint: u32, w: usize, mut n: usize) {
+        self.clusters.held = codepoint;
         while n > 0 {
             n = self.scroll_for_repeats(w, n);
             // Without autowrap the cursor goes no further than this write.
             let last = !self.modes.autowrap && self.cur.col + w >= self.cols;
+            // Wrap first: its scroll may renumber a cluster.
+            self.wrap_for(w);
+            let codepoint = self.clusters.held;
             self.put_char(codepoint, w);
             n -= 1;
             if last {
@@ -385,6 +389,7 @@ impl Grid {
             }
             n -= self.repeat_in_row(codepoint, w, n);
         }
+        self.clusters.held = 0;
     }
 
     /// Before repeats wrap at the bottom of a region that drops the lines it
@@ -432,15 +437,8 @@ impl Grid {
             return;
         }
         let (first, last) = (self.lines_pushed + top, self.lines_pushed + bot);
-        for _ in 0..rows {
-            if self.graphics.placements.is_empty() {
-                break;
-            }
-            self.graphics.scroll_alt(first, last, 1);
-            // With none left in the region, further scrolls change nothing.
-            if !self.graphics.placements.iter().any(|p| p.alt && p.line <= last && p.line + p.rows > first) {
-                break;
-            }
+        if !self.graphics.placements.is_empty() {
+            self.graphics.scroll_alt_by_rows(first, last, rows);
         }
     }
 
@@ -564,11 +562,10 @@ impl Grid {
         Some((codepoint, w))
     }
 
-    /// Write a `w`-column character at the cursor and advance it.
+    /// The wrap a `w` columns wide character needs before it is written. False
+    /// if it does not fit and is dropped.
     #[inline(always)]
-    fn put_char(&mut self, codepoint: u32, w: usize) {
-        #[cfg(test)]
-        crate::test_cost::charge(1);
+    fn wrap_for(&mut self, w: usize) -> bool {
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.modes.autowrap {
@@ -579,12 +576,23 @@ impl Grid {
         }
         if w == 2 && self.cur.col + 1 >= self.cols {
             if !self.modes.autowrap {
-                return;
+                return false;
             }
             self.clear_cols(self.cur.row, self.cur.col, self.cols);
             self.set_wrapped(self.cur.row, true);
             self.cur.col = 0;
             self.linefeed();
+        }
+        true
+    }
+
+    /// Write a `w`-column character at the cursor and advance it.
+    #[inline(always)]
+    fn put_char(&mut self, codepoint: u32, w: usize) {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        if !self.wrap_for(w) {
+            return;
         }
         let (fg, bg) = self.colors();
         let (row, col) = (self.cur.row, self.cur.col);
@@ -1121,15 +1129,21 @@ impl Grid {
         with_extra(fg, bg, p.extra)
     }
 
+    /// Each tab moves at least one column until the margin, and the count comes
+    /// from the PTY: no more than `cols` of them can matter.
     fn tab_forward(&mut self, n: usize) {
-        for _ in 0..n {
+        for _ in 0..n.min(self.cols) {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
             let next = self.tab_stops.next_set(self.cur.col, self.cols);
             self.cur.col = next.unwrap_or(self.cols - 1);
         }
     }
 
     fn tab_backward(&mut self, n: usize) {
-        for _ in 0..n {
+        for _ in 0..n.min(self.cols) {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
             let prev = self.tab_stops.prev_set(self.cur.col, 1);
             self.cur.col = prev.unwrap_or(0);
         }

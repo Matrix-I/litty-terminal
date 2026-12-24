@@ -57,13 +57,16 @@ fn step(r: &mut Rng, cols: usize, rows: usize) -> String {
         "a", "bc", "defghijklmnopqrstuvwxyz", " ", "é", "─", "中", "漢字漢字漢字", "😀", "e\u{301}", "x\u{301}",
         "👩\u{200d}💻", "🇻🇳", "❤\u{fe0f}", "\u{5d0}\u{5d1}", "q",
     ];
-    const MODES: [&str; 23] = [
+    const MODES: [&str; 24] = [
         "\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?2027h", "\x1b[?2027l",
         "\x1b[?6h", "\x1b[?6l", "\x1b(0", "\x1b(B", "\x1b]133;A\x07", "\x1b]133;B\x07", "\x1b]133;C\x07",
         "\x1b]8;;https://a.test\x07", "\x1b]8;;https://b.test\x07", "\x1b]8;;\x07", "\x1b[r", "\x1b[2J", "\x1b[3J", "\x1b[!p",
         // An image one column wide and three rows tall; its four pixel rows do
         // not divide evenly, so clipping in steps shows.
         "\x1b_Ga=T,f=24,s=1,v=4,c=1,r=3;AAAAAAAAAAAAAAAA\x1b\\",
+        // The same without moving the cursor, so that it stays in a region that
+        // placing it would otherwise scroll it out of.
+        "\x1b_Ga=T,f=24,s=1,v=4,c=1,r=3,C=1;AAAAAAAAAAAAAAAA\x1b\\",
     ];
     const PENS: [&str; 9] = ["0", "1;31", "7", "2", "8;44", "4:3;58;5;2", "9;3", "42", "38;2;1;2;3"];
     let number = |r: &mut Rng, max: usize| 1 + r.below(max);

@@ -3668,6 +3668,81 @@ fn rep_visits_images_outside_the_scrolled_region_once() {
     assert_eq!(cost(image), cost("") + 1);
 }
 
+/// One pass over the images, however many rows the repeats scroll.
+#[test]
+fn rep_visits_each_image_once_however_many_rows_it_scrolls() {
+    const ROWS: usize = 100;
+    const IMAGES: usize = 1000;
+    let mut g = Grid::new(400, ROWS);
+    feed(&mut g, "\x1b_Ga=t,i=1,f=24,s=1,v=1;AAAA\x1b\\");
+    feed(&mut g, &"\x1b_Ga=p,i=1,C=1\x1b\\".repeat(IMAGES));
+    // One tall image in the region of the alternate screen.
+    feed(&mut g, "\x1b[?1049h\x1b[2;100r\x1b[2;1H\x1b_Ga=T,f=24,s=1,v=1,c=1,r=99,C=1;AAAA\x1b\\\x1b[100;1Ha");
+    assert_eq!(g.graphics.placements.len(), IMAGES + 1);
+    let ((), cost) = crate::test_cost::measure(|| feed(&mut g, "\x1b[65535b"));
+    assert!(cost <= (IMAGES + 8 * ROWS) as u64, "{cost} units");
+}
+
+/// The lock is held while tabs are parsed: a count costs the columns at most,
+/// and leaves the cursor where that many single tabs would.
+#[test]
+fn tab_counts_are_capped_at_the_columns() {
+    const COLS: usize = 80;
+    let setups = [
+        ("default stops", String::new()),
+        ("no stops", "\x1b[3g".into()),
+        ("custom stops", "\x1b[3g\x1b[1;4H\x1bH\x1b[1;5H\x1bH\x1b[1;71H\x1bH".into()),
+        ("a stop in every column", (1..=COLS).map(|c| format!("\x1b[1;{c}H\x1bH")).collect()),
+    ];
+    for (name, setup) in &setups {
+        for (command, from) in [('I', 1), ('I', 10), ('I', COLS), ('Z', 1), ('Z', 10), ('Z', COLS)] {
+            for n in [0, 1, 2, 3, COLS - 1, COLS, 65535] {
+                let start = format!("{setup}\x1b[1;{from}H");
+                let (mut counted, mut single) = (Grid::new(COLS, 2), Grid::new(COLS, 2));
+                feed(&mut counted, &start);
+                feed(&mut single, &start);
+                let ((), cost) = crate::test_cost::measure(|| feed(&mut counted, &format!("\x1b[{n}{command}")));
+                feed(&mut single, &format!("\x1b[{command}").repeat(n.max(1)));
+                let context = format!("{name}, {n}{command} from column {from}");
+                assert_eq!(counted.cur.col, single.cur.col, "{context}");
+                assert!(cost <= COLS as u64, "{context}: {cost} units");
+            }
+        }
+    }
+}
+
+/// A scroll during a REP may collect the clusters and renumber them: the
+/// repeats must still show the cluster that was before the cursor.
+#[test]
+fn rep_keeps_its_cluster_when_its_scroll_collects_clusters() {
+    // With one row and no scrollback, the scroll drops the only cell showing
+    // the cluster; otherwise it stays, under a new id.
+    for (rows, scrollback) in [(1, 0), (2, 5)] {
+        for c in ["x\u{301}", "中\u{301}"] {
+            let mut g = Grid::new(4, rows);
+            g.scrollback = scrollback;
+            // Dead ids below the cluster's, enough for evictions to count.
+            g.seed_dead_clusters_for_bench(4096);
+            feed(&mut g, &format!("\x1b[{rows};1H{c}"));
+            // Due for collection at the next scroll into history.
+            g.clusters.evictions = 256;
+            feed(&mut g, "\x1b[5b");
+            assert!(g.cluster_count() < 4096, "nothing was collected");
+            let shown: Vec<String> = (0..rows).map(|r| rep_row(&mut g, r)).collect();
+            let wide = c.starts_with('中');
+            // Four columns to a row. Six in all, but the one-row grid caps the
+            // repeats at its four cells.
+            let want = match (rows, wide) {
+                (1, false) => vec![c.to_string() + "..."],
+                (1, true) => vec![c.to_string() + ".."],
+                (_, false) => vec![c.repeat(4), c.repeat(2) + ".."],
+                (_, true) => vec![c.repeat(2), c.repeat(2)],
+            };
+            assert_eq!(shown, want, "{rows} rows, {c}");
+        }
+    }
+}
+
 #[test]
 fn rep_does_nothing_without_a_character_to_repeat() {
     let cases = [

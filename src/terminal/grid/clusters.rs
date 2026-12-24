@@ -27,6 +27,9 @@ pub(super) struct ClusterTable {
     /// Full-table misses to skip before another demand collection. Charging
     /// for the scanned cells also bounds retries when GC frees only one ID.
     pub(super) retry_misses: usize,
+    /// A cell codepoint a write holds while it scrolls: the collector keeps
+    /// its cluster and renumbers it along with the cells.
+    pub(super) held: u32,
     pub(super) marks: Vec<bool>,
     pub(super) remap: Vec<u32>,
 }
@@ -203,6 +206,8 @@ impl Grid {
         if !self.alt.is_empty() {
             mark_slice(&self.alt);
         }
+        let mut held = Cell { codepoint: self.clusters.held, fg: 0, bg: 0 };
+        mark_slice(std::slice::from_ref(&held));
 
         if used_count == 0 {
             self.clusters.texts.clear();
@@ -263,6 +268,8 @@ impl Grid {
         if !self.alt.is_empty() {
             remap_slice(&mut self.alt);
         }
+        remap_slice(std::slice::from_mut(&mut held));
+        self.clusters.held = held.codepoint;
         self.clusters.marks = used;
         self.clusters.remap = remap;
     }

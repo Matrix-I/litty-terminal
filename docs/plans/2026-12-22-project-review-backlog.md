@@ -465,19 +465,30 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   screen 1.22 s to 0.08 s, scroll region 5.8 s to 0.09 s, insert mode 9.9 s to
   0.12 s, alternate screen region with an image 5.4 s to 0.09 s. Left: a REP
   still costs up to a screenful; RV-107, RV-108 and RV-112.
-- [ ] **RV-107** (Low, S, run) — `CSI 65535 I` and `CSI 65535 Z` (tab forward
+- [x] **RV-107** (Low, S, run) — `CSI 65535 I` and `CSI 65535 Z` (tab forward
   and back) loop once per count: 64 KiB of them take 0.15 to 0.20 s
   (`tab_forward`, `tab_backward`, `src/terminal/grid/mod.rs`). Capping the
   count at the columns gives the same result. Found while fixing RV-72.
-- [ ] **RV-108** (Low, S, code) — REP of a character cluster can write another
+  Fixed 2026-12-24 (`fix/tab-stop-cost`).
+- [x] **RV-108** (Low, S, code) — REP of a character cluster can write another
   cluster: the scroll it causes may renumber the clusters while the old id is
   still in use (`repeat_previous`, `gc_clusters`). Found while fixing RV-72.
-- [ ] **RV-112** (Low, S, run) — REP is still slow on made-up image streams:
+  Fixed 2026-12-24 (`fix/tab-stop-cost`).
+- [x] **RV-112** (Low, S, run) — REP is still slow on made-up image streams:
   4,095 placements on the main screen and one tall one on the alternate screen
   take 2.4 s for 64 KiB (`scroll_rows_of_repeats`,
   `src/terminal/grid/mod.rs`). Move each placement by all steps in one pass
   over the store; the review tried it: 0.2 s. Also add a `C=1` image to the
   `MODES` of `repeat_tests.rs`, which misses a region of one row.
+  Fixed 2026-12-24 (`fix/tab-stop-cost`). Left: a placement being clipped
+  still takes one step per row, as clipping rounds at each.
+- [ ] **RV-116** (Low, S, run) — ordinary printing has the fault of RV-108 too: a
+  wide pictograph typed at the shell prompt gets a cluster id, and if the wrap
+  before it scrolls and the clusters are collected, the id is freed before its
+  cell is written (`char_cell`, `src/terminal/grid/perform.rs`; `put_char`).
+  The cell then shows nothing, or a later cluster. Hold the id as REP does.
+  Also: no test sees that `scroll_alt_by_rows` clips row by row; an image two
+  pixel rows tall over three rows (`v=2,r=3,C=1`) in `repeat_tests.rs` would.
 - [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
