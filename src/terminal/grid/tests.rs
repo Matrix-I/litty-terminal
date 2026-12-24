@@ -3627,6 +3627,47 @@ fn rep_counts_wraps_and_widths() {
     }
 }
 
+/// The lock is held while REPs are parsed: one must cost its rows, not its cells
+/// (row writes and row copies are what `test_cost` counts).
+#[test]
+fn rep_work_is_bounded_by_the_rows_not_the_count() {
+    const ROWS: usize = 100;
+    // An image three rows tall, four pixel rows.
+    const IMAGE: &str = "\x1b_Ga=T,f=24,s=1,v=4,c=1,r=3;AAAAAAAAAAAAAAAA\x1b\\";
+    let main_image = format!("{IMAGE}\x1b[?1049h\x1b[2;100r");
+    let alt_image = format!("\x1b[?1049h\x1b[2;100r{IMAGE}");
+    let setups = [
+        ("main screen", ""),
+        ("alternate screen", "\x1b[?1049h"),
+        ("insert mode", "\x1b[4h"),
+        ("scroll region", "\x1b[1;99r"),
+        ("alternate screen region", "\x1b[?1049h\x1b[2;100r"),
+        ("image on the main screen", &main_image),
+        ("image on the alternate screen", &alt_image),
+    ];
+    for (name, setup) in setups {
+        for c in ["a", "中"] {
+            let mut g = Grid::new(400, ROWS);
+            // At the bottom of the region, so that every new row scrolls.
+            feed(&mut g, &format!("{setup}\x1b[99;1H{c}"));
+            let ((), cost) = crate::test_cost::measure(|| feed(&mut g, "\x1b[65535b"));
+            assert!(cost <= 7 * ROWS as u64, "{name}, {c}: {cost} units");
+        }
+    }
+}
+
+/// A scroll that moves no image is not repeated row by row over all of them.
+#[test]
+fn rep_visits_images_outside_the_scrolled_region_once() {
+    let cost = |setup: &str| {
+        let mut g = Grid::new(400, 100);
+        feed(&mut g, &format!("{setup}\x1b[?1049h\x1b[2;100r\x1b[99;1Ha"));
+        crate::test_cost::measure(|| feed(&mut g, "\x1b[65535b")).1
+    };
+    let image = "\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\";
+    assert_eq!(cost(image), cost("") + 1);
+}
+
 #[test]
 fn rep_does_nothing_without_a_character_to_repeat() {
     let cases = [

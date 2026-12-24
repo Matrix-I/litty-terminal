@@ -1114,10 +1114,12 @@ impl Pty {
         } else { Vec::new() };
         let injected_env = injection.map(|i| i.env).unwrap_or_default();
 
+        // Whether `cwd` still exists is for the child to find out: a check here
+        // would block the UI thread on a dead network mount.
+        let home_dir: Vec<u8> = std::env::var_os("HOME").map_or_else(|| b"/".to_vec(), |home| home.into_vec());
         let target_dir: Vec<u8> = cwd
-            .filter(|d| !d.as_os_str().is_empty() && (strict || d.is_dir()))
-            .map(|d| d.as_os_str().as_bytes().to_vec())
-            .unwrap_or_else(|| std::env::var_os("HOME").map_or_else(|| b"/".to_vec(), |home| home.into_vec()));
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| home_dir.clone(), |d| d.as_os_str().as_bytes().to_vec());
 
         // Raw bytes: `vars()` panics on any non-UTF-8 variable, such as the
         // `PWD` a shell exports in a non-UTF-8 directory.
@@ -1158,13 +1160,22 @@ impl Pty {
         for (k, v) in extra_env {
             env.push(cstr(format!("{k}={v}")));
         }
+        let pwd_at = env.len();
         env.push(cstr([b"PWD=", target_dir.as_slice()].concat()));
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
             env.push(cstr("LANG=en_US.UTF-8"));
         }
         let mut envp: Vec<*const libc::c_char> = env.iter().map(|s| s.as_ptr()).collect();
         envp.push(std::ptr::null());
+        // For a child that has to start in `$HOME` instead: the same, with its `PWD`.
+        let home_pwd = cstr([b"PWD=", home_dir.as_slice()].concat());
+        let mut home_envp = envp.clone();
+        home_envp[pwd_at] = home_pwd.as_ptr();
+        // And for one that cannot enter `$HOME` either.
+        let mut root_envp = envp.clone();
+        root_envp[pwd_at] = c"PWD=/".as_ptr();
         let start_dir = cstr(target_dir);
+        let home_dir = cstr(home_dir);
         let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
         let rlim_max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 && rlim.rlim_cur > 0 {
             rlim.rlim_cur as libc::c_long
@@ -1308,7 +1319,16 @@ impl Pty {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);
                 libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-                if setup_dir < 0 { libc::chdir(start_dir.as_ptr()); }
+                let envp = if setup_dir < 0 && libc::chdir(start_dir.as_ptr()) != 0 {
+                    if libc::chdir(home_dir.as_ptr()) == 0 {
+                        &home_envp
+                    } else {
+                        libc::chdir(c"/".as_ptr());
+                        &root_envp
+                    }
+                } else {
+                    &envp
+                };
                 libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
                 // Read before any other call can change it.
                 let exec_errno = child_errno();
@@ -1420,12 +1440,15 @@ impl Pty {
     }
 
     pub fn cwd(&self) -> Option<String> {
+        self.cwd_query().run()
+    }
+
+    /// The part of `cwd()` that needs the PTY. `CwdQuery::run` may block on a
+    /// dead network mount, so the UI thread runs it elsewhere.
+    pub fn cwd_query(&self) -> CwdQuery {
+        // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if pgrp > 0 && pgrp != self.pid
-            && let Some(dir) = pid_cwd(pgrp) {
-                return Some(dir);
-            }
-        self.fallback_cwd()
+        CwdQuery { foreground: (pgrp > 0 && pgrp != self.pid).then_some(pgrp), pid: self.pid, under_login: self.under_login }
     }
 
     /// The pane's own process leads the foreground group `pgrp`: the shell,
@@ -1433,20 +1456,6 @@ impl Pty {
     /// interactive shell makes its own group).
     fn leads_foreground(&self, pgrp: libc::pid_t) -> bool {
         pgrp == self.pid || (self.under_login && parent_pid(pgrp) == Some(self.pid))
-    }
-
-    /// The shell's PID: under `login` its direct child (login's own PID until
-    /// it has forked), else the pane's process.
-    fn shell_pid(&self) -> libc::pid_t {
-        if !self.under_login {
-            return self.pid;
-        }
-        child_pids(self.pid).first().copied().unwrap_or(self.pid)
-    }
-
-    /// The shell's directory, for when the foreground program's cannot be read.
-    fn fallback_cwd(&self) -> Option<String> {
-        pid_cwd(self.shell_pid())
     }
 
     /// Send SIGWINCH to the foreground job again, as `TIOCSWINSZ` does on a size
@@ -1834,6 +1843,32 @@ pub fn exit_code_from_wait_status(status: libc::c_int) -> i32 {
     } else {
         libc::WEXITSTATUS(status)
     }
+}
+
+/// Which processes' directory `Pty::cwd` asks the OS for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CwdQuery {
+    /// The foreground group, when it is not the pane's own process.
+    foreground: Option<libc::pid_t>,
+    pid: libc::pid_t,
+    under_login: bool,
+}
+
+impl CwdQuery {
+    pub fn run(self) -> Option<String> {
+        self.foreground.and_then(pid_cwd)
+            // The shell's directory, for when the foreground program's cannot be read.
+            .or_else(|| pid_cwd(shell_pid(self.pid, self.under_login)))
+    }
+}
+
+/// The shell's PID: under `login` its direct child (login's own PID until it
+/// has forked), else the pane's process.
+fn shell_pid(pid: libc::pid_t, under_login: bool) -> libc::pid_t {
+    if !under_login {
+        return pid;
+    }
+    child_pids(pid).first().copied().unwrap_or(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -2843,6 +2878,56 @@ mod tests {
         assert!(result.is_err(), "a failed exec must not acknowledge a running shell");
     }
 
+    /// The child, not the parent, finds that the directory is gone.
+    #[test]
+    fn a_removed_directory_starts_in_home_with_a_matching_pwd() {
+        let home = std::env::var("HOME").expect("HOME");
+        let gone = format!("/tmp/litty-removed-cwd-{}", std::process::id());
+        let script = "printf 'dir=%s pwd=%s|\\n' \"$(/bin/pwd -P)\" \"$PWD\"; read _";
+        let pty = Pty::spawn_command("/bin/sh", Some(&["sh", "-c", script]), &[], 200, 24, 8, 16, Some(&gone), None, false).unwrap();
+        let physical = std::fs::canonicalize(&home).unwrap();
+        assert!(pty_output_contains(&pty, format!("dir={} pwd={home}|", physical.display()).as_bytes()));
+    }
+
+    #[test]
+    fn a_child_that_cannot_enter_home_starts_in_root() {
+        // `$HOME` is the process's: the body runs in a copy of the test binary.
+        const CHILD: &str = "LITTY_TEST_NO_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            let script = "printf 'dir=%s pwd=%s|\\n' \"$(/bin/pwd -P)\" \"$PWD\"; read _";
+            let pty = Pty::spawn_command("/bin/sh", Some(&["sh", "-c", script]), &[], 200, 24, 8, 16, Some("/litty-no-such-dir"), None, false).unwrap();
+            assert!(pty_output_contains(&pty, b"dir=/ pwd=/|"));
+            return;
+        }
+        let name = concat!(module_path!(), "::a_child_that_cannot_enter_home_starts_in_root");
+        let name = name.split_once("::").map_or(name, |(_, path)| path);
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name]).env(CHILD, "1").env("HOME", "/litty-no-such-home").output().unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && out.contains("1 passed"), "{out}");
+    }
+
+    /// A check in the parent passes such a directory and leaves the child in
+    /// litty's own, so this also shows that the child does the choosing.
+    #[test]
+    fn a_directory_that_cannot_be_entered_starts_in_home() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root enters any directory
+        }
+        let home = std::env::var("HOME").expect("HOME");
+        let locked = std::env::temp_dir().join(format!("litty-locked-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let script = "printf 'dir=%s pwd=%s|\\n' \"$(/bin/pwd -P)\" \"$PWD\"; read _";
+        let pty = Pty::spawn_command("/bin/sh", Some(&["sh", "-c", script]), &[], 200, 24, 8, 16, locked.to_str(), None, false);
+        let physical = std::fs::canonicalize(&home).unwrap();
+        let started_in_home = pty_output_contains(&pty.unwrap(), format!("dir={} pwd={home}|", physical.display()).as_bytes());
+        std::fs::remove_dir(&locked).unwrap();
+        assert!(started_in_home);
+    }
+
     #[test]
     fn current_process_cwd_resolves() {
         let pid = unsafe { libc::getpid() };
@@ -3438,10 +3523,10 @@ mod tests {
         let (login, _cleanup) = exec_fixture("fake-login-cwd", FAKE_LOGIN);
         let pty = spawn_under_fake_login(&login);
         pty.write(b"cd / && printf 'moved%s:%s\\n' '' \"$$\"\r").ok();
-        let shell = eventually(|| pty_output_contains(&pty, b"moved:")).then(|| pty.shell_pid());
+        let shell = eventually(|| pty_output_contains(&pty, b"moved:")).then(|| shell_pid(pty.pid, pty.under_login));
         assert_ne!(shell, Some(pty.pid), "precondition: the shell is login's child");
         assert_ne!(pid_cwd(pty.pid).as_deref(), Some("/"), "precondition: login itself did not move");
-        assert_eq!(pty.fallback_cwd().as_deref(), Some("/"));
+        assert_eq!(pid_cwd(shell_pid(pty.pid, pty.under_login)).as_deref(), Some("/"));
         assert_eq!(pty.cwd().as_deref(), Some("/"), "the foreground path agrees");
         pty.write(b"exit\r").ok();
     }

@@ -25,6 +25,7 @@ use mimalloc as _;
 #[path = "../src/mouse.rs"] mod mouse;
 #[path = "../src/paste.rs"] mod paste;
 #[path = "../src/platform/mod.rs"] mod platform;
+#[path = "../src/probe.rs"] mod probe;
 #[path = "../src/render/mod.rs"] mod render;
 #[path = "../src/scroll.rs"] mod scroll;
 #[path = "../src/split.rs"] mod split;

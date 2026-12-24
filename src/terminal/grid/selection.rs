@@ -105,53 +105,61 @@ impl Hyperlink {
 }
 
 impl HyperlinkCandidate {
+    /// The link, when the text alone decides it: no file system is asked, so it
+    /// is safe on the UI thread. Otherwise the candidate, for `resolve_with`.
+    pub fn without_file_check(self) -> Result<Option<Hyperlink>, Self> {
+        match self {
+            HyperlinkCandidate::Resolved(link) => Ok(Some(link)),
+            HyperlinkCandidate::ImplicitPath { spans, token } if !needs_file_check(&token) => {
+                Ok(Some(Hyperlink { spans, url: token, is_path: true }))
+            }
+            candidate => Err(candidate),
+        }
+    }
+
     /// Validate and resolve this candidate into a [`Hyperlink`], performing any
     /// filesystem `Path::exists()` checks without holding `grid.lock()`.
     pub fn resolve(self, cwd: Option<&std::path::Path>) -> Option<Hyperlink> {
-        match self {
-            HyperlinkCandidate::Resolved(link) => Some(link),
-            HyperlinkCandidate::ImplicitPath { spans, token } => {
-                let is_valid_path = if token.starts_with("~/") || token == "~" {
-                    if let Ok(home) = std::env::var("HOME") {
-                        let rest = token.strip_prefix("~/").unwrap_or("");
-                        let full = std::path::Path::new(&home).join(rest);
-                        full.exists() || !rest.is_empty()
-                    } else {
-                        true
-                    }
-                } else if token.starts_with('/') {
-                    token.len() > 1 || std::path::Path::new(&token).exists()
-                } else {
-                    path_exists(&token, cwd)
-                };
+        self.resolve_with(cwd, std::path::Path::exists)
+    }
 
-                if is_valid_path {
-                    Some(Hyperlink {
-                        spans,
-                        url: token,
-                        is_path: true,
-                    })
-                } else {
-                    None
-                }
+    /// `resolve`, with the existence check passed in.
+    pub fn resolve_with(self, cwd: Option<&std::path::Path>, exists: fn(&std::path::Path) -> bool) -> Option<Hyperlink> {
+        match self.without_file_check() {
+            Ok(link) => link,
+            Err(HyperlinkCandidate::ImplicitPath { spans, token }) => {
+                path_exists(&token, cwd, exists).then_some(Hyperlink { spans, url: token, is_path: true })
             }
-            HyperlinkCandidate::HardWrappedPath { joined, soft } => joined
+            Err(HyperlinkCandidate::HardWrappedPath { joined, soft }) => joined
                 .into_iter()
-                .find(|link| path_exists(&link.url, cwd))
-                .or_else(|| soft?.resolve(cwd)),
+                .find(|link| path_exists(&link.url, cwd, exists))
+                .or_else(|| soft?.resolve_with(cwd, exists)),
+            Err(HyperlinkCandidate::Resolved(link)) => Some(link),
         }
+    }
+}
+
+/// Whether a path taken from the text counts as a link only if it exists. An
+/// absolute path or one under `~/` is taken as read.
+fn needs_file_check(token: &str) -> bool {
+    if token == "~" || token == "~/" {
+        std::env::var_os("HOME").is_some()
+    } else if token.starts_with("~/") {
+        false
+    } else {
+        !token.starts_with('/') || token.len() == 1
     }
 }
 
 /// Whether `token` names a file: `~/` is the home directory, and a relative
 /// path is tried in `cwd` and then in the process directory.
-fn path_exists(token: &str, cwd: Option<&std::path::Path>) -> bool {
+fn path_exists(token: &str, cwd: Option<&std::path::Path>, exists: fn(&std::path::Path) -> bool) -> bool {
     let path = std::path::Path::new(token);
     if token == "~" || token.starts_with("~/") {
         let rest = token.strip_prefix("~/").unwrap_or("");
-        return std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).join(rest).exists());
+        return std::env::var_os("HOME").is_some_and(|home| exists(&std::path::Path::new(&home).join(rest)));
     }
-    cwd.is_some_and(|base| base.join(path).exists()) || path.exists()
+    cwd.is_some_and(|base| exists(&base.join(path))) || exists(path)
 }
 
 

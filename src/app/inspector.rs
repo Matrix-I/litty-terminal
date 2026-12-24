@@ -10,7 +10,8 @@ pub(super) fn inspector_lines(s: &mut State) -> Vec<String> {
     let Some(pane) = tab.active_pane_mut() else { return Vec::new() };
     let mouse_cell = mouse_cell.filter(|&(id, _, _)| id == pane.id);
     let running = pane.has_running_process();
-    let cwd = pane.cwd().unwrap_or_default();
+    // Redrawn with every frame while shown.
+    let cwd = pane.cwd_state(crate::probe::Wait::refresh()).path().unwrap_or_default().to_string();
     let g = pane.grid.lock();
     let on = |b: bool| if b { "on" } else { "off" };
     let hex = |c: u32| format!("#{:06x}", c >> 8);

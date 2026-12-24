@@ -363,9 +363,141 @@ impl Grid {
         }
         // A one-column grid has no room for the second half.
         let w = if self.cols >= 2 && is_wide_cp(cp) { 2 } else { 1 };
-        for _ in 0..n.min(self.rows * self.cols) {
-            self.put_char(cp, w);
+        self.write_repeated(cp, w, n.min(self.rows * self.cols));
+    }
+
+    /// Same result as `n` calls of `put_char(codepoint, w)`, with the work done
+    /// once per row instead of once per character.
+    fn write_repeated(&mut self, codepoint: u32, w: usize, mut n: usize) {
+        while n > 0 {
+            n = self.scroll_for_repeats(w, n);
+            // Without autowrap the cursor goes no further than this write.
+            let last = !self.modes.autowrap && self.cur.col + w >= self.cols;
+            self.put_char(codepoint, w);
+            n -= 1;
+            if last {
+                // Writing a narrow character over itself would flag its
+                // hyperlink or underline colour as overwritten.
+                if n > 0 && w == 1 && self.cur.pen.extra != 0 {
+                    self.extras_dirty = true;
+                }
+                break;
+            }
+            n -= self.repeat_in_row(codepoint, w, n);
         }
+    }
+
+    /// Before repeats wrap at the bottom of a region that drops the lines it
+    /// scrolls out: scroll once for all the rows the `n` characters need, as
+    /// each scroll moves the whole region. Returns the characters still to be
+    /// written, without the rows that would scroll out again.
+    fn scroll_for_repeats(&mut self, w: usize, n: usize) -> usize {
+        let (top, bot) = (self.scroll_top, self.scroll_bot);
+        let wraps = self.wrap_pending || self.cur.col + w > self.cols;
+        // Lines that go to the scrollback cost O(1) each and must all be kept.
+        let to_history = !self.alt_active && top == 0 && bot == self.rows - 1;
+        if !self.modes.autowrap || !wraps || self.cur.row != bot || to_history {
+            return n;
+        }
+        let per_row = self.cols / w;
+        let rows = n.div_ceil(per_row);
+        let scroll = rows.min(bot - top + 1);
+        // Scrolled one row at a time, these characters would overwrite each
+        // other, which flags their hyperlink or underline colour: at the second
+        // row in a partial region, past a screenful where the screen rotates.
+        let rotates = self.alt_active && top == 0 && bot == self.rows - 1;
+        if rows > if rotates { scroll } else { 1 } && self.cur.pen.extra != 0 {
+            self.extras_dirty = true;
+        }
+        // What `put_char` does when it wraps, `scroll` rows at once.
+        if !self.wrap_pending {
+            self.clear_cols(bot, self.cur.col, self.cols);
+        }
+        self.set_wrapped(bot, true);
+        self.scroll_rows_of_repeats(top, bot, scroll, rows);
+        self.cur.row = bot + 1 - scroll;
+        self.cur.col = 0;
+        self.wrap_pending = false;
+        n - (rows - scroll) * per_row
+    }
+
+    /// Scroll the text of `top..=bot` up by `scroll`, and its images as the
+    /// `rows` single scrolls they replace would: clipping rounds at each one.
+    fn scroll_rows_of_repeats(&mut self, top: usize, bot: usize, scroll: usize, rows: usize) {
+        // `scroll_up_in` would move the images by `scroll` in one step.
+        let placements = std::mem::take(&mut self.graphics.placements);
+        self.scroll_up_in(top, bot, scroll, false);
+        self.graphics.placements = placements;
+        if !self.alt_active {
+            return;
+        }
+        let (first, last) = (self.lines_pushed + top, self.lines_pushed + bot);
+        for _ in 0..rows {
+            if self.graphics.placements.is_empty() {
+                break;
+            }
+            self.graphics.scroll_alt(first, last, 1);
+            // With none left in the region, further scrolls change nothing.
+            if !self.graphics.placements.iter().any(|p| p.alt && p.line <= last && p.line + p.rows > first) {
+                break;
+            }
+        }
+    }
+
+    /// After `put_char(codepoint, w)`: write up to `n` more of the same, as far
+    /// as the cursor's row takes them without wrapping. Returns how many.
+    fn repeat_in_row(&mut self, codepoint: u32, w: usize, n: usize) -> usize {
+        if self.wrap_pending {
+            return 0;
+        }
+        let (row, col, cols) = (self.cur.row, self.cur.col, self.cols);
+        let insert = self.modes.insert_mode;
+        // In insert mode the character that reaches the margin shifts nothing:
+        // it is left to `put_char`.
+        let k = n.min((cols - col - usize::from(insert)) / w);
+        if k == 0 {
+            return 0;
+        }
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        let end = col + k * w;
+        let (fg, bg) = self.colors();
+        let blank = self.blank();
+        let check_extras = self.extras.len() > 1;
+        let r = self.row_mut(row);
+        let prev_extra = if insert {
+            // `put_char` reads the same two cells each time, then pushes them on.
+            // The first write already blanked a wide glyph's orphaned half there.
+            let (under, second) = (r[col], r[col + w - 1]);
+            r.copy_within(col..cols - k * w, end);
+            check_extras && (under.extra() != 0 || second.extra() != 0)
+        } else {
+            let mut extra = check_extras && r[col..end].iter().any(|c| c.extra() != 0);
+            // The right half of a wide glyph cut in two goes.
+            if end < cols && r[end].codepoint == 0 && is_wide_cp(r[end - 1].codepoint) {
+                extra |= check_extras && r[end].extra() != 0;
+                r[end] = blank;
+            }
+            extra
+        };
+        let glyph = Cell { codepoint, fg, bg };
+        if w == 2 {
+            r[col..end].as_chunks_mut::<2>().0.fill([glyph, Cell { codepoint: 0, fg, bg }]);
+        } else {
+            r[col..end].fill(glyph);
+        }
+        if prev_extra {
+            self.extras_dirty = true;
+        }
+        if end >= cols {
+            self.set_wrapped(row, false);
+            self.cur.col = cols - 1;
+            self.wrap_pending = self.modes.autowrap;
+        } else {
+            self.cur.col = end;
+        }
+        self.mark(row);
+        k
     }
 
 
@@ -435,6 +567,8 @@ impl Grid {
     /// Write a `w`-column character at the cursor and advance it.
     #[inline(always)]
     fn put_char(&mut self, codepoint: u32, w: usize) {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.modes.autowrap {
@@ -1126,6 +1260,8 @@ fn dec_line_drawing(c: char) -> char {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod repeat_tests;
 
 /// Shortest printable-ASCII run worth batching; shorter ones cost more to set up.
 const MIN_ASCII_RUN: usize = 4;
