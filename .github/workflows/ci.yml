@@ -79,8 +79,9 @@ jobs:
     # required check, since a skipped matrix job never reports per-OS names.
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
-    # The Linux job also installs Xvfb and lavapipe.
-    timeout-minutes: 8
+    # The Linux job also installs Xvfb and lavapipe from the apt mirror, which
+    # can be slow; it gets time for the download retries below.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 12 || 8 }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,9 +106,18 @@ jobs:
         # driver; the runner has no GPU, so Mesa's software one. Installed
         # after the full run: there, GPU tests still skip, since some of the
         # offscreen ones do not yet pass on lavapipe.
+        # A download from the mirror can take minutes (#279: over six for one
+        # 23 MB package), so an attempt is cut off and started anew; apt resumes
+        # the partial file. Only the download is cut off, never dpkg.
+        # The last command downloads what is still missing and installs.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers
+          packages="xvfb mesa-vulkan-drivers"
+          for attempt in 1 2 3; do
+            sudo timeout 120 apt-get install -y --no-install-recommends --download-only $packages && break
+            echo "::warning::apt download attempt $attempt failed"
+          done
+          sudo apt-get install -y --no-install-recommends $packages
       - name: X11 swapchain tests (Xvfb, lavapipe)
         if: runner.os == 'Linux'
         # LITTY_REQUIRE_X11 turns a skipped X11 test into a failure.
