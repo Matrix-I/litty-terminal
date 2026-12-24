@@ -20,8 +20,8 @@ pub enum AppEvent {
     /// program (only for its pane, and only when it ended by itself).
     ChildExit { pane: u64, exec_code: Option<i32> },
     Reopen,
-    /// A menu bar item (macOS) was chosen.
-    Menu(keymap::Action),
+    /// A menu bar item (macOS) was chosen; `true` for a held key equivalent.
+    Menu(keymap::Action, bool),
     /// The system switched between Light and Dark appearance (macOS).
     SystemAppearance { dark: bool },
     UpdateCheckResult(Result<update::ReleaseInfo, String>),
@@ -36,7 +36,7 @@ impl From<crate::platform::PlatformEvent> for AppEvent {
         match event {
             P::Reopen => AppEvent::Reopen,
             P::SystemAppearance { dark } => AppEvent::SystemAppearance { dark },
-            P::Menu(command) => AppEvent::Menu(match command {
+            P::Menu(command, key_repeat) => AppEvent::Menu(match command {
                 M::Quit => A::Quit,
                 M::ToggleSecureInput => A::ToggleSecureInput,
                 M::NewWindow => A::NewWindow,
@@ -54,7 +54,7 @@ impl From<crate::platform::PlatformEvent> for AppEvent {
                 M::ZoomReset => A::ZoomReset,
                 M::OpenConfig => A::OpenConfig,
                 M::CheckUpdate => A::CheckUpdate,
-            }),
+            }, key_repeat),
         }
     }
 }
@@ -125,11 +125,17 @@ mod tests {
     }
 
     #[test]
+    fn a_held_menu_key_equivalent_is_marked_as_a_repeat() {
+        let event = app_event(PlatformEvent::Menu(MenuCommand::Quit, true));
+        assert!(matches!(event, AppEvent::Menu(keymap::Action::Quit, true)));
+    }
+
+    #[test]
     fn every_menu_command_maps_to_its_own_action() {
         use keymap::Action as A;
         let mut seen = Vec::new();
         for command in MenuCommand::ALL {
-            let AppEvent::Menu(action) = app_event(PlatformEvent::Menu(command)) else {
+            let AppEvent::Menu(action, false) = app_event(PlatformEvent::Menu(command, false)) else {
                 panic!("{command:?} is not a menu event");
             };
             assert!(!seen.contains(&action), "{command:?} repeats {action:?}");

@@ -18,7 +18,48 @@ use crate::{ai, keymap};
 use crate::platform;
 use crate::{next_id, Waker};
 
-use crate::input::{Key, KeyInput, NamedKey};
+use crate::input::{Key, KeyInput, NamedKey, PhysicalKey};
+
+/// The last key press that asked for an action which runs once per press, and
+/// whether it did: its repeats are swallowed, or follow the press to the shell
+/// when the action did not apply.
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct HeldShortcut(Option<(PhysicalKey, bool)>);
+
+impl HeldShortcut {
+    /// Called for every non-modifier press and repeat, before anything sees it:
+    /// true when it repeats a press whose action ran. It may arrive in the box
+    /// or bar that action opened, or with its modifiers already released.
+    fn swallows(&mut self, ev: &KeyInput) -> bool {
+        if !ev.repeat {
+            self.0 = None;
+        }
+        self.0 == Some((ev.physical, true))
+    }
+
+    /// Run `action` for `ev`; true when the key is used up. A window that never
+    /// saw the press (the shortcut opened it, or closed the one before it) gets
+    /// only repeats, and uses them up.
+    fn run(&mut self, ev: &KeyInput, action: keymap::Action, apply: impl FnOnce() -> bool) -> bool {
+        if action.repeats_while_held() {
+            return apply();
+        }
+        if ev.repeat {
+            return self.0 != Some((ev.physical, false));
+        }
+        let applied = apply();
+        self.0 = Some((ev.physical, applied));
+        applied
+    }
+}
+
+/// `run_action` for a key: see `HeldShortcut::run`.
+fn run_shortcut(s: &mut State, ev: &KeyInput, action: keymap::Action, waker: &Waker) -> bool {
+    let mut held = s.held_shortcut;
+    let used = held.run(ev, action, || run_action(s, action, waker));
+    s.held_shortcut = held;
+    used
+}
 
 pub(super) fn handle_key(
     s: &mut State,
@@ -39,6 +80,10 @@ pub(super) fn handle_key(
     }
     s.cursor_blink_epoch = std::time::Instant::now();
     let (key, typed) = shortcut_key(&s.config.keybinds, ev, m);
+    if !is_modifier && s.held_shortcut.swallows(ev) {
+        consume_key(s, ev);
+        return;
+    }
 
     if s.history_search.is_open {
         // A key pastes here exactly when its effective binding is paste (user
@@ -55,7 +100,7 @@ pub(super) fn handle_key(
             }
             HistoryKey::Shortcut => {
                 if let Some(action) = keymap::history_bar_action(keymap::PLATFORM, &s.config.keybinds, &key.unshifted, &key.logical, m) {
-                    run_action(s, action, waker);
+                    run_shortcut(s, ev, action, waker);
                 }
                 consume_key(s, ev);
                 return;
@@ -77,7 +122,7 @@ pub(super) fn handle_key(
             keymap::FindBoxKey::Box(action) => {
                 if !handle_search_key(s, &key.logical, typed)
                     && let Some(action) = action {
-                        run_action(s, action, waker);
+                        run_shortcut(s, ev, action, waker);
                     }
             }
         }
@@ -87,7 +132,7 @@ pub(super) fn handle_key(
     let user_binding = keymap::user_binding(&s.config.keybinds, &key.unshifted, &key.logical, m).cloned();
     let builtin = match user_binding {
         Some(keymap::Binding::Action(action)) => {
-            run_action(s, action, waker);
+            run_shortcut(s, ev, action, waker);
             consume_key(s, ev);
             return;
         }
@@ -107,7 +152,7 @@ pub(super) fn handle_key(
         None => keymap::resolve(keymap::PLATFORM, &key.logical, m, alt_screen),
     };
     if let Some(action) = builtin
-        && run_action(s, action, waker) {
+        && run_shortcut(s, ev, action, waker) {
             consume_key(s, ev);
             return;
         }
@@ -493,6 +538,54 @@ mod tests {
         g.ai.available = true;
         g.ai.track = true;
         g
+    }
+
+    /// Press `ev` then repeat it once; how often the action ran and whether
+    /// each event was used up.
+    fn hold(action: keymap::Action, applies: bool) -> (usize, [bool; 2]) {
+        let press_ev = press(crate::input::KeyCode::KeyD, "d", "d");
+        let repeat_ev = KeyInput { repeat: true, ..press_ev.clone() };
+        let (mut held, mut runs) = (HeldShortcut::default(), 0);
+        let used = [press_ev, repeat_ev].map(|ev| {
+            held.swallows(&ev) || held.run(&ev, action, || {
+                runs += 1;
+                applies
+            })
+        });
+        (runs, used)
+    }
+
+    #[test]
+    fn a_held_once_action_runs_once_and_uses_up_its_repeats() {
+        assert_eq!(hold(keymap::Action::ToggleFullscreen, true), (1, [true, true]));
+    }
+
+    #[test]
+    fn a_held_stepping_action_runs_on_every_repeat() {
+        assert_eq!(hold(keymap::Action::ZoomIn, true), (2, [true, true]));
+    }
+
+    #[test]
+    fn repeats_of_a_press_that_fell_through_fall_through() {
+        assert_eq!(hold(keymap::Action::SelectLastOutput, false), (1, [false, false]));
+        assert_eq!(hold(keymap::Action::PrevSplit, false), (2, [false, false]));
+    }
+
+    #[test]
+    fn a_repeat_without_its_press_is_used_up_and_runs_nothing() {
+        let repeat = KeyInput { repeat: true, ..press(crate::input::KeyCode::KeyW, "w", "w") };
+        let mut held = HeldShortcut::default();
+        assert!(!held.swallows(&repeat));
+        assert!(held.run(&repeat, keymap::Action::CloseTab, || panic!("ran for a repeat")));
+    }
+
+    #[test]
+    fn the_next_press_ends_the_swallowing() {
+        let w = press(crate::input::KeyCode::KeyW, "w", "w");
+        let mut held = HeldShortcut::default();
+        held.run(&w, keymap::Action::CloseTab, || true);
+        assert!(!held.swallows(&w), "a fresh press of the same key");
+        assert!(!held.swallows(&KeyInput { repeat: true, ..w }), "and its repeats");
     }
 
     #[test]

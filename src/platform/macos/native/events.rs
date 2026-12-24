@@ -399,6 +399,33 @@ fn key_input(
     }
 }
 
+/// Whether `event` is a key-down that AppKit sends because the key is held.
+///
+/// # Safety
+/// `event` is null or a live `NSEvent`.
+unsafe fn is_key_repeat(event: Id) -> bool {
+    const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
+    // SAFETY: per this fn's contract; `isARepeat` is only sent to a key-down,
+    // as other event types raise an exception for it.
+    unsafe {
+        !event.is_null()
+            && msg_send!(event, c"type"; -> usize) == NS_EVENT_TYPE_KEY_DOWN
+            && msg_send!(event, c"isARepeat"; -> bool)
+    }
+}
+
+/// Whether the event AppKit is handling is a key repeat: how a menu action or
+/// window selector learns that a held key equivalent sent it.
+///
+/// # Safety
+/// Called on the main thread.
+pub(in crate::platform::macos) unsafe fn current_event_is_key_repeat() -> bool {
+    // SAFETY: `NSApp.currentEvent` is nil or a live event on the main thread.
+    unsafe {
+        shared_application().is_some_and(|app| is_key_repeat(msg_send!(app, c"currentEvent"; -> Id)))
+    }
+}
+
 /// The `KeyInput` for a key-down (`pressed`) or key-up `event`.
 ///
 /// # Safety
@@ -645,5 +672,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_held_key_down_is_a_key_repeat() {
+        let repeat = |event_type: usize, is_repeat: bool| {
+            autoreleasepool(|| {
+                // SAFETY: the signature is the one Apple documents for this NSEvent class method; the strings are live autoreleased NSStrings, a nil context is allowed, and the pool outlives the event.
+                unsafe {
+                    let event = msg_send!(
+                        class(c"NSEvent").unwrap(),
+                        c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                        event_type => usize,
+                        NSPoint { x: 0.0, y: 0.0 } => NSPoint,
+                        (1usize << 18) | MODIFIER_COMMAND => usize, // Ctrl+Cmd
+                        0.0f64 => f64,
+                        0isize => isize,
+                        std::ptr::null_mut::<c_void>() => Id,
+                        ns_string("f").unwrap() => Id,
+                        ns_string("f").unwrap() => Id,
+                        i8::from(is_repeat) => i8,
+                        3u16 => u16
+                        ; -> Id
+                    );
+                    assert!(!event.is_null(), "AppKit built no key event");
+                    is_key_repeat(event)
+                }
+            })
+        };
+        assert!(repeat(10, true), "held key-down");
+        assert!(!repeat(10, false), "first key-down");
+        assert!(!repeat(11, true), "key-up");
+        // SAFETY: nil is allowed.
+        assert!(!unsafe { is_key_repeat(std::ptr::null_mut()) }, "no current event");
     }
 }
