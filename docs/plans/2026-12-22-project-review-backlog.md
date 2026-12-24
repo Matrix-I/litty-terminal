@@ -373,7 +373,14 @@ Take these when working nearby.
   (`src/platform/macos/native/app.rs:356`), pane rectangles per mouse event
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
 - [ ] **RV-38** (M, code) — with a full glyph atlas, each new glyph rebuilds
-  all rows (`src/render/renderer/frame.rs:172`). Cost not measured.
+  all rows (`src/render/renderer/frame.rs:172`).
+  Measured 2026-12-24 (release, Apple M6, one pane of ASCII, a frame adding
+  one new glyph, 512 px atlas; CPU time from the acquired drawable to the
+  uploaded instances, without encode, submit or the wait for a drawable; best
+  of 50, range over 2 or 3 runs on a loaded machine): 80x24 takes 13-49 us
+  with room left and 19-65 us with a full atlas; 200x60 takes 7-20 us and
+  79-186 us. Not measured: CJK, emoji or ligature screens, splits, Linux.
+  Still open.
 - [x] **RV-39** (S, code) — a blocking `is_dir` on the UI thread
   (`src/tab.rs:47`) can freeze the app on a dead network mount.
   Fixed 2026-12-24 (`fix/dead-mount`): the pane directory and hovered paths
@@ -660,10 +667,14 @@ Found while doing group 13:
   `src/render/backend/linux_gpu/pass.rs`, `src/render/shaders/image.wgsl`).
   Fixed 2026-12-24 (`fix/two-band-cover`). Not run on Linux. What is left is
   RV-115.
-- [ ] **RV-114** (S, code) — glyphs evicted from a full atlas while the
+- [x] **RV-114** (S, code) — glyphs evicted from a full atlas while the
   overlays are drawn are repaired only in the next frame, and nothing asks for
   one (`take_evicted`, `src/render/renderer/frame.rs:211-219`), so rows that
   did not change could show wrong glyphs until then. Not reproduced.
+  Fixed 2026-12-24 (`fix/atlas-popup`): reproduced with the find box; the rows
+  are rebuilt and the overlays redrawn in the same frame, at most twice.
+  Content that never fits keeps wrong glyphs and asks for no frame. Run on
+  macOS only.
 - [ ] **RV-115** (Low, S, code) — the history popup is sized by the window's
   rows, not the grid's (`history_popup_geometry`,
   `src/render/renderer/mod.rs`): in a short window with the Linux title bar and

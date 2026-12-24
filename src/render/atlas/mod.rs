@@ -532,6 +532,12 @@ impl Atlas {
         std::mem::take(&mut self.evicted)
     }
 
+    /// The next glyph not resident evicts one. For the renderer's tests.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn is_full(&self) -> bool {
+        self.next_free >= self.n_slots
+    }
+
     /// Atlas slots for a glyph of display width `width`. Double-width glyphs are
     /// rasterized across two cells in a single pass and split into a left and a
     /// right slot; for narrow glyphs the right slot is blank.
