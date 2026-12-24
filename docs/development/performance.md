@@ -21,7 +21,7 @@ environment and `SHELL=/usr/bin/true`; the shell exited before sampling.
 | Idle footprint, all windows closed | **30 MB** | Packaged app; `footprint`, about 50 s after launch; 21–30 MB over 7 runs. The installed v0.15.2 gave 30 MB in 3 runs the same day |
 | Closed-window idle CPU | **0.0%** | At most 0.01 s of CPU time over 30 s, 4 runs |
 | PTY DSR roundtrip | Mean 0.009 ms, P99 0.014 ms | Pre-release suite; excludes shell/rendering |
-| 20k-line stress | 991,762 lines/s; worst chunk stall 1.09 ms | Pre-release suite |
+| 20k-line stress | 991,762 lines/s; worst chunk stall 1.09 ms | Pre-release suite. Measured the old way (VTE parser only): see [CLI benchmark limits](#cli-benchmark-limits-d8) |
 | Release binary size | macOS **2,520,880 bytes** (app binary 2,506,368); Linux x86_64 4,748,072 | Local builds; both below 5,000,000 bytes, which the release workflow checks |
 
 README idle RAM/CPU badges use the closed-window packaged-app sample above.
@@ -87,10 +87,44 @@ use PSS when comparing with other terminals.
 
 The CLI benchmarks (`+bench-perf`, `+bench-stress`, `+bench-features`,
 `+bench-all`) assume the `performance` power profile and print the CPU power
-setting they ran under, with a warning when it is not `performance`. Linux
-uses a 280,000 lines/s stress throughput floor (macOS keeps 350,000; every
-other limit is the same on both), chosen below the slowest `performance` run
-of `c3c5860` (297,153 lines/s in 5 interleaved `+bench-stress 100000` runs).
+setting they ran under, with a warning when it is not `performance`. Three
+limits differ by platform; every other limit is the same on both:
+
+| Limit | macOS | Linux |
+| :--- | :---: | :---: |
+| Stress throughput, lines/s | ≥ 2,000,000 | ≥ 280,000 |
+| 64 KB read | ≤ 1 ms | ≤ 3 ms |
+| 1 MB read | ≤ 5 ms | ≤ 40 ms |
+
+Since 2026-12-24 the benchmarks feed output the way the app's reader thread
+does (64 KB reads, parsed in 8 KB pieces under the grid lock), and their lines
+end in `\r\n`, as a PTY delivers them. Before, lines/s and read times measured
+the VTE parser without the app's fast paths, with `\n` line ends: figures from
+before that date, including the stress and read figures elsewhere on this
+page, cannot be compared with later ones. A stress "chunk" (worst stall, stall
+count) is now one 64 KB read instead of 30,720 bytes.
+
+The macOS limits come from the figures below: the throughput floor is about a
+third of the slowest run (the headroom the old floor had), the read limits are
+4 to 6 times the slowest read. The Linux limits are unchanged, because nothing
+was measured there on the new path. They were chosen for the old one: the floor
+is below the slowest `performance` run of `c3c5860` (297,153 lines/s in 5
+interleaved `+bench-stress 100000` runs).
+
+Measured on macOS on 2026-12-24: Apple M6, macOS 27.3.1, release build, on AC,
+Low Power Mode off, load average 1.2, 60 runs of each command:
+
+| Figure | Median (min to max) |
+| :--- | :---: |
+| `+bench-perf`: 64 KB read | 0.154 ms (0.140–0.179) |
+| `+bench-perf`: 1 MB read | 1.003 ms (0.975–1.054) |
+| `+bench-perf`: Kitty APC 256 KB | 0.881 ms (0.873–0.896) |
+| `+bench-perf`: Sixel 256 KB | 1.414 ms (1.397–1.582) |
+| `+bench-perf`: 500 extras | 0.282 ms (0.277–0.298) |
+| `+bench-perf`: 20k-line stress | 6.78M lines/s (6.25M–8.26M) |
+| `+bench-perf`: 20k-line worst stall | 0.70 ms (0.53–0.86) |
+| `+bench-stress 100000`: throughput | 13.52M lines/s (13.11M–13.62M) |
+| `+bench-stress 100000`: worst stall | 0.22 ms (0.21–0.23) |
 
 The printed setting is the cpufreq `energy_performance_preference` that each
 GNOME power profile sets, as measured on this laptop: `performance` gives
@@ -98,7 +132,8 @@ GNOME power profile sets, as measured on this laptop: `performance` gives
 `balance_performance` on AC but `balance_power` on battery.
 
 Measured on 2026-12-01, build `c3c5860`, Intel Core i5-8365U, on AC, 3 runs
-of each benchmark per profile (isolated `HOME`):
+of each benchmark per profile (isolated `HOME`), measured the old way (VTE
+parser only):
 
 | Limit | `performance` | `balanced` | `power-saver` |
 | :--- | :---: | :---: | :---: |

@@ -11,6 +11,135 @@ use crate::bench_dsr as bd;
 use crate::event::AppEvent;
 use crate::terminal::grid::Grid;
 use crate::terminal::history;
+use crate::terminal::pty;
+
+use parking_lot::Mutex;
+
+/// The app's side of a terminal without a PTY or a window. Benchmarks feed
+/// output through this, never `vte` or `Grid` directly, so that their timings
+/// and limits cover what the reader thread runs.
+struct BenchTerm {
+    grid: Mutex<Grid>,
+    parser: vte::Parser,
+    reply: Vec<u8>,
+}
+
+impl BenchTerm {
+    fn new(cols: usize, rows: usize) -> Self {
+        Self { grid: Mutex::new(Grid::new(cols, rows)), parser: vte::Parser::new(), reply: Vec::with_capacity(256) }
+    }
+
+    /// Hand `output` over in reads of the reader's size.
+    fn feed(&mut self, output: &[u8]) {
+        for read in output.chunks(pty::READ_BUF_SIZE) {
+            pty::feed_read(&self.grid, &mut self.parser, read, &mut self.reply);
+            self.reply.clear();
+        }
+    }
+}
+
+/// Times to take in streams of terminal output, in milliseconds.
+struct Ingestion {
+    text_4kb_ms: f64,
+    text_64kb_ms: f64,
+    text_1mb_ms: f64,
+    text_1mb_mb_per_sec: f64,
+    apc_ms: f64,
+    sixel_ms: f64,
+    extras_ms: f64,
+}
+
+fn measure_ingestion() -> Ingestion {
+    let data_4kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \r\n".repeat(70); // ~4KB
+    let data_64kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \r\n".repeat(1100); // ~64KB
+    let data_1mb = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n".repeat(16384); // ~1MB
+
+    // 256 KB Kitty APC and Sixel DCS graphics streams
+    let mut apc_stream = Vec::with_capacity(256 * 1024 + 32);
+    apc_stream.extend_from_slice(b"\x1b_Gf=32,s=100,v=100,m=1;");
+    apc_stream.resize(256 * 1024, b'A');
+    apc_stream.extend_from_slice(b"\x1b\\");
+    let mut sixel_stream = Vec::with_capacity(256 * 1024 + 32);
+    sixel_stream.extend_from_slice(b"\x1bPq\"1;1;100;100#0;2;0;0;0");
+    sixel_stream.resize(256 * 1024, b'~');
+    sixel_stream.extend_from_slice(b"\x1b\\");
+
+    let mut term = BenchTerm::new(160, 50);
+    let mut timed = |data: &[u8]| {
+        let start = Instant::now();
+        term.feed(data);
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    let text_4kb_ms = timed(data_4kb.as_bytes());
+    let text_64kb_ms = timed(data_64kb.as_bytes());
+    let text_1mb_ms = timed(data_1mb.as_bytes());
+    let apc_ms = timed(&apc_stream);
+    let sixel_ms = timed(&sixel_stream);
+
+    // Saturated Extras / Hyperlinks (500 distinct URLs)
+    let t_extras = Instant::now();
+    for i in 0..500 {
+        let msg = format!("\x1b]8;;https://perf.test/{i}\x1b\\link_{i}\x1b]8;;\x1b\\\r\n");
+        term.feed(msg.as_bytes());
+    }
+    let extras_ms = t_extras.elapsed().as_secs_f64() * 1000.0;
+
+    Ingestion {
+        text_4kb_ms,
+        text_64kb_ms,
+        text_1mb_ms,
+        text_1mb_mb_per_sec: (data_1mb.len() as f64 / (1024.0 * 1024.0)) / (text_1mb_ms / 1000.0),
+        apc_ms,
+        sixel_ms,
+        extras_ms,
+    }
+}
+
+/// Timings of a log stream taken in read by read.
+struct StreamTiming {
+    elapsed: Duration,
+    reads: usize,
+    /// Reads that took longer than a 60 fps frame.
+    stall_count: usize,
+    worst_stall: Duration,
+    /// One short line fed after the stream.
+    probe: Duration,
+}
+
+fn measure_stream(term: &mut BenchTerm, log: &[u8]) -> StreamTiming {
+    let mut reads = 0usize;
+    let mut stall_count = 0usize;
+    let mut worst_stall = Duration::ZERO;
+
+    let t_total_start = Instant::now();
+    for read in log.chunks(pty::READ_BUF_SIZE) {
+        let t_read = Instant::now();
+        term.feed(read);
+        let read_dur = t_read.elapsed();
+        if read_dur > Duration::from_millis(16) {
+            stall_count += 1;
+        }
+        worst_stall = worst_stall.max(read_dur);
+        reads += 1;
+    }
+    let elapsed = t_total_start.elapsed();
+
+    let t_probe = Instant::now();
+    term.feed(STRESS_PROBE);
+    StreamTiming { elapsed, reads, stall_count, worst_stall, probe: t_probe.elapsed() }
+}
+
+const STRESS_PROBE: &[u8] = b"\x1b[2K\rProbe Responsiveness OK\r\n";
+
+/// The scrollback the find benchmark searches: 5,000 log lines.
+fn search_scrollback() -> Grid {
+    let mut term = BenchTerm::new(160, 50);
+    for i in 0..5000 {
+        let line = format!("Log line {:05} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL\r\n", i, i % 100);
+        term.feed(line.as_bytes());
+    }
+    term.grid.into_inner()
+}
 
 /// Repetitions of a micro-measurement; the fastest pass is reported so that
 /// tight budgets are not tripped by one-off scheduler noise.
@@ -20,21 +149,56 @@ const BEST_OF_PASSES: usize = 10;
 /// fit in one slow moment of the CPU; this many run for tens of milliseconds.
 const BIDI_PASSES: usize = 500;
 
-/// Stress throughput floor. 350,000 lines/s was set on an Apple M1 Pro
-/// (610,940 lines/s, docs/development/performance.md); an i5-8365U on the
-/// `performance` power profile gives 297k–351k, so Linux uses 280,000
-/// (ISSUE-015, decision D8).
+// Limits of the figures that depend on how output is fed to the grid
+// (docs/development/performance.md, "CLI benchmark limits").
+//
+// macOS: set on 2026-12-24 from 60 runs on an idle Apple M6 on the reader's
+// path: the stress floor is about a third of the slowest run (6.25M lines/s),
+// the read limits 4 to 6 times the slowest read (0.179 and 1.054 ms).
+//
+// Linux: unchanged, because nothing was measured there on the reader's path.
+// They date from the parser-only benchmarks: an i5-8365U on the `performance`
+// power profile gave 297k-351k lines/s, so the floor is 280,000 (ISSUE-015,
+// decision D8).
+
+/// Stress throughput floor.
 #[cfg(target_os = "linux")]
 const STRESS_MIN_LINES_PER_SEC: f64 = 280_000.0;
 #[cfg(target_os = "linux")]
 const STRESS_MIN_LABEL: &str = "280,000";
 #[cfg(not(target_os = "linux"))]
-const STRESS_MIN_LINES_PER_SEC: f64 = 350_000.0;
+const STRESS_MIN_LINES_PER_SEC: f64 = 2_000_000.0;
 #[cfg(not(target_os = "linux"))]
-const STRESS_MIN_LABEL: &str = "350,000";
+const STRESS_MIN_LABEL: &str = "2,000,000";
+
+/// Longest time to take in the 64 KB and 1 MB text streams.
+#[cfg(target_os = "linux")]
+const READ_64KB_MAX_MS: f64 = 3.0;
+#[cfg(target_os = "linux")]
+const READ_64KB_MAX_LABEL: &str = "3";
+#[cfg(target_os = "linux")]
+const READ_1MB_MAX_MS: f64 = 40.0;
+#[cfg(target_os = "linux")]
+const READ_1MB_MAX_LABEL: &str = "40";
+#[cfg(not(target_os = "linux"))]
+const READ_64KB_MAX_MS: f64 = 1.0;
+#[cfg(not(target_os = "linux"))]
+const READ_64KB_MAX_LABEL: &str = "1";
+#[cfg(not(target_os = "linux"))]
+const READ_1MB_MAX_MS: f64 = 5.0;
+#[cfg(not(target_os = "linux"))]
+const READ_1MB_MAX_LABEL: &str = "5";
 
 fn stress_throughput_ok(lines_per_sec: f64) -> bool {
     lines_per_sec >= STRESS_MIN_LINES_PER_SEC
+}
+
+fn read_64kb_ok(ms: f64) -> bool {
+    ms <= READ_64KB_MAX_MS
+}
+
+fn read_1mb_ok(ms: f64) -> bool {
+    ms <= READ_1MB_MAX_MS
 }
 
 /// How to get the `performance` setting on this platform.
@@ -420,65 +584,20 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
 
     // 2. File Reading & Terminal Ingestion Latency
     outln!("\n  [2] Measuring File Read & Stream Ingestion Latency...");
-    let data_4kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n".repeat(70); // ~4KB
-    let data_64kb = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \n".repeat(1100); // ~64KB
-    let data_1mb = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n".repeat(16384); // ~1MB
-
-    let mut grid = Grid::new(160, 50);
-    let mut parser = vte::Parser::new();
-
-    // 4KB
-    let t0 = Instant::now();
-    parser.advance(&mut grid, data_4kb.as_bytes());
-    let dur_4kb_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let Ingestion {
+        text_4kb_ms: dur_4kb_ms,
+        text_64kb_ms: dur_64kb_ms,
+        text_1mb_ms: dur_1mb_ms,
+        text_1mb_mb_per_sec: mb_per_sec,
+        apc_ms: dur_apc_ms,
+        sixel_ms: dur_sixel_ms,
+        extras_ms: dur_extras_ms,
+    } = measure_ingestion();
     outln!("      • 4 KB  Config file read : {:>6.3} ms", dur_4kb_ms);
-
-    // 64KB
-    let t1 = Instant::now();
-    parser.advance(&mut grid, data_64kb.as_bytes());
-    let dur_64kb_ms = t1.elapsed().as_secs_f64() * 1000.0;
     outln!("      • 64 KB Source code read : {:>6.3} ms", dur_64kb_ms);
-
-    // 1MB
-    let t2 = Instant::now();
-    parser.advance(&mut grid, data_1mb.as_bytes());
-    let dur_1mb_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    let mb_per_sec = (data_1mb.len() as f64 / (1024.0 * 1024.0)) / (dur_1mb_ms / 1000.0);
     outln!("      • 1 MB  Data stream read : {:>6.3} ms ({bold}{:.1} MB/s{reset})", dur_1mb_ms, mb_per_sec);
-
-    // 256 KB Kitty APC Graphics Stream
-    let mut apc_stream = Vec::with_capacity(256 * 1024 + 32);
-    apc_stream.extend_from_slice(b"\x1b_Gf=32,s=100,v=100,m=1;");
-    apc_stream.resize(256 * 1024, b'A');
-    apc_stream.extend_from_slice(b"\x1b\\");
-    let t_apc = Instant::now();
-    for &b in &apc_stream {
-        grid.feed_byte(&mut parser, b);
-    }
-    let dur_apc_ms = t_apc.elapsed().as_secs_f64() * 1000.0;
     outln!("      • 256 KB Kitty APC image  : {:>6.3} ms", dur_apc_ms);
-
-    // 256 KB Sixel DCS Graphics Stream
-    let mut sixel_stream = Vec::with_capacity(256 * 1024 + 32);
-    sixel_stream.extend_from_slice(b"\x1bPq\"1;1;100;100#0;2;0;0;0");
-    sixel_stream.resize(256 * 1024, b'~');
-    sixel_stream.extend_from_slice(b"\x1b\\");
-    let t_sixel = Instant::now();
-    for &b in &sixel_stream {
-        grid.feed_byte(&mut parser, b);
-    }
-    let dur_sixel_ms = t_sixel.elapsed().as_secs_f64() * 1000.0;
     outln!("      • 256 KB Sixel DCS image  : {:>6.3} ms", dur_sixel_ms);
-
-    // Saturated Extras / Hyperlinks (500 distinct URLs)
-    let t_extras = Instant::now();
-    for i in 0..500 {
-        let msg = format!("\x1b]8;;https://perf.test/{i}\x1b\\link_{i}\x1b]8;;\x1b\\\r\n");
-        for &b in msg.as_bytes() {
-            grid.feed_byte(&mut parser, b);
-        }
-    }
-    let dur_extras_ms = t_extras.elapsed().as_secs_f64() * 1000.0;
     outln!("      • 500 Saturated extras    : {:>6.3} ms", dur_extras_ms);
 
     // 3. PTY Shell Spawn Latency (Process creation & FD sanitization)
@@ -502,13 +621,12 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
 
     // 4. BiDi Grapheme Cluster Fast-Reject & Layout (500 rows with accents & emojis)
     outln!("\n  [4] Measuring BiDi Cluster Fast-Reject & Layout (500 rows)...");
-    let mut bidi_grid = Grid::new(80, 500);
+    let mut bidi_term = BenchTerm::new(80, 500);
     for i in 0..500 {
         let msg = format!("Row {i}: hello e\u{0301} emoji \u{2764}\u{fe0f} item_{i}\r\n");
-        for &b in msg.as_bytes() {
-            bidi_grid.feed_byte(&mut parser, b);
-        }
+        bidi_term.feed(msg.as_bytes());
     }
+    let bidi_grid = bidi_term.grid.into_inner();
     let mut chars = Vec::new();
     let mut levels = Vec::new();
     let mut order = Vec::new();
@@ -526,8 +644,8 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     // SLAs
     let pass_pty_avg = dsr.is_ok() && dsr_stats.mean <= 0.05;
     let pass_pty_p99 = dsr.is_ok() && dsr_stats.p99 <= 0.4;
-    let pass_file_64kb = dur_64kb_ms <= 3.0;
-    let pass_file_1mb = dur_1mb_ms <= 40.0;
+    let pass_file_64kb = read_64kb_ok(dur_64kb_ms);
+    let pass_file_1mb = read_1mb_ok(dur_1mb_ms);
     let pass_apc = dur_apc_ms <= 3.0;
     let pass_sixel = dur_sixel_ms <= 5.0;
     let pass_extras = dur_extras_ms <= 4.0;
@@ -546,8 +664,8 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     outln!("\n{bold}Latency SLA Evaluation:{reset}");
     outln!("  • DSR PTY Mean      <= 0.05 ms : {}", if pass_pty_avg { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.mean) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", dsr_stats.mean) });
     outln!("  • DSR PTY P99       <= 0.4 ms : {}", if pass_pty_p99 { format!("{green}PASS ({:.3} ms){reset}", dsr_stats.p99) } else { format!("{red}FAIL ({:.3} ms > 0.4 ms){reset}", dsr_stats.p99) });
-    outln!("  • 64 KB File Read   <= 3 ms  : {}", if pass_file_64kb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_64kb_ms) });
-    outln!("  • 1 MB File Read    <= 40 ms : {}", if pass_file_1mb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > 40 ms){reset}", dur_1mb_ms) });
+    outln!("  • 64 KB File Read   {:<8} : {}", format!("<= {READ_64KB_MAX_LABEL} ms"), if pass_file_64kb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > {READ_64KB_MAX_LABEL} ms){reset}", dur_64kb_ms) });
+    outln!("  • 1 MB File Read    {:<8} : {}", format!("<= {READ_1MB_MAX_LABEL} ms"), if pass_file_1mb { format!("{green}PASS{reset}") } else { format!("{red}FAIL ({:.2} ms > {READ_1MB_MAX_LABEL} ms){reset}", dur_1mb_ms) });
     outln!("  • 256 KB Kitty APC  <= 3 ms  : {}", if pass_apc { format!("{green}PASS ({:.2} ms){reset}", dur_apc_ms) } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_apc_ms) });
     outln!("  • 256 KB Sixel DCS  <= 5 ms  : {}", if pass_sixel { format!("{green}PASS ({:.2} ms){reset}", dur_sixel_ms) } else { format!("{red}FAIL ({:.2} ms > 5 ms){reset}", dur_sixel_ms) });
     outln!("  • 500 Saturated URL <= 4 ms  : {}", if pass_extras { format!("{green}PASS ({:.2} ms){reset}", dur_extras_ms) } else { format!("{red}FAIL ({:.2} ms > 4 ms){reset}", dur_extras_ms) });
@@ -608,7 +726,7 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
             _ => "\x1b[36m[DEBUG]\x1b[0m",
         };
         let line = format!(
-            "2026-10-29T21:30:{:02}.{:03}Z {} pid={} worker={:02} request_id=\"req_{:08x}\" path=\"/api/v1/stream/data\" status={} latency={:.2}ms bytes={}\n",
+            "2026-10-29T21:30:{:02}.{:03}Z {} pid={} worker={:02} request_id=\"req_{:08x}\" path=\"/api/v1/stream/data\" status={} latency={:.2}ms bytes={}\r\n",
             (i / 1000) % 60, i % 1000, level, 10000 + (i % 20), i % 8, i * 7919, 200 + (i % 5) * 100, (i as f64 % 25.0) + 1.2, 512 + (i % 4096)
         );
         log_data.extend_from_slice(line.as_bytes());
@@ -617,37 +735,12 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     outln!("      • Generated {:.2} MB of log stream.", total_bytes as f64 / (1024.0 * 1024.0));
 
     outln!("\n  [2] Streaming into Grid (160x50)...");
-    let mut grid = Grid::new(160, 50);
-    let mut parser = vte::Parser::new();
-
-    // Chunk streaming simulating 60fps frame intervals (~16ms)
-    // Send in chunks of ~256 lines
-    let chunk_size = 256;
-    let chunks: Vec<&[u8]> = log_data.chunks(chunk_size * 120).collect();
-
-    let mut chunk_durations = Vec::new();
-    let mut stall_count = 0usize;
-    let mut worst_stall = Duration::ZERO;
-
-    let t_total_start = Instant::now();
-
-    for chunk in chunks {
-        let t_chunk = Instant::now();
-        parser.advance(&mut grid, chunk);
-        let chunk_dur = t_chunk.elapsed();
-        if chunk_dur > Duration::from_millis(16) {
-            stall_count += 1;
-        }
-        if chunk_dur > worst_stall {
-            worst_stall = chunk_dur;
-        }
-        chunk_durations.push(chunk_dur.as_secs_f64() * 1000.0);
-    }
-    let elapsed = t_total_start.elapsed();
+    let mut term = BenchTerm::new(160, 50);
+    let StreamTiming { elapsed, reads, stall_count, worst_stall, probe } = measure_stream(&mut term, &log_data);
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     let throughput_lines_s = line_count as f64 / elapsed.as_secs_f64();
     let throughput_mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
-    let avg_chunk_ms = elapsed_ms / chunk_durations.len() as f64;
+    let avg_chunk_ms = elapsed_ms / reads as f64;
     let worst_stall_ms = worst_stall.as_secs_f64() * 1000.0;
 
     outln!("      • Total elapsed time   : {:>8.2} ms", elapsed_ms);
@@ -657,10 +750,7 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
 
     // 3. Post-Stress Responsiveness Probe
     outln!("\n  [3] Post-Stress Responsiveness Probe (Unblock / Hang check)...");
-    let t_probe = Instant::now();
-    let probe_cmd = b"\x1b[2K\rProbe Responsiveness OK\n";
-    parser.advance(&mut grid, probe_cmd);
-    let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
+    let probe_ms = probe.as_secs_f64() * 1000.0;
     outln!("      • Post-stress reaction : {:>8.3} ms (Instant)", probe_ms);
 
     // Limits (printed again in the evaluation below):
@@ -671,7 +761,7 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     let pass_throughput = stress_throughput_ok(throughput_lines_s);
     let pass_stall = worst_stall_ms <= 3.0;
     let pass_probe = probe_ms <= 0.05;
-    let scrollback_count = grid.scroll_position().0;
+    let scrollback_count = term.grid.lock().scroll_position().0;
     let pass_scrollback = scrollback_count >= 1000;
     let passed = pass_throughput && pass_stall && pass_probe && pass_scrollback;
 
@@ -758,13 +848,7 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
 
     // 2. Find in Terminal (Regex Search on 5,000 lines)
     outln!("\n  [2] Find in Terminal (Regex Search on 5,000 Scrollback Lines)...");
-    let mut grid = Grid::new(160, 50);
-    let mut parser = vte::Parser::new();
-    for i in 0..5000 {
-        let line = format!("Log line {:05} timestamp 2026-10-29 error_code=ERR_{:04} status=CRITICAL\n", i, i % 100);
-        parser.advance(&mut grid, line.as_bytes());
-    }
-    let search_data = grid.search_text();
+    let search_data = search_scrollback().search_text();
     let regex_pat = crate::terminal::regex_lite::Regex::new(r"ERR_\d{4}").expect("regex");
     let mut regex_matches = 0usize;
     let mut regex_dur_ms = f64::MAX;
@@ -860,6 +944,36 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
 mod tests {
     use super::*;
 
+    /// Bytes `run` put through the reader's feed path (on this thread).
+    fn bytes_fed_by<T>(run: impl FnOnce() -> T) -> (usize, T) {
+        let before = pty::FED_BYTES.get();
+        let result = run();
+        (pty::FED_BYTES.get() - before, result)
+    }
+
+    /// RV-22: every byte of terminal output a benchmark takes in goes the
+    /// reader's way, so the limits cover the production path.
+    #[test]
+    fn benchmarks_feed_output_through_the_reader_path() {
+        let text_line = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \r\n";
+        let extras: usize = (0..500)
+            .map(|i| format!("\x1b]8;;https://perf.test/{i}\x1b\\link_{i}\x1b]8;;\x1b\\\r\n").len())
+            .sum();
+        let graphics = 2 * (256 * 1024 + 2);
+        let (fed, _) = bytes_fed_by(measure_ingestion);
+        assert_eq!(fed, text_line.len() * (70 + 1100) + 64 * 16384 + graphics + extras, "ingestion");
+
+        let log = b"2026-10-29 \x1b[32m[INFO ]\x1b[0m request served\r\n".repeat(4000);
+        let mut term = BenchTerm::new(160, 50);
+        let (fed, timing) = bytes_fed_by(|| measure_stream(&mut term, &log));
+        assert_eq!(fed, log.len() + STRESS_PROBE.len(), "stress");
+        assert_eq!(timing.reads, log.len().div_ceil(pty::READ_BUF_SIZE));
+
+        let line = "Log line 00000 timestamp 2026-10-29 error_code=ERR_0000 status=CRITICAL\r\n";
+        let (fed, _) = bytes_fed_by(search_scrollback);
+        assert_eq!(fed, line.len() * 5000, "find");
+    }
+
     #[test]
     fn cpu_power_field_names_the_setting_or_null() {
         assert_eq!(cpu_power_field(Some("balanced")), "\"cpu_power\":\"balanced\"");
@@ -880,10 +994,30 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_stress_floor_stays_350k() {
-        assert!(stress_throughput_ok(350_000.0));
-        assert!(!stress_throughput_ok(349_999.0));
-        assert_eq!(STRESS_MIN_LABEL, "350,000");
+    fn macos_stress_floor_is_2m() {
+        assert!(stress_throughput_ok(2_000_000.0));
+        assert!(!stress_throughput_ok(1_999_999.0));
+        assert_eq!(STRESS_MIN_LABEL, "2,000,000");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_read_limits_stay_3_and_40_ms() {
+        assert!(read_64kb_ok(3.0));
+        assert!(!read_64kb_ok(3.001));
+        assert!(read_1mb_ok(40.0));
+        assert!(!read_1mb_ok(40.001));
+        assert_eq!((READ_64KB_MAX_LABEL, READ_1MB_MAX_LABEL), ("3", "40"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_read_limits_are_1_and_5_ms() {
+        assert!(read_64kb_ok(1.0));
+        assert!(!read_64kb_ok(1.001));
+        assert!(read_1mb_ok(5.0));
+        assert!(!read_1mb_ok(5.001));
+        assert_eq!((READ_64KB_MAX_LABEL, READ_1MB_MAX_LABEL), ("1", "5"));
     }
 
     #[test]

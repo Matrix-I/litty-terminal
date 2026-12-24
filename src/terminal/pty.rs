@@ -142,6 +142,32 @@ impl ReapOnDrop {
     }
 }
 
+/// Size of the reader's buffer: the most one `read` hands to the parser.
+pub(crate) const READ_BUF_SIZE: usize = 64 * 1024;
+
+/// Most of a read parsed under one grid lock, so the UI can get in between.
+const FEED_CHUNK_SIZE: usize = 8 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread has put through [`feed_read`], so tests can tell
+    /// that the benchmarks go the same way as the reader.
+    pub(crate) static FED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Everything the reader thread does to the grid with one `read`; the CLI
+/// benchmarks call it too, so their limits cover this path. Replies are
+/// appended to `reply`; returns whether a synchronized-output frame is open.
+pub(crate) fn feed_read(grid: &Mutex<Grid>, parser: &mut vte::Parser, read: &[u8], reply: &mut Vec<u8>) -> bool {
+    #[cfg(test)]
+    FED_BYTES.with(|fed| fed.set(fed.get() + read.len()));
+    let mut sync_active = false;
+    for chunk in read.chunks(FEED_CHUNK_SIZE) {
+        sync_active = feed_output(grid, parser, chunk, reply, |job| job.decode());
+    }
+    sync_active
+}
+
 /// Stop at every image boundary. Decode/file I/O runs on this reader thread
 /// with no grid guard; following bytes cannot overtake the result. Keeping the
 /// job local also bounds outstanding work to one operation per pane.
@@ -1502,7 +1528,7 @@ impl Pty {
                 // Whether the child hung up on its own (EOF/EIO), so its status is its own.
                 let mut child_ended = false;
                 let raw = fd.as_raw_fd();
-                let mut buf = [0u8; 65536];
+                let mut buf = [0u8; READ_BUF_SIZE];
                 let mut parser = vte::Parser::new();
                 let mut reply: Vec<u8> = Vec::with_capacity(256);
                 'read: loop {
@@ -1534,12 +1560,8 @@ impl Pty {
                         // drag) must not show it half done either.
                         grid.lock().holding_redraw = true;
                     }
-                    const FEED_CHUNK_SIZE: usize = 8192;
                     loop {
-                        let mut sync_active = false;
-                        for chunk in buf[..chunk_len].chunks(FEED_CHUNK_SIZE) {
-                            sync_active = feed_output(&grid, &mut parser, chunk, &mut reply, |job| job.decode());
-                        }
+                        let sync_active = feed_read(&grid, &mut parser, &buf[..chunk_len], &mut reply);
                         if !reply.is_empty() {
                             // Same queue as keyboard input, so replies never interleave with a paste.
                             notify();

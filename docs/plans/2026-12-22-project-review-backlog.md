@@ -284,10 +284,12 @@ was not checked.
 
 ## 9. Performance guards
 
-- [ ] **RV-22** (Medium, S–M, code) — `+bench-perf` and `+bench-stress` call
+- [x] **RV-22** (Medium, S–M, code) — `+bench-perf` and `+bench-stress` call
   `vte::Parser::advance` directly (`src/bench.rs:422,626`) while the app uses
   `Grid::feed_bytes` (`src/terminal/pty.rs:157`), so the release gate and the
   published lines/s do not cover the production path. Re-baseline the limits.
+  Fixed 2026-12-24 (`fix/bench-production-path`). Left: new Linux limits; they
+  are unchanged, nothing was measured there on the new path.
 - [x] **RV-23** (Low, S, code) — a window covered while a frame is deferred
   keeps waking about 60 times a second until shown: the `sync_pending` timer
   is armed before the occluded check (`src/app/mod.rs:580`). May be one cause
@@ -298,6 +300,11 @@ was not checked.
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
 - [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
+- [ ] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
+  lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
+  while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment
+  on `generate` (`src/bench_throughput.rs`) is wrong. A fix moves the
+  published figure.
 
 ## 10. Structure and small features
 
