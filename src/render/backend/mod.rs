@@ -24,6 +24,17 @@ pub use linux_gpu::*;
 #[cfg(test)]
 pub static TEST_GPU: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// A zeroed `side` x `side` texture, for tests that draw cells without a glyph
+/// atlas. The cell shader still samples an atlas it is given, and Vulkan leaves
+/// the texels of a new image undefined: lavapipe can hand back freed memory.
+#[cfg(test)]
+pub fn blank_texture(device: &Device, queue: &Queue, side: u32, format: TextureFormat) -> Texture {
+    let bytes_per_row = side * if format == TextureFormat::R8Unorm { 1 } else { 4 };
+    let texture = Texture::new(device, side, side, format, false);
+    texture.write_rect(queue, 0, 0, side, side, &vec![0; (bytes_per_row * side) as usize], bytes_per_row);
+    texture
+}
+
 /// Supported 2D texture and surface pixel formats.
 #[allow(clippy::enum_variant_names)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

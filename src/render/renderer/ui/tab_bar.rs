@@ -500,8 +500,8 @@ mod drawn_tests {
         let format = TextureFormat::Rgba8Unorm;
         let pipelines = backend::shared_pipelines(&device, format);
         let target = Texture::new(&device, width as u32, height as u32, format, true);
-        let atlas = Texture::new(&device, 16, 16, TextureFormat::R8Unorm, false);
-        let color_atlas = Texture::new(&device, 16, 16, TextureFormat::Rgba8Unorm, false);
+        let atlas = backend::blank_texture(&device, &queue, 16, TextureFormat::R8Unorm);
+        let color_atlas = backend::blank_texture(&device, &queue, 16, TextureFormat::Rgba8Unorm);
         let mut uniforms = Uniforms {
             screen: [width as f32, height as f32],
             cell: [CELL_W as f32, CELL_H as f32],

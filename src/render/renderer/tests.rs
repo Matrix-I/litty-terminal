@@ -12,8 +12,8 @@ fn precise_scroll_gpu_pixels() {
         let format = TextureFormat::Rgba8Unorm;
         let pipelines = backend::shared_pipelines(&device, format);
         let texture = Texture::new(&device, 64, 48, format, true);
-        let dummy = Texture::new(&device, 16, 16, TextureFormat::R8Unorm, false);
-        let dummy_color = Texture::new(&device, 16, 16, TextureFormat::Rgba8Unorm, false);
+        let dummy = backend::blank_texture(&device, &queue, 16, TextureFormat::R8Unorm);
+        let dummy_color = backend::blank_texture(&device, &queue, 16, TextureFormat::Rgba8Unorm);
         let sampler = device.nearest_sampler();
         let uniforms = Uniforms {
             screen: [64.0, 48.0],
@@ -91,8 +91,8 @@ fn render_translucent_frame(premultiply: bool, corners: bool) -> Option<Vec<u8>>
     let format = TextureFormat::Rgba8Unorm;
     let pipelines = backend::shared_pipelines(&device, format);
     let texture = Texture::new(&device, 64, 16, format, true);
-    let dummy = Texture::new(&device, 16, 16, TextureFormat::R8Unorm, false);
-    let dummy_color = Texture::new(&device, 16, 16, TextureFormat::Rgba8Unorm, false);
+    let dummy = backend::blank_texture(&device, &queue, 16, TextureFormat::R8Unorm);
+    let dummy_color = backend::blank_texture(&device, &queue, 16, TextureFormat::Rgba8Unorm);
     let sampler = device.nearest_sampler();
     let opacity = 0.5;
     let uniforms = Uniforms {
