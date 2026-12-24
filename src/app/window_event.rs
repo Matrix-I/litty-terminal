@@ -5,7 +5,8 @@ use super::pointer::drag_scrollbar;
 use super::pointer::pane_cell_at_mouse;
 use super::pointer::report_mouse;
 use super::pointer::scrollbar_at_mouse;
-use super::pointer::update_hovered_link;
+use super::pointer::{link_under_pointer, update_hovered_link};
+use crate::probe::{Wait, UI_WAIT};
 use super::tabs::close_last_window;
 use super::tabs::close_tab_at;
 use super::tabs::confirm_close;
@@ -387,7 +388,10 @@ impl App {
                 let cmd_pressed = s.mods.ctrl || s.mods.sup;
 
                 if cmd_pressed
-                    && let Some((pane_id, url, is_path)) = s.pointer.hovered_link.as_ref().map(|l| (l.pane_id, l.link.url.clone(), l.link.is_path)) {
+                    // No hovered link may only mean that the lookup was slow.
+                    && let Some((pane_id, url, is_path)) = s.pointer.hovered_link.clone()
+                        .or_else(|| link_under_pointer(s, Wait::Action(UI_WAIT)))
+                        .map(|l| (l.pane_id, l.link.url, l.link.is_path)) {
                         let cwd = s.tabs.get_mut(s.active)
                             .and_then(|t| t.pane_mut(pane_id))
                             .and_then(|p| p.cwd());

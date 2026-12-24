@@ -42,6 +42,9 @@ pub(super) struct State {
     /// the global scheme (`switch_system_appearance`).
     pub(super) color_scheme_dark: bool,
     pub(super) config_mtime: Option<std::time::SystemTime>,
+    /// The directory given to AppKit as the window's document, and its pane.
+    #[cfg(target_os = "macos")]
+    pub(super) represented_filename: Option<(u64, String)>,
     /// What the last config load found wrong, until the event loop took it.
     pub(super) config_problems: Option<Vec<String>>,
     /// Keys whose press Litty handled itself (shortcuts, search box), so their

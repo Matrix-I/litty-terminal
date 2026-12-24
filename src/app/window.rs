@@ -1,5 +1,8 @@
 //! Window creation, sizing, config reload and per-frame rendering.
 
+use crate::probe::{Wait, REFRESH_WAIT};
+#[cfg(any(target_os = "macos", test))]
+use crate::tab::Cwd;
 use super::inspector::inspector_lines;
 use super::search_ui::refresh_search;
 use super::state::{ImeState, InspectorState, PointerState, State, WindowRequests};
@@ -152,7 +155,7 @@ fn build_window(
             (Tab::new(next_id(), pane), std::collections::BTreeMap::new())
         }
     };
-    let title = tab_title(&mut tab);
+    let title = tab_title(&mut tab, std::time::Instant::now() + REFRESH_WAIT);
     let bar_title = if csd { let (user, host) = user_host(); title_with_host(&title, user, host) } else { String::new() };
 
     let config_mtime = config::config_mtime();
@@ -195,6 +198,8 @@ fn build_window(
         config: cfg,
         color_scheme_dark: dark,
         config_mtime,
+        #[cfg(target_os = "macos")]
+        represented_filename: None,
         config_problems: Some(problems),
         consumed_keys: Vec::new(),
         held_shortcut: Default::default(),
@@ -338,18 +343,12 @@ fn spawn_pane_with_directory(
         let exec_code = exec_code_for_pane(runs_exec, code);
         let _ = proxy.send_event(AppEvent::ChildExit { pane: pane_id, exec_code });
     })?;
-    Ok(Pane {
-        id: pane_id,
-        grid,
-        pty,
-        cached_cwd: None,
-        last_cwd_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
-        cached_running: false,
-        last_running_check: std::time::Instant::now() - std::time::Duration::from_secs(10),
-    })
+    Ok(Pane::new(pane_id, grid, pty))
 }
 
-pub(super) fn tab_title(tab: &mut Tab) -> String {
+/// `deadline` bounds the wait for the pane's directory, and is shared by all
+/// the titles of one refresh.
+pub(super) fn tab_title(tab: &mut Tab, deadline: std::time::Instant) -> String {
     let mut title = if let Some(active) = tab.active_pane_mut() {
         let grid_title = {
             let g = active.grid.lock();
@@ -361,7 +360,7 @@ pub(super) fn tab_title(tab: &mut Tab) -> String {
         };
         if let Some(t) = grid_title {
             t
-        } else if let Some(cwd) = active.cwd() {
+        } else if let Some(cwd) = active.cwd_state(Wait::Refresh(deadline)).path().map(String::from) {
             static HOME_USER: std::sync::OnceLock<(Option<String>, String)> = std::sync::OnceLock::new();
             let (home, user) = HOME_USER.get_or_init(|| {
                 let h = std::env::var("HOME").ok();
@@ -448,8 +447,9 @@ pub(super) fn refresh_tab_titles(s: &mut State) {
     s.titles_refreshed_at = std::time::Instant::now();
     let mut changed = s.tab_titles.len() != s.tabs.len();
     s.tab_titles.resize_with(s.tabs.len(), String::new);
+    let deadline = std::time::Instant::now() + REFRESH_WAIT;
     for (dst, tab) in s.tab_titles.iter_mut().zip(&mut s.tabs) {
-        let new_title = tab_title(tab);
+        let new_title = tab_title(tab, deadline);
         if *dst != new_title {
             *dst = new_title;
             changed = true;
@@ -463,7 +463,8 @@ pub(super) fn refresh_tab_titles(s: &mut State) {
             changed = true;
         }
     }
-    if window_title_stale(changed, s.titled_tab, s.active) {
+    let stale = window_title_stale(changed, s.titled_tab, s.active);
+    if stale {
         s.titled_tab = s.active;
         if s.show_bar() {
             s.renderer.invalidate();
@@ -472,12 +473,45 @@ pub(super) fn refresh_tab_titles(s: &mut State) {
             let title = s.config.title.as_deref().unwrap_or(active_title);
             let lock = if s.secure_input { "🔒 " } else { "" };
             s.window.set_title(&format!("{lock}{title}"));
-            #[cfg(target_os = "macos")]
-            if let Some(tab) = s.tabs.get_mut(s.active)
-                && let Some(cwd) = tab.active_pane_mut().and_then(|p| p.cwd()) {
-                    platform::set_window_represented_filename(&s.window, &cwd);
-                }
         }
+    }
+    // Outside the title check: a directory confirmed late changes no title.
+    #[cfg(target_os = "macos")]
+    if let Some(pane) = s.tabs.get_mut(s.active).and_then(|t| t.active_pane_mut()) {
+        let id = pane.id;
+        let set = s.represented_filename.as_ref().map(|(pane, dir)| (*pane, dir.as_str()));
+        if stale || needs_directory(pane.cached_cwd(), set, id, pane.grid.lock().reported_cwd.as_deref()) {
+            let cwd = pane.cwd_state(Wait::Refresh(deadline));
+            if let Some(path) = represented_change(cwd, set.map(|(_, dir)| dir)) {
+                platform::set_window_represented_filename(&s.window, path);
+                if path.is_empty() {
+                    s.represented_filename = None;
+                }
+            }
+            if let Cwd::Confirmed(dir) = cwd {
+                s.represented_filename = Some((id, dir.clone()));
+            }
+        }
+    }
+}
+
+/// Whether the active pane's directory has to be asked for although the title
+/// and tab are unchanged: unless it is the confirmed one already set, for this
+/// pane, and the shell reports no other.
+#[cfg(any(target_os = "macos", test))]
+fn needs_directory(cached: &Cwd, set: Option<(u64, &str)>, pane: u64, reported: Option<&str>) -> bool {
+    !matches!(cached, Cwd::Confirmed(dir)
+        if set == Some((pane, dir.as_str())) && reported.is_none_or(|r| r == dir))
+}
+
+/// What to hand to AppKit, which `stat`s it on the UI thread, when it differs
+/// from the path already set: a directory the probe found to exist, or an empty
+/// string, which clears the icon, while another one is not confirmed.
+#[cfg(any(target_os = "macos", test))]
+fn represented_change<'a>(cwd: &'a Cwd, set: Option<&str>) -> Option<&'a str> {
+    match cwd {
+        Cwd::Confirmed(dir) => (set != Some(dir)).then_some(dir),
+        _ => (set.is_some() && cwd.path() != set).then_some(""),
     }
 }
 
@@ -976,7 +1010,82 @@ mod frame_gate_tests {
 
 #[cfg(test)]
 mod title_tests {
-    use super::{title_with_host, window_title_stale};
+    use super::{needs_directory, represented_change, tab_title, title_with_host, window_title_stale};
+    use crate::tab::Cwd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_removed_directory_is_not_shown_in_the_title() {
+        let grid = std::sync::Arc::new(parking_lot::Mutex::new(crate::terminal::grid::Grid::new(80, 24)));
+        let gone = "/litty/removed/directory";
+        grid.lock().reported_cwd = Some(gone.into());
+        let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
+        let pane = crate::tab::Pane::new(1, grid, pty);
+        let title = tab_title(&mut crate::tab::Tab::new(2, pane), Instant::now() + Duration::from_secs(30));
+        assert!(!title.contains(gone), "{title}");
+    }
+
+    #[test]
+    fn only_a_new_confirmed_directory_is_given_to_the_window() {
+        let dir = || "/a".to_string();
+        assert_eq!(represented_change(&Cwd::Unknown, None), None);
+        assert_eq!(represented_change(&Cwd::Assumed(dir()), None), None);
+        assert_eq!(represented_change(&Cwd::Confirmed(dir()), None), Some("/a"));
+        assert_eq!(represented_change(&Cwd::Confirmed(dir()), Some("/b")), Some("/a"));
+        assert_eq!(represented_change(&Cwd::Assumed(dir()), Some("/a")), None);
+        assert_eq!(represented_change(&Cwd::Confirmed(dir()), Some("/a")), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_directory_clears_the_previous_icon() {
+        assert_eq!(represented_change(&Cwd::Assumed("/b".into()), Some("/a")), Some(""));
+        assert_eq!(represented_change(&Cwd::Unknown, Some("/a")), Some(""));
+        assert_eq!(represented_change(&Cwd::Assumed("/a".into()), Some("/a")), None);
+    }
+
+    /// A shell-set title must not cost a directory check at every refresh.
+    #[test]
+    fn the_directory_is_asked_for_only_when_it_may_have_changed() {
+        let confirmed = Cwd::Confirmed("/a".into());
+        let set = Some((1, "/a"));
+        assert!(!needs_directory(&confirmed, set, 1, None));
+        assert!(!needs_directory(&confirmed, set, 1, Some("/a")));
+        assert!(needs_directory(&confirmed, set, 1, Some("/b")), "a new report");
+        assert!(needs_directory(&confirmed, set, 2, None), "another pane");
+        assert!(needs_directory(&confirmed, None, 1, None), "nothing set yet");
+        assert!(needs_directory(&Cwd::Assumed("/a".into()), set, 1, None), "unconfirmed");
+        assert!(needs_directory(&Cwd::Unknown, None, 1, None));
+    }
+
+    static HUNG_MOUNT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    fn hung_check(_: &str) -> bool {
+        let _wait = HUNG_MOUNT.lock();
+        false
+    }
+
+    /// Ten hung tabs share one deadline: the waits asked for add up to no more
+    /// than the 200 ms it allows, not 200 ms each.
+    #[test]
+    fn hung_tabs_share_the_wait_of_one_refresh() {
+        let mount = HUNG_MOUNT.lock();
+        let mut tabs: Vec<_> = (0..10).map(|id| {
+            let grid = std::sync::Arc::new(parking_lot::Mutex::new(crate::terminal::grid::Grid::new(80, 24)));
+            grid.lock().reported_cwd = Some("/mnt/dead".into());
+            let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
+            let mut pane = crate::tab::Pane::new(id, grid, pty);
+            pane.dir_check = hung_check;
+            crate::tab::Tab::new(id, pane)
+        }).collect();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(200);
+        for tab in &mut tabs {
+            assert!(tab_title(tab, deadline).ends_with("/mnt/dead"));
+        }
+        let asked: Duration = tabs.iter().map(|tab| tab.panes[0].cwd_waits_asked()).sum();
+        assert!(asked > Duration::ZERO && asked <= Duration::from_millis(200), "{asked:?}");
+        drop(mount);
+    }
 
     #[test]
     fn switching_tabs_rewrites_the_window_title() {
