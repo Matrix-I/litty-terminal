@@ -5,14 +5,13 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-125 and RV-126 are in review. Then RV-141, RV-25 (a `+bench-ram` step
-is on branch `chore/idle-check` and waits for a run on a real screen), RV-16
-(needs decision D3), RV-08 (needs a new dev-dependency), RV-76 (needs the
-Linux container), then the new low items, RV-128 to RV-140. RV-38, RV-40,
-RV-42 and RV-93 only when working nearby. RV-89 is dropped: the maintainer
-judged it not worth the effort.
+**Next up:** RV-144 (branch `fix/backtick-names`), RV-25 (a `+bench-ram` step is on
+branch `chore/idle-check` and waits for a run on a real screen), RV-76 (needs
+the Linux container), then the low items RV-132, RV-133, RV-134, RV-139 and
+RV-143. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89 is
+dropped: the maintainer judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#300: the items up to RV-127, except those still open above and RV-44 to
+#315: the items up to RV-142, except those still open above and RV-44 to
 RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
@@ -38,15 +37,15 @@ was not checked.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Keyboard on non-US layouts | High | S–M | 2 | 2 |
 | 2 | Bounded image and colour work | Medium | M | 7 | 7 |
-| 3 | Linux shader drift | Medium | S–M | 3 | 1 |
+| 3 | Linux shader drift | Medium | S–M | 3 | 3 |
 | 4 | Docs match reality | Medium | S | 6 | 6 |
-| 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
+| 5 | Terminal protocol gaps | Medium | S | 2 | 2 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
-| 8 | Privacy: history and AI | Medium | S–M | 21 | 14 |
+| 8 | Privacy: history and AI | Medium | S–M | 25 | 19 |
 | 9 | Performance guards | Medium | S–M | 5 | 4 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 74 | 62 |
+| 11 | Low priority | Low | S–M | 75 | 69 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -361,12 +360,33 @@ was not checked.
   after a shell line continuation (`--token=\`). A made-up case:
   after an AWS key id, text between two `[REDACTED:...]` markers in one word
   is kept (`src/ai/redact.rs`).
-- [ ] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
+- [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
   `[REDACTED:secret] FAKE1234`. The same for `setenv("token", FAKE12345)` and
   `token: str = FAKE1234` below such a line (rule 5 in `redact_assignments`,
   `src/ai/redact.rs`). This is ordinary README text.
+  Fixed 2026-12-24 (`fix/heading-secret`): the value of a name that goes with the
+  value of the name above it is hidden too, also on one line. Left, in the guide:
+  names without a secret word (RV-143), names in backticks (RV-144) and tables.
+  Left in the arguments of a tool call when a chat is compacted, as before, if an
+  empty line, a carriage return or `\u000a` stands below the heading:
+  `setenv("token", x)`, `access key: x`, and a second heading (`Passwords:`) with
+  its value on the next line (see RV-134).
+- [ ] **RV-143** (Low, M, run) — the values of a YAML map below a secret name are
+  sent when their own names hold no secret word: `secrets:`, then an indented
+  `db: FAKE1234`. The same for a list at the indent of the heading
+  (`- name: db`), a value on the line below its member, and plain items
+  (`- FAKE1234`). A first attempt in RV-141 was taken out: it hid the text up to
+  a name in a member and with it that name, so that values hidden before were
+  sent (`settings.py: |` with `app.config['SECRET_KEY'] = '...'` in the block;
+  `owner: O'Brien, cfg['token'] = ...`; `a: &'static str = "...", b['token'] =
+  "..."`), it was quadratic on repeated quotes, and it hid harmless values
+  (`imagePullSecrets:` with `- name: regcred`, `tokenizer:` with `path: ...`).
+- [ ] **RV-144** (Medium, S-M, run) — a name only in backticks is not known, with
+  or without a heading: ``- `API_TOKEN`: FAKE1234`` is sent. This is common in
+  READMEs. The same for `<b>API_TOKEN</b>: x` and `[API_TOKEN]: x`
+  (`src/ai/redact.rs`).
 - [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of
@@ -1123,3 +1143,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Merged, in #263 to #282: RV-110 (#263), -106 (#264), -116 (#265), -41 (#266), -43 (#267), -37 (#268), -111 (#270), -06 (#271), -114 (#272), -31 (#273), -61 (#274), -117 (#275), -115 (#276), -118 (#277), -92 (#278), -119 (#280), -28 (#281), -96 (#282); RV-93 investigated (#279), still open | CI passed on Linux for all with code; macOS runner not waited for in the later ones; independent reviews of #263, #273, #278, #279 and #280, most without one |
 | 2026-12-24 | Merged, in #283 to #300: RV-120 (#283), -123 (#284), -121, -122 (#286), -99 (#287), -124 (#288), -104 (#289), -87 (#290), -58 (#291), -57 (#292), -105 (#293), -63 (#294), -19 (#295), -36 (#296), -127 (#297), -73 (#298), -75 (#299), -109 (#300) | `cargo test` on macOS for the last commit (on the branch of #300): 1,513 passed, 0 failed, 23 ignored; CI passed on Linux for all with code; macOS runner not waited for; independent reviews of #283, #286, #289 and #290, most without one |
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
+| 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |

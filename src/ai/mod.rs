@@ -1422,6 +1422,11 @@ mod integration_tests {
             "password:\r\n  FAKE1234\r\nls end",
             "token =\r\n  \"FAKE one\"\r\nls end",
             "password:\n  FAKE1234 # my token\nls end",
+            // The next line is not indented, so its start is joined to `|` or `[`.
+            "token: |\nFAKE1234\n ls end",
+            "tokens: [\nFAKE1234,\nFAKE5678]\n ls end",
+            // A secret name with a value stands in the block.
+            "password: |\n  the token: abc\n  FAKE1234\nls end",
             // The name below keeps its own value hidden.
             "password:\r\n  token: str = FAKE1234\r\nls end",
             "password:\r\n  x,API key: FAKE1234\r\nls end",
@@ -1429,6 +1434,9 @@ mod integration_tests {
             "password:\r\n  **token**: FAKE1234\r\nls end",
             "password:\r\n  FAKE1234 user=bob\r\nls end",
             "password:\n\n  **`API_TOKEN`**: FAKE1234\nls end",
+            "Secrets:\n\n**API_TOKEN**: FAKE1234\n**DB_TOKEN**: FAKE5678\nls end",
+            "Secrets:\n\n- **API_TOKEN**: FAKE1234\nls end",
+            "Secrets:\n\ntoken : str = FAKE1234\nls end",
             "password:\n\n  \\n**token** = FAKE1234\nls end",
             "password:\n\n  'cfg['token'] = FAKE1234\nls end",
             // Behind a quote or on the first line, but not in the value of another name.
