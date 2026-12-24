@@ -5,7 +5,7 @@ use std::io::Write;
 use vte::{Params, Perform};
 
 use super::*;
-use super::control::{MAX_TITLE_BYTES, cut_at_char, decode_base64, lossy_join, parse_osc7_path};
+use super::control::{MAX_TITLE_BYTES, cut_at_char, decode_base64, is_local_host, lossy_join, parse_osc7_path, split_file_uri};
 
 impl Perform for Grid {
     fn print(&mut self, c: char) {
@@ -415,8 +415,18 @@ impl Perform for Grid {
                 }
             }
             b"7" => {
-                let cwd = parse_osc7_path(params[1]);
-                if cwd.is_some() && cwd != self.reported_cwd {
+                let Some((host, _)) = std::str::from_utf8(params[1]).ok().and_then(split_file_uri) else { return };
+                // A directory on another machine (SSH, a container) is not one
+                // here. Forget the last local report too, so new tabs ask the OS
+                // where the local side is; keeping it would go stale if a local
+                // shell's host name were ever refused.
+                let cwd = if is_local_host(host) {
+                    let Some(path) = parse_osc7_path(params[1]) else { return };
+                    Some(path)
+                } else {
+                    None
+                };
+                if cwd != self.reported_cwd {
                     self.reported_cwd = cwd;
                     self.title_changed = true;
                 }

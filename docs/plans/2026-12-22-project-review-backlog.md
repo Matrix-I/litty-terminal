@@ -42,7 +42,7 @@ was not checked.
 | 7 | Release gates | Medium | S | 2 | 1 |
 | 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
-| 10 | Structure and small features | Medium | S–M | 5 | 2 |
+| 10 | Structure and small features | Medium | S–M | 5 | 3 |
 | 11 | Low priority | Low | S–M | 50 | 5 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
@@ -296,9 +296,11 @@ was not checked.
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
   the existing `src/platform/activation.rs`, keep the OS primitives.
-- [ ] **RV-29** (Low, S, code) — the OSC 7 host is ignored
+- [x] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.
+  Fixed 2026-12-24 (`fix/osc7-remote-host`). Left: a check in the app over a
+  real SSH session.
 - [x] **RV-94** (Medium, S, macOS, run) — custom shaders do not compile on
   macOS: Metal reports "unknown type name 'out'", also for both files in
   `examples/shaders/`. `wrap` puts the user's GLSL into the Metal source as it
