@@ -41,6 +41,16 @@ Covered:
 - **Compaction:** when a long chat is summarized, a private key without its end line is removed to the end of its message, and so is every later message with a line that looks like part of a key (40 or more characters of base64). Such later messages also go after a whole key that was removed.
 - **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
 
+Kept, although the name contains one of these words:
+
+- a number of up to 13 digits after the name of an amount or a time (`token_count = 12345`, `max_tokens`, `token_expires_in`)
+- `true` and `false` after the name of a yes or no (`automountServiceAccountToken`, `has_password`, `password_required`)
+- a line and column after the name of a source file (`src/token.rs:12:5`)
+- the name of a common type after `:`, when the name before it is one of an amount or of a yes or no (`token_count: usize`)
+- after any name, a common type after `:` when its punctuation shows that it is one (`&'static str`, `Option<String>`, `string;`)
+
+Otherwise such values are replaced, since a PIN is a number too. So are the names of Kubernetes secrets (`secretName: my-tls`), which cannot be told from a password.
+
 Not covered, among others:
 
 - other secret shapes, short values, and values passed as `--flag value`

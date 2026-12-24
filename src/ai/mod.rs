@@ -585,12 +585,13 @@ fn compact(
         .join("\n");
     // The whole first: a private key can span texts, and the name and the value of
     // a member are separate ones.
-    let text = hide_private_keys(&with_real_line_breaks(&text));
+    let text = hide_private_keys(&with_real_line_breaks(&redact::break_code_markers(&text)));
     let mut text = redact_whole(&text);
     // Rule 8 only once the others are done with every form.
     for passes in [&[redact::redact_first, redact::redact_most][..], &[redact::redact_rest]] {
         text = with_real_line_breaks(&redact_texts(&text, true, passes));
     }
+    let text = redact::restore_code(text.into());
     let messages = [provider::message("user", &text)];
     let mut request = provider::build(
         c,
@@ -1223,6 +1224,31 @@ mod integration_tests {
             assert!(!first.contains("FAKE"), "{first}");
             assert!(first.contains("ls end"), "{first}");
         }
+    }
+
+    /// The code comes back only after the last form: its `'` must not pair with a quote.
+    #[test]
+    fn compaction_keeps_code_without_showing_a_secret_beside_it() {
+        for (command, kept) in [
+            ("const TOKEN: &'static str = \"FAKE1\"; password: str,\ncfg['token'] = 'FAKE0csecret7q'", "&'static str = "),
+            ("cfg['token'] : ' a, name_token: &'static str = FAKE", ""),
+            ("token: string,'x' ls", ""),
+            ("f(token: &'static str, name: &'static str); max_tokens=4096 src/token.rs:12:5 end", ""),
+        ] {
+            let arguments = json::obj([("command", command.into())]).encode();
+            for message in [provider::message("assistant", command), tool_call(&arguments)] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && !first.contains("keep-") && first.contains(kept), "{command}: {first}");
+                assert!(command.contains("FAKE") || first.contains(command), "{first}");
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_does_not_take_a_typed_code_marker_for_one_of_ours() {
+        let sent = compacted_text(provider::message("assistant", "password=[REDACTED:keep-aa]\"FAKE VALUE\" [REDACTED:keep-gigi]"));
+        assert!(sent.contains("password=[REDACTED:secret] [REDACTED:kept-gigi]"), "{}", &sent[..200]);
     }
 
     /// The encoded form must not get the last rules of `redact`: they take a piece there, and
