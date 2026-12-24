@@ -873,18 +873,18 @@ mod split_cwd_tests {
         let grid = std::sync::Arc::new(parking_lot::Mutex::new(Grid::new(80, 24)));
         grid.lock().reported_cwd = Some("/mnt/dead/before".into());
         let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
-        let mut pane = Pane::new(1, grid.clone(), pty);
+        let mut pane = Pane::new(1, grid, pty);
         pane.dir_check = hung_check;
+        pane.os_query = |_| Some("/mnt/dead/os".into());
         pane.probe_wait = std::time::Duration::ZERO;
-        // An earlier question holds the worker in the hung check, so the
-        // split's own is never sent and only the report is left.
+        // An earlier question holds its worker in the hung check.
         pane.cwd();
         while !CHECK_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        // Differs from the last path, so only the report can give it.
-        grid.lock().reported_cwd = Some("/mnt/dead".into());
-        assert_eq!(split_cwd(&mut Tab::new(2, pane), 1).as_deref(), Some("/mnt/dead"));
+        // Generous: the split's own question is answered without the check.
+        pane.probe_wait = std::time::Duration::from_secs(30);
+        assert_eq!(split_cwd(&mut Tab::new(2, pane), 1).as_deref(), Some("/mnt/dead/os"));
         drop(mount);
     }
 }
