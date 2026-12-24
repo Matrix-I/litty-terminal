@@ -1,5 +1,9 @@
 // Inline images (Kitty graphics, Sixel): one textured quad per placement,
 // drawn after the cells.
+//
+// image.spv is generated from this file with naga 30.0.2
+// (`wgsl-in` + `spv-out`, SPIR-V 1.0, writer flags `ADJUST_COORDINATE_SPACE`
+// only, other options at their defaults).
 
 struct ImageUniforms {
     screen: vec2<f32>,  // target size in px

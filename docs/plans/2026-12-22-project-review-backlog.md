@@ -150,9 +150,12 @@ was not checked.
   no build or CI step parses the WGSL or compares the outputs.
   Fix: `naga` (`wgsl-in`) as a dev-dependency and a test that validates each
   WGSL file and compares it with the checked-in SPIR-V. Do it with RV-07.
-- [ ] **RV-135** (Low, S, code) — `shader.wgsl` and `image.wgsl` do not say how
+- [x] **RV-135** (Low, S, code) — `shader.wgsl` and `image.wgsl` do not say how
   their `.spv` files are generated; only `premultiply.wgsl` does (tool,
   version, options). Found after RV-07 and RV-08.
+  Fixed 2026-12-24 (`fix/misc-small`). Both files name naga 30.0.2 and its
+  options; the checked-in `.spv` files were rebuilt outside the repository and
+  are byte-identical. Nothing checks this in CI (RV-08).
 
 ## 4. Docs match reality
 
