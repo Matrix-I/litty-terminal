@@ -268,17 +268,43 @@ pub fn start_interactive_check(
 
 /// Download, verify, and apply update on a background thread, posting the result back to the main thread.
 /// Returns `false` (and does nothing) when an install is already running in this process.
+/// The event loop ends it with `finish_install` on `UpdateInstallResult`.
 pub fn start_install_update(
     release: ReleaseInfo,
     proxy: crate::platform::gui::EventProxy<crate::AppEvent>,
 ) -> bool {
-    if INSTALLING.swap(true, Ordering::SeqCst) {
+    spawn_install(
+        &INSTALLING,
+        move || install_release(&release).map(|()| release.version),
+        move |res| {
+            let _ = proxy.send_event(crate::AppEvent::UpdateInstallResult(res));
+        },
+    )
+}
+
+/// Whether an install was started and its result is not handled yet.
+pub fn install_running() -> bool {
+    INSTALLING.load(Ordering::SeqCst)
+}
+
+/// Called when `UpdateInstallResult` arrives.
+pub fn finish_install() {
+    INSTALLING.store(false, Ordering::SeqCst);
+}
+
+/// Run `work` on its own thread and hand its result to `post`, unless
+/// `running` is already claimed. It stays claimed: whoever handles the result
+/// releases it, so nothing handled before that sees the install as over.
+fn spawn_install<R>(
+    running: &'static AtomicBool,
+    work: impl FnOnce() -> R + Send + 'static,
+    post: impl FnOnce(R) + Send + 'static,
+) -> bool {
+    if running.swap(true, Ordering::SeqCst) {
         return false;
     }
     std::thread::spawn(move || {
-        let res = install_release(&release).map(|()| release.version);
-        INSTALLING.store(false, Ordering::SeqCst);
-        let _ = proxy.send_event(crate::AppEvent::UpdateInstallResult(res));
+        post(work());
     });
     true
 }
@@ -452,6 +478,24 @@ fn temp_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_stays_running_until_its_result_is_handled() {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(spawn_install(&RUNNING, || 7, move |res| tx.send((res, RUNNING.load(Ordering::SeqCst))).unwrap()));
+        assert_eq!(rx.recv().unwrap(), (7, true), "posting the result must not end the install");
+        assert!(!spawn_install(&RUNNING, || 8, |_| panic!("a second install must not start")));
+    }
+
+    /// The only test on `INSTALLING` itself, so nothing races it.
+    #[test]
+    fn handling_the_result_ends_the_install() {
+        INSTALLING.store(true, Ordering::SeqCst);
+        assert!(install_running());
+        finish_install();
+        assert!(!install_running());
+    }
 
     #[test]
     fn blocked_background_download_only_announces() {

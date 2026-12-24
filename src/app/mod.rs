@@ -25,6 +25,7 @@ mod tab_anim;
 mod tab_tearoff;
 mod tabs;
 mod terminal_io;
+mod update_check;
 mod user_event;
 mod window;
 mod window_event;
@@ -513,6 +514,7 @@ impl EventHandler<AppEvent> for App {
             AppEvent::Reopen => self.on_reopen(event_loop),
             AppEvent::UpdateCheckResult(result) => self.on_update_check_result(result),
             AppEvent::UpdateInstallResult(result) => {
+                update::finish_install();
                 platform::close_progress_dialog();
                 match result {
                     Ok(new_ver) => {
