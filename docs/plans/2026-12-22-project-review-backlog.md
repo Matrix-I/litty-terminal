@@ -477,8 +477,11 @@ Take these when working nearby.
   `Shift+P` types `[`). With Ctrl on macOS it works: the key event carries the
   layout's own control code. The other events carry nothing that tells such a
   key from a real punctuation key.
-- [ ] **RV-58** (S, code) — letter keys of rare scripts that type marks from
+- [x] **RV-58** (S, code) — letter keys of rare scripts that type marks from
   U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
+  Fixed 2026-12-24 (`fix/layout-keys`): the macOS layouts type U+16B30-16B36
+  (Pahawh Hmong) and U+1E2EE (Wancho); Osage (U+0358) and Syriac (U+0330)
+  keys type combining diacritics, below U+0370. All these blocks now count.
 - [x] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
   chord (Linux, and macOS with option-as-alt; `src/app/search_ui.rs`).
   Fixed 2026-12-24 (`fix/ime-input`): as in the history popup, the letter is
