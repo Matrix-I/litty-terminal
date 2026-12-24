@@ -857,12 +857,13 @@ mod tests {
         }
     }
 
-    /// `image_layer::Quad`: rect (px), uv.
+    /// `image_layer::Quad`: rect (px), uv, fade.
     #[repr(C)]
     #[derive(Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
     struct Quad {
         rect: [f32; 4],
         uv: [f32; 4],
+        fade: [f32; 4],
     }
 
     /// `image_layer::Uniforms`.
@@ -882,7 +883,7 @@ mod tests {
         let format = TextureFormat::Rgba8Unorm;
         let pipes = super::super::device::shared_pipelines(&device, format);
         let target = Texture::new(&device, 16, 16, format, true);
-        let quads = HostBuffer::from_slice(&device, &[Quad { rect: [0.0, 0.0, 16.0, 16.0], uv: [0.0, 0.0, 1.0, 1.0] }]);
+        let quads = HostBuffer::from_slice(&device, &[Quad { rect: [0.0, 0.0, 16.0, 16.0], uv: [0.0, 0.0, 1.0, 1.0], fade: [0.0; 4] }]);
         let uniforms = ImageUniforms { screen: [16.0, 16.0], ..Default::default() };
         let mut encoder = CommandEncoder::new(&queue);
         while_recording();

@@ -688,7 +688,7 @@ pub(super) fn render_active(s: &mut State) {
     // Keep the IME candidate window next to the text cursor, or the open bar's
     // query caret, where the commit goes.
     let cursor_cell = render_panes.iter().find(|p| p.is_active).map(|p| {
-        let (cx, cy) = p.grid.lock().input_pos();
+        let (cx, cy) = p.grid.lock().drawn_input_pos();
         (p.rect.row + cy, p.rect.col + cx)
     });
     let ime_cell = super::ime::ime_area_cell(s.renderer.ime_bar_anchor(), cursor_cell);

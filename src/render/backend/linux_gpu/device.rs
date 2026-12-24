@@ -1588,8 +1588,8 @@ pub fn shared_pipelines(device: &Device, format: TextureFormat) -> RenderPipelin
                 vk.image_pipe_layout,
                 (vk.image_mod, c"vs_main"),
                 (vk.image_mod, c"fs_main"),
-                32,
-                &[(0, VK_FORMAT_R32G32B32A32_SFLOAT, 0), (1, VK_FORMAT_R32G32B32A32_SFLOAT, 16)],
+                48,
+                &[(0, VK_FORMAT_R32G32B32A32_SFLOAT, 0), (1, VK_FORMAT_R32G32B32A32_SFLOAT, 16), (2, VK_FORMAT_R32G32B32A32_SFLOAT, 32)],
                 Blend::Alpha,
             );
             RenderPipelines {

@@ -420,8 +420,12 @@ Take these when working nearby.
   key from a real punctuation key.
 - [ ] **RV-58** (S, code) — letter keys of rare scripts that type marks from
   U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
-- [ ] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
+- [x] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
   chord (Linux, and macOS with option-as-alt; `src/app/search_ui.rs`).
+  Fixed 2026-12-24 (`fix/ime-input`): as in the history popup, the letter is
+  not typed and the chord's shortcut runs. Left: `Alt+Space` still types a
+  space there (the history popup does not), and a `text:` binding on an Alt
+  chord writes nothing while the box is open.
 
 Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 
@@ -444,15 +448,19 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   linefeed takes 0.84 ms with 1 virtual placement, 8.5 ms with 1,024. No cost
   without virtual placements. An exact and bounded fix counts the references
   per history row (about 150 lines; push, evict, reflow, recolour, clear).
-- [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
+- [x] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
+  Fixed 2026-12-24 (`fix/ime-input`). Left: not tried with a real input
+  method.
 - [x] **RV-65** (S, code) — the text being composed is not drawn while the
   program hides the cursor (`src/render/renderer/frame.rs`).
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: not tried with a real
   input method; a cursor scrolled out of view still takes no composition.
-- [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
+- [x] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
   opens at the logical column, not the drawn one (`src/app/window.rs`).
+  Fixed 2026-12-24 (`fix/ime-input`). Left: not tried with a real input
+  method; a cursor scrolled out of view keeps its logical column.
 - [x] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
   behind if reading its metadata fails just before the rename
   (`remove_command_from_file_using`, `src/terminal/history.rs`).
@@ -499,13 +507,14 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   `MODES` of `repeat_tests.rs`, which misses a region of one row.
   Fixed 2026-12-24 (`fix/tab-stop-cost`). Left: a placement being clipped
   still takes one step per row, as clipping rounds at each.
-- [ ] **RV-116** (Low, S, run) — ordinary printing has the fault of RV-108 too: a
+- [x] **RV-116** (Low, S, run) — ordinary printing has the fault of RV-108 too: a
   wide pictograph typed at the shell prompt gets a cluster id, and if the wrap
   before it scrolls and the clusters are collected, the id is freed before its
   cell is written (`char_cell`, `src/terminal/grid/perform.rs`; `put_char`).
   The cell then shows nothing, or a later cluster. Hold the id as REP does.
   Also: no test sees that `scroll_alt_by_rows` clips row by row; an image two
   pixel rows tall over three rows (`v=2,r=3,C=1`) in `repeat_tests.rs` would.
+  Fixed 2026-12-24 (`fix/print-cluster`); nothing left.
 - [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
@@ -620,11 +629,12 @@ Found while doing group 13:
   several chars over unbroken runs of 100,000 chars or more can overflow many
   times and read the same tail each time (5 MB of made-up text: 0.33 to 2.1 s).
   No pattern on ordinary text did that in the review.
-- [ ] **RV-106** (S, code) — images in an unfocused split are not faded like
+- [x] **RV-106** (S, code) — images in an unfocused split are not faded like
   its cells: the cell shader fades by `unfocused_dim`
   (`src/render/shaders/shader.metal:695`), the image shaders only sample
   (`src/render/shaders/shader.metal:757`,
   `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
+  Fixed 2026-12-24 (`fix/image-dim`). Left: not drawn on Linux (Vulkan).
 - [x] **RV-113** (S, run) — `row - ctx.bands` in `Renderer::cover`
   (`src/render/renderer/frame.rs`) underflows when the history popup starts at
   row 1 under two bands with an image visible: debug builds panic, release

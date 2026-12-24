@@ -866,6 +866,34 @@ fn rtl_rows_map_between_visual_and_logical_columns() {
 }
 
 #[test]
+fn the_input_position_is_where_right_to_left_text_is_drawn() {
+    let mut g = Grid::new(8, 1);
+    // Drawn as "a גבא": inside the run, then at its end.
+    feed(&mut g, "a אבג\x1b[5G");
+    assert_eq!((g.input_pos(), g.drawn_input_pos()), ((4, 0), (2, 0)));
+    feed(&mut g, "\x1b[6G");
+    assert_eq!(g.drawn_input_pos(), (5, 0));
+    // Where the run starts it stays after the left-to-right text, as drawn.
+    feed(&mut g, "\x1b[3G");
+    assert_eq!(g.drawn_input_pos(), (2, 0));
+    // A program that hid the cursor still takes text there.
+    feed(&mut g, "\x1b[?25l\x1b[5G");
+    assert_eq!(g.drawn_input_pos(), (2, 0));
+    // A wide character in a run, drawn as "ב😀א", on its first cell.
+    let mut g = Grid::new(8, 1);
+    feed(&mut g, "א😀ב\x1b[2G");
+    assert_eq!((g.input_pos(), g.drawn_input_pos()), ((1, 0), (1, 0)));
+    feed(&mut g, "\x1b[1G");
+    assert_eq!(g.drawn_input_pos(), (3, 0));
+    // Scrolled out of view, the position is clamped to the last row, whose
+    // text does not move it.
+    let mut g = Grid::new(8, 2);
+    feed(&mut g, "אבג\r\n\r\n\r\nabc\x1b[1;2H");
+    g.display_offset = g.rows;
+    assert_eq!(g.drawn_input_pos(), g.input_pos());
+}
+
+#[test]
 fn marks_without_a_precomposed_form_become_clusters() {
     let mut g = Grid::new(10, 1);
     g.modes.grapheme_mode = false;
@@ -3739,6 +3767,27 @@ fn rep_keeps_its_cluster_when_its_scroll_collects_clusters() {
                 (_, true) => vec![c.repeat(2), c.repeat(2)],
             };
             assert_eq!(shown, want, "{rows} rows, {c}");
+        }
+    }
+}
+
+/// A pictograph typed at the shell prompt is interned before the wrap that
+/// makes room for it: a scroll in that wrap may collect the clusters.
+#[test]
+fn typed_pictograph_keeps_its_cluster_when_its_wrap_collects_clusters() {
+    for (rows, scrollback) in [(1, 0), (2, 5)] {
+        // A pending wrap, and the last column, too narrow for two.
+        for before in ["\x1b[1Gabcd", "\x1b[4G"] {
+            let mut g = Grid::new(4, rows);
+            g.scrollback = scrollback;
+            // Dead ids below the pictograph's, enough for evictions to count.
+            g.seed_dead_clusters_for_bench(4096);
+            feed(&mut g, &format!("\x1b]133;B\x07\x1b[{rows};1H{before}"));
+            // Due for collection at the next scroll into history.
+            g.clusters.evictions = 256;
+            feed(&mut g, "🌡");
+            assert!(g.cluster_count() < 4096, "nothing was collected");
+            assert_eq!(rep_row(&mut g, rows - 1), "🌡..", "{rows} rows, after {before:?}");
         }
     }
 }

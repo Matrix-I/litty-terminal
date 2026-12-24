@@ -14,6 +14,7 @@ struct ImageUniforms {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) fade: vec4<f32>,
 };
 
 @vertex
@@ -21,6 +22,7 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,  // x, y, width, height in px
     @location(1) uv: vec4<f32>,    // u0, v0, u1, v1
+    @location(2) fade: vec4<f32>,  // rgb = unfocused split's fill, a = how far to fade
 ) -> VsOut {
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
     let px = rect.xy + corner * rect.zw;
@@ -30,10 +32,13 @@ fn vs_main(
         out.pos.y = -out.pos.y;
     }
     out.uv = mix(uv.xy, uv.zw, corner);
+    out.fade = fade;
     return out;
 }
 
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, v.uv);
+    let c = textureSample(tex, samp, v.uv);
+    // Alpha stays, so transparent pixels stay invisible.
+    return vec4<f32>(mix(c.rgb, v.fade.rgb, v.fade.a), c.a);
 }
