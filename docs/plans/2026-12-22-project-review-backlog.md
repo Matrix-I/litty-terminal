@@ -947,11 +947,12 @@ Found in the fixes and reviews of 2026-12-24:
   row, so Enter does nothing after a reload until the inspector is closed or the
   window is larger. Without a reload, a selection moved under the inspector still
   runs.
-- [ ] **RV-129** (Low, S, code) — after a double click in the history popup has
+- [x] **RV-129** (Low, S, code) — after a double click in the history popup has
   run a command, a third click within 450 ms counts as a double or triple click
   in the pane, when it is on the row of the last click there. Set
   `last_click_time` to `None` when `click` returns a command
   (`src/app/window_event.rs`).
+  Fixed 2026-12-24 (`fix/history-small`), as described.
 - [ ] **RV-136** (Low, S, run) — the Ubuntu CI job installs Mesa from the apt
   mirror inside its 8 minute limit (`.github/workflows/ci.yml`), so a slow
   mirror cancels the job; it happened on #279.
