@@ -15,6 +15,7 @@ use super::tabs::select_tab;
 use super::tabs::split_active_pane;
 use super::tabs::toggle_split_zoom;
 use super::terminal_io::write_pane_input;
+use super::update_check::{begin_check, NativeWindows};
 use super::window::refresh_tab_titles;
 use super::window::zoom;
 
@@ -72,10 +73,12 @@ pub(super) fn windowless_action(action: keymap::Action) -> WindowlessAction {
     }
 }
 
-/// Show the progress dialog and check for a newer release in the background.
+/// Show the progress dialog and check for a newer release in the background,
+/// unless an install is running.
 pub(super) fn start_update_check(waker: &Waker, channel: config::AutoUpdateChannel) {
-    platform::show_progress_dialog("Checking for Updates…", "Checking for new releases of Litty…");
-    update::start_interactive_check(waker.proxy.clone(), channel);
+    begin_check(update::install_running(), &mut NativeWindows, || {
+        update::start_interactive_check(waker.proxy.clone(), channel);
+    });
 }
 
 /// Execute a shortcut. Returns `false` when it does not apply in the current state

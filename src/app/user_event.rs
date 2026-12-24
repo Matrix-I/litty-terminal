@@ -8,6 +8,7 @@ use super::window::record_exec_exit;
 use super::window::refresh_tab_titles;
 use super::window::sync_size;
 use super::actions::{start_update_check, windowless_action, WindowlessAction};
+use super::update_check::{end_check, report_running_install, NativeWindows};
 use super::App;
 
 use crate::terminal::grid;
@@ -96,8 +97,10 @@ impl App {
     }
 
     pub(super) fn on_update_check_result(&mut self, result: Result<update::ReleaseInfo, String>) {
-        platform::close_progress_dialog();
         update::mark_checked();
+        if !end_check(update::install_running(), &mut NativeWindows) {
+            return;
+        }
         match result {
             Err(err) => {
                 platform::alert("Update Check Failed", &format!("Unable to check for updates:\n{err}"));
@@ -119,7 +122,7 @@ impl App {
                             if update::start_install_update(release, self.waker.proxy.clone()) {
                                 platform::show_progress_dialog("Updating Litty…", &text);
                             } else {
-                                platform::alert("Update In Progress", "Litty is already installing an update.");
+                                report_running_install(&mut NativeWindows);
                             }
                         }
                         update::UpdateChoice::ViewRelease => {
