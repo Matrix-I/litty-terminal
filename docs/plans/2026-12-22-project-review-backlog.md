@@ -343,9 +343,18 @@ Take these when working nearby.
 - [x] **RV-30** (S, run) — a pasted find regex nested about 20,000 deep
   overflows the stack and aborts the app (`src/terminal/regex_lite/syntax.rs:285`).
   Merged 2026-12-23 (#210): patterns nested over 250 groups are refused.
-- [ ] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
+- [x] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
   confirmed (`src/terminal/pty.rs:1052` to `:1218`). Ordinary spawns only;
   the strict path already sets close-on-exec.
+  Fixed 2026-12-24 (`fix/pty-inherit`). Confirmed for master and slave; both
+  are now close-on-exec from creation on macOS and Linux, as are the copies
+  for the I/O threads. Both are also kept above 2, in case 0 to 2 are free
+  when the pane is spawned: `dup2(n, n)` would keep close-on-exec and the
+  shell would lose that stream. Left, macOS only: no `pipe2`, so the
+  exec-status and shutdown pipes stay inheritable between `pipe` and `fcntl`;
+  and a shell can inherit a descriptor that another thread opens without
+  close-on-exec between the `/dev/fd` listing and `fork`. The Linux path is
+  only compiled, not run.
 - [x] **RV-32** (M, code) — opening a window after a config edit recolours the
   older windows until they are focused (`src/app/window.rs:60`).
   Fixed 2026-12-24 (`fix/config-reload`). Left: no test for a window that
