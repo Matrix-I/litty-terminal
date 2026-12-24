@@ -108,6 +108,8 @@ pub struct HistoryStore {
     revision: u64,
     error: Option<&'static str>,
     notice: Option<DeletionNotice>,
+    /// Deletions whose result `poll` has not read yet.
+    pending_deletions: usize,
 }
 
 impl HistoryStore {
@@ -123,6 +125,12 @@ impl HistoryStore {
     #[cfg(test)]
     pub(crate) fn isolated_with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self { worker: Some(HistoryWorker::start_with(wake, Vec::new, Vec::new).unwrap()), ..Self::default() }
+    }
+
+    /// A store whose deletions edit the files `deletion_files` returns on the worker.
+    #[cfg(test)]
+    pub(crate) fn deleting_from(wake: Arc<dyn Fn() + Send + Sync>, deletion_files: impl Fn() -> Vec<PathBuf> + Send + 'static) -> Self {
+        Self { worker: Some(HistoryWorker::start_with(wake, Vec::new, deletion_files).unwrap()), ..Self::default() }
     }
 
     /// Queue the result of a deletion, as the worker does.
@@ -189,6 +197,7 @@ impl HistoryStore {
     pub fn remove(&mut self, item_index: usize) -> Option<String> {
         let command = self.items.get(item_index)?.clone();
         if !self.enqueue(HistoryRequest::Delete(command.clone())) { return None; }
+        self.pending_deletions += 1;
         self.revision = self.revision.wrapping_add(1);
         self.items.remove(item_index);
         self.session_commands.retain(|c| c != &command);
@@ -209,6 +218,11 @@ impl HistoryStore {
 
     pub fn take_notice(&mut self) -> Option<DeletionNotice> { self.notice.take() }
 
+    /// Whether a deletion's outcome is still to come or was not taken yet.
+    pub fn has_unreported_deletion(&self) -> bool {
+        self.pending_deletions > 0 || self.error.is_some() || self.notice.is_some()
+    }
+
     /// Give back a taken notice nobody saw, and wake the consumer to look again.
     pub fn return_notice(&mut self, notice: DeletionNotice) {
         self.notice = DeletionNotice::merge(self.notice, Some(notice));
@@ -219,6 +233,9 @@ impl HistoryStore {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Some(result) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
+            if matches!(result, HistoryResult::Delete(_)) {
+                self.pending_deletions = self.pending_deletions.saturating_sub(1);
+            }
             match result {
                 HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
                     if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }

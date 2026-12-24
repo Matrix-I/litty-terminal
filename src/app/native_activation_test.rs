@@ -252,19 +252,66 @@ impl ConfigBox {
         self.draw(ctx);
     }
 
+    /// `close` closes the last window while a deletion made there is pending: its
+    /// outcome must still be waited for, and read once it is there.
+    fn assert_a_closed_window_leaves_its_deletion(&mut self, ctx: &LoopCtx, how: &str, close: impl FnOnce(&mut Self)) {
+        let histfile = self.home.join(".zsh_history");
+        let (search, go, wakes) = history_ui::search_with_pending_deletion(&histfile);
+        let windows = self.app.windows.len();
+        self.app.windows[windows - 1].history_search = search;
+        close(self);
+        assert_eq!(self.app.windows.len(), windows - 1, "{how}: the window is still open");
+        assert!(!self.app.closed_searches.is_empty(), "{how}: nobody waits for the deletion");
+        go.send(()).expect("the worker waits");
+        wakes.recv().expect("the deletion has a result");
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        assert!(self.app.closed_searches.is_empty(), "{how}: the result was not read");
+        assert_eq!(std::fs::read(&histfile).expect("history file"), b"pwd\n", "{how}");
+    }
+
+    fn assert_closed_windows_leave_their_deletions(&mut self, ctx: &LoopCtx) {
+        self.app.windows.truncate(1);
+        self.open_window(ctx);
+        self.assert_a_closed_window_leaves_its_deletion(ctx, "closed", |this| {
+            this.app.windows[1].requests.close = true;
+            this.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+        });
+
+        // Torn off and, with the button still down, dragged back into the tab bar.
+        self.open_second_tab(ctx);
+        let bar = self.drag_second_tab_out(ctx);
+        self.assert_a_closed_window_leaves_its_deletion(ctx, "merged", |this| {
+            this.send(ctx, WindowEvent::CursorMoved(bar));
+            this.app.about_to_wait(ctx);
+        });
+        assert_eq!(self.app.windows[0].tabs.len(), 2, "the tab did not come back");
+        self.release(ctx);
+    }
+
     /// Drag the second tab far below the tab bar, as the pointer does.
     fn tear_off_second_tab(&mut self, ctx: &LoopCtx) {
+        self.drag_second_tab_out(ctx);
+        self.release(ctx);
+        assert_eq!(self.app.windows.len(), 2, "no tab was torn off");
+    }
+
+    fn release(&mut self, ctx: &LoopCtx) {
+        self.send(ctx, WindowEvent::MouseInput { state: ButtonState::Released, button: MouseButton::Left });
+        self.app.about_to_wait(ctx);
+    }
+
+    /// The first half of `tear_off_second_tab`, with the button still down.
+    /// Returns where in the tab bar the drag began.
+    fn drag_second_tab_out(&mut self, ctx: &LoopCtx) -> PhysicalPosition<f64> {
         let renderer = &self.app.windows[0].renderer;
         let x = f64::from(self.app.windows[0].window.inner_size().width) * 0.75;
         let bar = renderer.chrome_height();
         let below = bar + 10.0 * f64::from(renderer.cell_size().1);
-        let left = |state| WindowEvent::MouseInput { state, button: MouseButton::Left };
-        self.send(ctx, WindowEvent::CursorMoved(PhysicalPosition::new(x, bar * 0.75)));
-        self.send(ctx, left(ButtonState::Pressed));
+        let start = PhysicalPosition::new(x, bar * 0.75);
+        self.send(ctx, WindowEvent::CursorMoved(start));
+        self.send(ctx, WindowEvent::MouseInput { state: ButtonState::Pressed, button: MouseButton::Left });
         self.send(ctx, WindowEvent::CursorMoved(PhysicalPosition::new(x, below)));
-        self.send(ctx, left(ButtonState::Released));
-        self.app.about_to_wait(ctx);
-        assert_eq!(self.app.windows.len(), 2, "no tab was torn off");
+        start
     }
 
     fn send(&mut self, ctx: &LoopCtx, event: WindowEvent) {
@@ -488,6 +535,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         assert_eq!(self.titles(), [TWO]);
 
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
+        self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_held_shortcuts(ctx);
         ctx.exit();
     }
@@ -607,7 +655,7 @@ fn config_box_child(home: PathBuf) -> ! {
 fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
     App {
         waker: Waker::new(proxy), activation: None, _notification_router: None,
-        startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
+        startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
         scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
         shown_config_problems: Default::default(),
     }
@@ -665,5 +713,5 @@ pub(crate) fn run() {
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems, held shortcuts");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems, held shortcuts, deletions of closed windows");
 }
