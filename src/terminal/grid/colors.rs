@@ -249,7 +249,9 @@ impl Grid {
 
     /// OSC 4: `4 ; index ; spec ; index ; spec ...`, where `spec` may be `?`.
     pub(super) fn osc4(&mut self, params: &[&[u8]], st: &str) {
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        // Each index set here with its color before the sequence, in the order
+        // last set. The cells are repainted once, so from that color to the last.
+        let mut set: Vec<(u8, u32)> = Vec::new();
         for pair in params[1..].chunks(2) {
             let Some(i) = std::str::from_utf8(pair[0]).ok().and_then(|s| s.parse::<u8>().ok()) else { continue };
             match pair.get(1) {
@@ -260,21 +262,26 @@ impl Grid {
                 Some(spec) => {
                     if let Some(c) = parse_x11_color(spec) {
                         let old = palette_with(&self.palette_override, i) & !0xFF;
-                        let new = c & !0xFF;
                         if self.palette_override.is_empty() {
                             self.palette_override = vec![0; 256];
                         }
                         self.palette_override[i as usize] = c | 1;
-                        if old != new {
-                            if let Some(entry) = pairs.iter_mut().find(|(o, _)| *o == old) {
-                                entry.1 = new;
-                            } else {
-                                pairs.push((old, new));
-                            }
-                        }
+                        let before = set.iter().position(|&(j, _)| j == i).map_or(old, |at| set.remove(at).1);
+                        set.push((i, before));
                     }
                 }
                 None => {}
+            }
+        }
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for (i, old) in set {
+            let new = palette_with(&self.palette_override, i) & !0xFF;
+            if old != new {
+                if let Some(entry) = pairs.iter_mut().find(|(o, _)| *o == old) {
+                    entry.1 = new;
+                } else {
+                    pairs.push((old, new));
+                }
             }
         }
         self.recolor_pairs(&mut pairs);

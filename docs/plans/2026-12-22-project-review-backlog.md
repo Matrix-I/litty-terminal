@@ -112,6 +112,14 @@ was not checked.
   Fixed 2026-12-24 (`fix/palette-scan`). OSC 4 / 104 sequences that follow
   each other directly are applied in one scan. Left: any other byte between
   two of them still costs a scan each.
+- [x] **RV-118** (Low, S, code) — one OSC 4 that sets more than 7 colours
+  applies the first 7, as `vte` keeps 16 parameters and drops the rest; an
+  index set twice in one sequence leaves the text on screen at the first
+  colour (`osc4`, `src/terminal/grid/colors.rs`).
+  Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
+  104, titles, notifications and links. Left: OSC 7 still refuses a path in
+  that many parts, and `ESC`, a C0 control, `]` opens an OSC that `Grid` does
+  not see: the limit of 16 stays there, and `MAX_OSC_BYTES` does not apply.
 
 ## 3. Linux shader drift
 

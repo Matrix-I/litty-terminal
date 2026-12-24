@@ -64,6 +64,8 @@ use crate::terminal::search::{DeadPrefix, HistoryMark, SearchText};
 pub struct Grid {
     osc_len: Option<usize>,
     osc_discard: bool,
+    /// The `;` handed to vte in the current OSC string (see `osc_byte`).
+    osc_separators: u8,
     osc_start: Option<std::time::Instant>,
     pub(crate) defer_images: bool,
     /// The PTY reader is gathering a program's redraw after a size change;
@@ -265,6 +267,7 @@ impl Grid {
             cell_px: (0, 0),
             osc_len: None,
             osc_discard: false,
+            osc_separators: 0,
             osc_start: None,
             defer_images: false,
             holding_redraw: false,
@@ -1015,6 +1018,7 @@ impl Grid {
                             parser.advance(self, &[0x18]);
                         } else {
                             self.osc_len = Some(len + 1);
+                            let b = self.osc_byte(b);
                             parser.advance(self, &[b]);
                         }
                     }
@@ -1048,6 +1052,7 @@ impl Grid {
                 self.ground = false;
                 self.osc_len = Some(0);
                 self.osc_discard = false;
+                self.osc_separators = 0;
                 self.osc_start = Some(std::time::Instant::now());
             }
             (1, b'_') => {

@@ -4134,7 +4134,13 @@ fn random_color_changes_between_grid_work_match_one_change_at_a_time() {
             let n = 1 + rng.below(4);
             let piece = match rng.below(20) {
                 0..=4 => format!("\x1b]4;{index};{color}\x07"),
-                5 => format!("\x1b]4;{index};{color};{};{other}\x1b\\", rng.pick(&INDEXES)),
+                5 => {
+                    // Up to past vte's parameters, with indexes repeating.
+                    let pairs: String = (0..rng.below(24))
+                        .map(|_| format!(";{};{}", rng.pick(&INDEXES), rng.pick(&COLORS)))
+                        .collect();
+                    format!("\x1b]4;{index};{color};{};{other}{pairs}\x1b\\", rng.pick(&INDEXES))
+                }
                 6 => format!("\x1b]104;{index}\x07"),
                 7 => rng.pick(&["\x1b]104\x07", "\x1b]4;1;?\x07", "\x1b]11;#111111\x07"]).to_string(),
                 8 => format!("\x1b[38;5;{index}m"),
@@ -4185,4 +4191,130 @@ fn color_changes_in_a_row_scan_the_cells_once() {
     assert!(one > 0, "the scan is not counted");
     let many = changes(256);
     assert!(many <= one, "256 changes cost {many} cells, one costs {one}");
+}
+
+/// Feed `stream` cut in two at every position, in batches and byte by byte,
+/// and hand each resulting grid to `check`.
+fn feed_cut_everywhere(stream: &[u8], check: impl Fn(&mut Grid)) {
+    for cut in 0..=stream.len() {
+        for batched in [false, true] {
+            let mut g = Grid::new(40, 2);
+            let mut p = vte::Parser::new();
+            for chunk in [&stream[..cut], &stream[cut..]] {
+                if batched {
+                    let mut off = 0;
+                    while off < chunk.len() {
+                        off += g.feed_bytes(&mut p, &chunk[off..]);
+                    }
+                } else {
+                    for &b in chunk {
+                        g.feed_byte(&mut p, b);
+                    }
+                }
+            }
+            check(&mut g);
+        }
+    }
+}
+
+/// `#RRGGBB` of the `i`th color of the long sequences below.
+fn nth_color(i: usize) -> u32 {
+    0x10_2030 + i as u32 * 0x03_0201
+}
+
+#[test]
+fn one_osc_4_sets_every_color_it_names() {
+    // Cube colors: each cell has its own. Some of the first 16 are alike.
+    let drawn: String = (100..116).map(|i| format!("\x1b[38;5;{i}mx")).collect();
+    for st in ["\x07", "\x1b\\"] {
+        let pairs: String = (0..16).map(|i| format!(";{};#{:06x}", 100 + i, nth_color(i))).collect();
+        feed_cut_everywhere(format!("{drawn}\x1b]4{pairs}{st}").as_bytes(), |g| {
+            for i in 0..16 {
+                assert_eq!(palette_with(&g.palette_override, 100 + i as u8), nth_color(i) << 8, "entry {i}");
+                assert_eq!(g.display_row(0)[i].fg, (nth_color(i) << 8) | FG_SET, "cell {i}");
+            }
+        });
+    }
+}
+
+#[test]
+fn queries_past_the_parameters_of_vte_are_answered_in_order() {
+    for st in ["\x07", "\x1b\\"] {
+        let pairs: String = (20..32).map(|i| format!(";{i};#{:06x};{i};?", nth_color(i))).collect();
+        let replies: String = (20..32)
+            .map(|i| {
+                let [_, r, g, b] = nth_color(i).to_be_bytes();
+                format!("\x1b]4;{i};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{st}")
+            })
+            .collect();
+        feed_cut_everywhere(format!("\x1b]4{pairs}{st}").as_bytes(), |g| {
+            assert_eq!(String::from_utf8_lossy(&g.response), replies);
+        });
+    }
+}
+
+#[test]
+fn one_osc_104_resets_every_index_it_names() {
+    let mut g = Grid::new(40, 1);
+    for i in 0..21 {
+        feed(&mut g, &format!("\x1b]4;{i};#{:06x}\x07\x1b[38;5;{i}mx", nth_color(i)));
+    }
+    let indices: String = (0..20).map(|i| format!(";{i}")).collect();
+    feed(&mut g, &format!("\x1b]104{indices}\x07"));
+    for i in 0..20 {
+        assert_eq!(g.display_row(0)[i].fg, palette(i as u8) | FG_SET, "cell {i}");
+    }
+    assert_eq!(g.display_row(0)[20].fg, (nth_color(20) << 8) | FG_SET, "an index not named");
+}
+
+#[test]
+fn text_of_an_osc_keeps_what_is_past_the_parameters_of_vte() {
+    let text = (0..30).map(|i| i.to_string()).collect::<Vec<_>>().join(";");
+    let mut g = Grid::new(20, 1);
+    feed(&mut g, &format!("\x1b]0;{text}\x07"));
+    assert_eq!(g.title, text);
+    feed(&mut g, &format!("\x1b]777;notify;t;{text}\x1b\\"));
+    assert_eq!(g.notification, Some(("t".to_string(), text.clone())));
+    feed(&mut g, &format!("\x1b]9;{text}\x07"));
+    assert_eq!(g.notification, Some((String::new(), text.clone())));
+    feed(&mut g, &format!("\x1b]8;;https://example.com/{text}\x07x"));
+    let cell = g.display_row(0)[0];
+    assert_eq!(&*g.cell_link(&cell).unwrap().uri, format!("https://example.com/{text}"));
+}
+
+/// The byte that stands for a separator inside `Grid` must stay plain data.
+#[test]
+fn a_stray_byte_in_an_osc_does_not_separate_fields() {
+    for fields in [0, 20] {
+        let mut stream = b"\x1b]4".to_vec();
+        for i in 0..fields {
+            stream.extend_from_slice(format!(";{i};#111111").as_bytes());
+        }
+        stream.extend_from_slice(b";100;#222222\xff101;#333333\x07");
+        let mut g = Grid::new(8, 1);
+        let mut p = vte::Parser::new();
+        for &b in &stream {
+            g.feed_byte(&mut p, b);
+        }
+        assert_eq!(palette_with(&g.palette_override, 100), palette(100), "after {fields} pairs");
+        assert_eq!(palette_with(&g.palette_override, 101), palette(101), "after {fields} pairs");
+    }
+}
+
+#[test]
+fn an_index_set_twice_in_one_osc_4_takes_the_last_color_everywhere() {
+    let mut g = Grid::new(8, 1);
+    feed(&mut g, "\x1b[31ma\x1b[32mb");
+    feed(&mut g, "\x1b]4;1;#111111;1;#222222\x07\x1b[31mc");
+    let row = g.display_row(0);
+    assert_eq!((row[0].fg, row[2].fg), (0x2222_2200 | FG_SET, 0x2222_2200 | FG_SET));
+    assert_eq!(row[1].fg, palette(2) | FG_SET);
+    // Away and back again in one sequence.
+    feed(&mut g, "\x1b]4;1;#333333;1;#222222\x07");
+    assert_eq!(g.display_row(0)[0].fg, 0x2222_2200 | FG_SET);
+    // Two entries still swap: neither follows the other's change.
+    feed(&mut g, "\x1b]4;1;#111111;2;#222222\x07\x1b[31md\x1b[32me");
+    feed(&mut g, "\x1b]4;1;#222222;2;#111111\x07");
+    let row = g.display_row(0);
+    assert_eq!((row[3].fg, row[4].fg), (0x2222_2200 | FG_SET, 0x1111_1100 | FG_SET));
 }

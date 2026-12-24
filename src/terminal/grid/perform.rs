@@ -11,6 +11,28 @@ use super::control::{MAX_TITLE_BYTES, cut_at_char, decode_base64, is_local_host,
 /// The parameters vte splits an OSC into at most (its `MAX_OSC_PARAMS`).
 const MAX_OSC_PARAMS: usize = 16;
 
+/// Stands for `;` once vte has no parameter left for another field. No UTF-8
+/// text holds this byte.
+const OSC_SEPARATOR: u8 = 0xFF;
+
+impl Grid {
+    /// The byte of an OSC string to hand to vte for `b`. vte drops the fields
+    /// after its last parameter, so later separators are marked: everything
+    /// then stays in that parameter, and `osc_dispatch` splits it again.
+    pub(super) fn osc_byte(&mut self, b: u8) -> u8 {
+        match b {
+            b';' if usize::from(self.osc_separators) < MAX_OSC_PARAMS - 1 => {
+                self.osc_separators += 1;
+                b
+            }
+            b';' => OSC_SEPARATOR,
+            // A real one must not split a field. 0xFE is no more text than it.
+            OSC_SEPARATOR => 0xFE,
+            _ => b,
+        }
+    }
+}
+
 impl Perform for Grid {
     fn print(&mut self, c: char) {
         self.ground = true;
@@ -349,6 +371,16 @@ impl Perform for Grid {
             self.ground = true;
         }
         if self.osc_discard { return; }
+        // The fields `osc_byte` kept together in the last parameter. Allocates
+        // only for such a string, and `MAX_OSC_BYTES` bounds how many there are.
+        let fields: Vec<&[u8]>;
+        let params = match params {
+            [head @ .., last] if params.len() == MAX_OSC_PARAMS && last.contains(&OSC_SEPARATOR) => {
+                fields = head.iter().copied().chain(last.split(|&b| b == OSC_SEPARATOR)).collect();
+                &fields[..]
+            }
+            _ => params,
+        };
         let st = if bell_terminated { "\x07" } else { "\x1b\\" };
         match params.first().copied().unwrap_or_default() {
             // OSC 104 [; index ...]: reset palette entries (all without indices).
@@ -419,9 +451,8 @@ impl Perform for Grid {
                 }
             }
             b"7" => {
-                // vte splits the path at every ';'. With all its parameters in
-                // use it has also dropped separators, so what is left may name
-                // another directory.
+                // vte splits the path at every ';'. A path in as many parts as
+                // vte has parameters, or more, is not taken for a directory.
                 if params.len() >= MAX_OSC_PARAMS {
                     return;
                 }
