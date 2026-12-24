@@ -528,12 +528,19 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   the image job.
   Fixed 2026-12-24 (`fix/image-store`). Left: the lock time was not measured
   again.
-- [ ] **RV-63** (S, code) — `prune_dead_virtuals`
+- [x] **RV-63** (S, code) — `prune_dead_virtuals`
   (`src/terminal/grid/images.rs`) scans the whole history.
   Measured 2026-12-24 with 4,166 history rows full of placeholders: one
   linefeed takes 0.84 ms with 1 virtual placement, 8.5 ms with 1,024. No cost
   without virtual placements. An exact and bounded fix counts the references
   per history row (about 150 lines; push, evict, reflow, recolour, clear).
+  Fixed 2026-12-24 (`perf/virtual-refs`), without reference counts: an
+  eviction scans at most once per history's worth of rows, so a dead placement
+  can live that much longer. Left: the one linefeed that scans still takes as
+  long as measured above; wall time was not measured again. If output stops
+  before the next scan, a dead placement stays until more output, a resize or
+  a clear (with an animated image it keeps the frame timer, as one whose cells
+  were overwritten already does).
 - [x] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.

@@ -166,6 +166,8 @@ impl Grid {
             let physical_row = (self.top + self.cap - self.history + r) % self.cap;
             let start = physical_row * self.cols;
             let end = start + self.cols;
+            #[cfg(test)]
+            crate::test_cost::charge(self.cols);
             for cell in &self.cells[start..end] {
                 if cell.codepoint & PH_FLAG != 0
                     && let Some((id, pid)) = self.placeholder_ids(cell) {

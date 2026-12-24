@@ -210,8 +210,6 @@ impl Grid {
             return;
         }
         if to_history && !self.alt_active && t == 0 && b == self.rows - 1 {
-            let mut evicted_had_ph = false;
-
             for _ in 0..n {
                 if self.history + self.rows >= self.cap && self.cap < self.scrollback + self.rows {
                     self.grow_capacity();
@@ -224,7 +222,7 @@ impl Grid {
                     let start = evicted_row * self.cols;
                     let end = start + self.cols;
                     if !self.graphics.virtuals.is_empty() && self.cells[start..end].iter().any(|c| c.codepoint & PH_FLAG != 0) {
-                        evicted_had_ph = true;
+                        self.virtual_scan_due = true;
                     }
                     if self.clusters.texts.len() >= 4096 && self.cells[start..end].iter().any(|c| c.codepoint & (CLUSTER_FLAG | PH_FLAG) == CLUSTER_FLAG) {
                         self.clusters.evictions = self.clusters.evictions.saturating_add(1);
@@ -247,7 +245,12 @@ impl Grid {
             if !self.graphics.placements.is_empty() {
                 self.graphics.prune(self.lines_pushed - self.history);
             }
-            if evicted_had_ph {
+            // The scan reads the whole history, so at most one runs per
+            // history's worth of rows. A dead placement lives that much
+            // longer; the store's limits bound what it holds meanwhile.
+            if self.virtual_scan_due && self.lines_pushed >= self.virtual_scan_after {
+                self.virtual_scan_due = false;
+                self.virtual_scan_after = self.lines_pushed + self.history.max(self.rows);
                 self.prune_dead_virtuals();
             }
             // Amortize a history scan across a history-sized batch, even when

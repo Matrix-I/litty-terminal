@@ -115,6 +115,11 @@ pub struct Grid {
     tab_stops: BitSet,
     /// Lines ever pushed into scrollback; anchors absolute line numbers.
     lines_pushed: usize,
+    /// A row with placeholder cells was evicted and the virtual placements
+    /// have not been checked since.
+    virtual_scan_due: bool,
+    /// `lines_pushed` from which an eviction may scan for them again.
+    virtual_scan_after: usize,
 
     /// DECSET / DECRST and keyboard protocol modes (reset together by RIS).
     pub modes: TerminalModes,
@@ -248,6 +253,8 @@ impl Grid {
             wrapped: vec![false; cap],
             tab_stops: BitSet::default_tabs(cols),
             lines_pushed: 0,
+            virtual_scan_due: false,
+            virtual_scan_after: 0,
             modes: TerminalModes {
                 cursor_visible: true,
                 cursor_shape: 0,
