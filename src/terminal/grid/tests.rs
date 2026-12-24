@@ -4749,3 +4749,124 @@ fn reflow_and_clear_history_release_placements_at_once_after_a_scan() {
         assert_eq!(virtual_ids(&g), [3], "{name}");
     }
 }
+
+/// A 4x3 grid with image 7: two frames of a very long gap each, running from
+/// its second frame, so which frame shows does not depend on the clock. It has
+/// a virtual placement of one cell.
+fn animated_virtual_grid() -> Grid {
+    let mut g = Grid::new(4, 3);
+    g.cell_px = (10, 20);
+    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,i=7,q=2;/wAA\x1b\\\x1b_Ga=f,f=24,i=7,z=1000000000,q=2;AP8A\x1b\\");
+    feed(&mut g, "\x1b_Ga=a,i=7,r=1,z=1000000000,q=2\x1b\\\x1b_Ga=a,i=7,s=3,c=2,v=1,q=2\x1b\\");
+    feed(&mut g, "\x1b_Ga=p,U=1,i=7,c=1,r=1,q=2\x1b\\");
+    g
+}
+
+/// Image 7's placeholder at the cursor.
+fn animated_placeholder() -> String {
+    let d = char::from_u32(crate::terminal::graphics::PLACEHOLDER_DIACRITICS[0]).unwrap();
+    format!("\x1b[38;5;7m\u{10EEEE}{d}{d}\x1b[0m")
+}
+
+fn has_frame_timer(g: &Grid) -> bool {
+    g.next_image_frame(std::time::Instant::now()).is_some()
+}
+
+/// The frame timer runs and the image is drawn with its current (second) frame.
+fn assert_plays(g: &Grid, what: &str) {
+    let now = std::time::Instant::now();
+    assert!(g.next_image_frame(now).is_some(), "{what}: timer");
+    let mut drawn = Vec::new();
+    g.visible_images(&mut drawn);
+    let image = g.graphics.image(7).unwrap();
+    assert_ne!(image.shown(now).0, image.key, "{what}: not the root frame");
+    assert!(!drawn.is_empty(), "{what}: drawn");
+    assert!(drawn.iter().all(|d| d.key == image.shown(now).0), "{what}: current frame");
+}
+
+#[test]
+fn animated_placeholders_run_the_timer_only_while_in_view() {
+    let mut g = animated_virtual_grid();
+    assert!(!has_frame_timer(&g), "no placeholder printed yet");
+    feed(&mut g, &animated_placeholder());
+    assert_plays(&g, "on screen");
+
+    feed(&mut g, "\r\n\r\n\r\n");
+    assert!(!has_frame_timer(&g), "scrolled off by output");
+    g.scroll_display(1);
+    assert_plays(&g, "scrolled back");
+    g.scroll_display(-1);
+    assert!(!has_frame_timer(&g), "back at the bottom");
+}
+
+#[test]
+fn a_partly_scrolled_row_of_placeholders_keeps_the_timer() {
+    let mut g = animated_virtual_grid();
+    // History above the placeholder, which is on the bottom row.
+    feed(&mut g, &format!("\r\n\r\n\r\n{}", animated_placeholder()));
+    assert!(g.scroll_pixels(5.0, 20.0), "a quarter row up: the bottom row is still partly shown");
+    assert!(g.scroll_fraction > 0.0);
+    assert_plays(&g, "partial row");
+}
+
+#[test]
+fn overwritten_animated_placeholders_stop_the_timer_until_printed_again() {
+    let mut g = animated_virtual_grid();
+    feed(&mut g, &animated_placeholder());
+    feed(&mut g, "\rx");
+    assert!(!has_frame_timer(&g), "overwritten");
+    feed(&mut g, &animated_placeholder());
+    assert_plays(&g, "printed again");
+}
+
+#[test]
+fn animated_placeholders_run_the_timer_only_on_the_active_screen() {
+    let mut g = animated_virtual_grid();
+    feed(&mut g, &animated_placeholder());
+    feed(&mut g, "\x1b[?1049h");
+    assert!(!has_frame_timer(&g), "primary screen's placeholder behind the alternate screen");
+    feed(&mut g, &animated_placeholder());
+    assert_plays(&g, "alternate screen");
+    feed(&mut g, "\x1b[2J\x1b[?1049l");
+    assert_plays(&g, "primary screen again");
+
+    feed(&mut g, "\x1b[2J\x1b[?1047h\x1b[H");
+    feed(&mut g, &animated_placeholder());
+    feed(&mut g, "\x1b[?47l");
+    assert!(!has_frame_timer(&g), "alternate screen's placeholder behind the primary screen");
+}
+
+#[test]
+fn animated_image_with_both_placements_runs_the_timer_while_either_shows() {
+    // Only the normal placement, as before: in view, then scrolled off.
+    let mut g = animated_virtual_grid();
+    feed(&mut g, "\x1b_Ga=p,i=7,c=1,r=1,q=2\x1b\\");
+    assert!(has_frame_timer(&g), "normal placement in view");
+    feed(&mut g, "\r\n\r\n\r\n\r\n");
+    assert!(!has_frame_timer(&g), "normal placement scrolled off");
+
+    feed(&mut g, &animated_placeholder());
+    assert!(has_frame_timer(&g), "placeholder in view, normal placement not");
+    feed(&mut g, "\rx\x1b[H\x1b_Ga=p,i=7,c=1,r=1,q=2\x1b\\");
+    assert!(has_frame_timer(&g), "normal placement in view, placeholder not");
+    feed(&mut g, "\x1b[3B\n\n\n\n");
+    assert!(!has_frame_timer(&g), "neither in view");
+}
+
+#[test]
+fn the_frame_timer_looks_at_the_visible_cells_at_most_once_and_only_when_needed() {
+    let now = std::time::Instant::now();
+    let looked_at = |g: &Grid| crate::test_cost::measure(|| g.next_image_frame(now)).1;
+
+    let mut g = animated_virtual_grid();
+    feed(&mut g, &"\r\n".repeat(20));
+    feed(&mut g, &animated_placeholder().repeat(12));
+    assert!(looked_at(&g) <= 12, "one look at the 4x3 screen");
+    assert_eq!(crate::test_alloc::allocations(|| { std::hint::black_box(g.next_image_frame(now)); }), 0);
+
+    // A stopped animation and a still image need no look at all.
+    feed(&mut g, "\x1b_Ga=a,i=7,s=1,q=2\x1b\\");
+    assert_eq!(looked_at(&g), 0, "stopped");
+    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,i=7,q=2;/wAA\x1b\\\x1b_Ga=p,U=1,i=7,c=1,r=1,q=2\x1b\\");
+    assert_eq!(looked_at(&g), 0, "still image");
+}
