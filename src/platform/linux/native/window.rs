@@ -202,6 +202,10 @@ impl NativeWindow {
                 let mut guard = self.inner.lock();
                 guard.maximized = maximized;
                 guard.fullscreen = fullscreen;
+                // Wayland: a full screen change has no `Resized` of its own.
+                if let Some(Backend::Wayland(wl)) = &guard.backend {
+                    guard.inner_size = wl.inner_size();
+                }
             }
             WindowEvent::ServerDecorations(server) => {
                 let mut guard = self.inner.lock();

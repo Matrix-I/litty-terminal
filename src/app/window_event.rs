@@ -37,7 +37,7 @@ use crate::paste::{history_insert_payload, paste_payload, shell_quote};
 use crate::platform::clipboard::{copy_to_clipboard, copy_to_primary, paste_from_primary};
 use crate::platform::process::open_target;
 use crate::render::renderer::{TabBarAction, WindowControl};
-use super::csd::{update_corner_radius, edge_at_pointer, left_press_target, LeftPress, run_control, set_server_decorations, toggle_maximized, update_edge_cursor};
+use super::csd::{update_corner_radius, edge_at_pointer, left_press_target, LeftPress, run_control, set_server_decorations, follow_window_state, toggle_maximized, update_edge_cursor};
 
 
 impl App {
@@ -75,10 +75,7 @@ impl App {
                 }
             }
 
-            WindowEvent::StateChanged { .. } => {
-                update_corner_radius(s);
-                s.window.request_redraw();
-            }
+            WindowEvent::StateChanged { .. } => follow_window_state(s),
 
             // Only Linux draws its own frame; only Wayland sends this.
             WindowEvent::ServerDecorations(server) if cfg!(target_os = "linux") => set_server_decorations(s, server),

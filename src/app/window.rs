@@ -645,7 +645,7 @@ pub(super) fn render_active(s: &mut State) {
         shifts: s.tab_anim.shifts(),
         dragged: s.tab_anim.dragged(),
         dirty: tab_anim_dirty,
-        titlebar: s.csd,
+        titlebar: s.renderer.titlebar(),
         title: s.config.title.as_deref().unwrap_or(&s.bar_title),
         ..TabBarView::new(&s.tab_titles, s.active)
     });
