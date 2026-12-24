@@ -696,6 +696,7 @@ mod tests {
             pressed,
             repeat: false,
             composed: false,
+            layout_c: None,
         }
     }
 

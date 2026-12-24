@@ -12,11 +12,13 @@ use xkbcommon_dl::{
     xkb_state, xkb_state_component,
 };
 
-use super::events::{convert_linux_key, mods_from_state};
+use super::events::{convert_linux_key, mods_from_state, types_ascii_punctuation};
 use crate::platform::input::{Key, KeyInput, KeyLocation, Mods, NamedKey};
 
 /// Wayland key codes are evdev codes; xkb numbers keys as X11 does, 8 higher.
 const EVDEV_OFFSET: u32 = 8;
+/// The C key, whose character tells the script of a layout.
+const EVDEV_KEY_C: u32 = 46;
 
 /// A compiled keymap and its modifier and layout state.
 pub struct Keymap {
@@ -184,6 +186,19 @@ impl Keymap {
         (!text.chars().any(char::is_control)).then(|| text.to_owned())
     }
 
+    /// What the C key types without modifiers in the active layout.
+    fn layout_c(&self) -> Option<char> {
+        let keycode = EVDEV_KEY_C + EVDEV_OFFSET;
+        let layout = unsafe { (self.xkb.xkb_state_key_get_layout)(self.state, keycode) };
+        let mut syms: *const xkb_keysym_t = std::ptr::null();
+        let n = unsafe { (self.xkb.xkb_keymap_key_get_syms_by_level)(self.keymap, keycode, layout, 0, &mut syms) };
+        if n != 1 || syms.is_null() {
+            return None;
+        }
+        // 0 for a keysym without a character.
+        char::from_u32(unsafe { (self.xkb.xkb_keysym_to_utf32)(*syms) }).filter(|&c| c != '\0')
+    }
+
     /// The keysym at the key's first level in the first layout: the key
     /// without Shift or AltGr, in the layout shortcuts are written for (X11
     /// looks the base key up in group 1 too), so `ctrl+shift+c` matches
@@ -235,6 +250,9 @@ impl Keymap {
             key.unshifted = Key::Character(text);
         } else if key.location == KeyLocation::Numpad {
             key.unshifted = key.logical.clone();
+        }
+        if types_ascii_punctuation(&key) {
+            key.layout_c = self.layout_c();
         }
         key
     }
@@ -544,6 +562,16 @@ mod tests {
         k.update_mask(0, 0, 0, 1);
         let key = k.key(KEY_C, true, false);
         assert_eq!(chars(&key), (ch("с"), ch("c"), Some("с")));
+    }
+
+    #[test]
+    fn a_punctuation_key_tells_what_the_c_key_types_in_the_active_layout() {
+        const KEY_Q: u32 = 16;
+        let Some(mut k) = keymap(c"us,gr") else { return };
+        k.update_mask(0, 0, 0, 1);
+        let key = k.key(KEY_Q, true, false);
+        assert_eq!((chars(&key), key.layout_c), ((ch(";"), ch("q"), Some(";")), Some('\u{3c8}')));
+        assert_eq!(k.key(KEY_C, true, false).layout_c, None, "a letter needs no layout");
     }
 
     /// A dead key before Compose, or a key mapped to nothing, types

@@ -191,6 +191,11 @@ pub struct KeyInput {
     /// macOS: Option composed `text` (US Option+B types `∫`), so for whatever
     /// receives the text Alt is not held. Always `false` elsewhere.
     pub composed: bool,
+    /// Linux: what the C key types in the active layout, told only for a
+    /// `Ctrl` or `Super` chord on a key typing ASCII punctuation, so that a
+    /// Greek `;` can be told from a Latin one. `None` otherwise, and on macOS,
+    /// where `Ctrl` and `Cmd` events already carry the letter.
+    pub layout_c: Option<char>,
 }
 
 #[cfg(test)]

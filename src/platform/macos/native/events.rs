@@ -389,6 +389,7 @@ fn key_input(
     let text = key_text(text);
     KeyInput {
         composed: option_only && !is_alt && named.is_none() && text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)),
+        layout_c: None,
         logical,
         unshifted,
         physical: physical_key(key_code),
