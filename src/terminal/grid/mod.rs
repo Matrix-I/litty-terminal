@@ -174,6 +174,9 @@ pub struct Grid {
     /// Palette entries changed by OSC 4, as `rgb | 1` (0 = config palette). Empty
     /// until an application first sets one.
     palette_override: Vec<u32>,
+    /// Recolors of the OSC 4 / 104 run being fed, not yet applied to the cells.
+    /// `None` outside `feed_palette_run`.
+    recolor_batch: Option<Vec<(u32, u32)>>,
     /// Default foreground, background and cursor colors set by OSC 10 / 11 / 12,
     /// as `rgb | 1` (0 = config default).
     color_override: [u32; 3],
@@ -301,6 +304,7 @@ impl Grid {
             joiner: false,
             ground: false,
             palette_override: Vec::new(),
+            recolor_batch: None,
             color_override: [0; 3],
         }
     }
@@ -803,6 +807,12 @@ impl Grid {
             }
             if offset > 0 {
                 return offset;
+            }
+        }
+        if bytes.starts_with(b"\x1b]") && self.ground && self.osc_len.is_none() && self.apc_state == 0 {
+            let consumed = self.feed_palette_run(parser, bytes);
+            if consumed > 0 {
+                return consumed;
             }
         }
         self.feed_byte(parser, bytes[0]);

@@ -106,9 +106,12 @@ was not checked.
   at a time (`src/terminal/graphics/sixel.rs:156`). Only that pane stalls.
   Fix: grow geometrically up to the cap.
   Merged 2026-12-23 (#202).
-- [ ] **RV-06** (Low, S–M, code) — each OSC 4 that changes a colour scans the
+- [x] **RV-06** (Low, S–M, code) — each OSC 4 that changes a colour scans the
   whole scrollback (`src/terminal/grid/colors.rs:322`).
   Fix: collect the pairs and apply them once per chunk.
+  Fixed 2026-12-24 (`fix/palette-scan`). OSC 4 / 104 sequences that follow
+  each other directly are applied in one scan. Left: any other byte between
+  two of them still costs a scan each.
 
 ## 3. Linux shader drift
 
