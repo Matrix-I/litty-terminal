@@ -295,50 +295,25 @@ pub(super) fn close_active_pane_or_tab(s: &mut State) {
     if !confirm_close(&s.config, std::iter::once(pane), "this terminal") {
         return;
     }
-    let (total_cols, total_rows) = s.renderer.grid_size_for_tabs(s.bands());
-    let tab = &mut s.tabs[s.active];
+    let tab = &s.tabs[s.active];
     if tab.panes.len() > 1 {
         let closing_id = tab.active_pane_id;
-        let rects = tab.compute_pane_rects(total_cols, total_rows);
-
-        let mut ids = Vec::new();
-        tab.layout.all_pane_ids(&mut ids);
-        let cur_idx = ids.iter().position(|&id| id == closing_id);
-        let prev_in_order = cur_idx.and_then(|idx| {
-            if idx > 0 {
-                Some(ids[idx - 1])
-            } else if ids.len() > 1 {
-                Some(ids[1])
-            } else {
-                None
-            }
-        });
-
-        let neighbor = split::find_directional_neighbor(&rects, closing_id, Direction::Up)
-            .or_else(|| split::find_directional_neighbor(&rects, closing_id, Direction::Left))
-            .or(prev_in_order)
-            .or_else(|| split::find_directional_neighbor(&rects, closing_id, Direction::Right))
-            .or_else(|| split::find_directional_neighbor(&rects, closing_id, Direction::Down));
-
-        tab.panes.retain(|p| p.id != closing_id);
-        tab.layout.remove_pane(closing_id);
-        if tab.zoomed_pane_id == Some(closing_id) {
-            tab.zoomed_pane_id = None;
-        }
-        if let Some(nid) = neighbor.filter(|id| tab.panes.iter().any(|p| p.id == *id)) {
-            tab.active_pane_id = nid;
-        } else if let Some(first_pane) = tab.panes.first() {
-            tab.active_pane_id = first_pane.id;
-        }
-        s.invalidate_pane_state(closing_id);
-        sync_size(s);
-        refresh_tab_titles(s);
-        s.renderer.invalidate();
-        s.window.request_redraw();
-        platform::release_free_memory();
+        remove_split_pane(s, s.active, closing_id);
     } else {
         close_active_tab(s);
     }
+}
+
+/// Remove one pane of a split tab, closed by the user or ended by itself.
+pub(super) fn remove_split_pane(s: &mut State, tab_pos: usize, pane_id: u64) {
+    let (total_cols, total_rows) = s.renderer.grid_size_for_tabs(s.bands());
+    s.tabs[tab_pos].remove_pane(pane_id, total_cols, total_rows);
+    s.invalidate_pane_state(pane_id);
+    sync_size(s);
+    refresh_tab_titles(s);
+    s.renderer.invalidate();
+    s.window.request_redraw();
+    platform::release_free_memory();
 }
 
 pub(super) fn navigate_split_directional(s: &mut State, dir: Direction) -> bool {
