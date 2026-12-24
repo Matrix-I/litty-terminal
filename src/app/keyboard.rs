@@ -20,21 +20,35 @@ use crate::{next_id, Waker};
 
 use crate::input::{Key, KeyInput, NamedKey, PhysicalKey};
 
-/// The last key press that asked for an action which runs once per press, and
-/// whether it did: its repeats are swallowed, or follow the press to the shell
-/// when the action did not apply.
 #[derive(Copy, Clone, Debug, Default)]
-pub(super) struct HeldShortcut(Option<(PhysicalKey, bool)>);
+pub(super) struct HeldShortcut {
+    /// The last key press that asked for an action which runs once per press,
+    /// and whether it did: its repeats are swallowed, or follow the press to
+    /// the shell when the action did not apply.
+    last: Option<(PhysicalKey, bool)>,
+    /// The next press of this key continues a hold from before the window had
+    /// the focus.
+    announced: Option<PhysicalKey>,
+    /// Whether the press being handled is that one.
+    held_over: bool,
+}
 
 impl HeldShortcut {
+    /// The backend's next press of `key` is its first repeat here, though not
+    /// marked as one: a shell gets it as typed, a once action must not run.
+    pub(super) fn held_since_focus(&mut self, key: PhysicalKey) {
+        self.announced = Some(key);
+    }
+
     /// Called for every non-modifier press and repeat, before anything sees it:
     /// true when it repeats a press whose action ran. It may arrive in the box
     /// or bar that action opened, or with its modifiers already released.
     fn swallows(&mut self, ev: &KeyInput) -> bool {
+        self.held_over = self.announced.take() == Some(ev.physical);
         if !ev.repeat {
-            self.0 = None;
+            self.last = None;
         }
-        self.0 == Some((ev.physical, true))
+        self.last == Some((ev.physical, true))
     }
 
     /// Run `action` for `ev`; true when the key is used up. A window that never
@@ -44,11 +58,11 @@ impl HeldShortcut {
         if action.repeats_while_held() {
             return apply();
         }
-        if ev.repeat {
-            return self.0 != Some((ev.physical, false));
+        if ev.repeat || self.held_over {
+            return self.last != Some((ev.physical, false));
         }
         let applied = apply();
-        self.0 = Some((ev.physical, applied));
+        self.last = Some((ev.physical, applied));
         applied
     }
 }
@@ -558,6 +572,36 @@ mod tests {
     #[test]
     fn a_held_once_action_runs_once_and_uses_up_its_repeats() {
         assert_eq!(hold(keymap::Action::ToggleFullscreen, true), (1, [true, true]));
+    }
+
+    #[test]
+    fn a_key_held_since_focus_runs_no_once_action() {
+        // Its first auto-repeat in the newly focused window is not marked as
+        // one: X11 reported no press to this window.
+        let n = press(crate::input::KeyCode::KeyN, "n", "n");
+        let repeat = KeyInput { repeat: true, ..n.clone() };
+        let mut held = HeldShortcut::default();
+        held.held_since_focus(n.physical);
+        for ev in [&n, &repeat] {
+            assert!(!held.swallows(ev), "a shell still gets the key");
+            assert!(held.run(ev, keymap::Action::NewWindow, || panic!("opened another window")));
+        }
+        // Released and pressed again: a press like any other.
+        let mut runs = 0;
+        assert!(!held.swallows(&n));
+        assert!(held.run(&n, keymap::Action::NewWindow, || { runs += 1; true }));
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn a_key_held_since_focus_leaves_other_keys_alone() {
+        let mut held = HeldShortcut::default();
+        held.held_since_focus(press(crate::input::KeyCode::KeyN, "n", "n").physical);
+        let w = press(crate::input::KeyCode::KeyW, "w", "w");
+        assert!(!held.swallows(&w));
+        let mut runs = 0;
+        held.run(&w, keymap::Action::CloseTab, || { runs += 1; true });
+        assert_eq!(runs, 1);
     }
 
     #[test]
