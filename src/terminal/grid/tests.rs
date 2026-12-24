@@ -4057,6 +4057,19 @@ fn osc8_link_continues_on_the_adjacent_row() {
 /// Bytes of one read, and the size the terminal is given before it.
 type Chunk = (Vec<u8>, Option<(usize, usize)>);
 
+/// The main screen and scrollback, oldest row first, with the wrap flags. The
+/// rest of the ring is never read, and holds no defined content: after ED 3,
+/// Linux zeroes whichever pages of it the allocation happens to cover.
+fn main_rows(g: &Grid) -> (Vec<Cell>, Vec<bool>) {
+    let (mut cells, mut wrapped) = (Vec::new(), Vec::new());
+    for i in 0..g.history + g.rows {
+        let p = (g.top + g.cap - g.history + i) % g.cap;
+        cells.extend_from_slice(&g.cells[p * g.cols..(p + 1) * g.cols]);
+        wrapped.push(g.wrapped[p]);
+    }
+    (cells, wrapped)
+}
+
 /// `feed_byte` applies each color change to the cells at once, so it says what
 /// `feed_bytes`, which may collect them, has to end up with.
 fn assert_recolors_like_bytewise(cols: usize, rows: usize, chunks: &[Chunk]) {
@@ -4075,7 +4088,7 @@ fn assert_recolors_like_bytewise(cols: usize, rows: usize, chunks: &[Chunk]) {
             slow.feed_byte(&mut slow_parser, b);
         }
         let at = || format!("chunk {i}: {:?}", String::from_utf8_lossy(chunk));
-        assert!(fast.cells == slow.cells, "cells differ after {}", at());
+        assert!(main_rows(&fast) == main_rows(&slow), "cells differ after {}", at());
         assert!(fast.alt == slow.alt, "alternate screen differs after {}", at());
         assert_eq!(fast.palette_override, slow.palette_override, "{}", at());
         assert_eq!(fast.response, slow.response, "{}", at());
