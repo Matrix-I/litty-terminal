@@ -58,8 +58,9 @@ was not checked.
 - [x] **D2** — RV-18: when the Linux binary passes 5,000,000 bytes, shrink or
   drop `naga` (custom shaders, about 1.4 MB), or raise the budget?
   Not needed (2026-12-23): shrinking `naga` with `opt-level = "s"` was enough.
-- [ ] **D3** — RV-16: answer an OSC 52 read with an empty reply, or stop
+- [x] **D3** — RV-16: answer an OSC 52 read with an empty reply, or stop
   advertising `Ms`? Reading the clipboard stays refused either way.
+  Decided 2026-12-24 (maintainer): answer with an empty reply.
 - [x] **D4** — RV-20: when a deleted entry belongs to another shell's history
   file, only report it, or delete it there too? Editing only the active
   shell's file was a deliberate choice (`docs/plans/0.5.0.md`).
@@ -201,9 +202,11 @@ was not checked.
   Homebrew programs; the terminfo macOS ships has no REP.
   Merged 2026-12-23 (#208). Known limit: with autowrap off, one cell can stay
   empty at the last column.
-- [ ] **RV-16** (Low, S, **needs decision D3**, unconfirmed) — an OSC 52 read
+- [x] **RV-16** (Low, S, **needs decision D3**, unconfirmed) — an OSC 52 read
   is dropped silently (`src/terminal/grid/perform.rs:419`) while XTGETTCAP
   advertises `Ms`; Neovim over SSH may wait for a timeout. Neovim not run.
+  Fixed 2026-12-24 (`fix/osc52-read`), with D3: a read gets an empty reply. It
+  echoes one valid target character at most, because Neovim matches no more.
 
 ## 6. macOS IME position
 
