@@ -138,11 +138,58 @@ pub(super) fn lossy_join(parts: &[&[u8]], max: usize) -> String {
     String::from_utf8_lossy(&joined).chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
+/// The host and the still percent-encoded path of `file://host/path`.
+pub(super) fn split_file_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("file://")?;
+    Some(rest.split_at(rest.find('/')?))
+}
+
+/// Whether the host of a `file://` URI names a machine called `local` (empty
+/// when unknown). Short and full names match, as fish sends the short one and
+/// macOS moves between `Mac`, `Mac.local` and `mac.lan` with the network; two
+/// names that both carry a domain of several labels must be equal.
+pub(super) fn host_matches(host: &str, local: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || (!local.is_empty() && host.eq_ignore_ascii_case(local)) {
+        return true;
+    }
+    let (name, domain) = host.split_once('.').unwrap_or((host, ""));
+    let (local_name, local_domain) = local.split_once('.').unwrap_or((local, ""));
+    name.eq_ignore_ascii_case(local_name)
+        && (domain.is_empty() || local_domain.is_empty() || !(domain.contains('.') || local_domain.contains('.')))
+}
+
+/// Whether the host of a `file://` URI is this machine. Shells read the name
+/// once, when they start, so both the name first seen here and the current one
+/// count. Neither read allocates or looks anything up on the network.
+pub(super) fn is_local_host(host: &str) -> bool {
+    static FIRST: std::sync::OnceLock<HostName> = std::sync::OnceLock::new();
+    host_matches(host, FIRST.get_or_init(HostName::read).as_str()) || host_matches(host, HostName::read().as_str())
+}
+
+/// This machine's name as `gethostname` reports it (what `ls --hyperlink` and
+/// shell integrations put in `file://` URIs), or "" if it cannot be read.
+struct HostName([u8; 256]);
+
+impl HostName {
+    fn read() -> Self {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid for `buf.len()` bytes; gethostname NUL-terminates within it or fails.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            buf = [0; 256];
+        }
+        Self(buf)
+    }
+
+    fn as_str(&self) -> &str {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        std::str::from_utf8(&self.0[..len]).unwrap_or_default()
+    }
+}
+
 /// Extract the path from an OSC 7 payload (`file://host/percent%20encoded/path`).
+/// The caller checks the host.
 pub(super) fn parse_osc7_path(payload: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(payload).ok()?;
-    let rest = s.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
+    let (_, path) = split_file_uri(std::str::from_utf8(payload).ok()?)?;
     let mut out = Vec::with_capacity(path.len());
     let bytes = path.as_bytes();
     let mut i = 0;
