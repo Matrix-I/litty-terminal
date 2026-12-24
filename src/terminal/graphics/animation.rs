@@ -66,9 +66,9 @@ pub(super) struct Animation {
 }
 
 impl Image {
-    pub(super) fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+    pub(super) fn new(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
         let anim = Animation { root_gap: DEFAULT_GAP, ..Animation::default() };
-        Image { key: next_key(), width, height, rgba: rgba.into(), auto: false, alt: false, frames: Vec::new(), anim }
+        Image { key: next_key(), width, height, rgba, auto: false, alt: false, frames: Vec::new(), anim }
     }
 
     pub(super) fn frame_count(&self) -> usize {

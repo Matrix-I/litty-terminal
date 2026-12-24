@@ -129,7 +129,7 @@ pub(crate) type KittyResult = Result<KittyPixels, String>;
 
 pub(crate) enum KittyPixels {
     /// Width, height and RGBA of a transmitted image.
-    Image(u32, u32, Vec<u8>),
+    Image(u32, u32, Arc<[u8]>),
     Frame(ComposedFrame),
 }
 
@@ -137,7 +137,7 @@ impl KittyJob {
     pub(crate) fn run(self) -> (KittyCommand, KittyResult) {
         let KittyJob { mut cmd, work } = self;
         let result = match work {
-            KittyWork::Decode(data) => decode_kitty(&cmd, &data).map(|(w, h, rgba)| KittyPixels::Image(w, h, rgba)),
+            KittyWork::Decode(data) => decode_kitty(&cmd, &data).map(|(w, h, rgba)| KittyPixels::Image(w, h, rgba.into())),
             KittyWork::Frame(data, base) => {
                 if cmd.width == 0 { cmd.width = base.width; }
                 if cmd.height == 0 { cmd.height = base.height; }

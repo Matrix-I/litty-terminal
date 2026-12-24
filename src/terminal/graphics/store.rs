@@ -125,12 +125,16 @@ impl Store {
     }
 
     /// Store an image under `id` (0 = pick one), replacing an older one.
-    pub fn insert(&mut self, id: u32, width: u32, height: u32, rgba: Vec<u8>) -> u32 {
+    ///
+    /// This runs under the grid lock: a decoded image comes as an `Arc` made
+    /// by its job, so that nothing is copied here.
+    pub fn insert(&mut self, id: u32, width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> u32 {
         let is_auto = id == 0;
         let id = if is_auto { self.auto_id() } else { id };
         self.remove_image(id, false);
+        let rgba = rgba.into();
         // Reject a single root frame above the store limit up front without
-        // wiping existing images or converting `Vec<u8>` into `Arc<[u8]>`.
+        // wiping existing images.
         if rgba.len() > STORE_LIMIT {
             return id;
         }
