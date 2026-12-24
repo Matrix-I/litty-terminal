@@ -330,7 +330,7 @@ impl App {
         if s.history_search.is_open {
             if btn_state == ButtonState::Pressed
                 && let Some((x0, y0, popup_w, popup_h, visible_rows)) =
-                    s.renderer.history_popup_geometry(&s.history_search.view())
+                    s.renderer.history_popup_geometry(&s.history_search.view(), s.bands())
                 {
                     let bands = s.bands();
                     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
@@ -587,7 +587,7 @@ impl App {
             }
         let lines = s.pointer.wheel_scroll.push(amount, unit, target, precise);
         if s.history_search.is_open {
-            let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
+            let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).map_or(10, |g| g.4);
             if lines > 0 {
                 for _ in 0..lines.abs() {
                     s.history_search.select_prev();

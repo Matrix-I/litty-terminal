@@ -107,7 +107,7 @@ fn history_chord(platform: keymap::Platform, keybinds: &[(keymap::Trigger, keyma
 /// Keys the popup does not use never reach the shell, apart from a `text:`
 /// binding on an `Alt` or `Cmd` chord (`Pass`). `unshifted` matches keybinds.
 pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Key, m: keymap::Mods) -> HistoryKey {
-    let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view()).map_or(10, |g| g.4);
+    let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).map_or(10, |g| g.4);
     let hs = &mut s.history_search;
     match history_bar_command(key, m) {
         HistoryCmd::Accept { run } => {

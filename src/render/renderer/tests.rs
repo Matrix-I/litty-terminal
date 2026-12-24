@@ -405,7 +405,7 @@ fn a_preedit_in_the_history_bar_is_drawn_and_cleared() {
         filtered: &[],
         notice: None,
     };
-    let geometry = ui::history_popup::geometry(COLS, ROWS).unwrap();
+    let geometry = ui::history_popup::geometry(COLS, 0, ROWS).unwrap();
     let mut instances = vec![Instance::default(); COLS * ROWS];
     let mut render = |preedit: &str| {
         let mut dirty = ui::DirtyRows::NONE;
@@ -482,7 +482,7 @@ fn the_history_notice_stays_inside_the_popup() {
     let notice = "Not found in the files Litty reads; your shell may save it";
     let padded = format!(" {notice} ");
     for (cols, shown) in [(30, 25), (100, padded.len())] {
-        let geometry = ui::history_popup::geometry(cols, ROWS).unwrap();
+        let geometry = ui::history_popup::geometry(cols, 0, ROWS).unwrap();
         let mut frame = |notice| {
             let view = crate::render::HistoryView {
                 is_open: true, query: "ls", selected: 0, scroll_offset: 0,
@@ -953,7 +953,7 @@ mod custom_shader_pixels {
                     let (x, y, w) = ui::search_box::geometry(cols, 0, rows).expect("find box fits");
                     (x, y, w, 3)
                 } else if shown.history {
-                    let (x, y, w, h, _) = ui::history_popup::geometry(cols, rows).expect("history popup fits");
+                    let (x, y, w, h, _) = ui::history_popup::geometry(cols, 0, rows).expect("history popup fits");
                     (x, y, w, h)
                 } else if shown.inspector {
                     ui::inspector::geometry(&lines("Inspector"), cols, 0, rows).expect("inspector fits")
@@ -1231,11 +1231,10 @@ mod custom_shader_pixels {
             assert!(failed.is_empty(), "{failed:#?}");
         }
 
-        /// The history popup of a short window starts in the tab strip row,
-        /// which under a title bar is the second band: the image is cut
-        /// where the popup's cells are drawn and nowhere else.
+        /// The history popup of a short window starts right below the bands:
+        /// the image is cut where the popup's cells are drawn and nowhere else.
         #[test]
-        fn an_image_is_cut_where_a_history_popup_reaching_the_tab_strip_is_drawn() {
+        fn an_image_is_cut_where_a_history_popup_below_the_bands_is_drawn() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
             let mut stage = Stage::new();
             let (cw, ch) = stage.renderer.cell_size();
@@ -1249,10 +1248,8 @@ mod custom_shader_pixels {
                 stage.renderer.set_titlebar(titlebar);
                 let (cols, rows) = stage.renderer.grid_size_for_tabs(bands);
                 (stage.cols, stage.rows) = (cols, rows);
-                // The popup is placed by the window's rows, not the instance grid's.
-                let (_, window_rows) = stage.renderer.grid_size();
-                let (x0, y0, w, h, _) = ui::history_popup::geometry(cols, window_rows).expect("history popup fits");
-                assert_eq!(y0, 1, "the popup starts in the strip's instance row");
+                let (x0, y0, w, h, _) = ui::history_popup::geometry(cols, bands, rows + bands).expect("history popup fits");
+                assert_eq!(y0, bands, "the popup starts in the first row below the bands");
                 let shown = Shown { tabs: true, titlebar, history: true, ..Shown::default() };
                 let [got, want, closed] = [
                     (image(1, 0, cols, rows, 0), shown),
@@ -1268,11 +1265,7 @@ mod custom_shader_pixels {
                 stage.draw(&panes, shown);
                 let (left, pane_top) = stage.renderer.cell_origin_px(0, 0, bands);
                 let (left, pane_top) = (left as usize, pane_top as usize);
-                // The strip's band is two rows high, under the padding and, if
-                // there is one, the title bar's band. Every later row is one high.
-                let pad = pane_top - 2 * ch * bands;
-                let box_top = if bands == 2 { pad + 2 * ch } else { pane_top };
-                let box_bottom = pad + (y0 + h + bands) * ch;
+                let (box_top, box_bottom) = (pane_top, pane_top + h * ch);
                 let across = left + x0 * cw..left + (x0 + w) * cw;
                 let (mut inside, mut outside) = (0, 0);
                 for y in 0..height {
@@ -1286,14 +1279,9 @@ mod custom_shader_pixels {
                     }
                 }
                 assert_eq!((inside, outside), (0, 0), "{bands} bands: image pixels in the box, cut pixels outside it");
-                // No image reaches the strip's band, so its pixels cannot tell
-                // where the cut starts there: compare it with what the popup drew.
-                if bands == 2 {
-                    let changed: Vec<usize> = (0..pane_top)
-                        .filter(|&y| across.clone().any(|x| want[(y * WIDTH + x) * 4..][..4] != closed[(y * WIDTH + x) * 4..][..4]))
-                        .collect();
-                    assert!(!changed.is_empty() && changed.iter().all(|&y| y >= box_top), "popup drawn at {changed:?}, expected from {box_top}");
-                }
+                let over_bands = (0..pane_top)
+                    .any(|y| across.clone().any(|x| want[(y * WIDTH + x) * 4..][..4] != closed[(y * WIDTH + x) * 4..][..4]));
+                assert!(!over_bands, "{bands} bands: the popup is drawn over a band");
                 let cut = [across.start, box_top, across.len(), box_bottom - box_top].map(|v| v as u32);
                 assert_eq!(stage.renderer.covers.iter().map(|c| c.rect).collect::<Vec<_>>(), [cut], "{bands} bands");
             }
@@ -1387,8 +1375,8 @@ mod custom_shader_pixels {
             assert!(failed.is_empty(), "left over from the old size: {failed:#?}");
         }
 
-        /// Under two bands the history popup of a short window reaches a row
-        /// past the grid; closing it must take that row away too.
+        /// Closing the history popup of a short window under two bands must
+        /// take all of it away.
         #[test]
         fn a_history_popup_closed_under_two_bands_leaves_nothing_behind() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
@@ -1468,6 +1456,52 @@ mod custom_shader_pixels {
             assert!(!stage.renderer.take_glyph_redraw(), "a frame was asked for");
             assert!(!render(&mut stage, &panes, &search, &[1]), "an unchanged window drew again");
             assert!(stage.renderer.atlas.take_evicted(), "the size label still evicts after the repair");
+        }
+
+        /// The popup stays inside the grid below the title bar and the tab
+        /// strip, and `history_popup_geometry` (mouse, scrolling) says what is
+        /// drawn.
+        #[test]
+        fn the_history_popup_fits_the_grid_below_the_bands() {
+            use crate::terminal::history::MatchResult;
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (_, ch) = stage.renderer.cell_size();
+            let items: VecDeque<String> = (0..40).map(|i| format!("command {i}")).collect();
+            let filtered: Vec<MatchResult> =
+                (0..40).map(|item_index| MatchResult { item_index, score: 0, match_indices: vec![0] }).collect();
+            let history = HistoryView {
+                is_open: true, query: "c", selected: 0, scroll_offset: 0,
+                sort_mode: SortMode::Relevance, items: &items, filtered: &filtered, notice: None,
+            };
+            let titles = ["one".to_string(), "two".to_string()];
+            let mut failed = Vec::new();
+            for (window_rows, bands) in [9, 12, 14, 24].into_iter().flat_map(|h| [(h, 0), (h, 1), (h, 2)]) {
+                stage.resize(WIDTH, window_rows * ch as usize + 8);
+                stage.renderer.set_titlebar(bands == 2);
+                let (cols, rows) = stage.renderer.grid_size_for_tabs(bands);
+                (stage.cols, stage.rows) = (cols, rows);
+                let panes = stage.full_pane("\x1b[?25l");
+                let tabs = (bands > 0).then(|| TabBarView { titlebar: bands == 2, ..TabBarView::new(&titles, 0) });
+                stage.renderer.invalidate();
+                assert!(stage.renderer.render_panes(&panes, tabs, None, true, Some(history), &SearchBar::new(), "", None, &[], &[]));
+
+                let (_, y0, _, h, visible) = stage.renderer.history_popup_geometry(&history, bands).expect("popup fits");
+                let grid: Vec<_> = stage.renderer.instances.as_slice()[..cols * (rows + bands)].chunks(cols).collect();
+                // The popup's own backgrounds, plain and selected.
+                let drawn: Vec<usize> = (0..grid.len())
+                    .filter(|&r| grid[r].iter().any(|i| [0x1819_2490, 0x3134_4C90].contains(&i.bg)))
+                    .collect();
+                // Each entry has one matched character in the match color.
+                let entries = grid.iter().filter(|row| row.iter().any(|i| i.fg == 0xF9E2_AF80)).count();
+                if y0 < bands || y0 + h > rows + bands || drawn != (y0..y0 + h).collect::<Vec<_>>() || entries != visible {
+                    failed.push(format!(
+                        "{window_rows} rows, {bands} bands: popup {y0}..{} of {bands}..{}, drawn {drawn:?}, {entries} of {visible} entries",
+                        y0 + h, rows + bands,
+                    ));
+                }
+            }
+            assert!(failed.is_empty(), "{failed:#?}");
         }
 
         #[test]

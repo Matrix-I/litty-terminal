@@ -675,11 +675,15 @@ Found while doing group 13:
   are rebuilt and the overlays redrawn in the same frame, at most twice.
   Content that never fits keeps wrong glyphs and asks for no frame. Run on
   macOS only.
-- [ ] **RV-115** (Low, S, code) — the history popup is sized by the window's
+- [x] **RV-115** (Low, S, code) — the history popup is sized by the window's
   rows, not the grid's (`history_popup_geometry`,
   `src/render/renderer/mod.rs`): in a short window with the Linux title bar and
   the tab strip it runs one row past the grid, and its top row is drawn over
   the strip without the popup's background. Found while fixing RV-113.
+  Fixed 2026-12-24 (`fix/atlas-popup`): the popup is sized by the grid's rows
+  and starts below the bands. It needs 7 grid rows, bands included (before: 7
+  window rows), so a window that short under one or two bands shows none. Not run on Linux; mouse clicks in the popup not
+  tried in the app.
 
 ## 13. Improvements
 
