@@ -16,8 +16,10 @@ use std::borrow::Cow;
 use crate::terminal::regex_lite::find_literal_cs;
 
 type RedactPass = fn(&str) -> Option<(String, usize)>;
-/// Start and end of what is replaced.
-type Replacement = (usize, usize);
+/// Start and end of a name.
+type NameSpan = (usize, usize);
+/// Start and end of what is replaced, and the name of it if it can be code.
+type Replacement = (usize, usize, Option<NameSpan>);
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
 const SECRET_MARKER: &str = "[REDACTED:secret]";
@@ -30,20 +32,30 @@ const AWS_SECRET_LEN: usize = 40;
 const MAX_PAIR_NAME: usize = 64;
 
 /// `text` with every recognised secret replaced by `[REDACTED:kind]`, and how
-/// many replacements were made. Unchanged text is returned without copying.
+/// many replacements were made. Unchanged text is returned without copying. Ordinary
+/// code after a secret name comes back at the end (`is_code_value`).
 pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
-    let (out, count) = redact_most(text);
-    run_passes(out, count, &[redact_annotated_and_emphasized])
+    let unmarked = break_code_markers(text);
+    let (out, count) = redact_most(&unmarked);
+    match run_passes(out, count, &[redact_annotated_and_emphasized]) {
+        (_, 0) => (Cow::Borrowed(text), 0),
+        (out, count) => (Cow::Owned(restore_code(out).into_owned()), count),
+    }
 }
 
 /// [`redact`] without rule 8, for text that is redacted in more than one form. That rule
 /// comes last, as [`redact_rest`]: a value it removes can hold what others look for.
+///
+/// What this, [`redact_first`] and [`redact_rest`] return still has ordinary code behind
+/// markers. [`break_code_markers`] comes before them, [`restore_code`] after all forms: the
+/// quote in `&'static str` could else pair with another one in the next form, and what one
+/// rule takes for code can be a part of the value of another.
 pub fn redact_most(text: &str) -> (Cow<'_, str>, usize) {
     let (out, count) = redact_first(text);
     run_passes(out, count, &[redact_other_assignments])
 }
 
-/// Rule 8 alone.
+/// Rule 8 alone. The text can hold code markers, see [`redact_most`].
 pub fn redact_rest(text: &str) -> (Cow<'_, str>, usize) {
     run_passes(Cow::Borrowed(text), 0, &[redact_annotated_and_emphasized])
 }
@@ -59,7 +71,7 @@ fn run_passes<'a>(mut text: Cow<'a, str>, mut count: usize, passes: &[RedactPass
 }
 
 /// [`redact_most`] without rule 7, for the same reason: what that removes can be the start
-/// of a longer value in the next form.
+/// of a longer value in the next form. The text can hold code markers too.
 pub fn redact_first(text: &str) -> (Cow<'_, str>, usize) {
     let passes: [RedactPass; 6] = [
         redact_private_keys,
@@ -414,6 +426,9 @@ fn assigned_name_end(text: &str, start: usize, end: usize) -> Option<usize> {
 /// inside it starts where it ends: that value is replaced as well.
 ///
 /// The marker of rule 4 counts as an unquoted name, since it can stand for one.
+///
+/// `is_code_value` names the bare values that stay. They get a marker too, one that
+/// [`restore_code`] turns back.
 fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut spans: Vec<Replacement> = Vec::new();
@@ -440,14 +455,14 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
             if is_marker || has_secret_keyword(&bytes[key_start..key_end]) {
                 let first_unread = read_end.max(if is_marker { marker_resume } else { resume });
                 let resume = if is_marker { &mut marker_resume } else { &mut resume };
-                let mut replace = |start: usize, end: usize| {
-                    let last_copy = spans.last().map_or(0, |&(_, end)| end);
+                let mut replace = |start: usize, end: usize, name: Option<NameSpan>| {
+                    let last_copy = spans.last().map_or(0, |&(_, end, _)| end);
                     // Rule 6 does not see a key id that goes with the value.
                     let has_key = start >= last_copy && text[start..end].contains(AWS_MARKER);
                     let before = if has_key { aws_secret_before(bytes, last_copy, start) } else { None };
                     let after = aws_secret_after_value(bytes, start, end);
                     for (start, end) in before.into_iter().chain([(start, end)]).chain(after) {
-                        add_replacement(&mut spans, (start, end));
+                        add_replacement(&mut spans, (start, end, name));
                     }
                 };
                 let quoted_name = quoted_name_value_start(bytes, key_start, key_end, is_marker);
@@ -455,12 +470,13 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     && let Some(end) = quoted_value_end(text, start, bytes[start] == b'\\')
                     && !is_replaced(&text[start..end])
                 {
-                    replace(start, end);
+                    replace(start, end, None);
                 }
                 // Comparing with `resume` before parsing keeps the scan linear: names in
                 // one long value would each parse it to its end. The end of that value
                 // can still be the opening quote of the next one: in
                 // `"token:"; password="..."` it pairs with the quote after `token:`.
+                let name = (!is_marker && quoted_name.is_none()).then_some((key_start, key_end));
                 if let Some(start) = assigned_value_start(bytes, key_end)
                     && start + opening_quote_len(&bytes[start..]) >= *resume
                 {
@@ -468,7 +484,7 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     if let Some(end) = full_end
                         && !is_replaced(&text[start..end])
                     {
-                        replace(start, end);
+                        replace(start, end, name);
                     }
                     if key_start >= *resume {
                         *resume = plain_end.unwrap_or(*resume);
@@ -481,7 +497,7 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 {
                     read_end = value_read_end;
                     if !is_replaced(&text[start..end]) {
-                        replace(start, end);
+                        replace(start, end, name);
                     }
                 }
             }
@@ -497,18 +513,20 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
 /// Adds a replacement to `spans`, which are in order. It becomes one with all it overlaps:
 /// it can end after them, and also start before them. One that it does not reach stays
 /// apart, since text between the two is not a part of either.
-fn add_replacement(spans: &mut Vec<Replacement>, (mut start, mut end): Replacement) {
-    let later = spans.iter().rev().take_while(|&&(later_start, _)| later_start >= end).count();
+fn add_replacement(spans: &mut Vec<Replacement>, (mut start, mut end, mut name): Replacement) {
+    let later = spans.iter().rev().take_while(|&&(later_start, ..)| later_start >= end).count();
     let later = spans.split_off(spans.len() - later);
-    while let Some((last_start, last_end)) = spans.pop_if(|&mut (_, last_end)| start < last_end) {
-        start = start.min(last_start);
+    while let Some((last_start, last_end, last_name)) = spans.pop_if(|&mut (_, last_end, _)| start < last_end) {
+        if last_start <= start {
+            (start, name) = (last_start, last_name);
+        }
         end = end.max(last_end);
     }
-    spans.push((start, end));
+    spans.push((start, end, name));
     spans.extend(later);
 }
 
-/// `text` with a marker for each of `spans`, and their number.
+/// `text` with a marker for each of `spans`, and how many of them were no code.
 fn replace_all(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
     if spans.is_empty() {
         return None;
@@ -516,14 +534,66 @@ fn replace_all(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
     let mut out = String::with_capacity(text.len());
     let mut last_copy = 0;
     let mut hits = 0;
-    for &(start, end) in spans {
+    for &(start, end, name) in spans {
         out.push_str(&text[last_copy..start]);
-        out.push_str(value_marker(&text[start..end]));
-        hits += 1;
+        if name.is_some_and(|name| is_code_value(text, name, start, end)) {
+            push_code_marker(&mut out, &text[start..end]);
+        } else {
+            out.push_str(value_marker(&text[start..end]));
+            hits += 1;
+        }
         last_copy = end;
     }
     out.push_str(&text[last_copy..]);
     Some((out, hits))
+}
+
+/// Stands for a bare value that is ordinary code while the rules run: to them it is a
+/// value that was replaced. The letters after it are the text, two for each byte.
+const CODE_MARKER: &str = "[REDACTED:keep-";
+
+fn push_code_marker(out: &mut String, code: &str) {
+    out.push_str(CODE_MARKER);
+    for b in code.bytes() {
+        out.push(char::from(b'a' + b / 16));
+        out.push(char::from(b'a' + b % 16));
+    }
+    out.push(']');
+}
+
+/// `text` without the markers of code that were typed: they become unknown ones.
+pub fn break_code_markers(text: &str) -> Cow<'_, str> {
+    if text.contains(CODE_MARKER) { Cow::Owned(text.replace(CODE_MARKER, "[REDACTED:kept-")) } else { Cow::Borrowed(text) }
+}
+
+/// `text` with the code that the rules put behind markers.
+pub fn restore_code(text: Cow<'_, str>) -> Cow<'_, str> {
+    let mut parts = text.split(CODE_MARKER);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    if out.len() == text.len() {
+        return text;
+    }
+    for part in parts {
+        let code = part.split_once(']').and_then(|(letters, rest)| Some((decode_code(letters)?, rest)));
+        if let Some((code, rest)) = code {
+            out.push_str(&code);
+            out.push_str(rest);
+        } else {
+            out.push_str(CODE_MARKER);
+            out.push_str(part);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn decode_code(letters: &str) -> Option<String> {
+    let (pairs, rest) = letters.as_bytes().as_chunks::<2>();
+    let half = |b: u8| b.checked_sub(b'a').filter(|half| *half < 16);
+    let bytes: Option<Vec<u8>> = pairs.iter().map(|&[high, low]| Some(half(high)? * 16 + half(low)?)).collect();
+    // A typed marker can still come out of an escape: no quote or control character does.
+    String::from_utf8(bytes?)
+        .ok()
+        .filter(|code| rest.is_empty() && code.bytes().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\')))
 }
 
 /// Rule 6: the second half of a pair whose first half rule 2 or 3 replaced, as in
@@ -684,9 +754,9 @@ fn replace_named_values(
         if let Some((start, end)) = find(key_start, key_end)
             && !is_replaced(&text[start..end])
         {
-            add_replacement(&mut spans, (start, end));
-            if let Some(pair) = aws_secret_after_value(bytes, start, end) {
-                add_replacement(&mut spans, pair);
+            add_replacement(&mut spans, (start, end, None));
+            if let Some((start, end)) = aws_secret_after_value(bytes, start, end) {
+                add_replacement(&mut spans, (start, end, None));
             }
             // A bare value can hold a name whose value starts behind it. No name in another
             // value is looked at, which keeps the scan linear.
@@ -713,7 +783,9 @@ fn replaced_name_start(text: &str, start: usize, end: usize) -> Option<usize> {
         #[cfg(test)]
         crate::test_cost::charge(len + 1);
         if has_secret_keyword(&bytes[at..at + len])
-            && separated_value_start(bytes, at + len).is_some_and(|(value, _)| marker_len(&text[value..]).is_some())
+            && separated_value_start(bytes, at + len).is_some_and(|(value, _)| {
+                marker_len(&text[value..]).is_some() && !text[value..].starts_with(CODE_MARKER)
+            })
         {
             return Some(at);
         }
@@ -744,7 +816,13 @@ fn other_value(text: &str, key_start: usize, start: usize) -> Option<(usize, usi
                 && !bare[..len].contains(['(', '[', '{', '$'])
                 && !(start..end).any(|at| is_line_break(bytes, at))
                 && replaced_name_start(text, start, end).is_none();
-            if is_joined { Some((start, end)) } else { generated_value_end(&text[..end], start).map(|end| (start, end)) }
+            if is_joined {
+                return Some((start, end));
+            }
+            let value_end = generated_value_end(&text[..end], start)?;
+            // Code in a secret is a part of it.
+            let code = if value_end == end && text[end..].starts_with(CODE_MARKER) { marker_len(&text[end..]) } else { None };
+            Some((start, value_end + code.unwrap_or(0)))
         }
     }
 }
@@ -970,8 +1048,9 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize) -> Option
         crate::test_cost::charge(end.unwrap_or(bytes.len()) - start);
         return end.filter(|end| text[start + 1..end - 1].chars().nth(3).is_some()).map(|end| (start, end));
     }
-    let end = parse_assignment_value(text, start)?;
-    let has_digit = bytes[start..end].iter().any(u8::is_ascii_digit);
+    let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
+    // A number can be behind a marker for code.
+    let has_digit = bytes[start..end].iter().any(u8::is_ascii_digit) || text[start..end].contains(CODE_MARKER);
     let after = end + bytes[end..].iter().take_while(|&&b| b == b' ').count();
     #[cfg(test)]
     crate::test_cost::charge(after - start);
@@ -992,6 +1071,155 @@ fn has_secret_keyword(ident: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether `text[start..end]`, all that would be replaced after the unquoted `name`, is
+/// ordinary code and no secret. Its form alone never decides, since a PIN is a number too:
+/// a number is kept after the name of an amount (`token_count`), a boolean after that of a
+/// yes or no (`has_token`), the bare name of a type after both, and a position after a
+/// source file. Other types need no such name, but punctuation that shows they are one.
+fn is_code_value(text: &str, name: NameSpan, start: usize, end: usize) -> bool {
+    const MAX_LEN: usize = 256;
+    // An AWS secret in front of the name goes with its value.
+    if start < name.1 || end - start > MAX_LEN {
+        return false;
+    }
+    let (separator, code) = (&text.as_bytes()[name.1..start], &text[start..end]);
+    let name = &text.as_bytes()[name.0..name.1];
+    let value = code.trim_end_matches([',', ';', ')', ']', '}']);
+    // Not the `|` or `>` of a YAML block.
+    let is_typed = separator.trim_ascii() == b":";
+    is_number(value) && names_an_amount(name)
+        || matches!(value, "true" | "false") && names_a_condition(name)
+        || separator == b":" && names_a_source_file(name) && is_line_and_column(code)
+        || is_typed && is_type_name(value) && (names_an_amount(name) || names_a_condition(name))
+        || is_typed && (is_type(code) || is_static_type(code))
+}
+
+/// Whether `value` is a decimal number no longer than a time in milliseconds.
+fn is_number(value: &str) -> bool {
+    const MAX_DIGITS: usize = 13;
+    value.starts_with(|c: char| c.is_ascii_digit())
+        && value.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'.'))
+        && value.bytes().filter(|&b| b == b'.').count() <= 1
+        && value.bytes().filter(u8::is_ascii_digit).count() <= MAX_DIGITS
+}
+
+/// `name` without its last word, and that word: `token`, `count` of `token_count`, and
+/// the same of `tokenCount`.
+fn split_last_word(name: &[u8]) -> (&[u8], &[u8]) {
+    let is_separator = |b: u8| matches!(b, b'_' | b'-' | b'.');
+    let start = (1..name.len())
+        .rev()
+        .find(|&at| is_separator(name[at - 1]) || name[at].is_ascii_uppercase() && !name[at - 1].is_ascii_uppercase())
+        .unwrap_or(0);
+    let rest = &name[..start];
+    let without_separator = rest.split_last().filter(|&(&b, _)| is_separator(b)).map_or(rest, |(_, before)| before);
+    (without_separator, &name[start..])
+}
+
+fn is_one_of(word: &[u8], words: &[&str]) -> bool {
+    words.iter().any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+}
+
+/// Whether `name` is that of an amount, a size or a time: `token_count`, `maxTokens`.
+fn names_an_amount(name: &[u8]) -> bool {
+    const AMOUNTS: [&str; 24] = [
+        "count", "counts", "limit", "size", "length", "len", "index", "idx", "offset", "position", "total", "budget", "usage",
+        "ttl", "timeout", "lifetime", "duration", "age", "expiry", "expiration", "seconds", "secs", "ms", "bytes",
+    ];
+    const BEFORE_TOKENS: [&str; 10] =
+        ["max", "min", "num", "total", "used", "input", "output", "prompt", "completion", "cached"];
+    let (rest, last) = split_last_word(name);
+    let before = split_last_word(rest).1;
+    is_one_of(last, &AMOUNTS)
+        || is_one_of(last, &["tokens"]) && is_one_of(before, &BEFORE_TOKENS)
+        || is_one_of(last, &["in", "at"]) && is_one_of(before, &["expires"])
+}
+
+/// Whether `name` is that of a yes or no: `has_token`, `automountServiceAccountToken`,
+/// `password_required`.
+fn names_a_condition(name: &[u8]) -> bool {
+    const FIRST: [&str; 17] = [
+        "is", "has", "use", "uses", "enable", "disable", "require", "requires", "allow", "allows", "show", "hide", "should", "can",
+        "needs", "skip", "automount",
+    ];
+    const LAST: [&str; 6] = ["enabled", "disabled", "required", "valid", "expired", "allowed"];
+    let field = name.rsplit(|&b| b == b'.').next().unwrap_or(name);
+    let first_end = (1..field.len())
+        .find(|&at| matches!(field[at], b'_' | b'-') || field[at].is_ascii_uppercase() && !field[at - 1].is_ascii_uppercase())
+        .unwrap_or(field.len());
+    is_one_of(&field[..first_end], &FIRST) || is_one_of(split_last_word(field).1, &LAST)
+}
+
+fn names_a_source_file(name: &[u8]) -> bool {
+    const EXTENSIONS: [&str; 27] = [
+        "rs", "go", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "c", "h", "cc", "cpp", "hpp", "m", "mm", "java", "kt", "swift",
+        "rb", "php", "cs", "scala", "zig", "lua", "dart", "vue",
+    ];
+    let mut parts = name.rsplitn(2, |&b| b == b'.');
+    parts.next().is_some_and(|extension| is_one_of(extension, &EXTENSIONS)) && parts.next().is_some_and(|stem| !stem.is_empty())
+}
+
+/// Whether `word` is `12:5`, or `125` before the `:` or `)` of a compiler or stack trace.
+fn is_line_and_column(word: &str) -> bool {
+    let position = word.trim_end_matches([':', ')', ',', ';', '.']);
+    let parts = position.split(':').count();
+    position.split(':').all(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        && is_position(position)
+        && (parts == 2 || parts == 1 && word[position.len()..].starts_with([':', ')']))
+}
+
+fn is_type_name(word: &str) -> bool {
+    const TYPES: [&str; 48] = [
+        "String", "str", "string", "char", "bool", "boolean", "Boolean", "number", "int", "Int", "Integer", "float", "Float", "double",
+        "byte", "bytes", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+        "Option", "Vec", "Box", "Arc", "Rc", "Cow", "HashMap", "HashSet", "Optional", "List", "list", "Dict", "dict", "Set", "Map",
+        "Array", "Promise", "Sequence",
+    ];
+    TYPES.contains(&word)
+}
+
+/// Whether `word` is the start or all of a type: `Option<String>`, `[u8;`, `&str`. The
+/// name of a type alone could be a value: only `string;` or `str)` shows that it is code.
+fn is_type(word: &str) -> bool {
+    let mut names = word.split(|c| !is_word_char(c)).filter(|name| !name.is_empty()).peekable();
+    names.peek().is_some()
+        && names.all(is_type_name)
+        && word.bytes().all(|b| is_word_byte(b) || matches!(b, b'<' | b'>' | b'[' | b']' | b'&' | b'?' | b'|' | b',' | b';' | b')'))
+        && (word.contains(['<', '[', '&']) || word.ends_with([',', ';', ')']))
+}
+
+/// Whether `code` is `&'static`, `Option<&'static>,`, or goes on up to a later lifetime on the
+/// line, whose `'` looks like the end of a string: `&'static str, name: &'static`. All that
+/// is between them must read as code too, with no word that is not a type or, between
+/// two lifetimes and after a comma, the name of a parameter.
+fn is_static_type(code: &str) -> bool {
+    const LIFETIME: &str = "&'static";
+    let mut parts = code.split(LIFETIME);
+    let before = parts.next().unwrap_or_default();
+    let mut lifetimes_left = parts.clone().count();
+    (before.is_empty() || is_type(before))
+        && parts.all(|part| {
+            lifetimes_left -= 1;
+            let mut rest = part;
+            let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | ',' | ':' | '&' | '<' | '>' | '(' | ')' | '[' | ']' | ';');
+            while let Some(at) = rest.find(is_word_char) {
+                let word_len = rest[at..].find(|c| !is_word_char(c)).unwrap_or(rest.len() - at);
+                let (word, after) = rest[at..].split_at(word_len);
+                let is_parameter = lifetimes_left > 0 && part[..part.len() - rest.len() + at].ends_with(", ");
+                let is_name = is_parameter && after.starts_with(':') && !word.contains(|c: char| c.is_ascii_digit());
+                if !(is_type_name(word) || is_name) {
+                    return false;
+                }
+                rest = after;
+            }
+            !part.starts_with(is_word_char) && part.chars().all(is_code)
+        })
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// Where the value assigned to the unquoted name ending at `key_end` starts.
@@ -1321,6 +1549,7 @@ fn continues_with_string(text: &str, start: usize, at: usize, quote: usize) -> b
     if !quote_opens(&text[at + quote..], true)
         || matches!(head.last(), Some(b'(' | b'[' | b'{' | b','))
         || head.ends_with(SECRET_MARKER.as_bytes())
+        || ends_with_code_marker(head)
         || !head.is_empty() && head.iter().all(|&b| b == b'\\')
     {
         return false;
@@ -1331,6 +1560,13 @@ fn continues_with_string(text: &str, start: usize, at: usize, quote: usize) -> b
     };
     let name_start = name.iter().rposition(|&b| !is_ident_char(b)).map_or(0, |at| at + 1);
     !has_secret_keyword(&name[name_start..])
+}
+
+fn ends_with_code_marker(head: &[u8]) -> bool {
+    head.strip_suffix(b"]").is_some_and(|head| {
+        let letters = head.iter().rev().take_while(|b| b.is_ascii_lowercase()).count();
+        head[..head.len() - letters].ends_with(CODE_MARKER.as_bytes())
+    })
 }
 
 /// End of the `$(...)` at `start`, or of its line if it is never closed.
@@ -2935,6 +3171,151 @@ mod tests {
     }
 
     #[test]
+    fn numbers_booleans_types_and_positions_are_kept() {
+        for text in [
+            "--> src/token.rs:12:5\n",
+            "src/access_token.ts:1234:56: error TS1005",
+            "at parse (Token.java:125)",
+            "src/token.py:1234: warning",
+            "let token_count = 12345;",
+            "f(max_tokens=4096)",
+            "maxTokens: 16_384,",
+            "{ passwordMinLength: 1234.5 }",
+            "token_expires_in=86400",
+            "tokenExpiresAt: 1735689600000",
+            "automountServiceAccountToken: false",
+            "if self.has_password == true",
+            "require-password = true",
+            "passwordRequired: true,",
+            "struct A { token: &'static str, name: &'static str }",
+            "token: &'static str,",
+            "token: Option<&'static str>, name: &'static str",
+            "fn f(token: &str) -> bool {",
+            "password: Option<String>,",
+            "password: string;",
+            "key_token: [u8; 32]",
+            "def f(token: str, tokens: List[str]) -> bool:",
+            "**max_tokens:** 4096",
+            "let token_count: usize = 12345;",
+            "has_token: bool = false",
+            r#"{"at": "src/token.rs:12:5"}"#,
+            "token: &'static str, secret: &'static str, name: &'static str",
+            "[REDACTED:keep-a] [REDACTED:keep-cc] [REDACTED:keep-",
+        ] {
+            assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+        assert_eq!(
+            clean(r#"const TOKEN: &'static str = "FAKE VALUE";"#),
+            ("const TOKEN: &'static str = [REDACTED:secret];".into(), 1)
+        );
+    }
+
+    /// The name and the value decide together: neither is enough alone.
+    #[test]
+    fn a_value_that_can_be_a_secret_is_replaced_whatever_it_looks_like() {
+        const NAMES: [&str; 19] = [
+            "password", "token", "tokens", "API_KEY", "db.password", "pin_token", "otp-secret", "reset_token_id", "secretName",
+            "tokenaccount", "token_account", "count_password", "limit.token", "passwordHash", "has.token", "isolated_token",
+            "issuer_token", "token.txt", "secret.env",
+        ];
+        const VALUES: [&str; 13] = [
+            "4711", "123456", "12345678", "1234.5", "12_345", "0123456789012345678901", "deadbeef01", "true", "false", "hunter2",
+            "12:34", "String", "string",
+        ];
+        // Of a kind that is kept, but not of the kind that goes with the value.
+        const MIXED: [(&str, &[&str]); 5] = [
+            ("token_count", &["12345678901234", "0x12345678", "12345abc", "true", "12:34", "12345\\ FAKE", "12345\"FAKE\"", "1.2.3.4"]),
+            ("has_password", &["1234", "12345678", "truely", "hunter2", "true\"FAKE\"", "12:34"]),
+            ("token.rs", &["1234", "hunter2", "123456:7", "12:hunter2", "1:2:3", "true"]),
+            ("token", &["Token", "&'static", "FAKE<String>", "&hunter2", "Option<hunter2>"]),
+            ("token_limiter", &["12345"]),
+        ];
+        let rows = NAMES.iter().map(|name| (*name, VALUES.as_slice())).chain(MIXED);
+        for (name, values) in rows {
+            for (separator, value) in ["=", ":", " = ", ": ", ":\n  "].iter().flat_map(|s| values.iter().map(move |v| (s, v))) {
+                // A lifetime is a type only after a colon.
+                if *value == "&'static" && separator.contains(':') {
+                    continue;
+                }
+                for end in ["", " x", "\n", ",", ";"] {
+                    // With one of these behind it, the name of a type is one.
+                    if value.eq_ignore_ascii_case("string") && separator.contains(':') && !end.trim().is_empty() && end != " x" {
+                        continue;
+                    }
+                    let text = format!("{name}{separator}{value}{end}");
+                    let (out, hits) = clean(&text);
+                    assert!(hits == 1 && !out.contains(value), "{text} -> {out}");
+                }
+            }
+        }
+        for text in [
+            r#"token: &'static str = concat!("FAKE", 'x')"#,
+            "token: &'static str, /* FAKE2 */ name: &'static str",
+            "token: &'static str 'FAKE'",
+            "token=&'static FAKE' x",
+            "token: &'static str, FAKE, name: &'static str",
+            "token: &'static str, password: FAKE, name: &'static str",
+            "$config['password'] = FAKE2abc;tokens:string[]",
+            "API key: FAKE12345,tokens:string[]",
+            "password=FAKE,token_count:12345,FAKE",
+        ] {
+            assert!(!clean(text).0.contains("FAKE"), "{text} -> {}", clean(text).0);
+        }
+        // A name of a parameter stands between two lifetimes, after a comma and a blank.
+        for text in [
+            "API_KEY: |\n  &'static:correcthorse:",
+            "passwordRequired:\n  &'static;sk:correcthorse:",
+            "token: &'static str, correcthorse:'",
+            "token: &'static str;correcthorse: &'static str",
+            "token: >\n  Option<String>correcthorse;",
+        ] {
+            assert!(!clean(text).0.contains("correcthorse"), "{text} -> {}", clean(text).0);
+        }
+        // A block of YAML is text, whatever it looks like.
+        for block in ["|\n  string;", ">\n  Option<String>"] {
+            assert_eq!(clean(&format!("token: {block}")).1, 1, "{block}");
+        }
+        // Not between two lifetimes, so the `'` can be a quote.
+        for (text, rest) in [
+            ("token: &'static str, name: 'static x", " x"),
+            ("token: &'static str, name: &'stat x", " x"),
+            ("token: &'static str, name: &'staticx", ""),
+            ("token: &'staticx: &'static", ""),
+            ("token: &'static str, name: 'str y'", " y'"),
+        ] {
+            assert_eq!(clean(text), (format!("token: [REDACTED:secret]{rest}"), 1), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_typed_code_marker_is_not_taken_for_one_of_ours() {
+        check(&[
+            (r#"password=[REDACTED:keep-aa]"FAKE VALUE" x"#, "password=[REDACTED:secret] x", 1),
+            ("[REDACTED:keep-gigigigi] password=hunter2", "[REDACTED:kept-gigigigi] password=[REDACTED:secret]", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_long_type_that_is_kept_does_not_hide_the_value_after_it() {
+        for text in [
+            r#"token: Map<string,Map<string,Map<string,Array<Array<string>>>>> = "FAKE VALUE""#,
+            r#"token: Option<&'static str>, has_password: &'static [&'static str] = "FAKE VALUE""#,
+        ] {
+            let (out, _) = clean(text);
+            assert_eq!(out, text.replace("\"FAKE VALUE\"", SECRET_MARKER));
+        }
+    }
+
+    #[test]
+    fn code_in_the_value_of_another_name_does_not_split_it() {
+        check(&[
+            ("**Password:** Xtoken_count=12345 (old)", "**Password:** [REDACTED:secret] (old)", 1),
+            ("password: str = FAKE0123token_count:12345", "password: str = [REDACTED:secret]", 1),
+            ("API key: FAKE0123token_count:12345 x", "API key: [REDACTED:secret] x", 1),
+        ]);
+    }
+
+    #[test]
     fn a_new_kind_of_name_hides_no_less_than_the_names_in_its_value() {
         for text in [
             r"API key: password=abcd1234\ FAKETAIL x",
@@ -3014,6 +3395,11 @@ mod tests {
             "token: a =",
             "token: a = \"",
             "token: a, a, a, a, a, a, a, a",
+            "token: &'static str, ",
+            "token: &'static str",
+            "token:[u8;",
+            "token_count:12345",
+            "token.rs:12:5:",
             "**token:** a",
             "**token**: `",
             "**token**:a",
