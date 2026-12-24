@@ -963,9 +963,12 @@ Found in the fixes and reviews of 2026-12-24:
   `last_click_time` to `None` when `click` returns a command
   (`src/app/window_event.rs`).
   Fixed 2026-12-24 (`fix/history-small`), as described.
-- [ ] **RV-136** (Low, S, run) — the Ubuntu CI job installs Mesa from the apt
+- [x] **RV-136** (Low, S, run) — the Ubuntu CI job installs Mesa from the apt
   mirror inside its 8 minute limit (`.github/workflows/ci.yml`), so a slow
   mirror cancels the job; it happened on #279.
+  Fixed 2026-12-24 (`fix/misc-small`): the download gets three attempts of 120 s
+  before the unlimited install, and the Ubuntu job 12 minutes. Not run in CI
+  yet. Left: `apt-get update` and the `xdg-utils` install have no such limit.
 - [x] **RV-137** (Low, S, code) — OSC 7 refuses a path with 14 or more `;`
   (16 parameters or more, `src/terminal/grid/perform.rs`). The reason is gone
   since RV-118: the grid now gets all parts. Litty's own scripts encode `;`.
