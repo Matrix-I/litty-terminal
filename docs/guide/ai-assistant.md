@@ -23,32 +23,43 @@ Multi-step suggestions still require Enter for every command. Editing a pending 
 
 ## Redaction before sending
 
-Everything sent to the provider (queries, continuation output, scrollback the model requests, recorded executed commands and compaction requests) is first filtered. Matches are replaced with `[REDACTED:kind]` and the status line says how many were removed.
+The text sent to the provider is first filtered: queries, continuation output, scrollback the model requests, recorded executed commands, the working directory, the model's earlier replies and suggested commands when they are sent again, and compaction requests and their summaries. The reasoning, the web searches with their results, and the citations that a provider returns go back to it as they came, since they can be signed or encrypted. Matches are replaced with `[REDACTED:kind]`. The status line says how many were removed for the current question up to that request; what is removed later, from the final reply, and what a compaction removes is not shown.
+
+You see a reply and its suggested command unfiltered. The model later sees its own command with the marker in place of the secret.
 
 Covered:
 
-- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end; in terminal output, an end line without a start line before it also removes everything back to the previous key or the start of the output), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
-- **The other half of a key pair:** text joined to an AWS key id or a GitHub token by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`.
-- **Named values** of at least four characters, when the name contains password, passwd, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line.
+- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end of its text; in terminal output, an end line without a start line before it also removes everything back to the previous key or the start of the output), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
+- **The other half of a key pair:** text joined to an AWS key id or a GitHub token by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`, or that stands before the AWS key id in the same way. In a URL, `%3A` counts as `:`, and the text up to the next `&` goes.
+- **Named values** of at least four characters, when the name contains password, passwd, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line. A string in triple quotes can span lines.
+- **Names with a space:** `API key`, `access key` and `secret key`: quoted values, and unquoted ones that look generated, except addresses (`https://...` without a user name, `arn:...`).
 - **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line.
 - **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
-- **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated.
+- **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated. The name can also be an index (`config['password'] = ...`) or the first argument of `define(`, `setenv(` or `putenv(`.
+- **Compaction:** when a long chat is summarized, a private key without its end line is removed to the end of its message, and so is every later message with a line that looks like part of a key (40 or more characters of base64). Such later messages also go after a whole key that was removed.
 - **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
 
 Not covered, among others:
 
 - other secret shapes, short values, and values passed as `--flag value`
-- a piece from the middle of a private key, with neither its first nor its last line, and a key without its first line in a typed or recorded command
+- a piece from the middle of a private key, with neither its first nor its last line, and a key without its first line in a typed or recorded command or in a reply
+- when a long chat is compacted, a later message that holds only a short last line of a truncated private key
+- reasoning that a provider returns as plain text (`reasoning_content`)
 - quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
 - a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
 - strings in a call or an index (`token = decode("...")`), and unquoted list items after the first
 - the later lines of a quoted value that spans several lines
-- names with a space, such as `API KEY = ...`
+- other names with a space, such as `Token value: ...`, and letters only after `API key:`
+- names in an index without quotes (`$config[password] = ...`), and names in other calls, such as `set("token", "...")`
+- a string in triple quotes that is never closed, after its first line, and one that starts with a line break after an unquoted name and `:` (`password: """` and the value on the next line)
+- a secret joined before a GitHub token (`secret:ghp_...`), which cannot be told from a user name
 - the second of two strings joined into one value, when both hold a space
 - what follows a literal `\n`, `\r` or `\t` in a value that is more than one plain or quoted word after `=` or `:`
+- values in quotes that are escaped twice (`\\\"...\\\"`)
+- a name and its value in separate blocks of a reply
 - when a long chat is compacted, YAML blocks and lists that span several lines in the arguments of a tool call
 
-More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced. This is a bounded safety net, so do not rely on it for sensitive output.
+More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
 Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 

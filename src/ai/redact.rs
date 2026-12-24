@@ -28,6 +28,16 @@ const AWS_SECRET_LEN: usize = 40;
 /// `text` with every recognised secret replaced by `[REDACTED:kind]`, and how
 /// many replacements were made. Unchanged text is returned without copying.
 pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
+    let (out, count) = redact_first(text);
+    match redact_other_assignments(&out) {
+        Some((replaced, hits)) => (Cow::Owned(replaced), count + hits),
+        None => (out, count),
+    }
+}
+
+/// [`redact`] without its last rule, for text that is redacted in more than one form:
+/// what that rule removes can be the start of a longer value in the next form.
+pub fn redact_first(text: &str) -> (Cow<'_, str>, usize) {
     let mut out = Cow::Borrowed(text);
     let mut total_count = 0;
 
@@ -70,6 +80,8 @@ fn at_word_end(bytes: &[u8], i: usize) -> bool {
     i >= bytes.len() || !is_word_byte(bytes[i])
 }
 
+/// What replaces a private key.
+pub const KEY_MARKER: &str = "[REDACTED:private-key]";
 const KEY_BEGIN: &[u8] = b"-----BEGIN ";
 const KEY_END: &[u8] = b"-----END ";
 
@@ -79,7 +91,11 @@ fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, u
     const DASHES: &[u8] = b"-----";
 
     let mut pos = from;
+    #[cfg(test)]
+    crate::test_cost::charge(1);
     while let Some(off) = find_literal_cs(&bytes[pos..], marker) {
+        #[cfg(test)]
+        crate::test_cost::charge(off + marker.len());
         let start = pos + off;
         let label_start = start + marker.len();
         let label_len = bytes[label_start..]
@@ -92,6 +108,8 @@ fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, u
         }
         pos = label_end;
     }
+    #[cfg(test)]
+    crate::test_cost::charge(bytes.len() - pos);
     None
 }
 
@@ -140,6 +158,36 @@ pub fn restore_key_start(output: &str) -> Cow<'_, str> {
 
 /// Rule 1: `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`
 fn redact_private_keys(text: &str) -> Option<(String, usize)> {
+    replace_private_keys(text, true)
+}
+
+/// `text` with only those private keys replaced that have an end marker.
+pub fn redact_closed_keys(text: &str) -> Cow<'_, str> {
+    replace_private_keys(text, false).map_or(Cow::Borrowed(text), |(clean, _)| Cow::Owned(clean))
+}
+
+/// Start of the first `BEGIN` marker of a private key in `text`.
+pub fn private_key_start(text: &str) -> Option<usize> {
+    find_key_marker(text.as_bytes(), 0, KEY_BEGIN).map(|(start, _)| start)
+}
+
+/// Whether `text` holds a line that looks like the body of a private key: a long run
+/// of base64 with upper case, lower case and a digit. Few slashes tell it from a path.
+pub fn holds_key_line(text: &str) -> bool {
+    // PEM has 64 characters on a line and OpenSSH 70, some of which can be cut off.
+    const MIN_LEN: usize = 40;
+    // One character in 64 of base64 is a slash.
+    const MIN_CHARS_PER_SLASH: usize = 8;
+    text.as_bytes().split(|&b| !is_aws_secret_byte(b)).any(|run| {
+        run.len() >= MIN_LEN
+            && has_mixed_characters(run)
+            && run.iter().filter(|&&b| b == b'/').count() <= run.len() / MIN_CHARS_PER_SLASH
+    })
+}
+
+/// Text with a marker in it is replaced like any other: this rule runs first, so the
+/// marker is from an earlier call and says nothing about the key around it.
+fn replace_private_keys(text: &str, with_open: bool) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut pos = 0;
     let mut out: Option<String> = None;
@@ -148,16 +196,16 @@ fn redact_private_keys(text: &str) -> Option<(String, usize)> {
 
     while let Some((start, body_start)) = find_key_marker(bytes, pos, KEY_BEGIN) {
         // Up to the end marker, or to the end of the text without one.
-        let match_end = find_key_marker(bytes, body_start, KEY_END).map_or(bytes.len(), |(_, end)| end);
-
-        let matched = &text[start..match_end];
-        if !matched.contains("[REDACTED:") {
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buf.push_str(&text[last_copy..start]);
-            buf.push_str("[REDACTED:private-key]");
-            last_copy = match_end;
-            hits += 1;
-        }
+        let match_end = match find_key_marker(bytes, body_start, KEY_END) {
+            Some((_, end)) => end,
+            None if with_open => bytes.len(),
+            None => break,
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last_copy..start]);
+        buf.push_str(KEY_MARKER);
+        last_copy = match_end;
+        hits += 1;
         pos = match_end;
     }
 
@@ -383,15 +431,19 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                 let first_unread = read_end.max(if is_marker { marker_resume } else { resume });
                 let resume = if is_marker { &mut marker_resume } else { &mut resume };
                 let mut replace = |start: usize, end: usize| {
-                    if start < last_copy {
-                        last_copy = last_copy.max(end);
-                        return;
+                    // Rule 6 does not see a key id that goes with the value.
+                    let pair = aws_secret_after_value(bytes, start, end);
+                    for (start, end) in [Some((start, end)), pair].into_iter().flatten() {
+                        if start < last_copy {
+                            last_copy = last_copy.max(end);
+                            continue;
+                        }
+                        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        buf.push_str(&text[last_copy..start]);
+                        buf.push_str(value_marker(&text[start..end]));
+                        last_copy = end;
+                        hits += 1;
                     }
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    buf.push_str(&text[last_copy..start]);
-                    buf.push_str(SECRET_MARKER);
-                    last_copy = end;
-                    hits += 1;
                 };
                 let quoted_name = quoted_name_value_start(bytes, key_start, key_end, is_marker);
                 if let Some(start) = quoted_name
@@ -441,16 +493,19 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
 }
 
 /// Rule 6: the second half of a pair whose first half rule 2 or 3 replaced, as in
-/// `curl -u AKIA...:<secret>` or `https://ghp_...:<secret>@host`.
+/// `curl -u AKIA...:<secret>` or `https://ghp_...:<secret>@host`. An AWS secret
+/// access key can also stand before its key id.
 ///
-/// It runs last: before rule 5 it could take a name, as in `AKIA...:password="..."`,
-/// and leave the value of that name.
+/// It runs after rule 5: before it, it could take a name, as in
+/// `AKIA...:password="..."`, and leave the value of that name.
 fn redact_key_pairs(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
     let mut last_copy = 0;
     let mut hits = 0;
     let mut pos = 0;
+    // End of the previous key and of its second half.
+    let mut previous_end = 0;
 
     while let Some(off) = find_literal_cs(&bytes[pos..], b"[REDACTED:") {
         let key_start = pos + off;
@@ -459,17 +514,18 @@ fn redact_key_pairs(text: &str) -> Option<(String, usize)> {
             continue;
         };
         let key_end = key_start + marker.len();
+        let before = if marker == AWS_MARKER { aws_secret_before(bytes, previous_end, key_start) } else { None };
+        let after = joined_value(text, key_start, key_end).or_else(|| aws_secret_after(bytes, key_end));
         pos = key_end;
-        if let Some((start, end)) =
-            joined_value(text, key_start, key_end).or_else(|| aws_secret_after(bytes, key_end))
-        {
+        for (start, end) in before.into_iter().chain(after) {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[last_copy..start]);
             buf.push_str(SECRET_MARKER);
             last_copy = end;
             hits += 1;
-            pos = end;
+            pos = pos.max(end);
         }
+        previous_end = pos;
     }
 
     out.map(|mut buf| {
@@ -478,15 +534,28 @@ fn redact_key_pairs(text: &str) -> Option<(String, usize)> {
     })
 }
 
-/// The value joined to the key at `key_start..key_end` by `:` or `=` without a
-/// blank, which would be prose. A bare one ends like that of rule 5, or before the
-/// host of a URL. Ports, line numbers and paths are kept.
+/// The value joined to the key at `key_start..key_end` by `:`, `=` or the `%3A` of a
+/// URL without a blank, which would be prose. A bare one ends like that of rule 5, or
+/// before the host of a URL, and after `%3A` at the next parameter. Ports, line
+/// numbers and paths are kept.
 fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+    let (text, start) = match text.as_bytes()[key_end..] {
+        [b':' | b'=', ..] => (text, key_end + 1),
+        [b'%', b'3', b'A' | b'a', ..] => {
+            let start = key_end + b"%3A".len();
+            // Before the scan, or a long run of such pairs would be read for each of them.
+            if marker_len(&text[start..]).is_some() {
+                return None;
+            }
+            let is_end = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'&' | b'"' | b'\'');
+            let len = text.as_bytes()[start..].iter().position(is_end).unwrap_or(text.len() - start);
+            #[cfg(test)]
+            crate::test_cost::charge(len + 1);
+            (&text[..start + len], start)
+        }
+        _ => return None,
+    };
     let bytes = text.as_bytes();
-    if !matches!(bytes.get(key_end), Some(b':' | b'=')) {
-        return None;
-    }
-    let start = key_end + 1;
     let quote = opening_quote_len(&bytes[start..]);
     if quote > 0 {
         // The quote can also close a string: `"AKIA...:", "x"`.
@@ -512,6 +581,75 @@ fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
     (!is_path && !is_position(value)).then_some((start, end))
 }
 
+/// Rule 7: names that rule 5 does not know: with a space (`API key: ...`), as an index
+/// (`config['password'] = ...`) or as the argument of a call that sets a value
+/// (`define('DB_PASSWORD', ...)`). Only a value that is quoted or looks generated goes.
+/// It also takes the strings in triple quotes after any name.
+///
+/// It runs last, so it only adds to what the other rules remove: a value here can hold
+/// a name or a key id that they would no longer see.
+fn redact_other_assignments(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copy = 0;
+    let mut hits = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if !(at_word_start(bytes, i) && is_ident_char(bytes[i])) {
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        let key_end = bytes[i..].iter().position(|&b| !is_ident_char(b)).map_or(bytes.len(), |len| i + len);
+        i = key_end;
+        let value = if is_spaced_key(bytes, key_start, key_end) {
+            spaced_name_value(text, key_start, key_end)
+        } else if has_secret_keyword(&bytes[key_start..key_end]) {
+            set_name_value_start(bytes, key_start, key_end)
+                .and_then(|start| other_value(text, key_start, start))
+                .or_else(|| triple_quoted_value(text, key_start, key_end))
+        } else {
+            None
+        };
+        // No name in a value is looked at, which keeps the scan linear.
+        if let Some((start, end)) = value
+            && !is_replaced(&text[start..end])
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copy..start]);
+            buf.push_str(value_marker(&text[start..end]));
+            last_copy = end;
+            hits += 1;
+            i = end;
+        }
+    }
+
+    out.map(|mut buf| {
+        buf.push_str(&text[last_copy..]);
+        (buf, hits)
+    })
+}
+
+/// The value at `start` of a name of rule 7. A bare one ends before a marker, which
+/// rule 5 can have left in it.
+fn other_value(text: &str, key_start: usize, start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if let Some(end) = triple_quoted_end(text, start) {
+        return Some((start, end));
+    }
+    match bytes.get(start)? {
+        b'"' | b'\'' | b'\\' | b'[' | b'|' | b'>' => {
+            long_value(text, key_start, start, true).map(|(first, end, _)| (first, end))
+        }
+        _ => {
+            let bare = &text[start..parse_assignment_value(text, start)?];
+            let len = bare.find("[REDACTED:").unwrap_or(bare.len());
+            generated_value_end(&text[..start + len], start).map(|end| (start, end))
+        }
+    }
+}
+
 /// Whether `value`, which looks like a path, starts with an AWS secret access key and
 /// goes on: `/<39 characters>:<session token>`. Few slashes tell it from a real path.
 fn starts_with_aws_secret(value: &[u8]) -> bool {
@@ -528,7 +666,11 @@ fn is_aws_secret_byte(b: u8) -> bool {
 fn is_aws_secret(value: &[u8]) -> bool {
     value.len() == AWS_SECRET_LEN
         && value.iter().all(|&b| is_aws_secret_byte(b))
-        && value.iter().any(u8::is_ascii_uppercase)
+        && has_mixed_characters(value)
+}
+
+fn has_mixed_characters(value: &[u8]) -> bool {
+    value.iter().any(u8::is_ascii_uppercase)
         && value.iter().any(u8::is_ascii_lowercase)
         && value.iter().any(u8::is_ascii_digit)
 }
@@ -543,11 +685,60 @@ fn is_position(value: &str) -> bool {
 /// An AWS secret access key separated from the key id before it only by blanks and
 /// punctuation, as in the CSV file of the AWS console. Its shape tells it from prose.
 fn aws_secret_after(bytes: &[u8], key_end: usize) -> Option<(usize, usize)> {
-    let is_separator =
-        |b: &u8| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b',' | b'|' | b'"' | b'\'' | b'\\');
-    let start = key_end + bytes[key_end..].iter().take_while(|b| is_separator(b)).count();
+    let start = key_end + bytes[key_end..].iter().take_while(|b| is_pair_separator(b)).count();
     let run = bytes[start..].iter().take(AWS_SECRET_LEN + 1).take_while(|&&b| is_aws_secret_byte(b)).count();
     (start > key_end && is_aws_secret(&bytes[start..start + run])).then_some((start, start + run))
+}
+
+/// The same after the value at `start..end`, if that ends with a key id.
+fn aws_secret_after_value(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+    let separators = bytes[start..end].iter().rev().take_while(|b| is_pair_separator(b)).count();
+    let key_end = end - separators;
+    let has_key = [AWS_MARKER, GITHUB_MARKER].iter().any(|m| bytes[start..key_end].ends_with(m.as_bytes()));
+    if has_key { aws_secret_after(bytes, key_end) } else { None }
+}
+
+/// The same before the key id at `key_start`, but not before `from`.
+fn aws_secret_before(bytes: &[u8], from: usize, key_start: usize) -> Option<(usize, usize)> {
+    let text = &bytes[from..key_start];
+    let separators = text.iter().rev().take_while(|b| is_pair_separator(b)).count();
+    #[cfg(test)]
+    crate::test_cost::charge(separators + AWS_SECRET_LEN);
+    let end = key_start - separators;
+    let run = bytes[from..end].iter().rev().take(AWS_SECRET_LEN + 1).take_while(|&&b| is_aws_secret_byte(b)).count();
+    (separators > 0 && is_aws_secret(&bytes[end - run..end])).then_some((end - run, end))
+}
+
+fn is_pair_separator(b: &u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b',' | b'|' | b'"' | b'\'' | b'\\')
+}
+
+/// Whether the word at `start..end` is the `key` of a name written with a space:
+/// `API key`, `Secret Access Key`.
+fn is_spaced_key(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end].eq_ignore_ascii_case(b"key")
+        && [b"api ".as_slice(), b"access ", b"secret "].iter().any(|word| {
+            start.checked_sub(word.len()).is_some_and(|at| {
+                at_word_start(bytes, at) && bytes[at..start].eq_ignore_ascii_case(word)
+            })
+        })
+}
+
+/// The value of the spaced name at `key_start..key_end`, in quotes or not. Such a name
+/// is often prose, so a quote that closes a string is no value, nor is an address,
+/// unless it holds a user name and a password.
+fn spaced_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let start = quoted_name_value_start(bytes, key_start, key_end, true)
+        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))?;
+    let quote = opening_quote_len(&bytes[start..]);
+    if quote > 0 && !quote_opens(&text[start + quote..], false) && !is_triple_quote(bytes, start) {
+        return None;
+    }
+    let (start, end) = other_value(text, key_start, start)?;
+    let value = &text[start..end];
+    let is_address = value.starts_with("arn:") || value.contains("://") && !value.contains('@');
+    (quote > 0 || !is_address).then_some((start, end))
 }
 
 fn has_secret_keyword(ident: &[u8]) -> bool {
@@ -708,6 +899,37 @@ fn yaml_block(bytes: &[u8], key_start: usize, start: usize) -> Option<(usize, us
         pos = end;
     }
     block_end.map(|end| (first, end))
+}
+
+/// End of the string in triple quotes at `start`, which can span lines, or of its line
+/// if it is never closed.
+fn triple_quoted_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quotes = bytes.get(start..start + 3).filter(|_| is_triple_quote(bytes, start))?;
+    let body = start + quotes.len();
+    // In `"""Get the token:"""` they close a docstring.
+    let is_after_colon = matches!(bytes[..start].trim_ascii_end(), [.., before, b':'] if !matches!(before, b'"' | b'\''));
+    if is_after_colon && bytes.get(body).is_none_or(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut end = body;
+    let close = loop {
+        let Some(off) = find_literal_cs(&bytes[end..], quotes) else { break None };
+        end += off;
+        if bytes[end - 1] != b'\\' {
+            break Some(end);
+        }
+        end += 1;
+    };
+    // The next search starts behind the quotes found here, which keeps this linear.
+    #[cfg(test)]
+    crate::test_cost::charge(close.unwrap_or(bytes.len()) - start);
+    let (body_end, end) = close.map_or_else(|| (line_end(bytes, body), line_end(bytes, body)), |at| (at, at + quotes.len()));
+    text[body..body_end].chars().nth(3).map(|_| end)
+}
+
+fn is_triple_quote(bytes: &[u8], start: usize) -> bool {
+    bytes[start..].starts_with(br#"""""#) || bytes[start..].starts_with(b"'''")
 }
 
 /// The strings of the list at `start`, without its brackets. One of them must be
@@ -922,6 +1144,49 @@ fn quoted_name_value_start(bytes: &[u8], key_start: usize, key_end: usize, is_ma
     let (start, _) = separated_value_start(bytes, key_end + quote.len())?;
     let value_quote = opening_quote_len(&bytes[start..]);
     (start < bytes.len() && (value_quote == 0 || value_quote == quote.len())).then_some(start)
+}
+
+/// Where the value starts that an index or a call assigns to the quoted name at
+/// `key_start..key_end`. A quoted value must be escaped like the name.
+fn set_name_value_start(bytes: &[u8], key_start: usize, key_end: usize) -> Option<usize> {
+    let quote = opening_quote_len(&bytes[key_end..]);
+    let before = bytes[..key_start].strip_suffix(&bytes[key_end..key_end + quote]).filter(|_| quote > 0)?;
+    let name_end = key_end + quote;
+    let start = match bytes.get(name_end)? {
+        b']' => separated_value_start(bytes, name_end + 1)?.0,
+        b',' if is_setter_argument(before) => skip_whitespace(bytes, name_end + 1),
+        _ => return None,
+    };
+    let value_quote = opening_quote_len(&bytes[start..]);
+    (value_quote == 0 || value_quote == quote).then_some(start)
+}
+
+/// The string in triple quotes after the name at `key_start..key_end`, quoted or not.
+fn triple_quoted_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let start = quoted_name_value_start(bytes, key_start, key_end, false)
+        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))?;
+    triple_quoted_end(text, start).map(|end| (start, end))
+}
+
+/// Whether the text `before` a name ends in a call that sets it: `define( `,
+/// `os.Setenv(`. In other calls the next argument is often no secret, as in
+/// `get("token", "none")`.
+fn is_setter_argument(before: &[u8]) -> bool {
+    let call = before.trim_ascii_end();
+    #[cfg(test)]
+    crate::test_cost::charge(before.len() - call.len() + 1);
+    [b"define(".as_slice(), b"setenv(", b"putenv("].iter().any(|name| {
+        call.len().checked_sub(name.len()).is_some_and(|at| {
+            at_word_start(call, at) && call[at..].eq_ignore_ascii_case(name)
+        })
+    })
+}
+
+/// What replaces `value`. A private key in it stays visible as one, since a compaction
+/// looks for the rest of that key in later messages.
+fn value_marker(value: &str) -> &'static str {
+    if value.contains(KEY_MARKER) { KEY_MARKER } else { SECRET_MARKER }
 }
 
 /// Length of the `[REDACTED:kind]` marker that `text` starts with.
@@ -2122,5 +2387,214 @@ mod tests {
     fn redact_alone_keeps_text_before_a_mentioned_end_marker() {
         let text = "The file must finish with\n-----END RSA PRIVATE KEY-----\nand a line break.";
         assert_eq!(clean(text), (text.into(), 0));
+    }
+
+    #[test]
+    fn a_marker_after_or_inside_a_private_key_does_not_keep_the_key() {
+        let start = "x\n-----BEGIN RSA PRIVATE KEY-----\nFAKEBODY1\n";
+        let truncated = format!("{start}$ env\npassword=[REDACTED:secret]\n");
+        let whole = format!("{start}[REDACTED:secret]\nFAKEBODY2\n-----END RSA PRIVATE KEY-----\nafter");
+        check(&[
+            (&truncated, "x\n[REDACTED:private-key]", 1),
+            (&whole, "x\n[REDACTED:private-key]\nafter", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_value_set_by_an_index_or_a_call_is_covered() {
+        check(&[
+            ("$config['password'] = 'FAKE VALUE 0123';", "$config['password'] = [REDACTED:secret];", 1),
+            (r#"os.environ["API_TOKEN"]="FAKE_VALUE_0123""#, r#"os.environ["API_TOKEN"]=[REDACTED:secret]"#, 1),
+            (r#"\"cfg[\"token\"] = \"FAKE VALUE\"\""#, r#"\"cfg[\"token\"] = [REDACTED:secret]\""#, 1),
+            ("cfg['token'] = fakevalue0123;", "cfg['token'] = [REDACTED:secret];", 1),
+            ("define('DB_PASSWORD', 'FAKE_VALUE_0123');", "define('DB_PASSWORD', [REDACTED:secret]);", 1),
+            // As in `wp-config.php`.
+            ("define( 'DB_PASSWORD', 'FAKE VALUE' );", "define( 'DB_PASSWORD', [REDACTED:secret] );", 1),
+            (r#"os.Setenv("API_TOKEN", "FAKE_VALUE_0123")"#, r#"os.Setenv("API_TOKEN", [REDACTED:secret])"#, 1),
+            (r#"setenv("API_TOKEN","FAKE VALUE",1);"#, r#"setenv("API_TOKEN",[REDACTED:secret],1);"#, 1),
+            (r#"os.putenv("API_TOKEN", "FAKE VALUE")"#, r#"os.putenv("API_TOKEN", [REDACTED:secret])"#, 1),
+        ]);
+    }
+
+    #[test]
+    fn a_name_with_a_space_hides_a_value_that_is_quoted_or_looks_generated() {
+        check(&[
+            ("API KEY = FAKE_VALUE_0123", "API KEY = [REDACTED:secret]", 1),
+            ("api key: 'FAKE VALUE' x", "api key: [REDACTED:secret] x", 1),
+            ("Secret Access Key: FAKE_VALUE_0123.", "Secret Access Key: [REDACTED:secret]", 1),
+            ("Secret key := \"/FAKE+VALUE\"", "Secret key := [REDACTED:secret]", 1),
+            (r#"{"API Key": "FAKE VALUE", "n": 1}"#, r#"{"API Key": [REDACTED:secret], "n": 1}"#, 1),
+        ]);
+    }
+
+    #[test]
+    fn a_string_in_triple_quotes_is_covered() {
+        check(&[
+            (r#"password = """FAKE VALUE 0123""" x"#, "password = [REDACTED:secret] x", 1),
+            ("password = '''FAKE 'VALUE' 0123''' x", "password = [REDACTED:secret] x", 1),
+            ("token = \"\"\"\nFAKE_1\n\nFAKE_2\n\"\"\"\nn = 1", "token = [REDACTED:secret]\nn = 1", 1),
+            ("\"token\": \"\"\"\nFAKE_1\n\"\"\"\nn = 1", "\"token\": [REDACTED:secret]\nn = 1", 1),
+            (r#"token: """FAKE \""" VALUE""" x"#, "token: [REDACTED:secret] x", 1),
+            // Without an end, its line goes.
+            ("token = \"\"\"FAKE VALUE\nn = 1", "token = [REDACTED:secret]\nn = 1", 1),
+        ]);
+    }
+
+    #[test]
+    fn a_pair_in_reverse_or_encoded_for_a_url_is_covered() {
+        check_keys(&[
+            ("KEY%3Afake_value_0123", "KEY%3A[REDACTED:secret]", 2),
+            ("https://host/?c=KEY%3afake%2Fvalue&n=1 x", "https://host/?c=KEY%3a[REDACTED:secret]&n=1 x", 2),
+            ("KEY%3A443", "KEY%3A443", 1),
+            ("KEY%2F20130524%2Fus-east-1", "KEY%2F20130524%2Fus-east-1", 1),
+        ]);
+        let rows = [
+            ("SECRET40:KEY", "[REDACTED:secret]:KEY", 2),
+            ("Secret,Access key ID\r\nSECRET40,KEY\r\n", "Secret,Access key ID\r\n[REDACTED:secret],KEY\r\n", 2),
+            (r#"client("SECRET40", "KEY")"#, r#"client("[REDACTED:secret]", "KEY")"#, 2),
+            ("SECRET40 KEY SECRET40 KEY", "[REDACTED:secret] KEY [REDACTED:secret] KEY", 4),
+            ("KEY SECRET40 KEY SECRET40", "KEY [REDACTED:secret] KEY [REDACTED:secret]", 4),
+            ("SECRET40 KEY:fake_value_0123", "[REDACTED:secret] KEY:[REDACTED:secret]", 3),
+            // Longer or shorter text is something else, as is a commit id.
+            ("xSECRET40 KEY", "xSECRET40 KEY", 1),
+            ("0123456789abcdef0123456789abcdef01234567 KEY", "0123456789abcdef0123456789abcdef01234567 KEY", 1),
+            ("0123456789abcdef0123456789abcdef01234567,KEY", "0123456789abcdef0123456789abcdef01234567,KEY", 1),
+        ];
+        for (text, expected, hits) in rows {
+            let text = text.replace("KEY", AWS).replace("SECRET40", AWS_SECRET);
+            let expected = expected.replace("KEY", AWS_MARKER).replace("SECRET40", AWS_SECRET);
+            check(&[(&text, &expected, hits)]);
+        }
+    }
+
+    #[test]
+    fn text_that_only_looks_like_the_new_forms_is_kept() {
+        for text in [
+            r#"get("token", "none")"#,
+            r#"redefine("token", "none")"#,
+            "arr['token'] = count",
+            "arr['token'] = count + 12345678",
+            r#"if cfg["token"] == "none" {"#,
+            r#"define("API_TOKEN", getenv("APP_ID_12"));"#,
+            "Secret key: rotated yesterday",
+            "Create an API key: go to the console, then copy it.",
+            "The API key is stored in the keychain; an API key = a password.",
+            "the access key expired in 2024",
+            r#"read -p "API key: " value; echo "done""#,
+            "Monkey key: fakevalue0123",
+            "\"\"\"Get the token:\"\"\"\nx = 1\n\"\"\"Other\"\"\"",
+            "\"\"\"\nReturns:\n    token:\n\"\"\"\nx = 1\n\"\"\"Other\"\"\"",
+            r#"token = """""" + x"#,
+        ] {
+            assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_aws_secret_is_replaced_when_a_named_value_takes_its_key_id() {
+        for text in [
+            r#"Access key: "KEY " SECRET40"#,
+            "access key: \"id: KEY\"\nSECRET40",
+            r#"API key: "prod KEY" SECRET40"#,
+            "API key: \"prod:KEY\nSECRET40\"",
+            r#"setenv('token', "=KEY"SECRET40"#,
+            r#"aws_access_key: "prod KEY" SECRET40"#,
+            r#"{"aws_access_key": "prod KEY", "SECRET40"}"#,
+            "aws_access_key=prod:KEY SECRET40",
+        ] {
+            let text = text.replace("KEY", AWS).replace("SECRET40", AWS_SECRET);
+            let (out, _) = clean(&text);
+            assert!(!out.contains("FAKE"), "{text} -> {out}");
+            check_second_pass(&text);
+        }
+    }
+
+    #[test]
+    fn a_new_kind_of_name_hides_no_less_than_the_names_in_its_value() {
+        for text in [
+            r"API key: password=abcd1234\ FAKETAIL x",
+            r#"cfg['token'] = password=abcd1234"FAKE TAIL" x"#,
+            "API key: 'aaaa1111, export TOKEN := 'FAKE2222';",
+            r#"cfg["token"]='aaaa1111; password => 'FAKE2222';"#,
+            r#"setenv('token',"password="FAKE2x"#,
+            r#"API key: FAKE1234,secret=FAKE_VALUE_0123"#,
+        ] {
+            assert!(!clean(text).0.contains("FAKE"), "{text} -> {}", clean(text).0);
+        }
+    }
+
+    #[test]
+    fn an_address_after_a_spaced_name_is_kept_without_its_secrets() {
+        check(&[
+            ("API key: https://platform.example.com/keys/v2", "API key: https://platform.example.com/keys/v2", 0),
+            ("access key: arn:aws:iam::123456789012:user/x", "access key: arn:aws:iam::123456789012:user/x", 0),
+            ("API key: https://bob:FAKE_0123@host/v2 x", "API key: [REDACTED:secret] x", 1),
+            ("API key: https://host/v2?token=FAKE_0123 x", "API key: https://host/v2?token=[REDACTED:secret] x", 1),
+        ]);
+    }
+
+    /// The guide names these as not covered.
+    #[test]
+    fn known_limits_of_named_and_paired_secrets() {
+        let before_github = format!("FAKE_value_0123:{}", GITHUB[0]);
+        for (text, expected) in [
+            (r#"token="AB CD""FAKE VALUE" next"#, r#"token=[REDACTED:secret]"FAKE VALUE" next"#),
+            (r#"token=ab"CD EF"\nFAKETAIL next"#, r"token=[REDACTED:secret]\nFAKETAIL next"),
+            (r#"token=ab"CD EF"\rFAKETAIL next"#, r"token=[REDACTED:secret]\rFAKETAIL next"),
+            (r#"token=ab"CD EF"\tFAKETAIL next"#, r"token=[REDACTED:secret]\tFAKETAIL next"),
+            (r#"token=\\\"FAKE VALUE\\\""#, r#"token=\\\"FAKE VALUE\\\""#),
+            (&before_github, "FAKE_value_0123:[REDACTED:github-token]"),
+        ] {
+            assert_eq!(clean(text).0, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_long_mixed_base64_run_looks_like_a_key_line() {
+        let line = "FAKE+od1".repeat(5);
+        assert!(holds_key_line(&line) && holds_key_line(&format!("7:{line}/=\nab")));
+        for text in [
+            &line[1..],
+            "0123456789abcdef0123456789abcdef0123456789abcdef",
+            "/Users/bob/Projects/App2/src/components/main/index",
+            "a sentence with Many words and 1 digit, but no long run",
+        ] {
+            assert!(!holds_key_line(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_cost_of_repeated_starts_stays_linear() {
+        const REPEATS: usize = 2_000;
+        let unit_costs = [
+            "token=\"\"\"a\n",
+            "token=\"\"\"\n",
+            "token=\"\"\"\\",
+            "token=''' x token=\"\"\" ",
+            "token:\"\"\"\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\n[REDACTED:secret]\n",
+            "-----END PRIVATE KEY-----\n",
+            "define('token', ",
+            "define(     'token',",
+            "AKIAIOSFODNN7EXAMPLE%3A",
+            "AKIAIOSFODNN7EXAMPLE%3A,",
+            "AKIAIOSFODNN7EXAMPLE%3A[REDACTED:secret],",
+            "[REDACTED:aws-key]%3A",
+            "[REDACTED:aws-key]%3A[REDACTED:secret],",
+            "AKIAIOSFODNN7EXAMPLE%3A12&",
+            "AKIAIOSFODNN7EXAMPLE    ",
+            "API key: ",
+            "API key: \"\"\"",
+        ];
+        for unit in unit_costs {
+            let cost = |repeats: usize| {
+                let text = unit.repeat(repeats);
+                let (_, cost) = crate::test_cost::measure(|| (redact(&text).1, redact_closed_keys(&text).len()));
+                cost
+            };
+            let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+            assert!(once > 0 && twice <= 2 * once + 200, "{unit:?}: {once}, then {twice}");
+        }
     }
 }

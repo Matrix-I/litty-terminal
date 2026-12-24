@@ -285,6 +285,8 @@ fn run(
     let (query, hits) = redact::redact(query);
     redacted += hits;
     let query: &str = &query;
+    let (cwd, hits) = redact::redact(&context.1);
+    redacted += hits;
     let result = (|| -> Result<(), String> {
         let config = load()?;
         let identity = format!(
@@ -301,7 +303,7 @@ fn run(
         let last_exit = grid.lock().last_exit;
         let system = format!(
             "{}\nContext window: {} tokens.",
-            prompt::system(&context.0, &context.1, &config.model),
+            prompt::system(&context.0, &cwd, &config.model),
             config.context_window
         );
         if session.routing_id.is_empty() {
@@ -330,7 +332,9 @@ fn run(
                     status,
                     &mut session.last_response,
                 )?;
-                let response = provider::parse(style, &body)?;
+                let mut response = provider::parse(style, &body)?;
+                // Only what is sent again: the user gets the reply as it is.
+                redacted += provider::redact_replay(style, &mut response.replay);
                 if response.calls.is_empty() {
                     if response.text.is_empty() {
                         return Err("AI returned no answer".into());
@@ -427,14 +431,47 @@ fn with_real_line_breaks(encoded: &str) -> String {
         .collect::<Vec<_>>()
         .join(r"\\")
 }
+/// `encoded` messages without private keys. One that has no end is removed to the end of
+/// its own text, since its start can just be mentioned. Later texts go only if they hold
+/// a line of a key, which can go on after a short message such as "continue".
+fn hide_private_keys(encoded: &str) -> String {
+    let encoded = redact::redact_closed_keys(encoded);
+    let mut out = String::with_capacity(encoded.len());
+    let mut rest: &str = &encoded;
+    let mut in_text = false;
+    let mut is_open = false;
+    loop {
+        let (text, tail) = rest.split_at(unescaped_quote(rest).unwrap_or(rest.len()));
+        let hidden_from = if !in_text {
+            None
+        } else if is_open && redact::holds_key_line(text) {
+            Some(0)
+        } else {
+            redact::private_key_start(text)
+        };
+        out.push_str(&text[..hidden_from.unwrap_or(text.len())]);
+        if hidden_from.is_some() {
+            out.push_str(redact::KEY_MARKER);
+        }
+        // Also a key without an end that was removed before the text was stored. In the
+        // arguments of a tool call its marker stands anywhere.
+        is_open |= hidden_from.is_some() || in_text && text.contains(redact::KEY_MARKER);
+        if tail.is_empty() {
+            return out;
+        }
+        out.push('"');
+        in_text = !in_text;
+        rest = &tail[1..];
+    }
+}
 /// `encoded` redacted as a whole. A quote that was escaped in a tool call's
 /// `arguments` has seven backslashes here, which redaction takes for the value of
 /// `token=\"...\"` and keeps the real one. If that happens, the text with fewer of
 /// them is used: with three they are too short for a value.
 fn redact_whole(encoded: &str) -> String {
-    let (clean, _) = redact::redact(encoded);
+    let (clean, _) = redact::redact_first(encoded);
     let shorter = with_fewer_backslashes(encoded);
-    let (shorter, _) = redact::redact(&shorter);
+    let (shorter, _) = redact::redact_first(&shorter);
     if with_fewer_backslashes(&clean) == shorter {
         clean.into_owned()
     } else {
@@ -457,6 +494,7 @@ fn with_fewer_backslashes(text: &str) -> String {
     }
     out
 }
+type Redact = fn(&str) -> (std::borrow::Cow<'_, str>, usize);
 /// `encoded` with the secrets removed from each text in it, decoded: an escaped
 /// quote in a text (`\"`) is encoded as `\\\"`, which redaction does not recognise.
 ///
@@ -466,7 +504,10 @@ fn with_fewer_backslashes(text: &str) -> String {
 ///
 /// With `decode_arguments`, the texts in the `arguments` of a tool call, which are
 /// JSON in a string, are cleaned as well. Only one level: a provider can nest them.
-fn redact_texts(encoded: &str, decode_arguments: bool) -> String {
+///
+/// `redact` does the cleaning. The last rule comes after all others in the arguments
+/// too, which are redacted in two forms: see [`redact::redact_first`].
+fn redact_texts(encoded: &str, decode_arguments: bool, redact: Redact) -> String {
     let mut out = String::with_capacity(encoded.len());
     let mut previous = ["", ""];
     let mut in_arguments = false;
@@ -482,9 +523,12 @@ fn redact_texts(encoded: &str, decode_arguments: bool) -> String {
         let escaped = text.replace('\n', r"\u000a").replace('\r', r"\u000d").replace('\t', r"\u0009");
         if let Ok(Json::Str(mut decoded)) = Json::parse(&format!("\"{escaped}\"")) {
             if in_arguments {
-                decoded = with_real_line_breaks(&redact_texts(&decoded, false));
+                for redact in [redact::redact_first, redact::redact] {
+                    let texts = with_real_line_breaks(&redact_texts(&decoded, false, redact));
+                    decoded = redact(&texts).0.into_owned();
+                }
             }
-            let clean = Json::from(&*redact::redact(&decoded).0).encode();
+            let clean = Json::from(&*redact(&decoded).0).encode();
             out.push_str(&clean[1..clean.len() - 1]);
         } else {
             out.push_str(text);
@@ -539,8 +583,8 @@ fn compact(
         .join("\n");
     // The whole first: a private key can span texts, and the name and the value of
     // a member are separate ones.
-    let text = with_real_line_breaks(&text);
-    let text = with_real_line_breaks(&redact_texts(&redact_whole(&text), true));
+    let text = hide_private_keys(&with_real_line_breaks(&text));
+    let text = with_real_line_breaks(&redact_texts(&redact_whole(&text), true, redact::redact));
     let messages = [provider::message("user", &text)];
     let mut request = provider::build(
         c,
@@ -565,9 +609,10 @@ fn compact(
     .and_then(|b| provider::parse(provider::style(c), &b));
     match result {
         Ok(r) if !r.text.is_empty() => {
+            let (summary, _) = redact::redact(&r.text);
             let mut history = vec![provider::message(
                 "user",
-                &format!("[context compacted]\n{}", r.text),
+                &format!("[context compacted]\n{summary}"),
             )];
             history.extend_from_slice(&s.history[split..]);
             s.history = history;
@@ -1084,6 +1129,189 @@ mod integration_tests {
         for text in &sent {
             assert!(text.contains("Here:\n[REDACTED:private-key]\ndone"), "{}", &text[..300]);
         }
+    }
+
+    #[test]
+    fn a_mentioned_key_start_keeps_the_later_turns_in_a_compaction() {
+        let sent = compacted_texts(vec![
+            provider::message("assistant", "A PEM file starts with `-----BEGIN RSA PRIVATE KEY-----`, then base64."),
+            provider::message("user", "LATER_TURN: run ls"),
+        ]);
+        assert!(sent.contains("LATER_TURN: run ls") && sent.contains("turn 0:"), "sent only: {sent}");
+    }
+
+    #[test]
+    fn compaction_removes_a_truncated_key_that_goes_on_in_a_later_text() {
+        let line = "FAKEbod1".repeat(8);
+        let start = format!("Here:\n-----BEGIN RSA PRIVATE KEY-----\n{line}\n{line}");
+        // As it was sent, and as it is stored since replies are filtered.
+        for start in [start.clone(), redact::redact(&start).0.into_owned()] {
+            let sent = compacted_texts(vec![
+                provider::message("assistant", &start),
+                provider::message("user", "please continue"),
+                provider::message("assistant", &format!("{line}\nFAKEbod=")),
+                provider::message("user", "ls /Users/bob/Projects/App2/src/components/main/index"),
+            ]);
+            assert!(sent.contains("Here:\n[REDACTED:private-key]"), "{sent}");
+            assert!(!sent.contains("FAKEbod"), "{sent}");
+            assert!(sent.contains("please continue") && sent.contains("components/main/index"), "{sent}");
+        }
+    }
+
+    #[test]
+    fn compaction_removes_the_rest_of_a_key_that_starts_in_tool_arguments() {
+        let line = "FAKEbod1".repeat(8);
+        let command = format!("cat > k <<E\n-----BEGIN RSA PRIVATE KEY-----\n{line}");
+        let arguments = json::obj([("command", command.into()), ("explanation", "Writes it".into())]).encode();
+        let call = json::obj([("type", "function_call".into()), ("arguments", arguments.as_str().into())]);
+        for (style, message) in [(provider::Style::Chat, tool_call(&arguments)), (provider::Style::Responses, call)] {
+            let mut stored = [message];
+            assert_eq!(provider::redact_replay(style, &mut stored), 1);
+            let [stored] = stored;
+            let sent = compacted_texts(vec![
+                stored,
+                provider::message("user", "please continue"),
+                provider::message("assistant", &format!("{line}\nFAKEbod=")),
+            ]);
+            assert!(sent.contains("[REDACTED:private-key]") && sent.contains("please continue"), "{sent}");
+            assert!(!sent.contains("FAKEbod"), "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_key_in_the_value_of_a_name_still_hides_its_later_lines() {
+        let line = "FAKEbod1".repeat(8);
+        for start in ["token=\"deploy: ", "password=x,secret="] {
+            let mut stored = [provider::message("assistant", &format!("{start}-----BEGIN PRIVATE KEY-----\n{line}"))];
+            provider::redact_replay(provider::Style::Chat, &mut stored);
+            let [stored] = stored;
+            let sent = compacted_texts(vec![stored, provider::message("assistant", &line)]);
+            assert!(!sent.contains("FAKEbod"), "{sent}");
+        }
+    }
+
+    #[test]
+    fn key_lines_before_another_key_start_are_hidden_too() {
+        let line = "FAKEbod1".repeat(8);
+        let encoded = format!(r#"["-----BEGIN PRIVATE KEY-----","{line} -----BEGIN PRIVATE KEY-----"]"#);
+        assert_eq!(hide_private_keys(&encoded), r#"["[REDACTED:private-key]","[REDACTED:private-key]"]"#);
+    }
+
+    #[test]
+    fn a_text_with_a_mentioned_key_start_hides_only_its_own_rest() {
+        let encoded = r#"["a","-----BEGIN PRIVATE KEY----- \"b\" c",{"d":"e"},"f -----BEGIN PRIVATE KEY-----"]"#;
+        assert_eq!(hide_private_keys(encoded), r#"["a","[REDACTED:private-key]",{"d":"e"},"f [REDACTED:private-key]"]"#);
+        // Before the first key, and without one, nothing changes.
+        let line = "FAKEbod1".repeat(8);
+        let encoded = format!(r#"["{line}","-----END PRIVATE KEY-----"]"#);
+        assert_eq!(hide_private_keys(&encoded), encoded);
+    }
+
+    #[test]
+    fn compaction_removes_the_common_forms_from_replies_and_tool_arguments() {
+        let command = "define('DB_PASSWORD', \"FAKE 1\")\ncfg[\"token\"] = \"FAKE 2\"\ntoken = \"\"\"FAKE\n3\"\"\"\nAPI key: \"FAKE 4\"\nls end";
+        let arguments = json::obj([("command", command.into())]).encode();
+        for message in [provider::message("assistant", command), tool_call(&arguments)] {
+            let sent = compacted_text(message);
+            let first = &sent[..sent.find("turn 0").unwrap()];
+            assert!(!first.contains("FAKE"), "{first}");
+            assert!(first.contains("ls end"), "{first}");
+        }
+    }
+
+    #[test]
+    fn a_secret_in_a_summary_is_not_sent_again() {
+        let (url, requests, server) = mock(vec![
+            r#"{"choices":[{"message":{"role":"assistant","content":"They set password=FAKE_VALUE_0123 before."}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Ready."}}]}"#,
+        ]);
+        let c = config(url);
+        let mut session = Session { identity: format!("ollama\n{}\n{}", c.model, c.url), ..Session::default() };
+        for _ in 0..4 {
+            session.history.push(provider::message("user", &"x".repeat(6000)));
+            session.boundaries.push(session.history.len());
+        }
+        let out = run(
+            || Ok(c),
+            session,
+            "next",
+            &("zsh".into(), "/tmp".into()),
+            &Arc::new(Mutex::new(Grid::new(80, 12))),
+            &Arc::new(AtomicBool::new(false)),
+            &|_| {},
+        );
+        assert!(!out.error, "{}", out.text);
+        server.join().unwrap();
+        let sent = requests.lock()[1].encode();
+        assert!(sent.contains("They set password=[REDACTED:secret] before."), "{sent}");
+    }
+
+    #[test]
+    fn a_secret_in_the_working_directory_never_reaches_the_provider() {
+        let (url, requests, server) =
+            mock(vec![r#"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#]);
+        let c = config(url);
+        let out = run(
+            || Ok(c),
+            Session::default(),
+            "help",
+            &("bash".into(), "/srv/token=FAKE_VALUE_0123/app".into()),
+            &Arc::new(Mutex::new(Grid::new(80, 12))),
+            &Arc::new(AtomicBool::new(false)),
+            &|_| {},
+        );
+        assert!(!out.error, "{}", out.text);
+        server.join().unwrap();
+        let requests = requests.lock();
+        let system = requests[0].get("messages").unwrap().array()[0].text("content").to_string();
+        assert!(!system.contains("FAKE_VALUE"), "{system}");
+        assert!(system.contains("CWD: /srv/token=[REDACTED:secret]"), "{system}");
+    }
+
+    #[test]
+    fn secrets_in_earlier_replies_are_not_sent_again() {
+        // Each reply has a reasoning block, a text and a tool call.
+        const ANTHROPIC: &str = r#"{"content":[{"type":"thinking","thinking":"token=SIGNED_VALUE_0123","signature":"c2lnbmVk"},{"type":"text","text":"Use password=FAKE_TEXT_0123 here"},{"type":"tool_use","id":"1","name":"command","input":{"command":"login --x token=FAKE_CALL_0123","explanation":"Log in","pending":false}}]}"#;
+        const RESPONSES: &str = r#"{"output":[{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"token=SIGNED_VALUE_0123"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Use password=FAKE_TEXT_0123 here"}]},{"type":"function_call","call_id":"1","name":"command","arguments":"{\"command\":\"login --x token=FAKE_CALL_0123\",\"explanation\":\"Log in\",\"pending\":false}"}]}"#;
+        const CHAT: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Use password=FAKE_TEXT_0123 here","tool_calls":[{"id":"1","type":"function","function":{"name":"command","arguments":"{\"command\":\"login --x token=FAKE_CALL_0123\",\"explanation\":\"Log in\",\"pending\":false}"}}]}}]}"#;
+        let mut leaked = Vec::new();
+        for (provider, path, reply, signed) in [
+            (config::Provider::Anthropic, "/messages", ANTHROPIC, Some(r#"{"type":"thinking","thinking":"token=SIGNED_VALUE_0123","signature":"c2lnbmVk"}"#)),
+            (config::Provider::OpenAi, "/responses", RESPONSES, Some(r#"{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"token=SIGNED_VALUE_0123"}"#)),
+            (config::Provider::Ollama, "/chat/completions", CHAT, None),
+        ] {
+            // The follow-up only has to be sent: its answer is an error.
+            let (url, requests, server) = mock(vec![reply, r#"{"error":"stop"}"#]);
+            let c = config::Config { provider, ..config(url.replace("/chat/completions", path)) };
+            let mut session = Session::default();
+            for query in ["log in", "and now?"] {
+                let out = run(
+                    || Ok(c.clone()),
+                    session,
+                    query,
+                    &("bash".into(), "/tmp".into()),
+                    &Arc::new(Mutex::new(Grid::new(80, 12))),
+                    &Arc::new(AtomicBool::new(false)),
+                    &|_| {},
+                );
+                if query == "log in" {
+                    // The user still gets the command as the model wrote it.
+                    assert_eq!(out.command, Some(("login --x token=FAKE_CALL_0123".into(), false)), "{}", out.text);
+                }
+                session = out.session;
+            }
+            server.join().unwrap();
+            let sent = requests.lock()[1].encode();
+            if let Some(signed) = signed {
+                assert!(sent.contains(signed), "{path}: signed reasoning must not change: {sent}");
+            }
+            for secret in ["FAKE_TEXT_0123", "FAKE_CALL_0123"] {
+                if sent.contains(secret) {
+                    leaked.push(format!("{path}: {secret}"));
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "sent again: {leaked:#?}");
     }
 
     fn tool_call(arguments: &str) -> Json {
