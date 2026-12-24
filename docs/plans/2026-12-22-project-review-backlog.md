@@ -936,11 +936,17 @@ Found while doing group 13:
 
 Found in the fixes and reviews of 2026-12-24:
 
-- [ ] **RV-128** (Low, S, code) — history popup, what RV-120 leaves: a frame
+- [x] **RV-128** (Low, S, code) — history popup, what RV-120 leaves: a frame
   counts as having shown a reloaded list also when the inspector covers the
   selected row (`src/app/window.rs`), and making the window lower does not
   scroll to the selection (only a reload and the keys do,
   `src/app/history_ui.rs`).
+  Fixed 2026-12-24 (`fix/history-small`): run, insert and delete wait until a
+  frame has shown all of the selected command that fits its row, and every frame
+  scrolls to the selection. Left: in a short window the inspector can cover every
+  row, so Enter does nothing after a reload until the inspector is closed or the
+  window is larger. Without a reload, a selection moved under the inspector still
+  runs.
 - [ ] **RV-129** (Low, S, code) — after a double click in the history popup has
   run a command, a third click within 450 ms counts as a double or triple click
   in the pane, when it is on the row of the last click there. Set

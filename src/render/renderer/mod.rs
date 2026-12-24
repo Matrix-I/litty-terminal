@@ -640,6 +640,15 @@ impl Renderer {
         })
     }
 
+    /// Whether a frame drawn now shows the selected command of the history popup:
+    /// the popup is open, fits, and the inspector is not over the command.
+    pub fn history_selection_seen(&self, search: &HistoryView<'_>, bands: usize, inspector: Option<&[String]>) -> bool {
+        let (cols, rows) = self.grid_size_for_tabs(bands);
+        self.history_popup_geometry(search, bands).is_some_and(|popup| {
+            ui::history_popup::selection_seen(popup, search, inspector.and_then(|lines| ui::inspector::geometry(lines, cols, bands, rows + bands)))
+        })
+    }
+
     /// Whether the box of config problems is open and fits the window.
     pub fn config_notice_fits(&self, lines: &[String], bands: usize) -> bool {
         let (cols, rows) = self.grid_size_for_tabs(bands);
