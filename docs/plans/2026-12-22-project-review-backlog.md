@@ -393,6 +393,15 @@ was not checked.
   starts with `=` or has a tab before its `:`; a second name joined to the value
   before it; and a name on a line below an AWS key id with joined text that opens
   the quoted value of another name (`TOKEN="AKIA...:x`, `password: |`).
+- [x] **RV-126** (Low, S, run) — text joined to an AWS secret is sent, since the
+  secret alone is replaced first: `{"password": correcthorse,<secret>, "id":
+  "AKIA..."}` and `"secret": <secret>_hunter2x` in the arguments of a compacted
+  tool call (hidden before RV-104), and `**password:** correcthorse:<secret>
+  id=AKIA...` everywhere. Found in the review of the RV-104 fix.
+  Fixed 2026-12-24 (`fix/redact-compact`), also for short text (`ab:<secret>`).
+  Left, in the guide: text joined behind the secret by anything but `_`, `-`, `:`
+  or `=`, since a removed string leaves the same marker and code often follows
+  it, and a joined word that holds the keyword of a secret name.
 
 ## 9. Performance guards
 
