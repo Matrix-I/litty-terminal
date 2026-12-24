@@ -92,6 +92,8 @@ impl App {
                 s.window.request_redraw();
             }
 
+            WindowEvent::KeyHeldSinceFocus(key) => s.held_shortcut.held_since_focus(key),
+
             WindowEvent::Key(event) => {
                 if s.occluded {
                     s.occluded = false;

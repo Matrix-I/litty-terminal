@@ -85,6 +85,16 @@ pub struct XMotionEvent {
 }
 
 #[repr(C)]
+pub struct XKeymapEvent {
+    pub type_: c_int,
+    pub serial: c_ulong,
+    pub send_event: c_int,
+    pub display: *mut c_void,
+    pub window: c_ulong,
+    pub key_vector: [u8; 32],
+}
+
+#[repr(C)]
 pub struct XConfigureEvent {
     pub type_: c_int,
     pub serial: c_ulong,
@@ -239,10 +249,11 @@ pub struct XVisualInfo {
 /// Events every window selects: KeyPress (1), KeyRelease (2), ButtonPress
 /// (4), ButtonRelease (8), PointerMotion (64), Exposure (32768),
 /// VisibilityChange (65536, whether another window covers this one),
-/// StructureNotify (131072, which includes map and unmap), FocusChange
-/// (2097152) and PropertyChange (4194304) for the WM's `_NET_WM_STATE`.
+/// StructureNotify (131072, which includes map and unmap), KeymapState
+/// (16384, the keys held at `FocusIn`), FocusChange (2097152) and
+/// PropertyChange (4194304) for the WM's `_NET_WM_STATE`.
 const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
-const BASE_EVENT_MASK: c_long = 1 | 2 | 4 | 8 | 64 | 32768 | 65536 | 131072 | 2097152 | PROPERTY_CHANGE_MASK;
+const BASE_EVENT_MASK: c_long = 1 | 2 | 4 | 8 | 64 | 16384 | 32768 | 65536 | 131072 | 2097152 | PROPERTY_CHANGE_MASK;
 
 /// Pseudo shape for the invisible cursor (outside the cursor font).
 const BLANK_CURSOR: u32 = XC_NUM_GLYPHS;
@@ -600,6 +611,11 @@ pub struct X11WindowInner {
     pub mods: AtomicU8,
     /// Keys held down, to flag auto-repeat presses.
     pub held: HeldKeys,
+    /// Keys that were down as the window got the focus and have sent nothing
+    /// since.
+    held_at_focus: HeldKeys,
+    /// A `FocusIn` whose `KeymapNotify` has not arrived yet.
+    keymap_due: AtomicBool,
     pub cursors: parking_lot::Mutex<CursorCache>,
     /// Shape + 1 of the cursor defined on the window (`BLANK_CURSOR` when
     /// hidden), 0 for none.
@@ -983,6 +999,8 @@ impl X11Window {
                 recentre_on_resize: AtomicBool::new(spec.position.is_none() && !spec.visible),
                 mods: AtomicU8::new(0),
                 held: HeldKeys::default(),
+                held_at_focus: HeldKeys::default(),
+                keymap_due: AtomicBool::new(false),
                 cursors: parking_lot::Mutex::new(CursorCache { font: [0; CURSOR_SLOTS], blank: 0 }),
                 defined_cursor: AtomicU32::new(0),
                 wanted_cursor: AtomicU32::new(XC_LEFT_PTR),
@@ -1402,6 +1420,7 @@ impl X11Window {
                         let state = kev.state as u32;
                         self.report_mods(mods_after_key(state, evdev_code, pressed), events);
                         let was_held = self.0.held.update(kev.keycode as u8, pressed);
+                        let held_since_focus = self.0.held_at_focus.update(kev.keycode as u8, false);
                         // No press was reported (the input method consumed
                         // it, or it came before focus): nothing to release.
                         if !pressed && !was_held {
@@ -1413,6 +1432,9 @@ impl X11Window {
                         if state & CTRL_SUPER != 0 && types_ascii_punctuation(&key_input) {
                             let c_key = XKeyEvent { keycode: X11_KEYCODE_C, ..*kev };
                             key_input.layout_c = self.lookup(&c_key, state & !CTRL_ALT_SUPER).1.and_then(|s| s.chars().next());
+                        }
+                        if pressed && !was_held && held_since_focus {
+                            events.push(WindowEvent::KeyHeldSinceFocus(key_input.physical));
                         }
                         events.push(WindowEvent::Key(key_input));
                     }
@@ -1444,8 +1466,18 @@ impl X11Window {
                     9 | 10 => {
                         // Keys released while unfocused never report a release.
                         self.0.held.clear();
+                        self.0.held_at_focus.clear();
+                        self.0.keymap_due.store(xev.type_ == 9, Ordering::Relaxed);
                         self.with_xim(|xim| xim.set_focused(xev.type_ == 9));
                         events.push(WindowEvent::Focused(xev.type_ == 9));
+                    }
+                    // KeymapNotify = 11: sent right after `FocusIn` (and
+                    // after an `EnterNotify`, which says nothing new here).
+                    11 => {
+                        if self.0.keymap_due.swap(false, Ordering::Relaxed) {
+                            let kev: &XKeymapEvent = std::mem::transmute(&xev);
+                            self.0.held_at_focus.set_all(&kev.key_vector);
+                        }
                     }
                     // PropertyNotify = 28
                     28 => {

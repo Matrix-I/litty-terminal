@@ -454,6 +454,14 @@ impl HeldKeys {
         before & bit != 0
     }
 
+    /// Replace the set with a `KeymapNotify` bit vector: bit `k % 8` of byte
+    /// `k / 8` is keycode `k`.
+    pub fn set_all(&self, vector: &[u8; 32]) {
+        for (word, bytes) in self.0.iter().zip(vector.as_chunks::<8>().0) {
+            word.store(u64::from_le_bytes(*bytes), Ordering::Relaxed);
+        }
+    }
+
     /// Forget every key: releases are not delivered while unfocused.
     pub fn clear(&self) {
         for word in &self.0 {
@@ -473,6 +481,19 @@ mod tests {
             WindowEvent::StateChanged { maximized, fullscreen } => (maximized, fullscreen),
             other => panic!("expected StateChanged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_keymap_vector_marks_exactly_its_keycodes() {
+        let mut vector = [0u8; 32];
+        for keycode in [9usize, 57, 64, 255] {
+            vector[keycode / 8] |= 1 << (keycode % 8);
+        }
+        let held = HeldKeys::default();
+        held.update(10, true);
+        held.set_all(&vector);
+        let set: Vec<u8> = (0..=u8::MAX).filter(|&k| held.update(k, false)).collect();
+        assert_eq!(set, [9, 57, 64, 255], "and nothing held before");
     }
 
     /// The window manager's `_NET_WM_STATE` is the truth about maximize,

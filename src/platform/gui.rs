@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use super::input::{KeyInput, Mods};
+use super::input::{KeyInput, Mods, PhysicalKey};
 
 /// Stable identity of a window for the lifetime of the process.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -672,6 +672,10 @@ pub enum WindowEvent {
     Resized(PhysicalSize<u32>),
     ScaleFactorChanged(f64),
     Key(KeyInput),
+    /// The next `Key` press of this key is of one held since before the window
+    /// got the focus. Only X11 reports such a press as a new one.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    KeyHeldSinceFocus(PhysicalKey),
     Ime(Ime),
     DroppedFile(std::path::PathBuf),
     ThemeChanged(Theme),

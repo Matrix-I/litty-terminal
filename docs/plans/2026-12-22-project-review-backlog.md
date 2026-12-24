@@ -629,11 +629,14 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   the window flips until the key is released (`src/app/actions.rs`).
   Fixed 2026-12-24 (`fix/fullscreen-repeat`) for every action that opens,
   closes or toggles. Not tried with a real held key.
-- [ ] **RV-109** (S, Linux X11, code) — a key held while another window gets
+- [x] **RV-109** (S, Linux X11, code) — a key held while another window gets
   the focus counts as a new press there, so holding the new window key can
   open one window after another. Tell `HeldShortcut` about the held keys on
   focus-in, without marking their events as repeats
   (`src/platform/linux/native/x11.rs`). Found while fixing RV-74.
+  Fixed 2026-12-24 (`fix/linux-small`): the keys down at focus-in are read from
+  `KeymapNotify`, and the first press of one runs no once-per-press action.
+  Not tried with a held key on an X server.
 - [x] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
   Linux: `src/platform/linux/native/xim.rs:383` converts a `wchar_t` that is
   already `u32` there.
