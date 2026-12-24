@@ -158,14 +158,20 @@ impl Store {
         }
     }
 
-    /// When an animation shown in lines `top..top + rows` (or through
-    /// placeholders) next changes frame.
+    /// When an animation placed in lines `top..top + rows` next changes frame.
+    /// Those shown through placeholders depend on the cells: see
+    /// [`Self::next_frame_of`].
     pub fn next_frame_at(&self, now: Instant, top: usize, rows: usize, alt: bool) -> Option<Instant> {
         let on_screen = |p: &Placement| p.alt == alt && p.line < top + rows && p.line + p.rows > top;
-        let shown = |id: &u32| {
-            self.placements.iter().any(|p| p.image_id == *id && on_screen(p)) || self.virtuals.iter().any(|v| v.image_id == *id)
-        };
-        self.images.iter().filter(|(id, img)| img.anim.started.is_some() && shown(id)).filter_map(|(_, img)| img.frame_at(now).1).min()
+        let shown = |id: u32| self.placements.iter().any(|p| p.image_id == id && on_screen(p));
+        // Still images first: looking for their placements costs more.
+        self.images.iter().filter(|&(&id, img)| img.anim.started.is_some() && shown(id)).filter_map(|(&id, _)| self.next_frame_of(id, now)).min()
+    }
+
+    /// When image `id` next changes frame; `None` for a still or stopped one.
+    pub fn next_frame_of(&self, id: u32, now: Instant) -> Option<Instant> {
+        let img = self.images.get(&id).filter(|img| img.anim.started.is_some())?;
+        img.frame_at(now).1
     }
 
     pub(super) fn auto_id(&mut self) -> u32 {

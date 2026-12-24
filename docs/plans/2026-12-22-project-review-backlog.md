@@ -547,6 +547,12 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   before the next scan, a dead placement stays until more output, a resize or
   a clear (with an animated image it keeps the frame timer, as one whose cells
   were overwritten already does).
+- [x] **RV-127** (S, code) — an animated image shown through placeholder cells
+  keeps the frame timer while its virtual placement lives, also with no
+  placeholder in view (`Store::next_frame_at`), against 0% idle CPU.
+  Fixed 2026-12-24 (`fix/offscreen-animation`): the timer looks at the visible
+  cells, which also ends the timer that the note on RV-63 mentions. Left: the
+  time of that look was not measured.
 - [x] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
