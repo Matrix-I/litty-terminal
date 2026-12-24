@@ -628,9 +628,11 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   open one window after another. Tell `HeldShortcut` about the held keys on
   focus-in, without marking their events as repeats
   (`src/platform/linux/native/x11.rs`). Found while fixing RV-74.
-- [ ] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
+- [x] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
   Linux: `src/platform/linux/native/xim.rs:383` converts a `wchar_t` that is
   already `u32` there.
+  Fixed 2026-12-24 (`fix/linux-small`): the preedit text is read as `u32`, so
+  there is no conversion. Clippy on arm64 Linux was not run.
 - [ ] **RV-76** (unknown, run) — two render tests fail in that container on
   arm64 with software Vulkan: `rounded_corners_fade_a_premultiplied_frame`
   (it passes when run with few others) and
