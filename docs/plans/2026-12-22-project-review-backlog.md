@@ -118,8 +118,14 @@ was not checked.
   colour (`osc4`, `src/terminal/grid/colors.rs`).
   Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
   104, titles, notifications and links. Left: OSC 7 still refuses a path in
-  that many parts, and `ESC`, a C0 control, `]` opens an OSC that `Grid` does
-  not see: the limit of 16 stays there, and `MAX_OSC_BYTES` does not apply.
+  that many parts.
+- [x] **RV-119** (Medium, S, run) — vte could be inside a string that `Grid`
+  did not know about, so `MAX_OSC_BYTES`, the timeout and the discard of a
+  cancelled string did not apply and vte's buffer grew without limit: after
+  `ESC`, a C0 control (or DEL, or an 8-bit byte), `]`; after an APC that
+  interrupted an OSC; `ESC ]` that interrupted an APC
+  (`feed_byte`, `src/terminal/grid/mod.rs`).
+  Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
 
 ## 3. Linux shader drift
 
