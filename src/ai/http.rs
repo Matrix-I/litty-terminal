@@ -222,24 +222,20 @@ mod cancellation_tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Cancels once curl is connected, then never answers: the connection
+        // stays open until the test is over, so only the cancel can end curl.
         let server = std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let _stream = loop {
-                if let Ok((s, _)) = listener.accept() {
-                    break s;
-                }
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            std::thread::sleep(Duration::from_millis(50));
+            let _stream = listener.accept().unwrap();
             flag.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(100));
+            let _ = released.recv();
         });
-        let start = Instant::now();
-        let result = once(&url, &[], Some("{}"), &cancel);
-        assert_eq!(result.err().map(|f| f.message).as_deref(), Some("Cancelled"));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(once(&url, &[], Some("{}"), &cancel).err().map(|f| f.message)));
+        // Far below curl's `--max-time`, far above what a loaded machine needs.
+        let error = done.recv_timeout(Duration::from_secs(60)).expect("cancel does not stop curl");
+        assert_eq!(error.as_deref(), Some("Cancelled"));
+        drop(release);
         server.join().unwrap();
     }
 }

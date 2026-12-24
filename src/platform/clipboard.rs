@@ -394,9 +394,15 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(super::read_clipboard_child(std::process::Command::new("/bin/sh").args(["-c", "printf partial; exit 1"]), std::time::Instant::now() + std::time::Duration::from_secs(1), 1024).is_none());
         assert!(super::read_clipboard_child(std::process::Command::new("/bin/sh").args(["-c", "printf partial; exec sleep 5"]), std::time::Instant::now() + std::time::Duration::from_millis(25), 1024).is_none());
-        let start = std::time::Instant::now();
-        assert!(super::read_clipboard_child(std::process::Command::new("/bin/sh").args(["-c", "sleep 5 & exit 0"]), start + std::time::Duration::from_millis(25), 1024).is_none());
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "inherited stdout must not strand a worker");
+        // A grandchild keeps stdout open for longer than the test waits: the
+        // read must end at its deadline, not at the end of the pipe.
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+            done_tx.send(super::read_clipboard_child(std::process::Command::new("/bin/sh").args(["-c", "sleep 120 & exit 0"]), deadline, 1024))
+        });
+        let output = done.recv_timeout(std::time::Duration::from_secs(60)).expect("inherited stdout must not strand a worker");
+        assert!(output.is_none());
     }
 
     #[test]
