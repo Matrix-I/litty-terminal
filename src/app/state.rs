@@ -105,15 +105,16 @@ impl State {
         self.bands() > 0
     }
 
-    /// Bands at the top of the window: the title bar (Linux, no native frame) and
-    /// the tab strip (two or more tabs). Each takes two rows with its gap.
+    /// Bands at the top of the window: the title bar (Linux, no native frame,
+    /// not in full screen) and the tab strip (two or more tabs). Each takes
+    /// two rows with its gap.
     pub(super) fn bands(&self) -> usize {
         self.bands_for(self.tabs.len())
     }
 
     /// `bands` as it will be once the window holds `tab_count` tabs.
     pub(super) fn bands_for(&self, tab_count: usize) -> usize {
-        usize::from(self.csd) + usize::from(tab_count > 1)
+        usize::from(self.renderer.titlebar()) + usize::from(tab_count > 1)
     }
 
     pub(super) fn invalidate_pane_state(&mut self, pane_id: u64) {

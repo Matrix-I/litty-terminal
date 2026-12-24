@@ -379,8 +379,10 @@ unsafe extern "C" fn preedit_draw(_ic: Xic, client_data: *mut c_void, call: *mut
             return None;
         }
         Some(if text.encoding_is_wchar != 0 {
-            let wide = unsafe { std::slice::from_raw_parts(text.string.cast::<libc::wchar_t>(), usize::from(text.length)) };
-            wide.iter().map(|&c| u32::try_from(c).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}')).collect()
+            // Read as `u32`: `wchar_t` is 32 bits, signed on x86-64 and not on
+            // arm64, and a negative value is no `char` either way.
+            let wide = unsafe { std::slice::from_raw_parts(text.string.cast::<u32>(), usize::from(text.length)) };
+            wide.iter().map(|&c| char::from_u32(c).unwrap_or('\u{FFFD}')).collect()
         } else {
             unsafe { CStr::from_ptr(text.string.cast()) }.to_string_lossy().chars().collect()
         })

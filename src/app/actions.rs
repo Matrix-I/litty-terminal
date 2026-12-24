@@ -81,6 +81,12 @@ pub(super) fn start_update_check(waker: &Waker, channel: config::AutoUpdateChann
     });
 }
 
+/// Whether `action` exists on `platform`. Secure Keyboard Entry is macOS's:
+/// elsewhere nothing would be secured, so no lock may be shown.
+fn exists_on(action: keymap::Action, platform: keymap::Platform) -> bool {
+    platform == keymap::Platform::MacOs || action != keymap::Action::ToggleSecureInput
+}
+
 /// Execute a shortcut. Returns `false` when it does not apply in the current state
 /// (e.g. switching tabs with a single tab), so the key falls through to the shell.
 pub(super) fn run_action(
@@ -117,6 +123,8 @@ pub(super) fn run_tab_action(
     let tabs = s.tabs.len();
     let panes = s.tabs[s.active].panes.len();
     match action {
+        // Like the native tab actions, the key is left to the shell.
+        _ if !exists_on(action, keymap::PLATFORM) => return false,
         A::ClearScreen => {
             if let Some(pane) = s.tabs[s.active].active_pane() {
                 pane.grid.lock().clear_screen_and_history();
@@ -289,6 +297,14 @@ mod tests {
         assert_eq!(windowless_action(A::Quit), WindowlessAction::Quit);
         assert_eq!(windowless_action(A::OpenConfig), WindowlessAction::OpenConfig);
         assert_eq!(windowless_action(A::CheckUpdate), WindowlessAction::CheckUpdate);
+    }
+
+    #[test]
+    fn secure_input_is_an_action_of_macos_only() {
+        use keymap::Platform as P;
+        assert!(exists_on(A::ToggleSecureInput, P::MacOs));
+        assert!(!exists_on(A::ToggleSecureInput, P::Linux));
+        assert!(exists_on(A::ToggleInspector, P::Linux), "the others stay");
     }
 
     #[test]

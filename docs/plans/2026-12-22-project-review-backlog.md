@@ -413,9 +413,12 @@ Take these when working nearby.
   but not `%`, so a directory named `a%41` is reported as `aA`.
 - [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
   entry from `XDG_DATA_DIRS` (`src/shell/litty-integration.fish:9`).
-- [ ] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
+- [x] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
   title although nothing is secured (`src/app/actions.rs:165`). Only if the
   user binds it; the guide calls it a macOS action.
+  Fixed 2026-12-24 (`fix/linux-small`): on Linux the action does not apply, so
+  the key goes to the shell, as for the native tab actions. Not tried on a
+  Linux desktop.
 - [ ] **RV-37** (S, code) — small allocations on event paths: redraw list
   (`src/platform/macos/native/app.rs:356`), pane rectangles per mouse event
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
@@ -617,8 +620,11 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   Also: no test sees that `scroll_alt_by_rows` clips row by row; an image two
   pixel rows tall over three rows (`v=2,r=3,C=1`) in `repeat_tests.rs` would.
   Fixed 2026-12-24 (`fix/print-cluster`); nothing left.
-- [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
+- [x] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
+  Fixed 2026-12-24 (`fix/linux-small`): full screen hides the band, its window
+  buttons and its hit area, and the grid takes the space. Not tried on a Linux
+  desktop (X11 or Wayland).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
   the window flips until the key is released (`src/app/actions.rs`).
   Fixed 2026-12-24 (`fix/fullscreen-repeat`) for every action that opens,
@@ -628,9 +634,11 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   open one window after another. Tell `HeldShortcut` about the held keys on
   focus-in, without marking their events as repeats
   (`src/platform/linux/native/x11.rs`). Found while fixing RV-74.
-- [ ] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
+- [x] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
   Linux: `src/platform/linux/native/xim.rs:383` converts a `wchar_t` that is
   already `u32` there.
+  Fixed 2026-12-24 (`fix/linux-small`): the preedit text is read as `u32`, so
+  there is no conversion. Clippy on arm64 Linux was not run.
 - [ ] **RV-76** (unknown, run) — two render tests fail in that container on
   arm64 with software Vulkan: `rounded_corners_fade_a_premultiplied_frame`
   (it passes when run with few others) and

@@ -404,6 +404,10 @@ impl Renderer {
         }
     }
 
+    pub fn titlebar(&self) -> bool {
+        self.titlebar
+    }
+
     /// Draw a title bar band (window title and buttons) above the tab strip. The
     /// surface then needs alpha so the window's rounded corners can be transparent.
     pub fn set_titlebar(&mut self, on: bool) {
