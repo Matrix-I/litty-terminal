@@ -399,6 +399,22 @@ impl<T> UserEvents<T> {
     }
 }
 
+/// Deliver the redraws requested so far; ones requested while they run wait for
+/// the next cycle.
+fn deliver_redraws(pending: &Mutex<Vec<WindowId>>, mut deliver: impl FnMut(WindowId)) {
+    // Kept between cycles, so a frame does not allocate; at most one id per
+    // window. Taken out while in use: a nested call would get an empty one.
+    thread_local! {
+        static BATCH: std::cell::Cell<Vec<WindowId>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut batch = BATCH.take();
+    batch.append(&mut pending.lock());
+    for id in batch.drain(..) {
+        deliver(id);
+    }
+    BATCH.set(batch);
+}
+
 /// One loop cycle's handler work, before the loop waits for the next event.
 /// It has a pool of its own: what it autoreleases (a closed window's view and
 /// layer, which pin its last full-size drawable) would otherwise live in the
@@ -424,13 +440,7 @@ fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_c
     handler.cycle_started(timer_fired);
 
     // 3. Deliver pending redraws
-    let redraws: Vec<WindowId> = {
-        let mut guard = PENDING_REDRAWS.lock();
-        guard.drain(..).collect()
-    };
-    for id in redraws {
-        handler.window_event(loop_ctx, id, WindowEvent::RedrawRequested);
-    }
+    deliver_redraws(&PENDING_REDRAWS, |id| handler.window_event(loop_ctx, id, WindowEvent::RedrawRequested));
 
     handler.about_to_wait(loop_ctx);
 
@@ -669,6 +679,32 @@ mod tests {
         assert_eq!(handler.delivered, [0, 1, 2, 3], "kept for the next cycle, in order");
         assert!(!run_handlers(&mut handler, &loop_ctx, &events, false), "nothing left: wait");
         assert_eq!(handler.delivered, [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// Every frame goes through here, so a warm cycle must not allocate.
+    #[test]
+    fn delivering_redraws_keeps_order_without_allocating() {
+        let pending = Mutex::new(Vec::new());
+        let ids = [WindowId::from_raw(1), WindowId::from_raw(2)];
+        let mut delivered = Vec::with_capacity(8);
+        let cycle = |delivered: &mut Vec<WindowId>| {
+            delivered.clear();
+            pending.lock().extend(ids);
+            deliver_redraws(&pending, |id| {
+                delivered.push(id);
+                // Requested while delivering: left for the next cycle.
+                if id == ids[1] {
+                    pending.lock().push(ids[0]);
+                }
+            });
+        };
+        cycle(&mut delivered);
+        assert_eq!(delivered, ids);
+        cycle(&mut delivered);
+        assert_eq!(delivered, [ids[0], ids[0], ids[1]]);
+        cycle(&mut delivered);
+        assert_eq!(crate::test_alloc::allocations(|| cycle(&mut delivered)), 0);
+        assert_eq!(delivered, [ids[0], ids[0], ids[1]]);
     }
 
     #[test]
