@@ -126,6 +126,16 @@ was not checked.
   interrupted an OSC; `ESC ]` that interrupted an APC
   (`feed_byte`, `src/terminal/grid/mod.rs`).
   Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
+- [x] **RV-123** (Low, S, code) — an APC cancelled by clearing the screen, by
+  the 5 s timeout or by the 64 MiB limit is forgotten, so what is left of it
+  is printed as text (`feed_byte`, `src/terminal/grid/mod.rs`;
+  `clear_screen_and_history`, `viewport.rs`).
+  Fixed 2026-12-24 (`fix/apc-tail`). The rest is dropped up to `ESC`, CAN or
+  SUB, as for an OSC, and so is the chunked transfer. Clearing the screen
+  again ends the discard, of an APC or an OSC. Left: after a stall, output
+  before the first `ESC` or clear is dropped; an OSC is only discarded once
+  the timeout or limit has been seen, at every 1024th byte; clearing between
+  two chunks keeps the transfer.
 
 ## 3. Linux shader drift
 
