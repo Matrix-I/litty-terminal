@@ -15,7 +15,7 @@
 //! Zero shell plugins required; works natively in any shell (zsh, bash, fish, sh).
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc::{self, Receiver, SyncSender}};
 
@@ -229,7 +229,7 @@ impl HistoryStore {
                 }
                 // A deletion error is more urgent than a reload error of the same poll.
                 HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
-                HistoryResult::Delete(Err(())) => self.error = Some("Unable to save the history deletion. Reopen history to refresh."),
+                HistoryResult::Delete(Err(error)) => self.error = Some(error),
                 HistoryResult::Delete(Ok(notice)) => self.notice = DeletionNotice::merge(self.notice, notice),
                 HistoryResult::Reload(_, Ok(_)) => {}
             }
@@ -277,7 +277,8 @@ enum HistoryRequest { Reload(u64), Delete(String) }
 enum HistoryResult {
     Reload(u64, Result<HistorySnapshot, ()>),
     /// `Ok(None)`: the command is gone from every file Litty reads.
-    Delete(Result<Option<DeletionNotice>, ()>),
+    /// `Err`: what to tell the user.
+    Delete(Result<Option<DeletionNotice>, &'static str>),
 }
 #[derive(Clone)]
 struct HistorySnapshot {
@@ -342,7 +343,7 @@ impl HistoryWorker {
                     HistoryRequest::Reload(revision) => HistoryResult::Reload(revision, load_history(discover(), &mut cache).map_err(|_| ())),
                     HistoryRequest::Delete(command) => {
                         cache = None;
-                        HistoryResult::Delete(delete_command(&command, &deletion_files(), &discover).map_err(|_| ()))
+                        HistoryResult::Delete(delete_command(&command, &deletion_files(), &discover).map_err(|error| deletion_error_text(&error)))
                     }
                 };
                 if operation.results.send(result).is_ok() { (operation.wake)(); }
@@ -735,10 +736,28 @@ fn delete_command(cmd: &str, targets: &[PathBuf], discover: impl Fn() -> Vec<Pat
     })
 }
 
+/// Never names the command: it may be a password.
+fn deletion_error_text(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        // Only `remove_command_from_file` gives this kind, no system call does.
+        std::io::ErrorKind::InvalidData => "Nothing was deleted: the history file is in ksh's binary format, which Litty cannot edit.",
+        _ => "Unable to save the history deletion. Reopen history to refresh.",
+    }
+}
+
+/// The first bytes of the history files of ksh93 and mksh. Both are binary:
+/// ksh93 ends commands with NUL and pads them to even offsets, mksh numbers
+/// them. A line inside one can be part of a longer command, so removing lines
+/// would damage other entries.
+fn is_binary_ksh_history(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x81, 0x01]) || bytes.starts_with(&[0xAB, 0xCD])
+}
+
 /// Remove `cmd` from one history file: write the result to a private temp file in
 /// the same directory and atomically `rename` it over the original. If the shell
 /// appends to the file meanwhile, start over from the newer content; fail if that
-/// keeps happening. `Ok(false)`: the file does not hold `cmd`.
+/// keeps happening. `Ok(false)`: the file does not hold `cmd`. A binary file is
+/// refused with `InvalidData`.
 fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
     remove_command_from_file_using(path, cmd, || {})
 }
@@ -770,6 +789,9 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
     for _ in 0..3 {
         let before = std::fs::metadata(&path)?;
         let original = std::fs::read(&path)?;
+        if is_binary_ksh_history(&original) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "binary ksh history"));
+        }
         let Some(updated) = strip_command_entries(format_path, &original, cmd) else {
             return Ok(false);
         };
@@ -795,61 +817,100 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
 
 /// Whether `shell` keeps its history in `path` when `$HISTFILE` names it. The
 /// variable can be inherited from another shell, so the shell must be one that
-/// uses it, and neither the file name nor its directory may name only others.
-fn is_own_histfile(shell: &str, path: &Path) -> bool {
+/// uses it, and neither the path nor the file it leads to may name only others.
+fn is_own_histfile(shell: &str, path: &Path, home: &Path) -> bool {
+    let shell = match Path::new(shell).file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("zsh") => "zsh",
+        Some("bash" | "rbash") => "bash",
+        Some("sh") => "sh",
+        Some("ksh") => "ksh",
+        // These write only a binary file, which the deletion then refuses and
+        // reports. A text file is another shell's, whatever its name.
+        Some("ksh93" | "mksh") if has_binary_ksh_history(path) => "ksh",
+        _ => return false,
+    };
+    is_named_for(shell, path, home) && leads_to_file_of(shell, path, home)
+}
+
+/// Whether a deletion from `path` would edit a file of `shell`: it rewrites the
+/// one a symlink leads to, which can be another shell's whatever the link is called.
+fn leads_to_file_of(shell: &str, path: &Path, home: &Path) -> bool {
+    // What does not resolve cannot be edited either (`remove_command_from_file`).
+    let Ok(real) = std::fs::canonicalize(path) else { return true };
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
+    is_named_for(shell, &real, &home)
+}
+
+/// Whether `path` names `shell` or no shell at all. The file name and its
+/// directory say it; when they name none, the nearest directory above that does
+/// decides: `~/.zsh/cache/history` is zsh's. `home` and what is above it do not
+/// count, a user can be called `fish`.
+fn is_named_for(shell: &str, path: &Path, home: &Path) -> bool {
     let text = |name: Option<&std::ffi::OsStr>| name.unwrap_or_default().to_string_lossy().into_owned();
-    let shell = text(Path::new(shell).file_name());
-    if !matches!(shell.as_str(), "zsh" | "bash" | "sh" | "ksh") {
-        return false;
-    }
+    let path = path.strip_prefix(home).unwrap_or(path);
     let file = text(path.file_name());
     let dir = text(path.parent().and_then(Path::file_name));
     // Whole words only: a home directory can be called `bashir` or `fisher`.
-    let dir_names = |name: &str| dir.split(|c: char| !c.is_alphanumeric()).any(|word| word == name);
-    let mut named: Vec<&str> = ["zsh", "bash", "ksh", "fish"].into_iter()
-        .filter(|&name| file.contains(name) || dir_names(name) || (name == "zsh" && file.contains("zhistory")))
+    let dir_names = |dir: &str, name: &str| dir.split(|c: char| !c.is_alphanumeric()).any(|word| word == name);
+    const SHELLS: [&str; 4] = ["zsh", "bash", "ksh", "fish"];
+    let mut named: Vec<&str> = SHELLS.into_iter()
+        .filter(|&name| file.contains(name) || dir_names(&dir, name) || (name == "zsh" && file.contains("zhistory")))
         .collect();
     // The default name of ksh, and the one POSIX gives for `sh`. Compared whole:
     // `.bash_history` and `.zsh_history` contain `sh_history`.
     if file == ".sh_history" {
         named.extend(["sh", "ksh"]);
     }
-    named.is_empty() || named.contains(&shell.as_str())
+    if named.is_empty() {
+        named = path.ancestors().skip(2)
+            .map(|above| text(above.file_name()))
+            .map(|dir| SHELLS.into_iter().filter(|name| dir_names(&dir, name)).collect::<Vec<_>>())
+            .find(|named| !named.is_empty()).unwrap_or_default();
+    }
+    named.is_empty() || named.contains(&shell)
+}
+
+/// `is_binary_ksh_history` for a file; an unreadable one is not.
+fn has_binary_ksh_history(path: &Path) -> bool {
+    let mut magic = [0; 2];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && is_binary_ksh_history(&magic)
 }
 
 /// The history files deletions may edit: an existing `$HISTFILE` that is the
 /// running shell's own (`is_own_histfile`), else the default ones that shell
-/// writes. Empty when it has none yet or is one Litty does not know (e.g.
-/// nushell): another shell's file is never a substitute.
+/// writes, unless they are links to another shell's. Empty when it has none yet
+/// or is one Litty does not know (e.g. nushell): another shell's file is never a
+/// substitute.
 fn active_shell_history_files() -> Vec<PathBuf> {
     let shell = crate::terminal::pty::running_shell().unwrap_or_default();
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
     if let Ok(histfile) = std::env::var("HISTFILE") {
         let p = PathBuf::from(histfile.trim());
-        if !histfile.trim().is_empty() && p.exists() && is_own_histfile(&shell, &p) {
+        if !histfile.trim().is_empty() && p.exists() && is_own_histfile(&shell, &p, home.as_deref().unwrap_or(Path::new(""))) {
             return vec![p];
         }
     }
-    let Some(h) = std::env::var("HOME").ok().map(PathBuf::from) else { return Vec::new(); };
+    let Some(h) = home else { return Vec::new(); };
     let mut files = Vec::new();
     if shell.ends_with("zsh") {
         let p = h.join(".zsh_history");
-        if p.exists() {
+        if p.exists() && leads_to_file_of("zsh", &p, &h) {
             files.push(p);
         }
     } else if shell.ends_with("fish") {
         let p = h.join(".local/share/fish/fish_history");
-        if p.exists() {
+        if p.exists() && leads_to_file_of("fish", &p, &h) {
             files.push(p);
         }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             let p2 = PathBuf::from(xdg).join("fish/fish_history");
-            if p2.exists() && !files.contains(&p2) {
+            if p2.exists() && !files.contains(&p2) && leads_to_file_of("fish", &p2, &h) {
                 files.push(p2);
             }
         }
     } else if shell.ends_with("bash") {
         let p = h.join(".bash_history");
-        if p.exists() {
+        if p.exists() && leads_to_file_of("bash", &p, &h) {
             files.push(p);
         }
     }
@@ -1556,7 +1617,7 @@ mod tests {
             for deletion_first in [true, false] {
                 let mut store = HistoryStore::isolated();
                 let reply = store.worker.as_ref().unwrap().reply.clone();
-                let mut results = vec![HistoryResult::Delete(Err(())), HistoryResult::Reload(store.revision, reload.clone())];
+                let mut results = vec![HistoryResult::Delete(Err(deletion_error_text(&std::io::ErrorKind::PermissionDenied.into()))), HistoryResult::Reload(store.revision, reload.clone())];
                 if !deletion_first { results.reverse(); }
                 results.into_iter().for_each(|result| reply.send(result).unwrap());
                 store.poll();
@@ -1884,8 +1945,8 @@ mod tests {
 
     /// Child of `a_shell_without_a_history_file_has_no_deletion_target` and, through
     /// `delete_in_child`, of the `HISTFILE` tests: deletes through the real worker,
-    /// with the parent's `SHELL`, `HOME` and `HISTFILE`, and writes the notice (empty
-    /// for none) to the marker. `LITTY_DELETION_TARGET` is the only file it may edit.
+    /// with the parent's `SHELL`, `HOME` and `HISTFILE`, and writes the error or notice
+    /// (empty for none) to the marker. `LITTY_DELETION_TARGET` is the only file it may edit.
     #[test]
     #[ignore = "run in a child process by a_shell_without_a_history_file_has_no_deletion_target and the HISTFILE tests"]
     fn history_deletion_child() {
@@ -1897,9 +1958,9 @@ mod tests {
         assert_eq!(store.remove(0).as_deref(), Some("echo hi"));
         wake_rx.recv().unwrap();
         store.poll();
-        assert_eq!(store.take_error(), None);
+        let report = store.take_error().or(store.take_notice().map(DeletionNotice::text));
         assert_eq!(active_shell_history_files(), Vec::from_iter(std::env::var_os("LITTY_DELETION_TARGET").map(PathBuf::from)));
-        std::fs::write(marker, store.take_notice().map_or("", |notice| notice.text())).unwrap();
+        std::fs::write(marker, report.unwrap_or("")).unwrap();
     }
 
     #[test]
@@ -1937,7 +1998,7 @@ mod tests {
     }
 
     /// Delete `echo hi` in a child running `shell` with this `HISTFILE`; `target` is
-    /// the one file it may edit. Returns whether the child passed, and its notice.
+    /// the one file it may edit. Returns whether the child passed, and its error or notice.
     fn delete_in_child(shell: &str, home: &Path, histfile: &Path, target: Option<&Path>) -> (bool, Option<String>) {
         let marker = home.join("notice");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1960,6 +2021,9 @@ mod tests {
         let cases = [
             ("/opt/homebrew/bin/fish", ".zsh_history", None),
             ("/opt/homebrew/bin/nu", ".zsh_history", None),
+            // Those two never write text.
+            ("/usr/bin/ksh93", ".sh_history", None),
+            ("/usr/bin/mksh", ".histfile", None),
             ("/bin/zsh", ".bash_history", None),
             ("/bin/bash", ".zsh_history", None),
             // The running shell's own default file is edited instead.
@@ -1988,7 +2052,7 @@ mod tests {
 
     #[test]
     fn a_custom_histfile_of_the_running_shell_is_edited() {
-        for shell in ["/bin/zsh", "/bin/bash"] {
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/rbash"] {
             let histfile = temp_history(".histfile", b"echo hi\npwd\n");
             let home = histfile.parent().unwrap();
             let (passed, notice) = delete_in_child(shell, home, &histfile, Some(&histfile));
@@ -1999,9 +2063,130 @@ mod tests {
         }
     }
 
+    /// What macOS' `/bin/ksh` (93u+) wrote for `echo hi`, a loop around another
+    /// `echo hi`, and `pwd`.
+    const KSH93_HISTORY: &[u8] = b"\x81\x01echo hi\n\0\0for i in 1; do\necho hi\ndone\n\0\0pwd\n\0\0";
+    /// The format of `writehistline` in mksh's `histrap.c`: `0xFF`, a number, the command.
+    const MKSH_HISTORY: &[u8] = b"\xAB\xCD\xFF\0\0\0\x01for i in 1; do\necho hi\ndone\0\xFF\0\0\0\x02pwd\0";
+
+    #[test]
+    fn a_binary_ksh_history_is_refused_and_the_reason_is_reported() {
+        let refused = deletion_error_text(&std::io::ErrorKind::InvalidData.into());
+        for (shell, name, content) in [
+            ("/bin/ksh", ".sh_history", KSH93_HISTORY),
+            ("/usr/bin/ksh93", ".sh_history", KSH93_HISTORY),
+            ("/usr/bin/ksh93", ".histfile", KSH93_HISTORY),
+            ("/bin/mksh", ".mksh_history", MKSH_HISTORY),
+            // Inherited under a neutral name.
+            ("/bin/bash", ".histfile", KSH93_HISTORY),
+        ] {
+            let histfile = temp_history(name, content);
+            let home = histfile.parent().unwrap();
+            let (passed, report) = delete_in_child(shell, home, &histfile, Some(&histfile));
+            let case = format!("{shell}, {name}");
+            assert_eq!(std::fs::read(&histfile).unwrap(), content, "{case}: not a byte may change");
+            assert!(passed, "{case}: child failed");
+            assert_eq!(report.as_deref(), Some(refused), "{case}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    /// A deletion rewrites the file a symlink leads to, so that one counts too.
+    #[test]
+    fn a_symlink_is_followed_only_to_a_file_of_the_running_shell() {
+        const CONTENT: &[u8] = b"echo hi\npwd\n";
+        let mut wrong = Vec::new();
+        for (shell, link, file, own) in [
+            ("/bin/bash", ".histfile", ".zsh/cache/history", false),
+            ("/bin/zsh", ".histfile", ".bash_history", false),
+            // The link says it is the shell's own, the file says it is not.
+            ("/bin/bash", ".bash_history", ".zsh/cache/history", false),
+            ("/bin/zsh", ".zsh_history", ".config/bash/history", false),
+            ("/bin/zsh", ".histfile", ".zsh/cache/history", true),
+            // Dotfiles repositories.
+            ("/bin/bash", ".histfile", "dotfiles/shell/history", true),
+            ("/bin/bash", ".bash_history", "dotfiles/shell/history", true),
+            ("/bin/zsh", ".zsh_history", "dotfiles/zsh/history", true),
+        ] {
+            // The default names are used without the variable as well.
+            for histfile in if link == ".histfile" { vec![link] } else { vec![link, "missing"] } {
+                let marker = temp_history("unused", b"");
+                let home = marker.parent().unwrap();
+                let (link, file) = (home.join(link), home.join(file));
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, CONTENT).unwrap();
+                std::os::unix::fs::symlink(&file, &link).unwrap();
+                let (passed, report) = delete_in_child(shell, home, &home.join(histfile), own.then_some(&link));
+                let content = std::fs::read(&file).unwrap();
+                let expected = if own { (&b"pwd\n"[..], "") } else { (CONTENT, DeletionNotice::StillElsewhere.text()) };
+                if !passed || (&content[..], report.as_deref()) != (expected.0, Some(expected.1)) {
+                    wrong.push(format!("{shell}, HISTFILE={histfile}: {} -> {}, own: {own}, edited: {}",
+                        link.strip_prefix(home).unwrap().display(), file.strip_prefix(home).unwrap().display(), content != CONTENT));
+                }
+                assert!(link.is_symlink(), "the link itself is never replaced");
+                std::fs::remove_dir_all(home).unwrap();
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// `/var` is a symlink on macOS, and a home directory can be one anywhere.
+    #[test]
+    fn a_symlinked_home_directory_does_not_say_whose_a_histfile_is() {
+        let marker = temp_history("unused", b"");
+        let base = marker.parent().unwrap();
+        let (real, home) = (base.join("fish"), base.join("home"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &home).unwrap();
+        for (shell, name) in [("/bin/bash", ".histfile"), ("/bin/zsh", ".cache/history")] {
+            let histfile = home.join(name);
+            std::fs::create_dir_all(histfile.parent().unwrap()).unwrap();
+            std::fs::write(&histfile, "echo hi\npwd\n").unwrap();
+            let (passed, report) = delete_in_child(shell, &home, &histfile, Some(&histfile));
+            assert!(passed, "{shell}: child failed");
+            assert_eq!(report.as_deref(), Some(""), "{shell}");
+            assert_eq!(std::fs::read(&histfile).unwrap(), b"pwd\n", "{shell}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn the_home_directory_does_not_say_whose_a_histfile_is() {
+        for (shell, home, path, own) in [
+            ("/bin/bash", "/home/fish", "/home/fish/.histfile", true),
+            ("/bin/bash", "/home/fish", "/home/fish/.cache/history", true),
+            ("/bin/bash", "/home/fish", "/home/fish/.zsh/cache/history", false),
+            ("/bin/zsh", "/srv/bash/u", "/srv/bash/u/.cache/x/history", true),
+            // Without HOME every directory counts: when in doubt, no edit.
+            ("/bin/bash", "", "/home/fish/.cache/history", false),
+        ] {
+            assert_eq!(is_own_histfile(shell, Path::new(path), Path::new(home)), own, "{shell}, HOME={home}, {path}");
+        }
+    }
+
     #[test]
     fn a_histfile_is_the_running_shells_own_unless_it_names_another() {
         let cases = [
+            ("/bin/rbash", "/home/u/.histfile", true),
+            ("/bin/rbash", "/home/u/.bash_history", true),
+            ("/bin/rbash", "/home/u/.zsh_history", false),
+            // The nearest directory that names a shell decides.
+            ("/bin/zsh", "/home/u/.zsh/cache/history", true),
+            ("/bin/zsh", "/home/u/.config/zsh/a/b/history", true),
+            ("/bin/bash", "/home/u/.zsh/bash/x/history", true),
+            ("/bin/zsh", "/home/u/.bash/x/.zsh_history", true),
+            ("/bin/zsh", "/home/u/bashir/x/history", true),
+            ("/bin/bash", "/home/u/.zsh/cache/history", false),
+            ("/bin/rbash", "/home/u/.zsh/cache/history", false),
+            ("/bin/ksh", "/home/u/.zsh/cache/history", false),
+            ("/bin/sh", "/home/u/.zsh/cache/history", false),
+            ("/bin/bash", "/home/u/.config/zsh/a/b/history", false),
+            ("/bin/bash", "/home/u/.local/share/fish/x/history", false),
+            ("/bin/zsh", "/home/u/.zsh/bash/x/history", false),
+            ("/bin/bash", "/etc/zsh/cache/history", false),
+            // Their file is binary; one that is missing or text is not theirs.
+            ("/bin/ksh93", "/home/u/.sh_history", false),
+            ("/bin/mksh", "/home/u/.histfile", false),
             ("/bin/zsh", "/home/u/.histfile", true),
             ("/bin/bash", "/home/u/.histfile", true),
             ("/bin/sh", "/home/u/.histfile", true),
@@ -2038,7 +2223,7 @@ mod tests {
             ("/opt/homebrew/bin/nu", "/home/u/.histfile", false),
             ("", "/home/u/.histfile", false),
         ];
-        let wrong: Vec<_> = cases.into_iter().filter(|(shell, path, own)| is_own_histfile(shell, Path::new(path)) != *own).collect();
+        let wrong: Vec<_> = cases.into_iter().filter(|(shell, path, own)| is_own_histfile(shell, Path::new(path), Path::new("/home/u")) != *own).collect();
         assert_eq!(wrong, [], "(shell, HISTFILE, expected)");
     }
 
