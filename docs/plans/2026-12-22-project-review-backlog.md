@@ -651,6 +651,19 @@ Found while fixing RV-67, RV-68 and RV-84:
   loses the report, also a notice that had already come. A notice counts as seen
   when a single character of it shows beside the inspector (80 columns by 15
   rows).
+- [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
+  changes what is selected: the selection was an index, so Shift+Delete,
+  Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,
+  `src/app/history_ui.rs`). Opening the popup shows the old list and asks for
+  the reload, so it happened when another shell had saved a command since.
+  Fixed 2026-12-24 (`fix/history-select`): the selection follows the entry. After
+  a reload, run, insert, delete and clicks on results wait until a frame has
+  shown the new list; if the entry is gone, the one in its place is selected.
+  Deleting at the end of a scrolled list could also leave the selection above
+  the rows drawn. A double click across a reload runs only the command its first
+  click selected. Left: making the window lower does not scroll to the selection.
+  After a reload, a frame counts as having shown the list also when the inspector
+  covers the selected row in a short window.
 
 Found while doing group 13:
 

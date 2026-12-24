@@ -32,6 +32,11 @@ pub(super) struct HistorySearch {
     notice: Option<DeletionNotice>,
     /// A frame has shown `notice`. Until then no key dismisses it.
     notice_drawn: bool,
+    /// A reload changed the open list and no frame has shown it yet. Until then
+    /// nothing is run, inserted or deleted: the user cannot know what is selected.
+    list_undrawn: bool,
+    /// The command the last click selected; a quick second click on it runs it.
+    clicked: Option<String>,
 }
 
 impl HistorySearch {
@@ -79,9 +84,30 @@ impl HistorySearch {
         }
     }
 
-    pub(super) fn poll(&mut self) {
-        if self.store.poll() { self.refilter(); }
+    /// Take what the worker has sent. `visible_rows` is what the popup shows now.
+    pub(super) fn poll(&mut self, visible_rows: usize) {
+        if let Some(replaced) = self.store.poll()
+            && self.is_open {
+                let selected = self.filtered.get(self.selected).and_then(|m| replaced.get(m.item_index));
+                self.refilter();
+                self.reselect(selected.map(String::as_str), visible_rows);
+                self.list_undrawn = true;
+            }
         self.show_alerts();
+    }
+
+    /// Select `command` where the new list has it, else what took its place.
+    fn reselect(&mut self, command: Option<&str>, visible_rows: usize) {
+        if let Some(command) = command
+            && let Some(at) = self.filtered.iter().position(|m| self.store.items.get(m.item_index).is_some_and(|c| c == command)) {
+                self.selected = at;
+            }
+        self.scroll_to_selected(visible_rows);
+    }
+
+    /// A frame has shown the popup.
+    pub(super) fn mark_list_drawn(&mut self) {
+        self.list_undrawn = false;
     }
 
     pub(super) fn with_store(store: HistoryStore) -> Self {
@@ -95,6 +121,8 @@ impl HistorySearch {
             store,
             notice: None,
             notice_drawn: false,
+            list_undrawn: false,
+            clicked: None,
         }
     }
 
@@ -133,6 +161,8 @@ impl HistorySearch {
         self.is_open = false;
         self.query.clear();
         self.filtered = Vec::new();
+        self.list_undrawn = false;
+        self.clicked = None;
         self.dismiss_notice();
         if let Some(notice) = self.notice.take() {
             self.store.return_notice(notice);
@@ -163,16 +193,45 @@ impl HistorySearch {
         self.store.add_session_command(cmd);
     }
 
+    /// Close the popup and return the selected command, to run or insert it.
+    /// Does nothing while the list is one the user has not seen.
+    pub(super) fn accept(&mut self) -> Option<String> {
+        if self.list_undrawn {
+            return None;
+        }
+        let command = self.selected_command().map(str::to_string);
+        self.close();
+        command
+    }
+
+    /// Select the result a click hit, unless the user has not seen it there.
+    /// The second of two clicks, `quick` after the first, closes the popup and
+    /// returns the command to run if both hit the same one: a reload in between
+    /// can put another command under the pointer.
+    pub(super) fn click(&mut self, index: usize, quick: bool) -> Option<String> {
+        let first = self.clicked.take();
+        if self.list_undrawn {
+            return None;
+        }
+        self.selected = index;
+        if quick && first.is_some() && first.as_deref() == self.selected_command() {
+            return self.accept();
+        }
+        self.clicked = self.selected_command().map(str::to_string);
+        None
+    }
+
     /// Delete the currently selected command from memory and disk history.
+    /// Does nothing while the list is one the user has not seen.
     pub(super) fn delete_selected(&mut self) -> Option<String> {
+        if self.list_undrawn {
+            return None;
+        }
         let item_idx = self.filtered.get(self.selected)?.item_index;
         let result = self.store.remove(item_idx);
         self.show_alerts();
         let removed_cmd = result?;
         self.refilter();
-        if self.selected >= self.filtered.len() {
-            self.selected = self.filtered.len().saturating_sub(1);
-        }
         Some(removed_cmd)
     }
 
@@ -294,6 +353,16 @@ impl HistorySearch {
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
+        // A shorter list must not leave the selection above the rows drawn.
+        self.scroll_offset = self.scroll_offset.min(self.selected);
+    }
+
+    /// Scroll as little as needed to show the selection.
+    fn scroll_to_selected(&mut self, visible_rows: usize) {
+        self.scroll_offset = self.scroll_offset.min(self.selected);
+        if visible_rows > 0 && self.selected >= self.scroll_offset + visible_rows {
+            self.scroll_offset = self.selected + 1 - visible_rows;
+        }
     }
 }
 
@@ -349,6 +418,24 @@ pub(super) fn search_with_pending_deletion(histfile: &std::path::Path) -> (Histo
     search.refilter();
     assert_eq!(search.delete_selected().as_deref(), Some("echo hi"));
     (search, go, wakes)
+}
+
+/// An open popup over the real history file `file`, which another shell has
+/// changed from `before` to `after`: it still lists `before`, and the reload
+/// waits for `poll`. The channel receives the later wake-ups.
+#[cfg(test)]
+pub(super) fn search_with_pending_reload(file: &std::path::Path, before: &str, after: &str) -> (HistorySearch, std::sync::mpsc::Receiver<()>) {
+    let (wake_tx, wakes) = std::sync::mpsc::channel();
+    std::fs::write(file, before).unwrap();
+    let mut s = HistorySearch::with_store(HistoryStore::backed_by(std::sync::Arc::new(move || { let _ = wake_tx.send(()); }), file.to_owned()));
+    s.open(None);
+    wakes.recv().unwrap();
+    s.poll(5);
+    s.close();
+    std::fs::write(file, after).unwrap();
+    s.open(None);
+    wakes.recv().unwrap();
+    (s, wakes)
 }
 
 #[cfg(test)]
@@ -651,6 +738,167 @@ mod tests {
         assert!(wake_rx.try_recv().is_err());
         assert_eq!(s.view().notice, None);
         assert_eq!(s.next_alert(), None, "already seen in the popup");
+    }
+
+    /// `search_with_pending_reload` over a file of its own.
+    struct Reopened {
+        s: HistorySearch,
+        file: std::path::PathBuf,
+        wakes: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Reopened {
+        fn new(name: &str, before: &str, after: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("litty_history_ui_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(".bash_history");
+            let (s, wakes) = search_with_pending_reload(&file, before, after);
+            Self { s, file, wakes }
+        }
+
+        /// What the file holds once the worker is done with everything asked of it.
+        fn into_file(self) -> String {
+            let Self { mut s, file, wakes } = self;
+            while s.store.has_unreported_deletion() {
+                wakes.recv().unwrap();
+                s.store.poll();
+                assert_eq!((s.store.take_error(), s.store.take_notice()), (None, None));
+            }
+            let content = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+            content
+        }
+    }
+
+    #[test]
+    fn a_reload_in_the_open_popup_does_not_change_what_is_deleted() {
+        let mut popup = Reopened::new("delete", "one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n");
+        popup.s.select_next(5);
+        assert_eq!(popup.s.selected_command(), Some("two"));
+        popup.s.poll(5);
+        assert_eq!(popup.s.filtered.len(), 4, "the reload arrived");
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.delete_selected().as_deref(), Some("two"));
+        assert_eq!(popup.into_file(), "one\nthree\nfour\n");
+    }
+
+    #[test]
+    fn a_reload_in_the_open_popup_does_not_change_what_is_run() {
+        let mut popup = Reopened::new("run", "one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n");
+        popup.s.select_next(5);
+        popup.s.poll(5);
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.accept().as_deref(), Some("two"));
+        assert!(!popup.s.is_open);
+        assert_eq!(popup.into_file(), "one\ntwo\nthree\nfour\n");
+    }
+
+    #[test]
+    fn a_selection_that_is_gone_after_a_reload_is_not_replaced_unseen() {
+        let mut popup = Reopened::new("gone", "one\ntwo\nthree\n", "one\nthree\n");
+        popup.s.select_next(5);
+        assert_eq!(popup.s.selected_command(), Some("two"));
+        popup.s.poll(5);
+        assert_eq!(popup.s.delete_selected(), None);
+        assert_eq!(popup.s.accept(), None);
+        assert!(popup.s.is_open, "the user can press the key again");
+        // Nor what a key or click selects in the list nobody has seen.
+        popup.s.select_prev();
+        assert_eq!(popup.s.delete_selected(), None);
+        let before = popup.s.selected;
+        assert_eq!(popup.s.click(1, false), None);
+        assert_eq!(popup.s.selected, before);
+        popup.s.select_last(5);
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.delete_selected().as_deref(), Some("one"));
+        assert_eq!(popup.into_file(), "three\n");
+    }
+
+    #[test]
+    fn two_quick_clicks_on_a_result_run_it() {
+        let mut s = search(&["a", "b", "c"]);
+        assert_eq!(s.click(1, false), None);
+        assert_eq!(s.selected_command(), Some("b"));
+        assert_eq!(s.click(2, true), None, "another result");
+        assert_eq!(s.click(2, false), None, "too slow");
+        assert!(s.is_open);
+        assert_eq!(s.click(2, true).as_deref(), Some("c"));
+        assert!(!s.is_open);
+    }
+
+    #[test]
+    fn a_double_click_across_a_reload_runs_only_what_was_clicked_first() {
+        // The first click comes before the new list is drawn, so it is ignored.
+        let mut popup = Reopened::new("click_ignored", "one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n");
+        popup.s.select_first();
+        popup.s.poll(5);
+        assert_eq!(popup.s.click(1, false), None);
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.click(1, true), None);
+        assert_eq!(popup.s.selected_command(), Some("three"), "the second click only selects");
+        popup.into_file();
+        // What the first click selected is gone, and another entry is in its row.
+        let mut popup = Reopened::new("click_gone", "one\ntwo\nthree\n", "one\nthree\n");
+        assert_eq!(popup.s.click(1, false), None);
+        assert_eq!(popup.s.selected_command(), Some("two"));
+        popup.s.poll(5);
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.click(1, true), None);
+        assert_eq!(popup.s.selected_command(), Some("one"));
+        popup.into_file();
+        // It only moved, and the second click hits it.
+        let mut popup = Reopened::new("click_moved", "one\ntwo\n", "one\ntwo\nthree\n");
+        assert_eq!(popup.s.click(1, false), None);
+        popup.s.poll(5);
+        popup.s.mark_list_drawn();
+        assert_eq!(popup.s.click(2, true).as_deref(), Some("one"));
+        popup.into_file();
+    }
+
+    /// Every output of a shell wakes the popup up.
+    #[test]
+    fn a_wake_up_without_a_reload_copies_nothing() {
+        let mut s = search(&["ls", "pwd"]);
+        assert_eq!(s.selected_command(), Some("ls"));
+        assert_eq!(crate::test_alloc::allocations(|| s.poll(5)), 0);
+    }
+
+    #[test]
+    fn a_reload_scrolls_only_as_far_as_the_selection_needs() {
+        // At the top, the newer entries stay in view.
+        let mut popup = Reopened::new("top", "a\nb\nc\n", "a\nb\nc\nd\n");
+        popup.s.poll(2);
+        assert_eq!((popup.s.selected_command(), popup.s.scroll_offset), (Some("c"), 0));
+        popup.into_file();
+        let mut popup = Reopened::new("down", "a\nb\nc\n", "a\nb\nc\nd\ne\n");
+        popup.s.poll(2);
+        assert_eq!((popup.s.selected_command(), popup.s.scroll_offset), (Some("c"), 1));
+        popup.into_file();
+        let mut popup = Reopened::new("up", "a\nb\nc\nd\n", "a\n");
+        popup.s.select_last(2);
+        popup.s.poll(2);
+        assert_eq!((popup.s.selected_command(), popup.s.scroll_offset), (Some("a"), 0));
+        popup.into_file();
+    }
+
+    #[test]
+    fn a_reload_of_a_closed_popup_does_not_hold_back_the_next_one() {
+        let mut popup = Reopened::new("closed", "one\n", "one\ntwo\n");
+        popup.s.close();
+        popup.s.poll(5);
+        assert!(popup.s.filtered.is_empty(), "a closed popup keeps no results");
+        popup.s.open(None);
+        assert_eq!(popup.s.accept().as_deref(), Some("two"));
+        popup.into_file();
+    }
+
+    #[test]
+    fn deleting_the_last_results_keeps_the_selection_in_view() {
+        let mut s = search(&["a", "b", "c", "d"]);
+        s.select_last(2);
+        assert_eq!((s.selected, s.scroll_offset), (3, 2));
+        for _ in 0..2 { s.delete_selected().unwrap(); }
+        assert_eq!((s.selected, s.scroll_offset), (1, 1), "the renderer draws from the offset down");
     }
 
     /// What `closed` reports now.
