@@ -4,6 +4,10 @@
 
 use crate::render::HistoryView;
 use crate::terminal::history::{DeletionNotice, HistoryStore, MatchResult, SortMode};
+use std::time::{Duration, Instant};
+
+/// How long quitting waits for pending history deletions.
+pub(super) const DELETION_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// The text `key` types into the query: a character key or Space without
 /// Ctrl, Cmd or Alt.
@@ -385,6 +389,20 @@ impl ClosedSearches {
         if search.store.has_unreported_deletion() {
             self.0.push(std::mem::replace(search, HistorySearch::with_store(HistoryStore::new())));
         }
+    }
+
+    /// The app is ending: take over the searches of the `open` windows, wait
+    /// up to `bound` in total for pending deletions and report. One that has no
+    /// result by then is given up: a hung file system must not block quitting.
+    pub(super) fn report_at_exit<'a>(&mut self, open: impl Iterator<Item = &'a mut HistorySearch>, bound: Duration, alert: impl FnMut(&str, &str)) {
+        for search in open {
+            self.keep(search);
+        }
+        let deadline = Instant::now() + bound;
+        for search in &mut self.0 {
+            search.store.wait_for_deletions(deadline);
+        }
+        self.poll_with(alert);
     }
 
     /// Report what has arrived; call it at every wake-up.
@@ -935,6 +953,90 @@ mod tests {
         let mut reports = Vec::new();
         closed.poll_with(|_, text| reports.push(text.to_string()));
         reports
+    }
+
+    /// Longer than any deletion here takes: a wait ends with the result.
+    const PLENTY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// What quitting reports, with `open` the searches of the open windows.
+    fn quit(closed: &mut ClosedSearches, open: &mut [HistorySearch], bound: std::time::Duration) -> Vec<String> {
+        let mut reports = Vec::new();
+        closed.report_at_exit(open.iter_mut(), bound, |_, text| reports.push(text.to_string()));
+        reports
+    }
+
+    /// A search with a pending deletion that fails once the channel receives.
+    fn pending_failing_deletion() -> (HistorySearch, std::sync::mpsc::Sender<()>) {
+        let (go, gate) = std::sync::mpsc::channel();
+        let missing = std::env::temp_dir().join("litty-no-such-directory/.zsh_history");
+        let mut store = HistoryStore::deleting_from(std::sync::Arc::new(|| {}), move || {
+            let _ = gate.recv();
+            vec![missing.clone()]
+        });
+        store.add_session_command("ls");
+        let mut search = HistorySearch::with_store(store);
+        search.is_open = true;
+        search.refilter();
+        assert_eq!(search.delete_selected().as_deref(), Some("ls"));
+        (search, go)
+    }
+
+    #[test]
+    fn quitting_waits_for_a_pending_deletion_and_reports_its_failure() {
+        for closed_before in [false, true] {
+            let (search, go) = pending_failing_deletion();
+            let mut closed = ClosedSearches::default();
+            let mut open = vec![search];
+            if closed_before {
+                closed.keep(&mut open.remove(0));
+            }
+            let worker = std::thread::spawn(move || go.send(()));
+            let reports = quit(&mut closed, &mut open, PLENTY);
+            worker.join().unwrap().unwrap();
+            assert_eq!(reports.len(), 1, "closed before: {closed_before}: {reports:?}");
+            assert_eq!(quit(&mut closed, &mut open, PLENTY), Vec::<String>::new(), "reported twice");
+        }
+    }
+
+    #[test]
+    fn quitting_waits_for_a_deletion_that_succeeds_and_shows_nothing() {
+        let dir = std::env::temp_dir().join(format!("litty-quit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let histfile = dir.join(".zsh_history");
+        let (search, go, _wakes) = search_with_pending_deletion(&histfile);
+        let worker = std::thread::spawn(move || go.send(()));
+        let reports = quit(&mut ClosedSearches::default(), &mut [search], PLENTY);
+        worker.join().unwrap().unwrap();
+        let left = std::fs::read(&histfile).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reports, Vec::<String>::new());
+        assert_eq!(left, b"pwd\n", "quit went on before the deletion ended");
+    }
+
+    #[test]
+    fn quitting_goes_on_when_a_deletion_never_answers() {
+        let (search, go) = pending_failing_deletion();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(quit(&mut ClosedSearches::default(), &mut [search], std::time::Duration::ZERO)));
+        // The limit only turns a hang into a failure.
+        let reports = finished.recv_timeout(PLENTY).expect("quit hangs");
+        assert_eq!(reports, Vec::<String>::new());
+        drop(go);
+    }
+
+    #[test]
+    fn quitting_reports_a_notice_no_frame_showed_once() {
+        let mut unseen = search(&["ls"]);
+        unseen.store.return_notice(DeletionNotice::NotFound);
+        unseen.poll(5);
+        let mut seen = search(&["ls"]);
+        seen.store.return_notice(DeletionNotice::StillElsewhere);
+        seen.poll(5);
+        seen.mark_notice_drawn();
+        let mut closed = ClosedSearches::default();
+        let mut open = [unseen, seen];
+        assert_eq!(quit(&mut closed, &mut open, PLENTY), [DeletionNotice::NotFound.text()]);
+        assert_eq!(quit(&mut closed, &mut open, PLENTY), Vec::<String>::new(), "reported twice");
     }
 
     #[test]

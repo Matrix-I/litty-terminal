@@ -448,6 +448,8 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
             }
         }
 
+        handler.exiting();
+
         // Cleanup
         crate::platform::shutdown_notifications();
         *WAKE_EVENTFD.lock() = None;
