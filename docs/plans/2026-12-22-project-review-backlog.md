@@ -954,12 +954,20 @@ Found in the fixes and reviews of 2026-12-24:
   since RV-118: the grid now gets all parts. Litty's own scripts encode `;`.
   Fixed 2026-12-24 (`fix/grid-small`). The limit is gone; a report over the
   OSC size limit (`MAX_OSC_BYTES`) is still dropped whole. Nothing left.
-- [ ] **RV-138** (Low, S-M, code) — a program that dies inside an OSC: the 5 s
+- [x] **RV-138** (Low, S-M, code) — a program that dies inside an OSC: the 5 s
   timeout is noticed only at every 1024th byte (`feed_byte`,
   `src/terminal/grid/mod.rs`), so a prompt without escapes stays hidden until
   then, and Cmd+K does not help (`clear_screen_and_history`, `viewport.rs`,
   ends only a string already being discarded). A clear could also end an OSC
   that is older than 5 s.
+  Fixed 2026-12-24 (`fix/grid-small`). Clearing the screen now ends an OSC
+  older than 5 s, whether or not the timeout has been seen. Without a clear
+  nothing changes: no check per read was added, as it could only start the
+  discard, which hides the prompt just the same and would drop a short, slow
+  OSC that is obeyed today. Left: a clear in the first 5 s does nothing to
+  the OSC; an APC older than 5 s whose timeout has not been seen still takes
+  two clears; a slow program's OSC older than 5 s is dropped by a clear, and
+  what is left of it is printed.
 - [ ] **RV-139** (Low, S, code) — Linux: without a UTF-8 locale the
   `notify-send` fallback gets non-ASCII text as it is (`show_notification`,
   `src/platform/process.rs`; only the `zenity` arguments are made ASCII). Left

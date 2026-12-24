@@ -23,6 +23,9 @@ pub(super) fn cut_at_char(s: &str, max: usize) -> &str {
 // Includes OSC 52 command/target fields in addition to its 1 MiB base64 payload.
 pub(super) const MAX_OSC_BYTES: usize = (1 << 20) + 64;
 
+/// A control string still open after this long is not coming to an end.
+pub(super) const STRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Grid {
     /// XTGETTCAP: answer one hex-encoded terminfo capability name.
     pub(super) fn reply_termcap(&mut self, hex_name: &[u8]) {
