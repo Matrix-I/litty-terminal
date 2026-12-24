@@ -352,6 +352,45 @@ impl ConfigBox {
         self.draw_held(ctx);
     }
 
+    /// Click the left button on a cell of window 0; `row` counts the bands.
+    fn click(&mut self, ctx: &LoopCtx, row: usize, col: usize) {
+        let s = &self.app.windows[0];
+        let (x, y) = s.renderer.cell_origin_px(row - s.bands(), col, s.bands());
+        self.send(ctx, WindowEvent::CursorMoved(PhysicalPosition::new(x + 2.0, y + 2.0)));
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            self.send(ctx, WindowEvent::MouseInput { state, button: MouseButton::Left });
+        }
+    }
+
+    /// The double click that runs a history entry is over: the next click is the
+    /// first one in the pane.
+    fn assert_a_double_click_in_the_history_ends_there(&mut self, ctx: &LoopCtx) {
+        let histfile = self.home.join(".bash_history");
+        let (search, _wakes) = history_ui::search_with_pending_reload(&histfile, "one\ntwo\n", "one\ntwo\n");
+        let s = &mut self.app.windows[0];
+        s.history_search = search;
+        s.history_search.poll(5);
+        self.draw_held(ctx);
+        let s = &self.app.windows[0];
+        let (x0, y0, ..) = s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).expect("popup fits");
+        let (row, col) = (y0 + 3, x0 + 4);
+        let pane_row = row - s.bands();
+        self.click(ctx, row, col);
+        self.draw_held(ctx);
+        let pointer = &mut self.app.windows[0].pointer;
+        // The last click in the pane was on the same row. However slow this run
+        // is, the second click is a quick one.
+        pointer.last_click_cell = Some((pane_row, col));
+        pointer.click_count = 1;
+        pointer.last_click_time = Some(std::time::Instant::now() + Duration::from_secs(3600));
+        self.click(ctx, row, col);
+        assert!(!self.app.windows[0].history_search.is_open, "the double click did not run the entry");
+        self.click(ctx, row, col);
+        let pointer = &self.app.windows[0].pointer;
+        assert_eq!(pointer.last_click_cell, Some((pane_row, col)), "the click did not reach the pane");
+        assert_eq!(pointer.click_count, 1, "the clicks in the popup count in the pane");
+    }
+
     /// Drag the second tab far below the tab bar, as the pointer does.
     fn tear_off_second_tab(&mut self, ctx: &LoopCtx) {
         self.drag_second_tab_out(ctx);
@@ -602,6 +641,7 @@ impl EventHandler<AppEvent> for ConfigBox {
 
         self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
         self.assert_the_history_selection_is_seen_in_a_low_window(ctx);
+        self.assert_a_double_click_in_the_history_ends_there(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_held_shortcuts(ctx);

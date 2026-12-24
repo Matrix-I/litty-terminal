@@ -351,11 +351,14 @@ impl App {
                                 let now = std::time::Instant::now();
                                 let quick = s.pointer.last_click_time.is_some_and(|t| now.duration_since(t).as_millis() <= 400);
                                 s.pointer.last_click_time = Some(now);
-                                if let Some(cmd) = s.history_search.click(item_idx, quick)
-                                    && let Some(pane) = s.tabs[s.active].active_pane() {
+                                if let Some(cmd) = s.history_search.click(item_idx, quick) {
+                                    // The next click is the first one in the pane.
+                                    s.pointer.last_click_time = None;
+                                    if let Some(pane) = s.tabs[s.active].active_pane() {
                                         let bracketed = pane.grid.lock().modes.bracketed_paste;
                                         write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, true, bracketed));
                                     }
+                                }
                                 s.renderer.invalidate();
                                 s.window.request_redraw();
                                 return;
