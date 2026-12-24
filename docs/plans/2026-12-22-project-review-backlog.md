@@ -619,11 +619,12 @@ Found while doing group 13:
   several chars over unbroken runs of 100,000 chars or more can overflow many
   times and read the same tail each time (5 MB of made-up text: 0.33 to 2.1 s).
   No pattern on ordinary text did that in the review.
-- [ ] **RV-106** (S, code) — images in an unfocused split are not faded like
+- [x] **RV-106** (S, code) — images in an unfocused split are not faded like
   its cells: the cell shader fades by `unfocused_dim`
   (`src/render/shaders/shader.metal:695`), the image shaders only sample
   (`src/render/shaders/shader.metal:757`,
   `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
+  Fixed 2026-12-24 (`fix/image-dim`). Left: not drawn on Linux (Vulkan).
 - [x] **RV-113** (S, run) — `row - ctx.bands` in `Renderer::cover`
   (`src/render/renderer/frame.rs`) underflows when the history popup starts at
   row 1 under two bands with an image visible: debug builds panic, release
