@@ -660,6 +660,10 @@ pub(super) fn render_active(s: &mut State) {
 
     let hovered_link = s.pointer.hovered_link.as_ref().map(|l| (l.pane_id, &l.link));
 
+    // The window can have become lower since the selection was made.
+    if let Some((.., visible_rows)) = s.renderer.history_popup_geometry(&s.history_search.view(), bands) {
+        s.history_search.scroll_to_selected(visible_rows);
+    }
     let frame_drawn = s.renderer.render_panes(
         render_panes,
         tab_bar,
@@ -673,7 +677,8 @@ pub(super) fn render_active(s: &mut State) {
         s.config_notice.lines(),
     );
     if frame_drawn && s.renderer.history_popup_geometry(&s.history_search.view(), bands).is_some() {
-        s.history_search.mark_list_drawn();
+        let selection_seen = s.renderer.history_selection_seen(&s.history_search.view(), bands, inspector.as_deref());
+        s.history_search.mark_list_drawn(selection_seen);
     }
     if frame_drawn && s.renderer.history_notice_seen(&s.history_search.view(), bands, inspector.as_deref()) {
         s.history_search.mark_notice_drawn();

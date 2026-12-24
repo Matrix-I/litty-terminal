@@ -33,8 +33,11 @@ pub(super) struct HistorySearch {
     /// A frame has shown `notice`. Until then no key dismisses it.
     notice_drawn: bool,
     /// A reload changed the open list and no frame has shown it yet. Until then
-    /// nothing is run, inserted or deleted: the user cannot know what is selected.
+    /// a click selects nothing: the user cannot know what is under the pointer.
     list_undrawn: bool,
+    /// Nor has a frame shown what is selected since that reload: the inspector
+    /// can cover it. Until then nothing is run, inserted or deleted.
+    selection_unseen: bool,
     /// The command the last click selected; a quick second click on it runs it.
     clicked: Option<String>,
 }
@@ -92,6 +95,7 @@ impl HistorySearch {
                 self.refilter();
                 self.reselect(selected.map(String::as_str), visible_rows);
                 self.list_undrawn = true;
+                self.selection_unseen = true;
             }
         self.show_alerts();
     }
@@ -105,9 +109,10 @@ impl HistorySearch {
         self.scroll_to_selected(visible_rows);
     }
 
-    /// A frame has shown the popup.
-    pub(super) fn mark_list_drawn(&mut self) {
+    /// A frame has shown the popup, and the selected command if `selection_seen`.
+    pub(super) fn mark_list_drawn(&mut self, selection_seen: bool) {
         self.list_undrawn = false;
+        self.selection_unseen &= !selection_seen;
     }
 
     pub(super) fn with_store(store: HistoryStore) -> Self {
@@ -122,6 +127,7 @@ impl HistorySearch {
             notice: None,
             notice_drawn: false,
             list_undrawn: false,
+            selection_unseen: false,
             clicked: None,
         }
     }
@@ -162,6 +168,7 @@ impl HistorySearch {
         self.query.clear();
         self.filtered = Vec::new();
         self.list_undrawn = false;
+        self.selection_unseen = false;
         self.clicked = None;
         self.dismiss_notice();
         if let Some(notice) = self.notice.take() {
@@ -194,9 +201,9 @@ impl HistorySearch {
     }
 
     /// Close the popup and return the selected command, to run or insert it.
-    /// Does nothing while the list is one the user has not seen.
+    /// Does nothing while a reload has selected what the user has not seen.
     pub(super) fn accept(&mut self) -> Option<String> {
-        if self.list_undrawn {
+        if self.selection_unseen {
             return None;
         }
         let command = self.selected_command().map(str::to_string);
@@ -222,9 +229,9 @@ impl HistorySearch {
     }
 
     /// Delete the currently selected command from memory and disk history.
-    /// Does nothing while the list is one the user has not seen.
+    /// Does nothing while a reload has selected what the user has not seen.
     pub(super) fn delete_selected(&mut self) -> Option<String> {
-        if self.list_undrawn {
+        if self.selection_unseen {
             return None;
         }
         let item_idx = self.filtered.get(self.selected)?.item_index;
@@ -358,7 +365,7 @@ impl HistorySearch {
     }
 
     /// Scroll as little as needed to show the selection.
-    fn scroll_to_selected(&mut self, visible_rows: usize) {
+    pub(super) fn scroll_to_selected(&mut self, visible_rows: usize) {
         self.scroll_offset = self.scroll_offset.min(self.selected);
         if visible_rows > 0 && self.selected >= self.scroll_offset + visible_rows {
             self.scroll_offset = self.selected + 1 - visible_rows;
@@ -777,7 +784,7 @@ mod tests {
         assert_eq!(popup.s.selected_command(), Some("two"));
         popup.s.poll(5);
         assert_eq!(popup.s.filtered.len(), 4, "the reload arrived");
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.delete_selected().as_deref(), Some("two"));
         assert_eq!(popup.into_file(), "one\nthree\nfour\n");
     }
@@ -787,7 +794,7 @@ mod tests {
         let mut popup = Reopened::new("run", "one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n");
         popup.s.select_next(5);
         popup.s.poll(5);
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.accept().as_deref(), Some("two"));
         assert!(!popup.s.is_open);
         assert_eq!(popup.into_file(), "one\ntwo\nthree\nfour\n");
@@ -809,9 +816,31 @@ mod tests {
         assert_eq!(popup.s.click(1, false), None);
         assert_eq!(popup.s.selected, before);
         popup.s.select_last(5);
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.delete_selected().as_deref(), Some("one"));
         assert_eq!(popup.into_file(), "three\n");
+    }
+
+    #[test]
+    fn a_reloaded_selection_under_the_inspector_is_not_used() {
+        let mut popup = Reopened::new("covered", "one\ntwo\nthree\n", "one\nthree\n");
+        popup.s.select_next(5);
+        popup.s.poll(5);
+        assert_eq!(popup.s.selected_command(), Some("one"), "in the place of `two`");
+        popup.s.mark_list_drawn(false);
+        assert_eq!(popup.s.accept(), None);
+        assert_eq!(popup.s.delete_selected(), None);
+        assert!(popup.s.is_open);
+        // The list itself was drawn, so a click selects a row that shows.
+        assert_eq!(popup.s.click(0, false), None);
+        assert_eq!(popup.s.selected_command(), Some("three"));
+        assert_eq!(popup.s.accept(), None, "no frame has shown this selection either");
+        popup.s.mark_list_drawn(true);
+        // Seen once is enough, as before a reload.
+        popup.s.select_next(5);
+        popup.s.mark_list_drawn(false);
+        assert_eq!(popup.s.accept().as_deref(), Some("one"));
+        assert_eq!(popup.into_file(), "one\nthree\n");
     }
 
     #[test]
@@ -833,7 +862,7 @@ mod tests {
         popup.s.select_first();
         popup.s.poll(5);
         assert_eq!(popup.s.click(1, false), None);
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.click(1, true), None);
         assert_eq!(popup.s.selected_command(), Some("three"), "the second click only selects");
         popup.into_file();
@@ -842,7 +871,7 @@ mod tests {
         assert_eq!(popup.s.click(1, false), None);
         assert_eq!(popup.s.selected_command(), Some("two"));
         popup.s.poll(5);
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.click(1, true), None);
         assert_eq!(popup.s.selected_command(), Some("one"));
         popup.into_file();
@@ -850,7 +879,7 @@ mod tests {
         let mut popup = Reopened::new("click_moved", "one\ntwo\n", "one\ntwo\nthree\n");
         assert_eq!(popup.s.click(1, false), None);
         popup.s.poll(5);
-        popup.s.mark_list_drawn();
+        popup.s.mark_list_drawn(true);
         assert_eq!(popup.s.click(2, true).as_deref(), Some("one"));
         popup.into_file();
     }

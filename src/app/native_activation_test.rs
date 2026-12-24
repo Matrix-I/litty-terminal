@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::input::{Key, KeyCode, KeyInput, KeyLocation, NamedKey, PhysicalKey};
 use crate::keymap::Mods;
-use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition};
+use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, PhysicalSize};
 
 struct Lifecycle {
     app: App,
@@ -302,6 +302,56 @@ impl ConfigBox {
         assert!(!self.app.windows[0].history_search.is_open, "Enter is still ignored after a frame");
     }
 
+    /// `draw`, also while the reader holds frames back: the echo of what a test
+    /// ran can arrive right after a resize.
+    fn draw_held(&mut self, ctx: &LoopCtx) {
+        loop {
+            for pane in &self.app.windows[0].tabs[0].panes { pane.grid.lock().holding_redraw = false; }
+            self.draw(ctx);
+            if !self.app.windows[0].sync_pending { return; }
+        }
+    }
+
+    /// Size window 0 to `rows` rows of cells, bands included, and draw it.
+    fn set_rows(&mut self, ctx: &LoopCtx, rows: usize) {
+        let s = &self.app.windows[0];
+        let (_, bottom) = s.renderer.cell_origin_px(rows - s.bands(), 0, s.bands());
+        let width = s.window.inner_size().width;
+        self.send(ctx, WindowEvent::Resized(PhysicalSize::new(width, bottom.ceil() as u32 + 8)));
+        self.draw_held(ctx);
+    }
+
+    /// The selection stays in view when the window becomes lower, and Enter runs
+    /// no reloaded command that the inspector covers.
+    fn assert_the_history_selection_is_seen_in_a_low_window(&mut self, ctx: &LoopCtx) {
+        let size = self.app.windows[0].window.inner_size();
+        let histfile = self.home.join(".bash_history");
+        // Longer than the popup, so any inspector covers a part.
+        let list: String = (0..40).map(|i| format!("echo {i} {}\n", "x".repeat(300))).collect();
+        let (search, _wakes) = history_ui::search_with_pending_reload(&histfile, &list, &list);
+        self.app.windows[0].history_search = search;
+        self.set_rows(ctx, 30);
+        self.press(ctx, Key::Named(NamedKey::End), false);
+        self.draw_held(ctx);
+        self.set_rows(ctx, 14);
+        let s = &self.app.windows[0];
+        let view = s.history_search.view();
+        let (.., visible_rows) = s.renderer.history_popup_geometry(&view, s.bands()).expect("popup fits");
+        assert_eq!((view.selected, view.scroll_offset), (39, 40 - visible_rows), "the selection is out of view");
+
+        self.app.windows[0].inspector.shown = true;
+        self.app.windows[0].history_search.poll(visible_rows);
+        self.draw_held(ctx);
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(self.app.windows[0].history_search.is_open, "Enter ran an entry under the inspector");
+        self.app.windows[0].inspector.shown = false;
+        self.draw_held(ctx);
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(!self.app.windows[0].history_search.is_open, "Enter is still ignored without the inspector");
+        self.send(ctx, WindowEvent::Resized(size));
+        self.draw_held(ctx);
+    }
+
     /// Drag the second tab far below the tab bar, as the pointer does.
     fn tear_off_second_tab(&mut self, ctx: &LoopCtx) {
         self.drag_second_tab_out(ctx);
@@ -551,6 +601,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         assert_eq!(self.titles(), [TWO]);
 
         self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
+        self.assert_the_history_selection_is_seen_in_a_low_window(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_held_shortcuts(ctx);

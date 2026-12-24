@@ -1,7 +1,7 @@
 //! History search popup (`Ctrl+R`): query, fzf-style matches, preview, key hints.
 
 use super::super::Instance;
-use super::{clusters, fit, preview_lines, shows_placeholder, Cells, DirtyRows, Label};
+use super::{cells_of, clusters, fit, preview_lines, shows_placeholder, Cells, DirtyRows, Label};
 use std::fmt::Write;
 use crate::render::HistoryView;
 
@@ -48,6 +48,25 @@ pub(in crate::render::renderer) fn notice_seen(
     // After the border, one separator cell and a space.
     let (left, right, row) = (x0 + 3, x0 + popup_w - 1, y0 + 2);
     !inspector.is_some_and(|(x, y, w, h)| x <= left && right <= x + w && (y..y + h).contains(&row))
+}
+
+/// Whether the user can read the selected command in the list, up to the
+/// ellipsis of one that is too long. The inspector (see `notice_seen`) can
+/// cover its end, and a part of a command is not enough to run it. True when no
+/// command matches: there is nothing to run.
+pub(in crate::render::renderer) fn selection_seen(
+    popup: (usize, usize, usize, usize, usize),
+    search: &HistoryView<'_>,
+    inspector: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    let (x0, y0, popup_w, _, visible_rows) = popup;
+    let Some(command) = search.selected_command() else { return true };
+    let Some(row) = search.selected.checked_sub(search.scroll_offset).filter(|&row| row < visible_rows) else { return false };
+    let row = y0 + 3 + row;
+    let (shown, is_truncated) = fit(command, popup_w.saturating_sub(6));
+    let left = x0 + 4;
+    let right = left + cells_of(shown) + usize::from(is_truncated);
+    !inspector.is_some_and(|(x, y, w, h)| x < right && left < x + w && (y..y + h).contains(&row))
 }
 
 /// Query caret `(col, row)` in frame cells: after the query's shown tail, which
@@ -386,7 +405,9 @@ pub(in crate::render::renderer) fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::{geometry, notice_seen, query_caret};
+    use super::{geometry, notice_seen, query_caret, selection_seen};
+    use crate::render::HistoryView;
+    use crate::terminal::history::{MatchResult, SortMode};
 
     #[test]
     fn geometry_centers_and_sizes_popup() {
@@ -417,6 +438,27 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_is_seen_only_when_no_column_of_it_is_covered() {
+        let popup = geometry(48, 0, 14).unwrap();
+        assert_eq!(popup, (1, 1, 46, 12, 8), "its first command starts at column 5 of row 4");
+        // "a漢" ends at column 7; the long one fills columns 5 to 44, the last with an ellipsis.
+        let items = std::collections::VecDeque::from(["a漢".to_string(), "x".repeat(41)]);
+        let filtered: Vec<_> = (0..2).map(|item_index| MatchResult { item_index, score: 0, match_indices: Vec::new() }).collect();
+        let seen = |selected, filtered: &[MatchResult], inspector| {
+            let view = HistoryView { is_open: true, query: "", selected, scroll_offset: 0, sort_mode: SortMode::Relevance, items: &items, filtered, notice: None };
+            selection_seen(popup, &view, inspector)
+        };
+        assert!(seen(0, &filtered, None));
+        assert!(seen(0, &filtered, Some((8, 2, 40, 12))), "right of it");
+        assert!(!seen(0, &filtered, Some((7, 2, 41, 12))), "its last column");
+        assert!(!seen(0, &filtered, Some((0, 4, 48, 10))));
+        assert!(seen(0, &filtered, Some((0, 5, 48, 9))), "below it");
+        assert!(seen(1, &filtered, Some((45, 2, 3, 12))));
+        assert!(!seen(1, &filtered, Some((44, 2, 4, 12))), "the ellipsis says that there is more");
+        assert!(seen(0, &[], Some((0, 1, 48, 13))), "nothing to run");
+    }
+
+    #[test]
     fn query_caret_follows_the_query_and_stops_at_the_border() {
         let g = geometry(100, 0, 40).unwrap();
         let (x0, y0, w, _, _) = g;
@@ -443,7 +485,6 @@ mod tests {
         use super::super::super::Instance;
         use super::super::Cells;
         use crate::render::atlas::{load_font, Atlas};
-        use crate::terminal::history::{MatchResult, SortMode};
 
         let _gpu = crate::render::backend::TEST_GPU.lock();
         let (device, queue) = crate::render::backend::shared_device_and_queue();
@@ -458,7 +499,7 @@ mod tests {
         // The character matched, and the columns of the cell that holds it.
         for (index, lit) in [(0, vec![x0 + 4]), (1, vec![x0 + 4]), (2, vec![x0 + 5, x0 + 6]), (3, vec![x0 + 7])] {
             let filtered = [MatchResult { item_index: 0, score: 0, match_indices: vec![index] }];
-            let view = crate::render::HistoryView {
+            let view = HistoryView {
                 is_open: true, query: "", selected: 0, scroll_offset: 0,
                 sort_mode: SortMode::Relevance, items: &items, filtered: &filtered, notice: None,
             };

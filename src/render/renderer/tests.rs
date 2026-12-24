@@ -1545,6 +1545,61 @@ mod custom_shader_pixels {
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
+        /// `history_selection_seen` against the cells of the frame, with
+        /// inspectors of many sizes over the first and the last row drawn.
+        #[test]
+        fn a_history_selection_counts_as_seen_only_where_the_frame_shows_all_of_it() {
+            use crate::terminal::history::MatchResult;
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (_, ch) = stage.renderer.cell_size();
+            let titles = ["one".to_string(), "two".to_string()];
+            let mut wrong = Vec::new();
+            let mut seen_and_hidden = [0; 2];
+            // The second one is cut, with an ellipsis in its last column.
+            for length in [6, 200] {
+                let items = VecDeque::from(vec!["x".repeat(length); 40]);
+                let filtered: Vec<MatchResult> =
+                    (0..40).map(|item_index| MatchResult { item_index, score: 0, match_indices: Vec::new() }).collect();
+                for (window_rows, bands) in [(9, 0), (16, 2)] {
+                    stage.resize(WIDTH, window_rows * ch as usize + 8);
+                    stage.renderer.set_titlebar(bands == 2);
+                    let (cols, rows) = stage.renderer.grid_size_for_tabs(bands);
+                    (stage.cols, stage.rows) = (cols, rows);
+                    let panes = stage.full_pane("\x1b[?25l");
+                    let mut history = HistoryView {
+                        is_open: true, query: "", selected: 0, scroll_offset: 3,
+                        sort_mode: SortMode::Relevance, items: &items, filtered: &filtered, notice: None,
+                    };
+                    let (_, _, popup_w, _, visible) = stage.renderer.history_popup_geometry(&history, bands).expect("popup fits");
+                    let whole = length.min(popup_w - 7);
+                    // Above the rows drawn, the first, the last, and below them.
+                    for selected in [2, 3, 2 + visible, 3 + visible] {
+                        history.selected = selected;
+                        for (body, width) in (0..rows).step_by(2).flat_map(|body| (0..cols).step_by(9).map(move |width| (body, width))) {
+                            let lines: Vec<String> = std::iter::once("I".to_string()).chain((0..body).map(|_| "y".repeat(width))).collect();
+                            let inspector = (body > 0).then_some(&lines[..]);
+                            let tabs = (bands > 0).then(|| TabBarView { titlebar: bands == 2, ..TabBarView::new(&titles, 0) });
+                            stage.renderer.invalidate();
+                            assert!(stage.renderer.render_panes(&panes, tabs, None, true, Some(history), &SearchBar::new(), "", inspector, &[], &[]));
+                            // The arrow has another color; the ellipsis is right of the last character.
+                            let drawn = stage.renderer.instances.as_slice()[..cols * (rows + bands)].iter()
+                                .filter(|i| i.fg == 0xFFFF_FF80 && i.bg == 0x3134_4C90).count();
+                            let ellipsis = stage.renderer.instances.as_slice()[..cols * (rows + bands)].iter()
+                                .any(|i| i.fg == 0x6C70_8680 && i.bg == 0x3134_4C90);
+                            let shown = drawn == whole && ellipsis == (length > whole);
+                            seen_and_hidden[usize::from(!shown)] += 1;
+                            if stage.renderer.history_selection_seen(&history, bands, inspector) != shown {
+                                wrong.push(format!("{length} characters, {window_rows} rows, {bands} bands, selected {selected}, inspector {body}x{width}: {drawn} of {whole} drawn, ellipsis {ellipsis}"));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(seen_and_hidden.iter().all(|&n| n > 0), "both outcomes occur: {seen_and_hidden:?}");
+            assert!(wrong.is_empty(), "{} wrong, first: {:#?}", wrong.len(), &wrong[..wrong.len().min(10)]);
+        }
+
         #[test]
         fn images_of_both_signs_are_cut_by_the_same_box() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
