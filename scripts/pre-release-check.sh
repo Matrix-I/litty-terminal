@@ -201,8 +201,13 @@ echo "  3. Critical Features (FZF, Regex, Splits, Sec): $FEAT_ICON"
 echo ""
 
 # Write Markdown report
-# Mirrors STRESS_MIN_LINES_PER_SEC in src/bench.rs (decision D8).
-if [[ "$(uname -s)" == "Linux" ]]; then STRESS_FLOOR="280,000"; else STRESS_FLOOR="350,000"; fi
+# Mirrors STRESS_MIN_LINES_PER_SEC, READ_64KB_MAX_MS and READ_1MB_MAX_MS in
+# src/bench.rs. The Linux values were not measured on the reader's path.
+if [[ "$(uname -s)" == "Linux" ]]; then
+    STRESS_FLOOR="280,000"; READ_64KB_MAX="3.0"; READ_1MB_MAX="40"
+else
+    STRESS_FLOOR="2,000,000"; READ_64KB_MAX="1.0"; READ_1MB_MAX="5"
+fi
 cat <<EOF > "$REPORT_FILE"
 # Litty Terminal — Pre-Release Performance & Stability Verification Report
 
@@ -231,8 +236,8 @@ CPU usage, or replace the outstanding Linux manual checks in ROADMAP.md.
   - P99: $\le$ 0.4 ms
 - **File Reading Ingestion**:
   - 4 KB Config: $\le$ 1.0 ms
-  - 64 KB Source code: $\le$ 3.0 ms
-  - 1 MB Data stream: $\le$ 40 ms
+  - 64 KB Source code: $\le$ $READ_64KB_MAX ms
+  - 1 MB Data stream: $\le$ $READ_1MB_MAX ms
 - **Image & Extras Stream Ingestion**:
   - 256 KB Kitty Graphics APC: $\le$ 3.0 ms
   - 256 KB Sixel Graphics DCS: $\le$ 5.0 ms

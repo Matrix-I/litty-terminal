@@ -121,6 +121,8 @@ pub fn run_cat_child(kind: &str, mib: usize, out: &Path) -> i32 {
 }
 
 /// Parser-only rate for the same bytes: best of a few runs on a 160×50 grid.
+/// On purpose without the reader's lock and chunking (`pty::feed_read`): it is
+/// the figure the in-app rate is compared against.
 fn grid_only_mb_per_s(data: &[u8]) -> f64 {
     let mut best = u64::MAX;
     for _ in 0..GRID_RUNS {
