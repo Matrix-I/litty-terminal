@@ -614,10 +614,20 @@ Found while fixing RV-67, RV-68 and RV-84:
   developer's machine, the real one. Give these tests a `HOME` of their own.
   Fixed 2026-12-24 (`fix/test-home`). Two full runs with a fresh `HOME` left
   nothing in it. Not checked: the ignored tests, and runs on Linux.
-- [ ] **RV-92** (S, run) — what RV-68 leaves: in bash, `~/.zsh/cache/history` is
+- [x] **RV-92** (S, run) — what RV-68 leaves: in bash, `~/.zsh/cache/history` is
   still edited, since only the last directory is checked, and rbash, ksh93 and
   mksh no longer edit their own `$HISTFILE` (`is_own_histfile`,
   `src/terminal/history.rs`).
+  Fixed 2026-12-24 (`fix/history-leftovers`): when the file and its directory
+  name no shell, the nearest directory above, below `$HOME`, decides. rbash
+  counts as bash. ksh93 and mksh stay refused: their files are binary, and
+  removing a line could cut it out of a longer command. That happened with
+  `/bin/ksh` on macOS, which is ksh93. A binary file is now never changed,
+  whatever shell runs, and the alert says why. The file a symlink leads to is
+  judged as well, also for the default files, and refused when it names only
+  another shell, whatever the link is called. Left: a file whose path names no
+  shell counts as the running shell's own; an unreadable `$HISTFILE` under
+  ksh93 or mksh is reported as "Not found" and not as an error.
 - [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
