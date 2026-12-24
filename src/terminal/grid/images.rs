@@ -13,14 +13,16 @@ pub(crate) enum ImageJob {
 }
 
 pub(crate) enum ImageCompletion {
-    Sixel(Option<(u32, u32, Vec<u8>)>),
+    Sixel(Option<(u32, u32, std::sync::Arc<[u8]>)>),
     Kitty(crate::terminal::graphics::KittyCommand, crate::terminal::graphics::KittyResult),
 }
 
 impl ImageJob {
     pub(crate) fn decode(self) -> ImageCompletion {
         match self {
-            Self::Sixel(data, transparent) => ImageCompletion::Sixel(crate::terminal::graphics::decode_sixel(&data, transparent)),
+            Self::Sixel(data, transparent) => ImageCompletion::Sixel(
+                crate::terminal::graphics::decode_sixel(&data, transparent).map(|(w, h, rgba)| (w, h, rgba.into())),
+            ),
             Self::Kitty(job) => {
                 let (cmd, result) = job.run();
                 ImageCompletion::Kitty(cmd, result)
