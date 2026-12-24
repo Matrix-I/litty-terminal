@@ -1049,9 +1049,12 @@ fn kitty_code(k: &KittyKey) -> Option<KittyCode> {
 /// Arabic, Thai ...), its marks and punctuation included: Devanagari `D` types a
 /// virama, Bangla `Z` a modifier apostrophe. The gaps are Latin Extended
 /// Additional and, from U+2000, symbols such as `€` that Latin layouts type too.
+/// Marks are not alphabetic, so the blocks of those that letter keys type are
+/// named: combining diacritics (Osage, Syriac), Pahawh Hmong and Wancho tones.
 fn is_non_latin(key: &Key) -> bool {
     let other_script = |c: char| {
-        matches!(c, '\u{2bc}' | '\u{370}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}') || (c >= '\u{2c00}' && c.is_alphabetic())
+        matches!(c, '\u{2bc}' | '\u{300}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}' | '\u{16b30}'..='\u{16b36}' | '\u{1e2ec}'..='\u{1e2ef}')
+            || (c >= '\u{2c00}' && c.is_alphabetic())
     };
     matches!(key, Key::Character(s) if !s.is_empty() && s.chars().all(other_script))
 }
@@ -1237,6 +1240,19 @@ mod tests {
             ("no US key", typed(KeyCode::Other(10), "\u{441}", "\u{441}"), CTRL),
         ] {
             assert_eq!(keys(&ev, m), None, "{what}");
+        }
+    }
+
+    #[test]
+    fn latin_chord_replaces_marks_of_supplementary_and_combining_blocks() {
+        let keys = |ev: &KeyInput| latin_chord(ev, CTRL).map(|k| (k.logical, k.unshifted));
+        for (what, code, mark, us) in [
+            ("Pahawh Hmong B", KeyCode::KeyB, "\u{16b34}", "b"),
+            ("Wancho Q", KeyCode::KeyQ, "\u{1e2ee}", "q"),
+            ("Osage F", KeyCode::KeyF, "\u{358}", "f"),
+            ("Syriac E", KeyCode::KeyE, "\u{330}", "e"),
+        ] {
+            assert_eq!(keys(&typed(code, mark, mark)), Some((ch(us), ch(us))), "{what}");
         }
     }
 
