@@ -16,11 +16,7 @@ use crate::paste::history_insert_payload;
 
 /// Feed trusted, locally generated UI bytes without ever writing to the PTY under lock.
 pub(super) fn ai_display(grid: &Arc<Mutex<Grid>>, bytes: &str) {
-    let mut parser = vte::Parser::new();
-    let mut g = grid.lock();
-    for b in bytes.bytes() {
-        g.feed_byte(&mut parser, b);
-    }
+    grid.lock().feed_local(bytes);
 }
 
 pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
@@ -190,5 +186,25 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader thread takes the lock once per read, so the AI's text can come
+    /// between any two bytes of what a program writes.
+    #[test]
+    fn ai_text_does_not_break_into_a_sequence_of_the_pty() {
+        let grid = Arc::new(Mutex::new(Grid::new(40, 4)));
+        let (mut parser, mut reply) = (vte::Parser::new(), Vec::new());
+        crate::terminal::pty::feed_read(&grid, &mut parser, b"\x1b]2;build do", &mut reply);
+        ai_display(&grid, "\r\x1b[2KThinking...\x1b[0m");
+        crate::terminal::pty::feed_read(&grid, &mut parser, b"ne\x07", &mut reply);
+        let g = grid.lock();
+        assert_eq!(g.title, "build done");
+        let shown: String = g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(shown.trim_end_matches('\0'), "Thinking...");
     }
 }

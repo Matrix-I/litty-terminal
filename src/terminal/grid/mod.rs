@@ -1125,6 +1125,25 @@ impl Grid {
         }
     }
 
+    /// Show text that Litty made itself, with a parser of its own. The PTY's
+    /// parser may be inside a string, sequence or character meanwhile, so all
+    /// that `Grid` keeps beside that parser is set aside and put back.
+    pub fn feed_local(&mut self, text: &str) {
+        use std::mem::take;
+        let osc = (take(&mut self.osc_len), take(&mut self.osc_discard), take(&mut self.osc_separators), take(&mut self.osc_start));
+        let apc = (take(&mut self.apc_state), take(&mut self.apc_discard), take(&mut self.apc_buf), take(&mut self.apc_start));
+        let dcs = (take(&mut self.dcs), take(&mut self.dcs_buf), take(&mut self.dcs_start));
+        let ground = take(&mut self.ground);
+        let mut parser = vte::Parser::new();
+        for b in text.bytes() {
+            self.feed_byte(&mut parser, b);
+        }
+        (self.osc_len, self.osc_discard, self.osc_separators, self.osc_start) = osc;
+        (self.apc_state, self.apc_discard, self.apc_buf, self.apc_start) = apc;
+        (self.dcs, self.dcs_buf, self.dcs_start) = dcs;
+        self.ground = ground;
+    }
+
     /// Take vte out of the OSC it is in, without its dispatch: a partial
     /// OSC 52 must never succeed. The caller decides whether the rest is
     /// still discarded.
