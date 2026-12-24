@@ -741,6 +741,11 @@ Found while doing group 13:
   argument is made ASCII (`…` as `...`, any other such character as `?`). Not
   run against a real zenity. Left: the `notify-send` fallback gets the text as
   it is.
+- [x] **RV-124** (S, Linux, code) — without `zenity`, all history errors share
+  one title, and only the first notification of a title is shown, so a later,
+  different error is silent.
+  Fixed 2026-12-24 (`fix/zenity-ellipsis`): an alert is notified once per title
+  and message, for every alert, among the last 32. Not seen in a running app.
 - [x] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
   popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the
