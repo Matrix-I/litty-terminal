@@ -144,13 +144,31 @@ impl Session {
     /// on Bash 4+ `\r` is macro-bound to a `bind -x` handler which forces
     /// Readline to redraw the prompt before accepting the line, inserting
     /// a false duplicate `133;B` mark into the barrier capture.
-    fn read_ai_query(&mut self) -> Vec<u8> {
+    ///
+    /// Returns the capture up to the barrier's execution, and everything read
+    /// from there on: had the typed line been run too, the first execution
+    /// mark and what follows it would be that line's, not the barrier's.
+    fn read_ai_query(&mut self) -> (Vec<u8>, Vec<u8>) {
         let mut output = self.read_until("complete AI payload", ai_query_ready);
         self.write(b":\n");
         let barrier = self.read_command();
         let execution = barrier.windows(5).position(|w| w == b"133;C").expect("barrier execution");
         output.extend_from_slice(&barrier[..execution]);
-        output
+        (output, barrier[execution..].to_vec())
+    }
+
+    /// Run a command and read until it has finished, returning everything
+    /// printed before that. Its output differs from the typed text, so neither
+    /// the echo of the line nor an earlier command can end the capture.
+    fn read_past_barrier(&mut self) -> Vec<u8> {
+        self.write(b"printf 'LITTY_%s\\n' BARRIER\r");
+        self.read_until("barrier output and next prompt", |data| {
+            let Some(printed) = find(data, b"LITTY_BARRIER\r\n") else {
+                return false;
+            };
+            let rest = &data[printed..];
+            find(rest, b"133;D").is_some_and(|done| has(&rest[done..], b"133;B"))
+        })
     }
 
     fn read_command(&mut self) -> Vec<u8> {
@@ -343,7 +361,12 @@ fn run(shell: &str) {
         output
     } else {
         session.write(format!("yo {query}\r").as_bytes());
-        let output = session.read_ai_query();
+        let (output, after) = session.read_ai_query();
+        // A shell that runs the typed line after all prints the output of its
+        // second command. It can be anywhere in what was read, or not have
+        // arrived yet, so look at everything up to the end of one more command.
+        let everything = [output.as_slice(), &after, &session.read_past_barrier()].concat();
+        assert!(!has(&everything, b"SHOULD_NOT_EXECUTE\r\n"), "{shell}: typed line was run: {}", text(&everything));
         let marker: &[u8] = b"\x1b]778;yo;";
         let start = output
             .windows(marker.len())
@@ -456,7 +479,7 @@ fn run_without_yo_trigger(shell: &str, trigger: &str) {
     // Shells that edit the line themselves also honour the renamed word.
     if !trigger.is_empty() && !has(&initial, b"778;init;direct") {
         session.write(format!("{trigger} list files\r").as_bytes());
-        let output = session.read_ai_query();
+        let (output, _) = session.read_ai_query();
         let marker: &[u8] = b"\x1b]778;yo;";
         let start = output
             .windows(marker.len())
@@ -515,7 +538,7 @@ fn ai_capture_includes_a_late_duplicate_prompt() {
     // This forces it into a later read without sleeps or scheduler assumptions.
     let script = "stty -echo; printf '\\033]778;yo;eA==\\007\\033]133;B\\007'; read -r barrier; printf '\\033]133;B\\007\\033]133;C\\007\\033]133;D;0\\007\\033]133;B\\007'";
     let mut session = Session::spawn(Path::new("/bin/sh"), &["-c".into(), script.into()], &home.0, &[]);
-    let output = session.read_ai_query();
+    let (output, _) = session.read_ai_query();
     assert_eq!(count(&output, b"133;B"), 2, "{}", text(&output));
 }
 
