@@ -17,6 +17,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use std::sync::{Arc, mpsc::{self, Receiver, SyncSender}};
 
 /// Maximum number of unique history commands to keep in memory.
@@ -245,26 +246,41 @@ impl HistoryStore {
     pub fn poll(&mut self) -> Option<VecDeque<String>> {
         let mut replaced = None;
         while let Some(result) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
-            if matches!(result, HistoryResult::Delete(_)) {
-                self.pending_deletions = self.pending_deletions.saturating_sub(1);
-            }
-            match result {
-                HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
-                    if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }
-                    let mut seen = HashSet::new();
-                    let items = self.session_commands.iter().cloned().chain(snapshot.items)
-                        .filter(|c| seen.insert(c.clone())).take(MAX_HISTORY_ITEMS).collect();
-                    let old = std::mem::replace(&mut self.items, items);
-                    replaced.get_or_insert(old);
-                }
-                // A deletion error is more urgent than a reload error of the same poll.
-                HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
-                HistoryResult::Delete(Err(error)) => self.error = Some(error),
-                HistoryResult::Delete(Ok(notice)) => self.notice = DeletionNotice::merge(self.notice, notice),
-                HistoryResult::Reload(_, Ok(_)) => {}
-            }
+            self.apply(result, &mut replaced);
         }
         replaced
+    }
+
+    /// Block until every deletion has its result, or until `deadline`. For a
+    /// consumer about to end, which gets no more wake-ups.
+    pub fn wait_for_deletions(&mut self, deadline: Instant) {
+        let mut replaced = None;
+        while self.pending_deletions > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(Ok(result)) = self.worker.as_ref().map(|w| w.results.recv_timeout(left)) else { return };
+            self.apply(result, &mut replaced);
+        }
+    }
+
+    fn apply(&mut self, result: HistoryResult, replaced: &mut Option<VecDeque<String>>) {
+        if matches!(result, HistoryResult::Delete(_)) {
+            self.pending_deletions = self.pending_deletions.saturating_sub(1);
+        }
+        match result {
+            HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
+                if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }
+                let mut seen = HashSet::new();
+                let items = self.session_commands.iter().cloned().chain(snapshot.items)
+                    .filter(|c| seen.insert(c.clone())).take(MAX_HISTORY_ITEMS).collect();
+                let old = std::mem::replace(&mut self.items, items);
+                replaced.get_or_insert(old);
+            }
+            // A deletion error is more urgent than a reload error of the same poll.
+            HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
+            HistoryResult::Delete(Err(error)) => self.error = Some(error),
+            HistoryResult::Delete(Ok(notice)) => self.notice = DeletionNotice::merge(self.notice, notice),
+            HistoryResult::Reload(_, Ok(_)) => {}
+        }
     }
 
     /// Items matching `query` under the FZF rules, ordered by `sort`. An empty

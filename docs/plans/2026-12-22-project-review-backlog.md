@@ -836,7 +836,7 @@ Found while fixing RV-67, RV-68 and RV-84:
   judged as well, also for the default files, and refused when it names only
   another shell, whatever the link is called. Left: a file whose path names no
   shell counts as the running shell's own. The unreadable `$HISTFILE` is RV-121.
-- [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
+- [x] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
   Investigated 2026-12-24 (`fix/history-leftovers`), still open: the runs could
@@ -847,11 +847,14 @@ Found while fixing RV-67, RV-68 and RV-84:
   clears it; a later result does not replace it; the wake-up is sent after the
   result. Not a lost error, but it looks like one: deleting before the list has
   loaded does nothing, and an entry the shell could not save gives only the "Not
-  found" notice. Left: quitting does not wait for a pending deletion. Closing
-  the last window on Linux, or with `-e` anywhere, counts as quitting and still
-  loses the report, also a notice that had already come. A notice counts as seen
-  when a single character of it shows beside the inspector (80 columns by 15
-  rows).
+  found" notice.
+  Fixed (`fix/history-quit-report`): quitting, also a Dock Quit or logout,
+  waits up to 1 s for pending deletions and reports a failure, an unseen notice,
+  or that a deletion had not finished. A notice counts as seen only when the
+  inspector covers none of the text the popup shows. Left: SIGTERM, SIGHUP,
+  SIGINT and a lost Wayland connection end the process without a report; an
+  alert during logout waits for a click and may hold up the logout; no test
+  covers the Linux call of `exiting`; no real dialog was seen at quit.
 - [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
   changes what is selected: the selection was an index, so Shift+Delete,
   Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,

@@ -72,6 +72,33 @@ fn pump_live<H>(handler: &RefCell<H>, f: impl FnOnce(&mut H)) -> bool {
     true
 }
 
+/// A function and the handler it takes, for `terminate:`.
+type TerminateHook = (unsafe fn(*const c_void), *const c_void);
+
+thread_local! {
+    /// Set while `run_native` owns the handler.
+    static TERMINATE_HOOK: Cell<Option<TerminateHook>> = const { Cell::new(None) };
+}
+
+/// Call the handler's `exiting` for a `terminate:`, which ends the process
+/// without returning to `run_native`. Skipped while a handler call is running.
+pub(crate) fn run_terminate_hook() {
+    if let Some((hook, handler)) = TERMINATE_HOOK.take() {
+        // SAFETY: `run_native` clears the hook before it drops the handler.
+        unsafe { hook(handler) }
+    }
+}
+
+/// # Safety
+/// `handler` must point to a live `RefCell<H>`.
+unsafe fn exit_handler<T: 'static, H: EventHandler<T>>(handler: *const c_void) {
+    // SAFETY: the caller's contract.
+    let handler = unsafe { &*(handler as *const RefCell<H>) };
+    if let Ok(mut h) = handler.try_borrow_mut() {
+        h.exiting();
+    }
+}
+
 /// What the live-resize observer needs to run the handlers; lives on
 /// `run_native`'s stack for as long as the observer is registered.
 struct LivePump<'a, 'b, T, H> {
@@ -463,6 +490,7 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
         let proxy = EventProxy::from_native(tx);
         let events = UserEvents::new(rx);
         let handler = RefCell::new(make(proxy));
+        TERMINATE_HOOK.set(Some((exit_handler::<T, H>, &handler as *const RefCell<H> as *const c_void)));
         msg_send!(app, c"finishLaunching");
 
         set_event_callback(|id, ev| {
@@ -530,6 +558,8 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
 
             msg_send!(pool, c"drain");
         }
+        TERMINATE_HOOK.set(None);
+        handler.borrow_mut().exiting();
         crate::platform::shutdown_notifications();
     }
 }
