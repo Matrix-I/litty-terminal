@@ -23,8 +23,9 @@ pub(super) struct TornTab {
     /// Inner size of the window the tab came from, so its grids keep their size
     /// (in logical pixels, so it also holds on a display with another scale).
     pub(super) size: LogicalSize<f64>,
-    /// Font size of that window, which may have been zoomed.
-    pub(super) font_pt: f32,
+    /// Font size that window was zoomed to; `None` follows the config, which
+    /// may have changed since that window read it.
+    pub(super) zoom_pt: Option<f32>,
     /// Where to put the new window; `None` where the platform gives no window positions.
     pub(super) position: Option<LogicalPosition<f64>>,
 }
@@ -207,7 +208,7 @@ fn detach_held_tab(s: &mut State) -> bool {
         from: s.window.id(),
         index,
         size: size.to_logical(scale),
-        font_pt: s.font_pt,
+        zoom_pt: (s.font_pt != s.config.font_size).then_some(s.font_pt),
         position,
     });
     true
