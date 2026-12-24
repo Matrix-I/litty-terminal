@@ -603,8 +603,38 @@ fn split_fish_entries(bytes: &[u8]) -> Vec<RawEntry> {
     entries
 }
 
+/// The first bytes of a ksh93 history file.
+const KSH93_MAGIC: &[u8] = &[0x81, 0x01];
+
+/// Split a ksh93 history file into its commands. Each ends with NUL and is padded
+/// with another one to an even offset. In between are command numbers, six bytes
+/// each: `0x82`, NUL, three bytes of any value, NUL.
+/// Only for reading: what is between the commands belongs to no entry.
+fn split_ksh93_entries(bytes: &[u8]) -> Vec<RawEntry> {
+    const NUMBER_MARK: u8 = 0x82;
+    const NUMBER_LEN: usize = 6;
+    let mut entries = Vec::new();
+    let mut pos = KSH93_MAGIC.len();
+    while let Some(&first) = bytes.get(pos) {
+        if first == 0 {
+            pos += 1;
+        } else if bytes[pos..].starts_with(&[NUMBER_MARK, 0]) {
+            pos += NUMBER_LEN;
+        } else {
+            let end = bytes[pos..].iter().position(|&b| b == 0).map_or(bytes.len(), |i| pos + i);
+            let text = String::from_utf8_lossy(&bytes[pos..end]);
+            let command = text.trim();
+            entries.push(RawEntry { span: pos..end, command: (!command.is_empty()).then(|| command.to_string()), is_timestamp: false });
+            pos = end;
+        }
+    }
+    entries
+}
+
 fn split_history_entries(path: &Path, bytes: &[u8]) -> Vec<RawEntry> {
-    if is_fish_history(path) {
+    if bytes.starts_with(KSH93_MAGIC) {
+        split_ksh93_entries(bytes)
+    } else if is_fish_history(path) {
         split_fish_entries(bytes)
     } else {
         split_line_entries(bytes, is_zsh_history(path))
@@ -640,8 +670,8 @@ fn parse_history_file_dedup(
     max_items: usize,
 ) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
-    if is_fish_history(path) {
-        for entry in split_fish_entries(&bytes).into_iter().rev() {
+    if bytes.starts_with(KSH93_MAGIC) || is_fish_history(path) {
+        for entry in split_history_entries(path, &bytes).into_iter().rev() {
             if let Some(cmd) = entry.command
                 && !seen.contains(cmd.as_str()) {
                     seen.insert(cmd.as_str().into());
@@ -813,7 +843,7 @@ fn deletion_error_text(error: &std::io::Error) -> &'static str {
 /// them. A line inside one can be part of a longer command, so removing lines
 /// would damage other entries.
 fn is_binary_ksh_history(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x81, 0x01]) || bytes.starts_with(&[0xAB, 0xCD])
+    bytes.starts_with(KSH93_MAGIC) || bytes.starts_with(&[0xAB, 0xCD])
 }
 
 /// Remove `cmd` from one history file: write the result to a private temp file in
@@ -2158,6 +2188,45 @@ mod tests {
     const KSH93_HISTORY: &[u8] = b"\x81\x01echo hi\n\0\0for i in 1; do\necho hi\ndone\n\0\0pwd\n\0\0";
     /// The format of `writehistline` in mksh's `histrap.c`: `0xFF`, a number, the command.
     const MKSH_HISTORY: &[u8] = b"\xAB\xCD\xFF\0\0\0\x01for i in 1; do\necho hi\ndone\0\xFF\0\0\0\x02pwd\0";
+
+    #[test]
+    fn ksh93_records_are_read_whole() {
+        let list = |content: &[u8]| {
+            let path = temp_history(".sh_history", content);
+            let mut out = VecDeque::new();
+            parse_history_file_dedup(&path, &mut HashSet::new(), &mut out, MAX_HISTORY_ITEMS).unwrap();
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            Vec::from(out)
+        };
+        assert_eq!(list(KSH93_HISTORY), ["pwd", "for i in 1; do\necho hi\ndone", "echo hi"]);
+        // As `/bin/ksh` wrote them: an odd length needs no second NUL, a line can
+        // end in a backslash, and `#123` is a command, not the time of the next one.
+        assert_eq!(list(b"\x81\x01ls\n\0echo a \\\nb\n\0echo \xC3\xA9\n\0\0#123\n\0"), ["#123", "echo é", "echo a \\\nb", "ls"]);
+        // About every 2 KiB it writes the number of the next command, in three
+        // bytes that can be anything: here 10, 256 and 0x0A6C73.
+        for number in [b"\0\0\x0A", b"\0\x01\0", b"\x0Als"] {
+            let content = [&b"\x81\x01pwd\n\0\0\x82\0"[..], number, b"\0ls\n\0"].concat();
+            assert_eq!(list(&content), ["ls", "pwd"], "{number:?}");
+        }
+        // A record that is still being written, and a file with none.
+        assert_eq!(list(b"\x81\x01pwd\n\0\0echo un"), ["echo un", "pwd"]);
+        assert_eq!(list(b"\x81\x01pwd\n\0\0\x82\0\0"), ["pwd"]);
+        assert_eq!(list(b"\x81\x01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_command_in_a_ksh93_file_is_still_elsewhere_only_as_a_whole() {
+        let path = temp_history(".sh_history", b"\x81\x01for i in 1; do\necho hi\ndone\n\0\0pwd\n\0\0");
+        for (command, expected) in [
+            ("for i in 1; do\necho hi\ndone", DeletionNotice::StillElsewhere),
+            ("pwd", DeletionNotice::StillElsewhere),
+            ("echo hi", DeletionNotice::NotFound),
+        ] {
+            let result = delete_command(command, DeletionFiles::default(), || vec![path.clone()]);
+            assert_eq!(result, Ok(Some(expected)), "{command:?}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     /// Shells take the variable as it is: `.histfile ` is another file.
     #[test]
