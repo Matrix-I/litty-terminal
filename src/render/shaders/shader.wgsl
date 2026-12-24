@@ -2,9 +2,9 @@
 // the whole screen in a single draw call. Cell position comes from
 // instance_index; glyph pixels come from the R8 atlas.
 //
-// shader.spv is generated from this file with naga 30.0.2
-// (`wgsl-in` + `spv-out`, SPIR-V 1.0, writer flags `ADJUST_COORDINATE_SPACE`
-// only, unchecked bounds, `force_loop_bounding` and `emit_int_div_checks` off).
+// shader.spv is generated from this file; `../shader_tests.rs` holds naga's
+// options and checks that the two match. Regenerate with
+// `LITTY_WRITE_SPV=1 cargo test regenerate_spirv -- --ignored`.
 //
 // Conditions use `&` and `|` on bools on purpose: naga turns each `&&` and `||` into a branch,
 // which made shader.spv 18% larger, and that file is embedded in the Linux binary. Use `&&` or
