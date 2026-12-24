@@ -450,9 +450,15 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   (5000x2052, 3000x4098). With a hint it is accepted
   (`src/terminal/graphics/sixel.rs`).
   Fixed 2026-12-24 (`fix/image-store`). Left: nothing.
-- [ ] **RV-61** (unknown, run) — 60,000 sixels drawn over each other at one
+- [x] **RV-61** (unknown, run) — 60,000 sixels drawn over each other at one
   position peak at about 1.46 GB, then drop to about 270 MB when idle. Same
   before and after RV-04; the cause was not investigated.
+  Fixed 2026-12-24 (`fix/image-memory`): textures of images the store had
+  already dropped stayed for 60 frames or 5 s. Offscreen renderer, 60,000
+  sixels of 100x60: footprint peak 2,275 MB (961 MB in 41,984 textures, 23 MB
+  in the store), now 185 MB. 6,000 of 600x360: 3,750 MB, now 309 MB. Left:
+  the heap kept when idle (RV-96). The running app was not measured, and the
+  size of the original sixels is not known.
 - [x] **RV-62** (S, code) — storing a decoded image copies it once under the
   grid lock (`Store::insert`), about 0.65 ms for 4096x4096. Build the `Arc` in
   the image job.
@@ -604,6 +610,20 @@ Found while doing group 13:
 - [ ] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
   stays after many images are deleted and the screen is reset. Some runs give
   it back within 20 s. The cause was not investigated.
+  Investigated 2026-12-24 (offscreen renderer, 6,000 sixels of 600x360, then
+  delete all and reset): what stays is the Rust heap, not GPU memory. mimalloc
+  tags its mappings 100, which `vmmap` and `footprint` report as
+  "IOAccelerator"; with `MIMALLOC_OS_TAG=240` those rows fall from 130 MB to
+  64 KB. Real GPU memory goes back with the textures (Metal 14 MB,
+  "IOAccelerator (graphics)" 1.3 MB). After 20 s idle the footprint was
+  150-176 MB; neither more frames nor more time lowered it. `mi_collect(true)`
+  brought it to 55-73 MB in four runs, but only from 159 to 148 MB in another.
+  With `MIMALLOC_PURGE_DELAY=0` it was 28-32 MB (two runs). Likely cause, not
+  read in mimalloc's code: freed pages are purged after a delay, by a later
+  allocator call, which an idle process does not make. Proposed: call
+  `platform::release_free_memory` once, on a deadline a few seconds after
+  images are dropped (about 40 lines), or set the purge delay to 0 (a few
+  lines; its cost on the output and frame benchmarks must be measured first).
 - [x] **RV-97** (S, run) — shrinking the window while the history popup or the
   config box is open leaves stray pixels at its edge until the next resize.
   Seen on Linux X11 only; macOS was not tried.
