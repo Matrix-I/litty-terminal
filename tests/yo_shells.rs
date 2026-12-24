@@ -657,7 +657,8 @@ fn fish_removes_its_data_dir_entry() {
     let env = [("LITTY_SHELL_INTEGRATION_XDG_DIR", ours), ("XDG_DATA_DIRS", dirs)];
     let Some((mut session, _)) = launch("fish", &env) else { return };
 
-    session.write(b"env | grep '^XDG_DATA_DIRS='\r");
+    // fish's `grep` function colours the match, which would split the bytes.
+    session.write(b"env | command grep '^XDG_DATA_DIRS='\r");
     let output = session.read_command();
     assert!(has(&output, b"XDG_DATA_DIRS=/usr/local/share:/usr/share"), "{}", text(&output));
 }
