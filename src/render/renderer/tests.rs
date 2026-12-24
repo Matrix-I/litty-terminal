@@ -1143,6 +1143,74 @@ mod custom_shader_pixels {
             assert!(failed.is_empty(), "{failed:#?}");
         }
 
+        /// The history popup of a short window starts in the tab strip row,
+        /// which under a title bar is the second band: the image is cut
+        /// where the popup's cells are drawn and nowhere else.
+        #[test]
+        fn an_image_is_cut_where_a_history_popup_reaching_the_tab_strip_is_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cw, ch) = stage.renderer.cell_size();
+            let (cw, ch) = (cw as usize, ch as usize);
+            // 14 rows of cells and a remainder.
+            stage.resize(WIDTH, 14 * ch + 8 + 5);
+            let height = stage.size.1;
+            // The strip alone, then the title bar above it.
+            for (bands, titlebar) in [(1, false), (2, true)] {
+                // As the app does: the shaders place the strip by it.
+                stage.renderer.set_titlebar(titlebar);
+                let (cols, rows) = stage.renderer.grid_size_for_tabs(bands);
+                (stage.cols, stage.rows) = (cols, rows);
+                // The popup is placed by the window's rows, not the instance grid's.
+                let (_, window_rows) = stage.renderer.grid_size();
+                let (x0, y0, w, h, _) = ui::history_popup::geometry(cols, window_rows).expect("history popup fits");
+                assert_eq!(y0, 1, "the popup starts in the strip's instance row");
+                let shown = Shown { tabs: true, titlebar, history: true, ..Shown::default() };
+                let [got, want, closed] = [
+                    (image(1, 0, cols, rows, 0), shown),
+                    (unseen(9, 0, cols, rows, 0), shown),
+                    (unseen(9, 0, cols, rows, 0), Shown { history: false, ..shown }),
+                ]
+                .map(|(placed, shown)| {
+                    let panes = stage.full_pane(&format!("\x1b[?25l{placed}"));
+                    stage.draw(&panes, shown)
+                });
+                // The last frame with the popup, for the rectangle it cut.
+                let panes = stage.full_pane(&format!("\x1b[?25l{}", image(1, 0, cols, rows, 0)));
+                stage.draw(&panes, shown);
+                let (left, pane_top) = stage.renderer.cell_origin_px(0, 0, bands);
+                let (left, pane_top) = (left as usize, pane_top as usize);
+                // The strip's band is two rows high, under the padding and, if
+                // there is one, the title bar's band. Every later row is one high.
+                let pad = pane_top - 2 * ch * bands;
+                let box_top = if bands == 2 { pad + 2 * ch } else { pane_top };
+                let box_bottom = pad + (y0 + h + bands) * ch;
+                let across = left + x0 * cw..left + (x0 + w) * cw;
+                let (mut inside, mut outside) = (0, 0);
+                for y in 0..height {
+                    for x in left..left + cols * cw {
+                        let i = (y * WIDTH + x) * 4;
+                        if across.contains(&x) && (box_top..box_bottom).contains(&y) {
+                            inside += usize::from(got[i..i + 4] != want[i..i + 4]);
+                        } else if (pane_top..pane_top + rows * ch).contains(&y) {
+                            outside += usize::from(got[i..i + 3] != MAGENTA);
+                        }
+                    }
+                }
+                assert_eq!((inside, outside), (0, 0), "{bands} bands: image pixels in the box, cut pixels outside it");
+                // No image reaches the strip's band, so its pixels cannot tell
+                // where the cut starts there: compare it with what the popup drew.
+                if bands == 2 {
+                    let changed: Vec<usize> = (0..pane_top)
+                        .filter(|&y| across.clone().any(|x| want[(y * WIDTH + x) * 4..][..4] != closed[(y * WIDTH + x) * 4..][..4]))
+                        .collect();
+                    assert!(!changed.is_empty() && changed.iter().all(|&y| y >= box_top), "popup drawn at {changed:?}, expected from {box_top}");
+                }
+                let cut = [across.start, box_top, across.len(), box_bottom - box_top].map(|v| v as u32);
+                assert_eq!(stage.renderer.covers.iter().map(|c| c.rect).collect::<Vec<_>>(), [cut], "{bands} bands");
+            }
+        }
+
         /// A wide character that does not fit before the end of the row is not
         /// drawn, so the image is not cut there either.
         #[test]

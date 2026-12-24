@@ -608,7 +608,7 @@ Found while doing group 13:
   (`src/render/shaders/shader.metal:695`), the image shaders only sample
   (`src/render/shaders/shader.metal:757`,
   `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
-- [ ] **RV-113** (S, run) — `row - ctx.bands` in `Renderer::cover`
+- [x] **RV-113** (S, run) — `row - ctx.bands` in `Renderer::cover`
   (`src/render/renderer/frame.rs`) underflows when the history popup starts at
   row 1 under two bands with an image visible: debug builds panic, release
   builds probably cut at the wrong place. Two bands exist only with the Linux
@@ -616,10 +616,17 @@ Found while doing group 13:
   places images too. Placement in `collect_pane_instances` has no platform
   gate, and the Vulkan backend draws them (`draw_image_quad` in
   `src/render/backend/linux_gpu/pass.rs`, `src/render/shaders/image.wgsl`).
+  Fixed 2026-12-24 (`fix/two-band-cover`). Not run on Linux. What is left is
+  RV-115.
 - [ ] **RV-114** (S, code) — glyphs evicted from a full atlas while the
   overlays are drawn are repaired only in the next frame, and nothing asks for
   one (`take_evicted`, `src/render/renderer/frame.rs:211-219`), so rows that
   did not change could show wrong glyphs until then. Not reproduced.
+- [ ] **RV-115** (Low, S, code) — the history popup is sized by the window's
+  rows, not the grid's (`history_popup_geometry`,
+  `src/render/renderer/mod.rs`): in a short window with the Linux title bar and
+  the tab strip it runs one row past the grid, and its top row is drawn over
+  the strip without the popup's background. Found while fixing RV-113.
 
 ## 13. Improvements
 
