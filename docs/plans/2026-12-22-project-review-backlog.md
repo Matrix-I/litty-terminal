@@ -5,7 +5,7 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** the low items RV-132, RV-133, RV-134, RV-143 and RV-147. RV-38,
+**Next up:** the low items RV-132, RV-133, RV-134 and RV-147. RV-38,
 RV-40 and RV-42 only when working nearby. RV-89 is dropped: the maintainer
 judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
@@ -348,8 +348,7 @@ was not checked.
   sent before RV-104 too (`src/ai/redact.rs`). No test tells `redact_first`
   from the next step in `redact_texts` (`src/ai/mod.rs`).
 - [ ] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
-  outside compaction, found in the reviews of RV-125 and RV-126: a list with a
-  comment before its first string (`tokens: [ # list`); a YAML block indented
+  outside compaction, found in the reviews of RV-125 and RV-126: a YAML block indented
   with a tab; a block whose name is not first on its line (`-p 'token: |`);
   lists and blocks written with a literal `\n` in a string (`printf`,
   `curl -d`); text that a comma joins behind an AWS secret; a block inside a
@@ -369,7 +368,7 @@ was not checked.
   names without a secret word (RV-143) and tables. Left when a chat is compacted,
   as before: several forms below a heading, mostly values in quotes in the
   arguments of a tool call (see RV-134).
-- [ ] **RV-143** (Low, M, run) — the values of a YAML map below a secret name are
+- [x] **RV-143** (Low, M, run) — the values of a YAML map below a secret name are
   sent when their own names hold no secret word: `secrets:`, then an indented
   `db: FAKE1234`. The same for a list at the indent of the heading
   (`- name: db`), a value on the line below its member, and plain items
@@ -379,6 +378,13 @@ was not checked.
   `owner: O'Brien, cfg['token'] = ...`; `a: &'static str = "...", b['token'] =
   "..."`), it was quadratic on repeated quotes, and it hid harmless values
   (`imagePullSecrets:` with `- name: regcred`, `tokenizer:` with `path: ...`).
+  Fixed 2026-12-24 (`fix/yaml-secret-map`): a last pass hides the values of the
+  members below such a name, and list items that look generated. It only adds to
+  what the other rules hide: it keeps quotes and skips a value in which another
+  rule could start, since a chat that is compacted is read again. The strings of
+  a list that starts with a comment (from RV-133) are hidden too. Left, in the
+  guide: values with a quote, a backtick, a backslash or a name in them, a value
+  on the line below its member, and items of plain words.
 - [x] **RV-144** (Medium, S-M, run) — a name only in backticks is not known, with
   or without a heading: ``- `API_TOKEN`: FAKE1234`` is sent. This is common in
   READMEs. The same for `<b>API_TOKEN</b>: x` and `[API_TOKEN]: x`

@@ -37,6 +37,8 @@ Covered:
 - **Names in bold, italics or backticks** in Markdown (`**password:** ...`, `**password**: ...`, ``**`password`** = ...``, `` `password`: ... ``, `` `password:` ... ``): values in quotes or backticks, and a single word that holds a digit or stands alone on its line.
 - **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line.
 - **Names below a name:** when a line ends in such a name and `:` or `=` (`Secrets:`), the first word on the next line that has text is replaced if it has four or more characters, and if that word is or starts a name (`**API_TOKEN**: ...`, `setenv("token", ...)`), the value of that name too.
+- **YAML below a name:** when a line holds only a name that ends in one of these words and `:` (`secrets:`, `myApiKeys:`), the values of all indented members below it, whatever their names (`db: ...`), and list items that look generated (`- ...`). Kept are numbers, `true`, `false`, `null`, types, templates and variables (`{{ ... }}`, `${NAME}`), addresses, paths, and members that name or describe a secret (`name`, `key`, `file`, `environment`, `source`, `target`, `path`, `type`, `format`, `description`).
+- **Lists that start with a comment:** the strings on the lines below `tokens: [ # ...` or `tokens = [ // ...`.
 - **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
 - **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated. The name can also be an index (`config['password'] = ...`) or the first argument of `define(`, `setenv(` or `putenv(`.
 - **Compaction:** when a long chat is summarized, a private key without its end line is removed to the end of its message, and so is every later message with a line that looks like part of a key (40 or more characters of base64). Such later messages also go after a whole key that was removed.
@@ -59,7 +61,8 @@ Not covered, among others:
 - when a long chat is compacted, a later message that holds only a short last line of a truncated private key
 - reasoning that a provider returns as plain text (`reasoning_content`)
 - quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
-- the value of a name without one of these words, also below a name that has one (`secrets:` and an indented `db: ...`), and the cells of a table
+- the value of a name without one of these words, except in YAML below a name that has one, and the cells of a table
+- in YAML below such a name: a value that holds a quote, a backtick, a backslash or one of the words above with `=` or `:` (`db: "a\"b"`), a value on the line below its member (also after `|` or `>`), and list items of plain words
 - a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
 - a value in a fenced code block below its name, and one that follows a name in bold or backticks without a space (`**password**:...`)
 - names in double backticks, in HTML tags (`<b>password</b>: ...`) or in brackets (`[password]: ...`), and names in backticks with more text or a quote before the `:` (`` `password` (string): ... ``, `` "`password`": ... ``)
