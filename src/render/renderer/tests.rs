@@ -1504,6 +1504,47 @@ mod custom_shader_pixels {
             assert!(failed.is_empty(), "{failed:#?}");
         }
 
+        /// `history_notice_seen` against the cells of the frame, with an
+        /// inspector as wide as the window and of every height.
+        #[test]
+        fn a_history_notice_counts_as_seen_only_where_the_frame_shows_it() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (_, ch) = stage.renderer.cell_size();
+            let space = stage.renderer.atlas.slot(&stage.renderer.queue, ' ' as u32) as u32;
+            let items = VecDeque::new();
+            let history = HistoryView {
+                is_open: true, query: "", selected: 0, scroll_offset: 0,
+                sort_mode: SortMode::Relevance, items: &items, filtered: &[], notice: Some("Not found"),
+            };
+            let titles = ["one".to_string(), "two".to_string()];
+            let mut wrong = Vec::new();
+            let mut seen_and_hidden = [0; 2];
+            for (window_rows, bands) in [8, 9, 12, 16, 24].into_iter().flat_map(|h| [(h, 0), (h, 1), (h, 2)]) {
+                stage.resize(WIDTH, window_rows * ch as usize + 8);
+                stage.renderer.set_titlebar(bands == 2);
+                let (cols, rows) = stage.renderer.grid_size_for_tabs(bands);
+                (stage.cols, stage.rows) = (cols, rows);
+                let panes = stage.full_pane("\x1b[?25l");
+                for body in 0..rows {
+                    // No inspector, then one with 1, 2, ... lines below its title.
+                    let lines: Vec<String> = std::iter::once("Inspector".to_string()).chain((0..body).map(|_| "x".repeat(cols))).collect();
+                    let inspector = (body > 0).then_some(&lines[..]);
+                    let tabs = (bands > 0).then(|| TabBarView { titlebar: bands == 2, ..TabBarView::new(&titles, 0) });
+                    stage.renderer.invalidate();
+                    assert!(stage.renderer.render_panes(&panes, tabs, None, true, Some(history), &SearchBar::new(), "", inspector, &[], &[]));
+                    let shown = stage.renderer.instances.as_slice()[..cols * (rows + bands)].iter()
+                        .any(|i| i.fg == 0xFAB3_8780 && i.glyph != space);
+                    seen_and_hidden[usize::from(!shown)] += 1;
+                    if stage.renderer.history_notice_seen(&history, bands, inspector) != shown {
+                        wrong.push(format!("{window_rows} rows, {bands} bands, inspector of {body} lines: shown {shown}"));
+                    }
+                }
+            }
+            assert!(seen_and_hidden.iter().all(|&n| n > 0), "both outcomes occur: {seen_and_hidden:?}");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
         #[test]
         fn images_of_both_signs_are_cut_by_the_same_box() {
             let _gpu = crate::render::backend::TEST_GPU.lock();

@@ -37,6 +37,19 @@ pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_
     Some((x0, y0, popup_w, popup_h, visible_rows))
 }
 
+/// Whether the user can read any of the notice on the popup's separator. The
+/// inspector, `(x0, y0, w, h)` cells and drawn later, hides all of it in a
+/// small window.
+pub(in crate::render::renderer) fn notice_seen(
+    popup: (usize, usize, usize, usize, usize),
+    inspector: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    let (x0, y0, popup_w, _, _) = popup;
+    // After the border, one separator cell and a space.
+    let (left, right, row) = (x0 + 3, x0 + popup_w - 1, y0 + 2);
+    !inspector.is_some_and(|(x, y, w, h)| x <= left && right <= x + w && (y..y + h).contains(&row))
+}
+
 /// Query caret `(col, row)` in frame cells: after the query's shown tail, which
 /// yields room to `preedit_cells` of IME preedit; `None` when it would sit on
 /// the border.
@@ -373,7 +386,7 @@ pub(in crate::render::renderer) fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::{geometry, query_caret};
+    use super::{geometry, notice_seen, query_caret};
 
     #[test]
     fn geometry_centers_and_sizes_popup() {
@@ -384,6 +397,23 @@ mod tests {
         assert_eq!(geometry(60, 2, 12), Some((4, 2, 51, 10, 6)), "below the title bar and the tab strip");
         assert_eq!(geometry(60, 2, 7), Some((4, 2, 51, 5, 1)), "cut to the rows below the bands");
         assert_eq!(geometry(60, 2, 6), None, "no 5 rows below the bands");
+    }
+
+    #[test]
+    fn a_notice_under_the_inspector_is_not_seen() {
+        let popup = geometry(48, 0, 14).unwrap();
+        assert_eq!(popup, (1, 1, 46, 12, 8), "its notice starts at column 4 of row 3");
+        assert!(notice_seen(popup, None));
+        assert!(!notice_seen(popup, Some((2, 2, 46, 12))), "all of it is covered");
+        assert!(!notice_seen(popup, Some((4, 3, 44, 11))));
+        assert!(notice_seen(popup, Some((5, 2, 43, 12))), "its first column shows");
+        assert!(notice_seen(popup, Some((2, 4, 46, 10))), "the inspector starts below it");
+        // Bands push the popup down, and a short window cuts it: the notice stays on its third row.
+        for total_rows in [14, 7] {
+            let popup = geometry(48, 2, total_rows).unwrap();
+            assert!(!notice_seen(popup, Some((2, 4, 46, total_rows - 4))), "{total_rows} rows: on row 4");
+            assert!(notice_seen(popup, Some((2, 5, 46, total_rows - 5))), "{total_rows} rows: above the inspector");
+        }
     }
 
     #[test]
