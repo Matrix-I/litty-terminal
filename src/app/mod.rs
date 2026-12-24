@@ -69,6 +69,8 @@ struct App {
     /// app stays in the Dock and a Dock click or menu action opens a new one.
     /// An `-e` run exits instead.
     windows: Vec<State>,
+    /// Deletions of closed windows that are still to be reported.
+    closed_searches: history_ui::ClosedSearches,
     bench_ram_mode: bool,
     scroll_fps_run: Option<frame_metrics::ScrollRun>,
     gui_bench: Option<gui_bench::GuiBench>,
@@ -265,6 +267,7 @@ impl App {
             o.pointer.drag_holder = (target != owner && adopted.is_some()).then_some(target);
         }
         // Dropping the emptied state closes its window; its shells live on in the target.
+        self.closed_searches.keep(&mut emptied.history_search);
         emptied.renderer.shrink_drawables();
         drop(emptied);
         platform::release_free_memory();
@@ -349,6 +352,7 @@ impl App {
             if s.secure_input && s.focused {
                 platform::set_secure_input(false);
             }
+            self.closed_searches.keep(&mut s.history_search);
             s.renderer.shrink_drawables();
             drop(s);
             if self.windows.is_empty() {
@@ -502,6 +506,7 @@ impl EventHandler<AppEvent> for App {
             AppEvent::Activation { request, reply } => self.on_activation(event_loop, request, reply),
             AppEvent::WakeUp => {
                 self.waker.rearm();
+                self.closed_searches.poll();
                 for s in &mut self.windows {
                     s.history_search.poll();
                     handle_terminal_requests(s, self.activation.as_ref().map(|server| server.origin()));
@@ -724,6 +729,7 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
         startup_cwd,
         exec_run,
         windows: Vec::new(),
+        closed_searches: Default::default(),
         bench_ram_mode,
         scroll_fps_run,
         gui_bench,
@@ -776,7 +782,7 @@ mod wake_up_tests {
         let proxy = crate::platform::gui::EventProxy::from_native_linux(tx, -1);
         let app = App {
             waker: Waker::new(proxy), activation: None, _notification_router: None,
-            startup_cwd: None, exec_run: false, windows: Vec::new(), bench_ram_mode: false,
+            startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
             scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
             shown_config_problems: Default::default(),
         };
@@ -785,6 +791,33 @@ mod wake_up_tests {
 
     fn wake_ups(rx: &std::sync::mpsc::Receiver<AppEvent>) -> usize {
         rx.try_iter().filter(|event| matches!(event, AppEvent::WakeUp)).count()
+    }
+
+    /// What puts a closed window's search there is covered by the
+    /// `native_activation` target (macOS).
+    #[test]
+    fn a_wake_up_reports_the_deletions_of_closed_windows() {
+        #[cfg(target_os = "macos")]
+        let native = crate::platform::macos::native::app::NativeLoopCtx::new();
+        #[cfg(target_os = "macos")]
+        let ctx = LoopCtx::from_native(&native);
+        #[cfg(target_os = "linux")]
+        let native = crate::platform::linux::native::app::NativeLoopCtx::new(-1);
+        #[cfg(target_os = "linux")]
+        let ctx = LoopCtx::from_native_linux(&native);
+        let (mut app, _rx) = app();
+        let dir = std::env::temp_dir().join(format!("litty_closed_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut search, go, wakes) = history_ui::search_with_pending_deletion(&dir.join(".zsh_history"));
+        app.closed_searches.keep(&mut search);
+
+        app.user_event(&ctx, AppEvent::WakeUp);
+        assert!(!app.closed_searches.is_empty(), "the deletion is still pending");
+        go.send(()).unwrap();
+        wakes.recv().unwrap();
+        app.user_event(&ctx, AppEvent::WakeUp);
+        assert!(app.closed_searches.is_empty(), "its result was not read");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The redraw of a real window is covered by the `native_activation`

@@ -67,7 +67,7 @@ impl HistorySearch {
         None
     }
 
-    /// A frame has shown the popup.
+    /// A frame has shown the popup's notice.
     pub(super) fn mark_notice_drawn(&mut self) {
         self.notice_drawn = self.notice.is_some();
     }
@@ -295,6 +295,60 @@ impl HistorySearch {
             self.selected = self.filtered.len().saturating_sub(1);
         }
     }
+}
+
+/// The searches of closed windows whose deletions are not reported yet: a file
+/// that could not be changed must not go unnoticed because its window is gone.
+#[derive(Default)]
+pub(super) struct ClosedSearches(Vec<HistorySearch>);
+
+impl ClosedSearches {
+    /// Take over `search` of a window about to close, if it has something to report.
+    pub(super) fn keep(&mut self, search: &mut HistorySearch) {
+        search.close();
+        if search.store.has_unreported_deletion() {
+            self.0.push(std::mem::replace(search, HistorySearch::with_store(HistoryStore::new())));
+        }
+    }
+
+    /// Report what has arrived; call it at every wake-up.
+    pub(super) fn poll(&mut self) {
+        self.poll_with(crate::platform::alert);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    fn poll_with(&mut self, mut alert: impl FnMut(&str, &str)) {
+        self.0.retain_mut(|search| {
+            search.store.poll();
+            while let Some((title, text)) = search.next_alert() {
+                alert(title, text);
+            }
+            search.store.has_unreported_deletion()
+        });
+    }
+}
+
+/// A search with a deletion of `echo hi` from `histfile` that the worker starts
+/// only after a send on the first channel; the second receives its wake-ups.
+/// It succeeds, so nothing opens an alert.
+#[cfg(test)]
+pub(super) fn search_with_pending_deletion(histfile: &std::path::Path) -> (HistorySearch, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+    let (go, gate) = std::sync::mpsc::channel();
+    let (wake_tx, wakes) = std::sync::mpsc::channel();
+    std::fs::write(histfile, "echo hi\npwd\n").unwrap();
+    let file = histfile.to_owned();
+    let mut store = HistoryStore::deleting_from(
+        std::sync::Arc::new(move || { let _ = wake_tx.send(()); }),
+        move || { gate.recv().unwrap(); vec![file.clone()] },
+    );
+    store.add_session_command("echo hi");
+    let mut search = HistorySearch::with_store(store);
+    search.is_open = true;
+    search.refilter();
+    assert_eq!(search.delete_selected().as_deref(), Some("echo hi"));
+    (search, go, wakes)
 }
 
 #[cfg(test)]
@@ -597,6 +651,53 @@ mod tests {
         assert!(wake_rx.try_recv().is_err());
         assert_eq!(s.view().notice, None);
         assert_eq!(s.next_alert(), None, "already seen in the popup");
+    }
+
+    /// What `closed` reports now.
+    fn reports(closed: &mut ClosedSearches) -> Vec<String> {
+        let mut reports = Vec::new();
+        closed.poll_with(|_, text| reports.push(text.to_string()));
+        reports
+    }
+
+    #[test]
+    fn a_deletion_that_fails_after_its_window_closed_is_still_reported() {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        // The worker cannot start the deletion before the window is gone. Its
+        // file does not exist, so it fails.
+        let missing = std::env::temp_dir().join("litty-no-such-directory/.zsh_history");
+        let mut store = HistoryStore::deleting_from(
+            std::sync::Arc::new(move || { let _ = wake_tx.send(()); }),
+            move || { go_rx.recv().unwrap(); vec![missing.clone()] },
+        );
+        store.add_session_command("ls");
+        let mut window = HistorySearch::with_store(store);
+        window.open(None);
+        wake_rx.recv().unwrap(); // the reload
+        assert_eq!(window.delete_selected().as_deref(), Some("ls"));
+        let mut closed = ClosedSearches::default();
+        closed.keep(&mut window);
+        drop(window);
+        assert_eq!(reports(&mut closed), Vec::<String>::new(), "not decided yet");
+        go_tx.send(()).unwrap();
+        wake_rx.recv().expect("the result reaches a consumer");
+        assert_eq!(reports(&mut closed), ["Unable to save the history deletion. Reopen history to refresh."]);
+        assert!(closed.0.is_empty(), "nothing is left to wait for");
+    }
+
+    #[test]
+    fn a_closed_window_hands_over_only_a_notice_nobody_saw() {
+        for (drawn, expected) in [(false, vec![ELSEWHERE.to_string()]), (true, Vec::new())] {
+            let mut window = search(&["ls"]);
+            receive(&mut window, Some(DeletionNotice::StillElsewhere));
+            if drawn { window.mark_notice_drawn(); }
+            let mut closed = ClosedSearches::default();
+            closed.keep(&mut window);
+            assert_eq!(closed.0.len(), expected.len(), "drawn: {drawn}");
+            assert_eq!(reports(&mut closed), expected, "drawn: {drawn}");
+            assert!(closed.0.is_empty());
+        }
     }
 
     #[test]
