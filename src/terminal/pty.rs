@@ -3,7 +3,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -219,8 +219,8 @@ fn shell_integration_for(
     crate::terminal::shell_integration::prepare(shell_name, kind?, |k| std::env::var(k).ok())
 }
 
-/// Keep setup/PTY descriptors out of the dup2 destinations even when the
-/// invoking process inherited closed standard streams.
+/// Keep setup/PTY descriptors out of the dup2 destinations even when 0 to 2
+/// are free at the time of the spawn.
 fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     if fd.as_raw_fd() >= 3 {
         if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 { return Err(io::Error::last_os_error()); }
@@ -239,7 +239,7 @@ struct StrictSetup { directory: Option<OwnedFd>, read: OwnedFd, write: OwnedFd }
 impl StrictSetup {
     /// Exec-status reporting only, without the strict directory checks.
     fn exec_status() -> io::Result<Self> {
-        let (read, write) = exec_status_pipe()?;
+        let (read, write) = cloexec_pipe()?;
         Ok(Self { directory: None, read, write })
     }
 
@@ -264,17 +264,63 @@ impl StrictSetup {
         #[cfg(not(target_os = "macos"))]
         let directory = open(SEARCH)?;
         let directory = above_stdio(directory.into())?;
-        let (read, write) = exec_status_pipe()?;
+        let (read, write) = cloexec_pipe()?;
         Ok(Self { directory: Some(directory), read, write })
     }
 }
 
-/// The close-on-exec pipe a child reports its setup or exec errno through.
-fn exec_status_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+/// `openpty`, with both descriptors close-on-exec from the moment they exist:
+/// a process started meanwhile on another thread must not inherit the terminal
+/// of a pane it has nothing to do with. Both are above stdio, so that `dup2` in
+/// the child makes real copies, which survive its exec.
+fn open_pty(ws: &libc::winsize) -> io::Result<(OwnedFd, OwnedFd)> {
+    const FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // SAFETY: plain FFI; every fresh descriptor goes straight into an `OwnedFd`.
+    unsafe {
+        let master = libc::posix_openpt(FLAGS);
+        if master < 0 { return Err(io::Error::last_os_error()); }
+        let master = above_stdio(OwnedFd::from_raw_fd(master))?;
+        if libc::grantpt(master.as_raw_fd()) != 0 || libc::unlockpt(master.as_raw_fd()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Like glibc's `openpty`: this also works where `/dev/pts` belongs to
+        // another mount namespace. Kernels before 4.13 only have the name.
+        #[cfg(target_os = "linux")]
+        let slave = libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER as _, FLAGS);
+        #[cfg(not(target_os = "linux"))]
+        let slave = -1;
+        let slave = if slave >= 0 { slave } else { open_slave_by_name(master.as_raw_fd(), FLAGS)? };
+        let slave = above_stdio(OwnedFd::from_raw_fd(slave))?;
+        // As in `openpty`, a size that cannot be set does not fail the spawn.
+        libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, std::ptr::from_ref(ws));
+        Ok((master, slave))
+    }
+}
+
+/// Opens the slave of `master` through its path; the caller owns the result.
+fn open_slave_by_name(master: RawFd, flags: libc::c_int) -> io::Result<RawFd> {
+    // In `<stdlib.h>` since macOS 10.13.4; not exposed by libc 0.2.
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" { fn ptsname_r(fd: libc::c_int, buf: *mut libc::c_char, len: libc::size_t) -> libc::c_int; }
+    #[cfg(not(target_os = "macos"))]
+    use libc::ptsname_r;
+    // `TIOCPTYGNAME` on macOS writes up to 128 bytes.
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: `name` is writable for its length and NUL-terminated on success.
+    let slave = unsafe {
+        if ptsname_r(master, name.as_mut_ptr(), name.len()) != 0 { return Err(io::Error::last_os_error()); }
+        libc::open(name.as_ptr(), flags)
+    };
+    if slave < 0 { Err(io::Error::last_os_error()) } else { Ok(slave) }
+}
+
+/// A close-on-exec pipe: a child reports its setup or exec errno through one,
+/// another tells a pane's I/O threads to stop.
+fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     // SAFETY: pipe writes two fresh descriptors; OwnedFd closes them on all errors.
     // Linux sets close-on-exec atomically, so a concurrent spawn on another
-    // thread cannot inherit the write end and stall the exec handshake.
+    // thread cannot inherit the write end and hold back its EOF or hangup.
     // Darwin has no pipe2; above_stdio sets FD_CLOEXEC right after.
     #[cfg(target_os = "linux")]
     let opened = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -896,6 +942,17 @@ struct LoginReap {
     shells: RecordedShells,
 }
 
+#[cfg(test)]
+type ForkHook = Box<dyn FnOnce(&[RawFd])>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in the next spawn on this thread, when its PTY and setup
+    /// descriptors are open and it has not forked yet: the moment at which
+    /// another thread may start a process. Gets them, -1 for an absent one.
+    static BEFORE_FORK: std::cell::RefCell<Option<ForkHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The environment of a test's shell: no startup file of the host runs, and
 /// neither history nor cache reaches its home. The home does not exist; an
 /// empty `HISTFILE` and the other variables override inherited ones.
@@ -1185,32 +1242,10 @@ impl Pty {
         let sys_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         let _max_fd = sys_max.max(rlim_max).clamp(256, 65536) as libc::c_int;
 
-        let mut ws = winsize(cols, rows, cell_w, cell_h);
-        let (mut master, mut slave): (libc::c_int, libc::c_int) = (-1, -1);
+        let (master, slave) = open_pty(&winsize(cols, rows, cell_w, cell_h))?;
+        let (master, slave) = (master.into_raw_fd(), slave.into_raw_fd());
         // SAFETY: plain libc FFI with valid pointers.
         unsafe {
-            if libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut::<libc::termios>(),
-                // `*mut winsize` on macOS, `*const winsize` on Linux.
-                std::ptr::addr_of_mut!(ws) as _,
-            ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-
-            if strict {
-                use std::os::fd::IntoRawFd;
-                let owned_master = OwnedFd::from_raw_fd(master);
-                let owned_slave = OwnedFd::from_raw_fd(slave);
-                let owned_master = above_stdio(owned_master)?;
-                let owned_slave = above_stdio(owned_slave)?;
-                master = owned_master.into_raw_fd();
-                slave = owned_slave.into_raw_fd();
-            }
-
             // UTF-8 aware line editing (correct backspace over multibyte chars).
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(slave, &mut tio) == 0 {
@@ -1228,6 +1263,9 @@ impl Pty {
                         .collect()
                 })
                 .unwrap_or_default();
+
+            #[cfg(test)]
+            if let Some(run) = BEFORE_FORK.take() { run(&[master, slave, setup_read, setup_write, setup_dir]); }
 
             let pid = libc::fork();
             if pid < 0 {
@@ -1364,24 +1402,20 @@ impl Pty {
                 }
             }
             let master = OwnedFd::from_raw_fd(master);
-            set_cloexec(master.as_raw_fd());
             // Non-blocking master: the I/O threads poll it together with the shutdown pipe.
             let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
 
-            let mut pipe_fds = [-1; 2];
-            if libc::pipe(pipe_fds.as_mut_ptr()) != 0 {
-                let e = io::Error::last_os_error();
-                // Listed before the hangup ends `login` (see `reap_login`).
-                let shells = login_identity.map(shells_under).unwrap_or_default();
-                drop(master);
-                reap_login(pid, None, shells);
-                return Err(e);
-            }
-            let shutdown_rx = Arc::new(OwnedFd::from_raw_fd(pipe_fds[0]));
-            let shutdown_tx = OwnedFd::from_raw_fd(pipe_fds[1]);
-            set_cloexec(shutdown_rx.as_raw_fd());
-            set_cloexec(shutdown_tx.as_raw_fd());
+            let (shutdown_rx, shutdown_tx) = match cloexec_pipe() {
+                Ok((rx, tx)) => (Arc::new(rx), tx),
+                Err(e) => {
+                    // Listed before the hangup ends `login` (see `reap_login`).
+                    let shells = login_identity.map(shells_under).unwrap_or_default();
+                    drop(master);
+                    reap_login(pid, None, shells);
+                    return Err(e);
+                }
+            };
 
             let (tx, rx) = mpsc::sync_channel::<WritePayload>(2048);
             let writer_fd = match dup_cloexec(master.as_raw_fd()) {
@@ -1676,18 +1710,12 @@ impl OutputBatching {
     const DEFAULT: Self = Self { redraw_idle_ms: 8, redraw_max_ms: 40 };
 }
 
-fn set_cloexec(fd: RawFd) {
-    // SAFETY: fcntl on a descriptor we own.
-    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-}
-
 fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: dup of a valid fd; the returned descriptor is owned by the caller.
-    let new_fd = unsafe { libc::dup(fd) };
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if new_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    set_cloexec(new_fd);
     Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
 }
 
@@ -2777,6 +2805,79 @@ mod tests {
         pty.write(b"exit\r").unwrap();
     }
 
+    /// Which of `fds` a process started now, the way Litty starts its helpers,
+    /// finds open.
+    fn inherited_by_a_new_process(fds: &[RawFd]) -> Vec<RawFd> {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "for n; do [ -e /dev/fd/$n ] && echo $n; done; exit 0", "sh"])
+            .args(fds.iter().filter(|&&fd| fd >= 0).map(|fd| fd.to_string()))
+            .output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().lines().map(|n| n.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_process_started_during_a_spawn_inherits_none_of_its_descriptors() {
+        // The probe must be able to see an inherited descriptor at all.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: duplicates a live descriptor; `OwnedFd` takes the fresh one.
+        let inheritable = unsafe { OwnedFd::from_raw_fd(libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 3)) };
+        assert_eq!(inherited_by_a_new_process(&[inheritable.as_raw_fd()]), [inheritable.as_raw_fd()]);
+
+        let argv = [OsStr::new("cat")];
+        for (name, setup) in [
+            ("no setup", None),
+            ("exec status", Some(StrictSetup::exec_status().unwrap())),
+            ("strict", Some(StrictSetup::open("/").unwrap())),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            BEFORE_FORK.set(Some(Box::new(move |fds: &[RawFd]| {
+                tx.send((fds.to_vec(), inherited_by_a_new_process(fds))).unwrap();
+            })));
+            let pty = Pty::spawn_prepared_command(OsStr::new("/bin/cat"), Some(&argv), &[], 80, 24, 8, 16,
+                Some(Path::new("/")), None, setup, false, None);
+            assert!(pty.is_ok(), "{name}: {:?}", pty.err());
+            let (fds, inherited) = rx.try_recv().expect("the spawn runs the hook");
+            assert!(inherited.is_empty(), "{name}: inherited {inherited:?} of [master, slave, read, write, directory] {fds:?}");
+        }
+    }
+
+    /// Also when 0 to 2 are free at the time of the spawn, so that the PTY gets
+    /// those numbers first. This is not about how Litty was started: Rust's
+    /// runtime reopens closed standard streams before `main`.
+    #[test]
+    fn a_pane_gets_its_terminal_as_descriptors_0_1_and_2_and_no_others() {
+        const CHILD: &str = "LITTY_TEST_PANE_DESCRIPTORS";
+        const LIST: &str = "n=0; while [ $n -lt 256 ]; do [ -e /dev/fd/$n ] && printf '<%s>' $n; n=$((n+1)); done; \
+            [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && : </dev/tty && printf ' on tty'; read line";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            // Isolated test subprocess: no other test opens descriptors here,
+            // and closing stdio does not reach the test runner.
+            // SAFETY: plain descriptor calls; nothing here owns 0 to 2.
+            unsafe {
+                assert!(libc::fcntl(1, libc::F_DUPFD, 10) >= 10, "an inheritable descriptor for the panes to lose");
+                if mode == "closed" { libc::close(0); libc::close(1); libc::close(2); }
+            }
+            type Spawn = fn(&[&str]) -> io::Result<Pty>;
+            let argv = ["sh", "-c", LIST];
+            let spawns: [Spawn; 3] = [
+                |argv| Pty::spawn_command("/bin/sh", Some(argv), &[], 80, 24, 8, 16, None, None, false),
+                |argv| Pty::spawn_command("/bin/sh", Some(argv), &[], 80, 24, 8, 16, Some("/"), None, true),
+                |argv| Pty::spawn_exec(Path::new("/bin/sh"), &argv.iter().map(OsString::from).collect::<Vec<_>>(), None, (80, 24), (8, 16)),
+            ];
+            // The exit status is the only way out once stdio is closed.
+            for (i, spawn) in spawns.iter().enumerate() {
+                let listed = spawn(&argv).is_ok_and(|pty| pty_output_contains(&pty, b"<0><1><2> on tty"));
+                if !listed { std::process::exit(10 + i as i32); }
+            }
+            std::process::exit(0);
+        }
+        let codes = ["open", "closed"].map(|mode| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::pty::tests::a_pane_gets_its_terminal_as_descriptors_0_1_and_2_and_no_others", "--nocapture"])
+            .env(CHILD, mode).output().unwrap().status.code());
+        assert_eq!(codes, [Some(0); 2], "[open, closed] stdio: 10 is a plain spawn, 11 a strict one, 12 `litty -e`");
+    }
+
     #[test]
     fn setup_error_payload_survives_interrupted_and_short_writes() {
         let mut bytes = Vec::new();
@@ -3156,7 +3257,7 @@ mod tests {
     /// never comes.
     #[cfg(target_os = "macos")]
     fn status_pipe_without_eof() -> (OwnedFd, OwnedFd, OwnedFd) {
-        let (read, write) = exec_status_pipe().unwrap();
+        let (read, write) = cloexec_pipe().unwrap();
         let held = dup_cloexec(write.as_raw_fd()).unwrap();
         (read, write, held)
     }
@@ -3165,7 +3266,7 @@ mod tests {
     /// exits without an exec.
     #[cfg(target_os = "macos")]
     fn fork_held_child(exec: bool) -> (libc::pid_t, OwnedFd) {
-        let (wait, go) = exec_status_pipe().unwrap();
+        let (wait, go) = cloexec_pipe().unwrap();
         let argv = [c"sleep".as_ptr(), c"30".as_ptr(), std::ptr::null()];
         // SAFETY: the child only makes async-signal-safe calls on prepared data.
         unsafe {
