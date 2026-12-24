@@ -300,6 +300,8 @@ impl Config {
             // Not the default's, which `LITTY_FONT_SIZE` changes.
             font_size: DEFAULT_FONT_PT,
             auto_update: AutoUpdateMode::Off,
+            // A blinking cursor is allowed work that the idle CPU samples leave out.
+            cursor_style_blink: Some(false),
             ..Config::default()
         }
     }
@@ -1174,6 +1176,7 @@ mod tests {
         assert_eq!((cfg.window_width, cfg.window_height), (Some(100), Some(30)));
         assert_eq!(cfg.font_size, DEFAULT_FONT_PT);
         assert_eq!(cfg.auto_update, AutoUpdateMode::Off);
+        assert_eq!(cfg.cursor_style_blink, Some(false));
     }
 
     #[test]

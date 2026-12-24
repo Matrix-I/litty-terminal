@@ -30,6 +30,8 @@ fn focus_events(focused: bool, held: crate::platform::input::Mods) -> impl Itera
 /// `NSWindowOcclusionStateVisible`: some part of the window is visible on screen.
 const OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
 
+const NS_FLOATING_WINDOW_LEVEL: isize = 3;
+
 /// What a window reports when its `occlusionState` changes. A covered,
 /// minimized or hidden window, or one on another Space, has no visible bit; the
 /// app then stops drawing it and releases its drawables.
@@ -651,6 +653,17 @@ impl NativeWindow {
         // SAFETY: self.inner holds a live NSWindow/NSView (released only in Drop), messaged on the main thread.
         unsafe {
             msg_send!(self.inner.ns_window, c"makeKeyAndOrderFront:", std::ptr::null_mut::<c_void>() => Id);
+        }
+    }
+
+    /// Keep the window above the normal windows of every app, the active one
+    /// too, and let the pointer through to them.
+    pub fn float_above(&self) {
+        // SAFETY: self.inner holds a live NSWindow (released only in Drop), messaged on the main thread.
+        unsafe {
+            msg_send!(self.inner.ns_window, c"setLevel:", NS_FLOATING_WINDOW_LEVEL => isize);
+            msg_send!(self.inner.ns_window, c"setIgnoresMouseEvents:", true => bool);
+            msg_send!(self.inner.ns_window, c"orderFrontRegardless");
         }
     }
 

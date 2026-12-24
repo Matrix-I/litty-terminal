@@ -451,8 +451,13 @@ was not checked.
   Fixed 2026-12-24 (`chore/idle-check`): `+bench-ram`, and so the pre-release
   script, checks both with every window closed. Two runs on macOS (release, load
   about 30): 29 and 32 MB, 0.001 s of CPU time in 30 s; `footprint` from outside
-  showed 27 and 28 MB. Left: CI does not run it, since it needs a GUI session,
-  and it was not run on Linux.
+  showed 27 and 28 MB. Review follow-up: CPU time is also checked with one idle
+  window, at most 0.002 s in the quietest of five 2 s slices (bursts from the
+  pointer and keys reached 0.18 s in a 10 s total). Nine runs at load 3–16:
+  quietest slice 0.000 s. With a temporary 60 Hz wake-up, four runs (with and
+  without a redraw, load up to 137): 0.006–0.022 s, all failed. Left: not run in
+  CI or on Linux (not tried; the Linux job has Xvfb and lavapipe, but the
+  budgets are unproven there).
 - [x] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
   lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
   while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment

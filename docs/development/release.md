@@ -94,8 +94,9 @@ scripts/pre-release-check.sh
   known-limitations section; both belong in that report. Keep packaging reports
   in `docs/validation/` too; do not upload reports as release assets.
 - Update the README badges **idle CPU** and **idle RAM**, and the Litty row
-  of `docs/development/performance.md`. The suite checks the closed-window
-  footprint and CPU time against budgets on the benchmark run of the raw
+  of `docs/development/performance.md`. The suite checks the CPU time of one
+  idle window, and the closed-window footprint and CPU time, against budgets
+  on the benchmark run of the raw
   binary; the published figures come from the packaged app, so measure those
   yourself (macOS `footprint` and CPU time with the app idle and all windows
   closed). The **binary size**
