@@ -11,9 +11,12 @@ use std::time::Duration;
 fn litty() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_litty"));
     // The error paths must not need a display.
-    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env("HOME", NO_HOME);
     command
 }
+
+/// For runs that end before a window: the host's config must stay out.
+const NO_HOME: &str = "/nonexistent/litty-test-home";
 
 #[test]
 fn dash_e_without_a_command_exits_2_without_a_window() {
@@ -78,7 +81,7 @@ fn a_program_run_from_a_deleted_directory_exits_1_without_running() {
 /// Starts litty in `dir` after removing it; paths are positional arguments.
 fn litty_command_from_gone_dir(dir: &std::path::Path, marker: &std::path::Path) -> std::process::Output {
     let mut command = Command::new("/bin/sh");
-    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env("HOME", NO_HOME);
     command
         .args(["-c", r#"cd "$1" && rmdir "$1" && exec "$2" -e sh -c 'touch "$0"' "$3""#, "sh"])
         .arg(dir).arg(env!("CARGO_BIN_EXE_litty")).arg(marker)

@@ -53,6 +53,13 @@ impl Session {
             .current_dir(home)
             .env("HOME", home)
             .env("ZDOTDIR", home)
+            // Inherited ones would lead fish and nushell to the host's files.
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env_remove("ENV")
+            .env_remove("BASH_ENV")
             .env("TERM", "xterm-256color")
             .env("PS1", "test> ")
             .env("HISTFILE", "/dev/null")

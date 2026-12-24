@@ -463,9 +463,11 @@ Found while fixing RV-67, RV-68 and RV-84:
 - [ ] **RV-90** (S, code) — a failed copy of the new binary, for example on a
   full disk, can leave `<exe>.new` behind until the next update: the clean-up
   guard is created after the copy (`src/update/install.rs:469`).
-- [ ] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
+- [x] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
   given, and each run adds three lines to the `.bash_history` there: on a
   developer's machine, the real one. Give these tests a `HOME` of their own.
+  Fixed 2026-12-24 (`fix/test-home`). Two full runs with a fresh `HOME` left
+  nothing in it. Not checked: the ignored tests, and runs on Linux.
 - [ ] **RV-92** (S, run) — what RV-68 leaves: in bash, `~/.zsh/cache/history` is
   still edited, since only the last directory is checked, and rbash, ksh93 and
   mksh no longer edit their own `$HISTFILE` (`is_own_histfile`,
