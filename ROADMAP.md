@@ -76,9 +76,8 @@ project's platform compatibility and verification rules.
 
 ## Release tooling
 
-- [ ] **Do not depend on `ziglang.org` in the release workflow** (planned for the release after v0.16.0)
-  - `release.yml` downloads zig (57 MB) from `ziglang.org` with a 5-minute limit and starts over at each retry. On 2026-12-23/24 the site served 50–200 KB/s and the Linux job of v0.16.0 failed eight times at that step.
-  - Options: download from the official mirrors first (`ziglang.freetls.fastly.net` and `pkg.hexops.org/zig` gave the same file in 1 s and 7 s, checked against the pinned SHA-256), or drop zig and build in a container with glibc 2.34.
+- [x] **Do not depend on `ziglang.org` in the release workflow** (planned for the release after v0.16.0)
+  - `release.yml` now tries `ziglang.freetls.fastly.net` and `pkg.hexops.org/zig` before `ziglang.org`, drops a source that is slow or fails the pinned SHA-256, and moves on. Checked locally against a stub server; the real release job has not run with it.
 
 ## Verification debt
 

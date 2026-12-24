@@ -95,9 +95,20 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Install zig ${{ env.ZIG_VERSION }}
         run: |
-          curl -fsSL --retry 3 --max-time 300 -o zig.tar.xz \
-            "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          file="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          # Mirrors first, ziglang.org last. The speed floor and time cap make a
+          # slow source cost at most 200 s (10 min for all three, job limit 30).
+          for base in https://ziglang.freetls.fastly.net https://pkg.hexops.org/zig \
+            "https://ziglang.org/download/$ZIG_VERSION"; do
+            echo "Downloading $base/$file"
+            if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+              --speed-limit 200000 --speed-time 20 --max-time 200 -o zig.tar.xz "$base/$file" &&
+              echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -; then
+              break
+            fi
+            rm -f zig.tar.xz
+          done
+          [ -f zig.tar.xz ] || { echo "::error::no source served $file with the pinned SHA-256"; exit 1; }
           mkdir -p "$RUNNER_TEMP/zig"
           tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
