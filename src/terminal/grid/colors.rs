@@ -277,7 +277,7 @@ impl Grid {
                 None => {}
             }
         }
-        self.recolor_pairs(&pairs);
+        self.recolor_pairs(&mut pairs);
     }
 
     /// OSC 104 [; index ...]: reset palette entries (all without indices) in a
@@ -306,21 +306,52 @@ impl Grid {
                     collect_reset(i, &mut self.palette_override);
                 }
             }
-            self.recolor_pairs(&pairs);
+            self.recolor_pairs(&mut pairs);
         }
         if all {
             self.palette_override = Vec::new();
         }
     }
 
+    /// Feed the complete OSC 4 / 104 sequences `bytes` starts with and repaint
+    /// for all of them in one scan. Returns the bytes consumed, 0 if there is no
+    /// such sequence. Only these sequences are parsed meanwhile, all under the
+    /// caller's lock, so nothing can see or move a cell that is not repainted
+    /// yet. The parser must be in its ground state.
+    pub(super) fn feed_palette_run(&mut self, parser: &mut vte::Parser, bytes: &[u8]) -> usize {
+        let mut end = 0;
+        while let Some(len) = palette_sequence_len(&bytes[end..]) {
+            self.recolor_batch.get_or_insert_default();
+            for &b in &bytes[end..end + len] {
+                self.feed_byte(parser, b);
+            }
+            end += len;
+        }
+        if let Some(mut pairs) = self.recolor_batch.take() {
+            self.recolor_pairs(&mut pairs);
+        }
+        end
+    }
+
     /// Repaint text already drawn with overridden palette colors in a single pass
     /// over active cells (`0..history + rows` + `alt`), avoiding both $O(256 \times \text{cap} \times \text{cols})$
     /// full-buffer scans and sequential swap aliasing.
-    pub(super) fn recolor_pairs(&mut self, pairs: &[(u32, u32)]) {
+    /// Inside `feed_palette_run` the pairs are only collected.
+    pub(super) fn recolor_pairs(&mut self, pairs: &mut [(u32, u32)]) {
+        if let Some(batch) = &mut self.recolor_batch {
+            compose_recolors(batch, pairs);
+            return;
+        }
         if pairs.is_empty() {
             return;
         }
+        // A batch can hold hundreds of colors, and each cell is looked up in them.
+        pairs.sort_unstable_by_key(|&(old, _)| old);
+        let pairs = &*pairs;
+        let lookup = |rgb: u32| pairs.binary_search_by_key(&rgb, |&(old, _)| old).ok().map(|i| pairs[i].1);
         let apply_slice = |slice: &mut [Cell]| {
+            #[cfg(test)]
+            crate::test_cost::charge(slice.len());
             if let &[(old, new)] = pairs {
                 for cell in slice {
                     if cell.fg & FG_SET != 0 && cell.fg & !0xFF == old {
@@ -332,17 +363,15 @@ impl Grid {
                 }
             } else {
                 for cell in slice {
-                    if cell.fg & FG_SET != 0 {
-                        let fg_rgb = cell.fg & !0xFF;
-                        if let Some(&(_, new)) = pairs.iter().find(|&&(old, _)| old == fg_rgb) {
-                            cell.fg = new | (cell.fg & 0xFF);
-                        }
+                    if cell.fg & FG_SET != 0
+                        && let Some(new) = lookup(cell.fg & !0xFF)
+                    {
+                        cell.fg = new | (cell.fg & 0xFF);
                     }
-                    if cell.bg & BG_SET != 0 {
-                        let bg_rgb = cell.bg & !0xFF;
-                        if let Some(&(_, new)) = pairs.iter().find(|&&(old, _)| old == bg_rgb) {
-                            cell.bg = new | (cell.bg & 0xFF);
-                        }
+                    if cell.bg & BG_SET != 0
+                        && let Some(new) = lookup(cell.bg & !0xFF)
+                    {
+                        cell.bg = new | (cell.bg & 0xFF);
                     }
                 }
             }
@@ -393,6 +422,36 @@ impl Grid {
     pub(super) fn reply_color(&mut self, code: &str, c: u32, st: &str) {
         let (r, g, b) = ((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
         let _ = write!(self.response, "\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{st}");
+    }
+}
+
+/// Length of the OSC 4 or 104 sequence at the start of `bytes`, terminator
+/// included; `None` if there is none or it is cut off or cancelled.
+fn palette_sequence_len(bytes: &[u8]) -> Option<usize> {
+    let body = bytes.strip_prefix(b"\x1b]4;").or_else(|| bytes.strip_prefix(b"\x1b]104"))?;
+    let end = body.iter().position(|&b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b))?;
+    let terminator = match &body[end..] {
+        [0x07, ..] => 1,
+        [0x1b, b'\\', ..] => 2,
+        _ => return None,
+    };
+    Some(bytes.len() - body.len() + end + terminator)
+}
+
+/// Make `batch` recolor as `batch` followed by `then`, both applied to the same
+/// cells. Each old color occurs once in either.
+fn compose_recolors(batch: &mut Vec<(u32, u32)>, then: &[(u32, u32)]) {
+    let earlier = batch.len();
+    // A color the batch leaves alone is moved by `then` alone.
+    for &(old, new) in then {
+        if !batch[..earlier].iter().any(|&(o, _)| o == old) {
+            batch.push((old, new));
+        }
+    }
+    for (_, to) in &mut batch[..earlier] {
+        if let Some(&(_, new)) = then.iter().find(|&&(old, _)| old == *to) {
+            *to = new;
+        }
     }
 }
 
