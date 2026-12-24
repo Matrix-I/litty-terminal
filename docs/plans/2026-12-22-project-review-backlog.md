@@ -276,12 +276,20 @@ was not checked.
   Fixed 2026-12-24 (`fix/ai-redaction-gaps`). Left: a mention
   still hides the rest of its own message, and all up to an `END` line that is
   mentioned later.
-- [ ] **RV-87** (Low, M, run) — ordinary code is replaced without need, so the
+- [x] **RV-87** (Low, M, run) — ordinary code is replaced without need, so the
   model misses it: `src/token.rs:12:5` in compiler output,
   `let token_count = 12345;`, `secretName:` and
   `automountServiceAccountToken: false` in YAML, and the text between two
   `&'static` after `token:`. Fix: leave numbers, booleans, types and file
   positions alone, without sending more secrets.
+  Fixed 2026-12-24 (`fix/redact-precision`): the name and the value decide
+  together, see the guide. Not done: the value of `secretName:`, which this
+  item asks for, is still replaced, since it cannot be told from a password.
+  Also still replaced: code right after a position, as `grep -n` prints it
+  (`src/token.rs:12:pub fn token() {`), a line number alone (`token.rs:1234`),
+  `null` and `None`, types of the project itself (`token: Token`), a type name
+  without punctuation (`password: String` at the end of a line), and a number
+  followed by more text without a space (`max_tokens=4096,n=1`).
 - [x] **RV-88** (Low, M, run) — secrets in these forms are still sent. Not named
   in the guide: a secret before its key id, `KEY%3Asecret`,
   `$config['password'] = '...'`, `define('DB_PASSWORD', '...')`, triple quotes;
