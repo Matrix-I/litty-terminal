@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::input::{Key, KeyInput, KeyLocation, NamedKey, PhysicalKey};
+use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition};
 
 struct Lifecycle {
     app: App,
@@ -194,6 +195,77 @@ impl ConfigBox {
         self.app.about_to_wait(ctx);
     }
 
+    fn open_window(&mut self, ctx: &LoopCtx) {
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow).into());
+        self.app.about_to_wait(ctx);
+    }
+
+    /// The foreground and font size each window draws with.
+    fn looks(&self) -> Vec<(u32, f32)> {
+        self.app.windows.iter().map(|s| (s.config.foreground, s.font_pt)).collect()
+    }
+
+    /// The colors and scrollback are process-wide, so no window may keep an
+    /// older config than the one a new window loaded.
+    fn assert_a_new_window_brings_the_older_ones_up_to_date(&mut self, ctx: &LoopCtx) {
+        const OLD: u32 = 0x1111_1100;
+        const NEW: u32 = 0x2222_2200;
+        self.app.windows.truncate(1);
+        self.reload(ctx, "foreground = 111111\nfont-size = 14\n");
+        self.open_window(ctx);
+        window::zoom(&mut self.app.windows[0], 2.0);
+        self.open_window(ctx);
+        assert_eq!(self.looks(), [(OLD, 16.0), (OLD, 14.0), (OLD, 14.0)], "an unchanged config touched the older windows");
+
+        // Saved, but no window has had a reason to read it yet.
+        self.app.windows.truncate(2);
+        self.write_config("foreground = 222222\nfont-size = 20\n");
+        self.open_window(ctx);
+        assert_eq!(self.looks(), [(NEW, 20.0); 3], "older windows kept the old config");
+
+        self.reload(ctx, "foreground = 222222\nfont-size = 100\n");
+        assert_eq!(self.looks(), [(NEW, 72.0); 3], "a reload did not clamp the font size");
+
+        // A tab torn off follows the config, saved while its old window had it.
+        self.app.windows.truncate(1);
+        self.open_second_tab(ctx);
+        self.write_config("foreground = 222222\nfont-size = 20\n");
+        self.tear_off_second_tab(ctx);
+        assert_eq!(self.looks(), [(NEW, 20.0); 2], "the torn-off tab kept the old font size");
+
+        // A zoomed one keeps its zoom.
+        self.app.windows.truncate(1);
+        self.open_second_tab(ctx);
+        window::zoom(&mut self.app.windows[0], 2.0);
+        self.tear_off_second_tab(ctx);
+        assert_eq!(self.looks(), [(NEW, 22.0); 2], "the torn-off tab lost its zoom");
+    }
+
+    fn open_second_tab(&mut self, ctx: &LoopCtx) {
+        let waker = self.app.waker.clone();
+        self.app.windows[0].config.macos_native_tabs = false;
+        run_action(&mut self.app.windows[0], crate::keymap::Action::NewTab, &waker);
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.app.windows[0].tabs.len(), 2);
+        // The tab strip must be drawn before the pointer can grab a tab in it.
+        self.draw(ctx);
+    }
+
+    /// Drag the second tab far below the tab bar, as the pointer does.
+    fn tear_off_second_tab(&mut self, ctx: &LoopCtx) {
+        let renderer = &self.app.windows[0].renderer;
+        let x = f64::from(self.app.windows[0].window.inner_size().width) * 0.75;
+        let bar = renderer.chrome_height();
+        let below = bar + 10.0 * f64::from(renderer.cell_size().1);
+        let left = |state| WindowEvent::MouseInput { state, button: MouseButton::Left };
+        self.send(ctx, WindowEvent::CursorMoved(PhysicalPosition::new(x, bar * 0.75)));
+        self.send(ctx, left(ButtonState::Pressed));
+        self.send(ctx, WindowEvent::CursorMoved(PhysicalPosition::new(x, below)));
+        self.send(ctx, left(ButtonState::Released));
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.app.windows.len(), 2, "no tab was torn off");
+    }
+
     fn send(&mut self, ctx: &LoopCtx, event: WindowEvent) {
         let id = self.app.windows[0].window.id();
         self.app.window_event(ctx, id, event);
@@ -297,6 +369,8 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.app.bench_ram_mode = false;
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
+
+        self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         ctx.exit();
     }
     fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}

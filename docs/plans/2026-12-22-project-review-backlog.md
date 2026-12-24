@@ -346,10 +346,13 @@ Take these when working nearby.
 - [ ] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
   confirmed (`src/terminal/pty.rs:1052` to `:1218`). Ordinary spawns only;
   the strict path already sets close-on-exec.
-- [ ] **RV-32** (M, code) — opening a window after a config edit recolours the
+- [x] **RV-32** (M, code) — opening a window after a config edit recolours the
   older windows until they are focused (`src/app/window.rs:60`).
-- [ ] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
+  Fixed 2026-12-24 (`fix/config-reload`). Left: no test for a window that
+  fails to open.
+- [x] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
   as a new window does (`src/app/window.rs:549`).
+  Fixed 2026-12-24 (`fix/config-reload`). Nothing left.
 - [ ] **RV-34** (S, code) — the OSC 7 emitters in `src/shell/` encode spaces
   but not `%`, so a directory named `a%41` is reported as `aA`.
 - [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's

@@ -127,9 +127,21 @@ impl App {
         self.windows.iter_mut().find(|s| s.window.id() == id)
     }
 
+    /// Also called after each attempt to build a window: it loads the config
+    /// and sets the process-wide colors, palette and limits, which older
+    /// windows must not mix with the config they still hold. A window whose
+    /// config is unchanged is left as it is.
+    fn reload_all_windows(&mut self) {
+        for s in &mut self.windows {
+            reload_config(s);
+        }
+    }
+
     /// Open a fresh window with one tab in the home directory and bring it to the front.
     fn open_window(&mut self, event_loop: &LoopCtx) {
-        match create_window(event_loop, &self.waker, None) {
+        let created = create_window(event_loop, &self.waker, None);
+        self.reload_all_windows();
+        match created {
             Ok(s) => {
                 s.window.focus_window();
                 platform::activate_app();
@@ -148,7 +160,9 @@ impl App {
         for torn in torn {
             let from = torn.from;
             let mut pending = Some(torn);
-            match create_window_for_tab(event_loop, &self.waker, &mut pending) {
+            let created = create_window_for_tab(event_loop, &self.waker, &mut pending);
+            self.reload_all_windows();
+            match created {
                 Ok(s) => {
                     // A drag still in progress moves the new window with the pointer.
                     let id = s.window.id();
@@ -272,9 +286,7 @@ impl App {
     /// Apply what event handlers asked for: quit, open new windows, close emptied ones.
     fn process_window_requests(&mut self, event_loop: &LoopCtx) {
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.reload_config)) {
-            for s in &mut self.windows {
-                reload_config(s);
-            }
+            self.reload_all_windows();
         }
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.quit)) {
             let config = &self.windows[0].config;
@@ -298,7 +310,9 @@ impl App {
             }
         }
         for (cwd, parent, from) in requests {
-            match create_window(event_loop, &self.waker, cwd.as_deref()) {
+            let created = create_window(event_loop, &self.waker, cwd.as_deref());
+            self.reload_all_windows();
+            match created {
                 Ok(s) => {
                     if let Some(p) = parent.and_then(|id| self.windows.iter().find(|w| w.window.id() == id)) {
                         platform::add_tabbed_window(&p.window, &s.window);

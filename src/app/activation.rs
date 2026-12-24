@@ -40,8 +40,9 @@ impl App {
         if !std::path::Path::new(cwd).is_dir() {
             return Err("activation directory is unavailable".into());
         }
-        let state = create_activation_window(event_loop, &self.waker, cwd)
-            .map_err(|e| format!("cannot create activation window: {}", e.kind()))?;
+        let created = create_activation_window(event_loop, &self.waker, cwd);
+        self.reload_all_windows();
+        let state = created.map_err(|e| format!("cannot create activation window: {}", e.kind()))?;
         state.window.focus_window();
         platform::activate_app();
         state.window.request_redraw();
