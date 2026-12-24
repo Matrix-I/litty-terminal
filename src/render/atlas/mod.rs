@@ -533,7 +533,7 @@ impl Atlas {
     }
 
     /// The next glyph not resident evicts one. For the renderer's tests.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn is_full(&self) -> bool {
         self.next_free >= self.n_slots
     }
