@@ -404,7 +404,7 @@ Take these when working nearby.
   wait twice (`src/app/window_event.rs`: ask for the directory only for a
   relative path).
   Fixed 2026-12-24 (`fix/slow-mount-rest`). What is left is RV-117.
-- [ ] **RV-117** (Low, S, run) — what the review of RV-110 left on a slow
+- [x] **RV-117** (Low, S, run) — what the review of RV-110 left on a slow
   mount: with the inspector open the document icon still never comes, because
   the inspector's question takes the late answer (`src/app/inspector.rs:14`:
   read `cached_cwd`; a hover over a relative path does the same); a split still
@@ -413,6 +413,17 @@ Take these when working nearby.
   do not check); a new tab without an OSC 7 report loses it to a slow check. A
   split from a program in a dead directory can now hold the UI for about 2 s,
   as a new tab there does. No test covers the call in `window_event.rs`.
+  Fixed 2026-12-24 (`fix/slow-mount-leftovers`): a late answer now serves every
+  refresh that asks its question for 2 s, so the inspector and a hover no
+  longer use it up (reading `cached_cwd` instead would leave the inspector
+  without a directory where a shell-set title means nothing else asks); a
+  split, and any user action without an OSC 7 report, asks the OS alone on its
+  own thread, with no check. Left: the 2 s in a dead directory are the new
+  shell's spawn (the child's `chdir`, waited for by `wait_exec`,
+  `src/terminal/pty.rs`), for a split as for a new tab, also one without a
+  report. After a `cd` without a report on a slow mount the title or the
+  inspector may show the old directory for those 2 s. Not tried on a real
+  dead mount.
 - [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
 - [ ] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,

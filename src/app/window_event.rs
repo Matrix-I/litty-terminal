@@ -7,6 +7,7 @@ use super::pointer::report_mouse;
 use super::pointer::scrollbar_at_mouse;
 use super::pointer::{link_under_pointer, update_hovered_link};
 use crate::probe::{Wait, UI_WAIT};
+use crate::tab::{HoveredPaneLink, Tab};
 use super::tabs::close_last_window;
 use super::tabs::close_tab_at;
 use super::tabs::confirm_close;
@@ -391,11 +392,7 @@ impl App {
                     // No hovered link may only mean that the lookup was slow.
                     && let Some(hovered) = s.pointer.hovered_link.clone()
                         .or_else(|| link_under_pointer(s, Wait::Action(UI_WAIT))) {
-                        let cwd = s.tabs.get_mut(s.active)
-                            .and_then(|t| t.pane_mut(hovered.pane_id))
-                            .and_then(|p| p.link_cwd(&hovered.link));
-                        let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                        open_target(&hovered.link.url, hovered.link.is_path, cwd_path);
+                        open_link(s.tabs.get_mut(s.active), &hovered, open_target);
                         return;
                     }
 
@@ -681,5 +678,45 @@ impl App {
         // The waker is left alone: output this draw misses is rendered by the
         // `WakeUp` already queued, or queues one.
         super::gui_bench::render_observed(s, &mut self.gui_bench, &mut self.gui_bench_result);
+    }
+}
+
+/// Open the link a click landed on, from its pane's directory if it needs one.
+fn open_link(tab: Option<&mut Tab>, hovered: &HoveredPaneLink, open: impl FnOnce(&str, bool, Option<&std::path::Path>)) {
+    let cwd = tab.and_then(|t| t.pane_mut(hovered.pane_id)).and_then(|p| p.link_cwd(&hovered.link));
+    open(&hovered.link.url, hovered.link.is_path, cwd.as_deref().map(std::path::Path::new));
+}
+
+#[cfg(test)]
+mod open_link_tests {
+    use super::open_link;
+    use crate::tab::{HoveredPaneLink, Pane, Tab};
+    use crate::terminal::grid::{Grid, Hyperlink};
+    use std::path::PathBuf;
+
+    /// Where a click on `url` in a pane whose shell reported `/` opens it from,
+    /// and whether the click waited for that directory.
+    fn opened_from(url: &str) -> (Option<PathBuf>, bool) {
+        let grid = std::sync::Arc::new(parking_lot::Mutex::new(Grid::new(80, 24)));
+        grid.lock().reported_cwd = Some("/".into());
+        let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
+        let mut pane = Pane::new(1, grid, pty);
+        pane.probe_wait = std::time::Duration::from_secs(30);
+        let mut tab = Tab::new(2, pane);
+        let link = Hyperlink { url: url.into(), is_path: true, spans: Vec::new() };
+        let mut from = None;
+        open_link(Some(&mut tab), &HoveredPaneLink { pane_id: 1, link }, |opened, is_path, cwd| {
+            assert_eq!((opened, is_path), (url, true));
+            from = Some(cwd.map(PathBuf::from));
+        });
+        (from.expect("the link is opened"), !tab.panes[0].cwd_waits_asked().is_zero())
+    }
+
+    #[test]
+    fn a_click_asks_for_the_directory_only_for_a_relative_path() {
+        assert_eq!(opened_from("./file"), (Some(PathBuf::from("/")), true));
+        for url in ["/mnt/dead/file", "~/file"] {
+            assert_eq!(opened_from(url), (None, false), "{url}");
+        }
     }
 }

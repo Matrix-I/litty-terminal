@@ -1,7 +1,7 @@
 //! Tab and Split-Pane models, pane rect calculations and working directory tracking.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
@@ -25,6 +25,8 @@ pub struct Pane {
     pub cached_running: bool,
     pub last_running_check: std::time::Instant,
     cwd_probe: Probe<CwdQuestion, Cwd>,
+    /// The OS query on its own: behind a check that hangs it would never be sent.
+    os_probe: Probe<CwdQuestion, Cwd>,
     /// The deadline of the last refresh that asked for the directory.
     cwd_refresh: Option<Instant>,
     link_probe: Probe<LinkQuestion, Option<Hyperlink>>,
@@ -32,6 +34,8 @@ pub struct Pane {
     pub(crate) dir_check: fn(&str) -> bool,
     /// Whether a hovered path exists; a field so tests can replace it.
     path_check: fn(&std::path::Path) -> bool,
+    /// Asks the OS for a directory; a field so tests can replace it.
+    pub(crate) os_query: fn(CwdQuery) -> Option<String>,
     /// How long `cwd` and `os_cwd` wait; a field so tests can change it.
     pub probe_wait: Duration,
 }
@@ -62,9 +66,8 @@ struct CwdQuestion {
     reported: Option<String>,
     is_dir: fn(&str) -> bool,
     os: CwdQuery,
-    /// Gets the OS's answer before it is checked, which can take longer than
-    /// the caller waits. Not part of what is asked.
-    found: Option<Arc<OnceLock<String>>>,
+    /// Runs `os`; a field so tests can replace it.
+    run: fn(CwdQuery) -> Option<String>,
 }
 
 impl PartialEq for CwdQuestion {
@@ -92,11 +95,7 @@ fn resolve_cwd(question: CwdQuestion) -> Cwd {
     if let Some(dir) = question.reported.filter(|d| (question.is_dir)(d)) {
         return Cwd::Confirmed(dir);
     }
-    let os = question.os.run();
-    if let (Some(found), Some(dir)) = (&question.found, &os) {
-        let _ = found.set(dir.clone());
-    }
-    match os {
+    match (question.run)(question.os) {
         Some(dir) if (question.is_dir)(&dir) => Cwd::Confirmed(dir),
         Some(dir) => Cwd::Assumed(dir),
         None => Cwd::Unknown,
@@ -119,19 +118,30 @@ impl Pane {
             cached_running: false,
             last_running_check: past,
             cwd_probe: Probe::new(resolve_cwd),
+            os_probe: Probe::new(resolve_cwd),
             cwd_refresh: None,
             link_probe: Probe::new(|q: LinkQuestion| {
                 q.candidate.resolve_with(q.cwd.as_deref().map(std::path::Path::new), q.exists)
             }),
             dir_check: is_dir,
             path_check: std::path::Path::exists,
+            os_query: CwdQuery::run,
             probe_wait: UI_WAIT,
         }
     }
 
     /// The directory for something the user asked for.
     pub fn cwd(&mut self) -> Option<String> {
-        self.cwd_state(Wait::Action(self.probe_wait)).path().map(String::from)
+        self.action_cwd(self.probe_wait)
+    }
+
+    /// A report has to be checked before it is believed. Without one the OS's
+    /// directory is the answer, which needs no check.
+    fn action_cwd(&mut self, limit: Duration) -> Option<String> {
+        if self.grid.lock().reported_cwd.is_none() {
+            return self.os_cwd_within(limit);
+        }
+        self.cwd_state(Wait::Action(limit)).path().map(String::from)
     }
 
     /// The pane's directory, asked for again after 500 ms. Without an answer it
@@ -149,7 +159,7 @@ impl Pane {
         }
         // Prefer the directory the shell reports via OSC 7; fall back to asking the OS.
         let reported = self.grid.lock().reported_cwd.clone();
-        let question = CwdQuestion { reported: reported.clone(), is_dir: self.dir_check, os: self.pty.cwd_query(), found: None };
+        let question = CwdQuestion { reported: reported.clone(), is_dir: self.dir_check, os: self.pty.cwd_query(), run: self.os_query };
         match self.cwd_probe.ask(question, wait) {
             Some(answer) => {
                 self.cached_cwd = answer;
@@ -169,20 +179,19 @@ impl Pane {
     }
 
     /// The foreground program's directory as the OS knows it, ignoring what the
-    /// shell reported. A living process's directory needs no check, so it is
-    /// taken even if the check is out. Without it: the report, else the last
-    /// path.
+    /// shell reported. A living process's directory needs no check; the query
+    /// itself can block for a dead one. Without an answer: the report, else the
+    /// last path.
     pub fn os_cwd(&mut self) -> Option<String> {
-        let found = Arc::new(OnceLock::new());
-        let question = CwdQuestion { reported: None, is_dir: self.dir_check, os: self.pty.cwd_query(), found: Some(found.clone()) };
-        match self.cwd_probe.ask(question, Wait::Action(self.probe_wait)) {
-            Some(answer) => answer.path().map(String::from),
-            None => found
-                .get()
-                .cloned()
-                .or_else(|| self.grid.lock().reported_cwd.clone())
-                .or_else(|| self.cached_cwd.path().map(String::from)),
-        }
+        self.os_cwd_within(self.probe_wait)
+    }
+
+    fn os_cwd_within(&mut self, limit: Duration) -> Option<String> {
+        let question = CwdQuestion { reported: None, is_dir: |_| false, os: self.pty.cwd_query(), run: self.os_query };
+        self.os_probe.ask(question, Wait::Action(limit))
+            .and_then(|answer| answer.path().map(String::from))
+            .or_else(|| self.grid.lock().reported_cwd.clone())
+            .or_else(|| self.cached_cwd.path().map(String::from))
     }
 
     /// The link under the pointer. A path that has to exist is looked up off
@@ -192,7 +201,10 @@ impl Pane {
             Ok(link) => link,
             Err(candidate) => {
                 let start = std::time::Instant::now();
-                let cwd = self.cwd_state(wait).path().map(String::from);
+                let cwd = match wait {
+                    Wait::Action(limit) => self.action_cwd(limit),
+                    refresh => self.cwd_state(refresh).path().map(String::from),
+                };
                 let question = LinkQuestion { candidate, cwd, exists: self.path_check };
                 // Both questions of a user action share its limit.
                 let wait = match wait {
@@ -456,15 +468,134 @@ mod tests {
         drop(mount);
     }
 
+    static HUNG_QUERY: Mutex<()> = Mutex::new(());
+    static QUERY_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    thread_local! {
+        static QUERIES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn hung_query(_: CwdQuery) -> Option<String> {
+        QUERIES_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+        QUERY_ENTERED.store(true, Ordering::SeqCst);
+        // Not on the calling thread, which holds the lock in the test below.
+        let _wait = HUNG_QUERY.try_lock_for(Duration::from_secs(60));
+        None
+    }
+
+    /// The OS query blocks for a process in a dead directory.
     #[test]
-    fn os_cwd_without_an_answer_prefers_the_current_report() {
+    fn a_hung_os_query_is_left_on_its_thread_and_the_report_is_used() {
+        let query = HUNG_QUERY.lock();
         let mount = HUNG_MOUNT.lock();
         let mut pane = hung_pane();
         report(&mut pane, "/mnt/dead/a");
         pane.cwd();
+        pane.os_query = hung_query;
         report(&mut pane, "/mnt/dead/b");
-        assert_eq!(pane.os_cwd().as_deref(), Some("/mnt/dead/b"));
+        for split in ["first", "second"] {
+            assert_eq!(pane.os_cwd().as_deref(), Some("/mnt/dead/b"), "{split}");
+        }
+        let give_up = std::time::Instant::now() + Duration::from_secs(30);
+        while !QUERY_ENTERED.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < give_up, "the split never asked the OS");
+            std::thread::yield_now();
+        }
+        assert_eq!(QUERIES_ON_THIS_THREAD.with(std::cell::Cell::get), 0);
+        drop((query, mount));
+    }
+
+    fn mount_query(_: CwdQuery) -> Option<String> {
+        Some("/mnt/os".into())
+    }
+
+    static SPLIT_DISK: Mutex<()> = Mutex::new(());
+    static SPLIT_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn split_check(_: &str) -> bool {
+        SPLIT_CHECKED.store(true, Ordering::SeqCst);
+        let _wait = SPLIT_DISK.lock();
+        true
+    }
+
+    /// RV-117: a split needs no check, so it neither runs one nor queues
+    /// behind one that a refresh is stuck in.
+    #[test]
+    fn a_split_takes_the_os_directory_without_a_check() {
+        let mut pane = patient_pane();
+        pane.os_query = mount_query;
+        pane.dir_check = split_check;
+        report(&mut pane, "/mnt/elsewhere");
+        assert_eq!(pane.os_cwd().as_deref(), Some("/mnt/os"));
+        assert!(!SPLIT_CHECKED.load(Ordering::SeqCst), "a split ran a check");
+
+        let disk = SPLIT_DISK.lock();
+        pane.cwd_state(Wait::Refresh(std::time::Instant::now()));
+        while !SPLIT_CHECKED.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        for split in ["right after a refresh", "second"] {
+            assert_eq!(pane.os_cwd().as_deref(), Some("/mnt/os"), "{split}");
+        }
+        drop(disk);
+    }
+
+    fn manifest_query(_: CwdQuery) -> Option<String> {
+        Some(env!("CARGO_MANIFEST_DIR").into())
+    }
+
+    /// RV-117: without a report, what the user asks for takes the OS's
+    /// directory, which no slow check can take away.
+    #[test]
+    fn a_user_action_without_a_report_needs_no_check() {
+        let mount = HUNG_MOUNT.lock();
+        let mut pane = patient_pane();
+        pane.dir_check = hung_check;
+        pane.os_query = manifest_query;
+        assert_eq!(pane.cwd().as_deref(), Some(env!("CARGO_MANIFEST_DIR")), "new tab");
+        let relative = candidate(&pane, "./Cargo.toml");
+        let click = Wait::Action(Duration::from_secs(30));
+        assert_eq!(pane.resolve_link(relative, click).map(|l| l.url).as_deref(), Some("./Cargo.toml"));
         drop(mount);
+    }
+
+    static LATE_DISK: Mutex<()> = Mutex::new(());
+
+    fn late_check(_: &str) -> bool {
+        let _wait = LATE_DISK.lock();
+        true
+    }
+
+    /// RV-117: the inspector and a hover ask what the title refresh asks. A
+    /// late answer one of them takes must still reach the next refresh, which
+    /// sets the document icon.
+    #[test]
+    fn a_late_answer_is_not_used_up_by_the_inspector_or_a_hover() {
+        for hover in [false, true] {
+            let disk = LATE_DISK.lock();
+            let mut pane = cat_pane(1);
+            pane.dir_check = late_check;
+            report(&mut pane, "/mnt/slow");
+            let relative = candidate(&pane, "./file");
+            let confirmed = Cwd::Confirmed("/mnt/slow".into());
+            let now = || Wait::Refresh(std::time::Instant::now());
+            assert_ne!(pane.cwd_state(now()), &confirmed, "the title refresh asks");
+            drop(disk);
+            let give_up = std::time::Instant::now() + Duration::from_secs(30);
+            while pane.cached_cwd() != &confirmed {
+                assert!(std::time::Instant::now() < give_up, "the late answer never came");
+                if hover {
+                    pane.resolve_link(relative.clone(), now());
+                } else {
+                    pane.cwd_state(now());
+                }
+                std::thread::yield_now();
+            }
+            // A new question would hang.
+            let disk = LATE_DISK.lock();
+            assert_eq!(pane.cwd_state(now()), &confirmed, "the next title refresh, hover: {hover}");
+            drop(disk);
+        }
     }
 
     fn candidate(pane: &Pane, text: &str) -> HyperlinkCandidate {
@@ -563,8 +694,8 @@ mod tests {
             let mut pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
             wait_for_shell_in(&pane, "/usr");
             pane.dir_check = slow_check;
-            pane.probe_wait = Duration::ZERO;
-            pane.os_cwd();
+            // The check of this question is the slow one.
+            pane.cwd_state(Wait::Action(Duration::ZERO));
             while !SLOW_CHECK_ENTERED.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
@@ -580,24 +711,6 @@ mod tests {
             assert_eq!(pane.cwd().as_deref(), Some("/"), "new tab, refresh first: {refresh_picks_it_up}");
             assert_eq!(pane.os_cwd().as_deref(), Some("/"), "split, refresh first: {refresh_picks_it_up}");
         }
-    }
-
-    /// RV-110: the directory of a living process needs no check, so a check
-    /// that gives no answer must not cost a split the directory the OS gave.
-    #[test]
-    fn a_split_keeps_the_os_directory_when_its_check_gives_no_answer() {
-        /// Ends the worker, so the wait is over as soon as the check is
-        /// reached: a wait that ran out could end before the OS had answered.
-        fn check(_: &str) -> bool {
-            panic!("no answer from this check");
-        }
-        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", "cd /usr; read x"], &[], (80, 24), (8, 16)).unwrap();
-        let mut pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
-        wait_for_shell_in(&pane, "/usr");
-        pane.dir_check = check;
-        pane.probe_wait = Duration::from_secs(30);
-        report(&mut pane, "/mnt/elsewhere");
-        assert_eq!(pane.os_cwd().as_deref(), Some("/usr"));
     }
 
     /// RV-110: a click waits for the directory only when the link needs it.

@@ -4,9 +4,10 @@
 //! How long a caller waits is in `Wait`. A refresh (title, hover, inspector)
 //! waits only for the question it sends, until its deadline, never for one
 //! already in flight. A user action waits up to `UI_WAIT`, each time it asks.
-//! A late answer is kept with its question for a refresh that asks it again
-//! within `LATE_ANSWER_MAX_AGE`. A user action never takes the answer to an
-//! earlier question.
+//! A late answer is kept with its question for every refresh that asks it again
+//! within `LATE_ANSWER_MAX_AGE`: title, hover and inspector ask the same ones,
+//! so the first to read it must not use it up. A user action never takes the
+//! answer to an earlier question.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ pub struct Probe<Q, A> {
     pub asked: Duration,
 }
 
-impl<Q: Clone + PartialEq + Send + 'static, A: Send + 'static> Probe<Q, A> {
+impl<Q: Clone + PartialEq + Send + 'static, A: Clone + Send + 'static> Probe<Q, A> {
     pub fn new(job: impl Fn(Q) -> A + Send + Sync + 'static) -> Self {
         Self {
             job: Arc::new(job),
@@ -98,17 +99,16 @@ impl<Q: Clone + PartialEq + Send + 'static, A: Send + 'static> Probe<Q, A> {
                 Ok((finished, answer)) => self.late = Some((pending, finished, answer)),
                 Err(RecvTimeoutError::Timeout) => {
                     self.pending = Some(pending);
-                    return if waits_for_pending { None } else { self.take_late(&question) };
+                    return if waits_for_pending { None } else { self.kept(&question) };
                 }
                 Err(RecvTimeoutError::Disconnected) => self.worker = None,
             }
         }
-        // A user action drops a kept answer to its question instead.
-        if let Some(answer) = self.take_late(&question)
-            && !waits_for_pending {
-                return Some(answer);
-            }
-        self.was_late = false;
+        if waits_for_pending {
+            self.late.take_if(|(asked, ..)| *asked == question);
+        } else if let Some(answer) = self.kept(&question) {
+            return Some(answer);
+        }
         if self.worker.is_none() {
             self.worker = self.start();
         }
@@ -137,10 +137,14 @@ impl<Q: Clone + PartialEq + Send + 'static, A: Send + 'static> Probe<Q, A> {
     }
 
     /// The kept answer to `question`, unless it has expired.
-    fn take_late(&mut self, question: &Q) -> Option<A> {
-        let (_, finished, answer) = self.late.take_if(|(asked, ..)| asked == question)?;
-        self.was_late = (self.clock)().saturating_duration_since(finished) <= LATE_ANSWER_MAX_AGE;
-        self.was_late.then_some(answer)
+    fn kept(&mut self, question: &Q) -> Option<A> {
+        let (_, finished, answer) = self.late.as_ref().filter(|(asked, ..)| asked == question)?;
+        self.was_late = (self.clock)().saturating_duration_since(*finished) <= LATE_ANSWER_MAX_AGE;
+        let answer = self.was_late.then(|| answer.clone());
+        if answer.is_none() {
+            self.late = None;
+        }
+        answer
     }
 
     /// The worker ends when the probe is dropped and its current job returns.
@@ -201,6 +205,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the late answer never came");
             std::thread::yield_now();
         }
+        assert_eq!(probe.ask(1, Wait::Refresh(Instant::now())), Some(1), "not used up");
         assert_eq!(starts.try_iter().collect::<Vec<_>>(), [1]);
     }
 
