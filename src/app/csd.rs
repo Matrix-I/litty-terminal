@@ -3,7 +3,7 @@
 //! for free: resize edges and the window-button actions.
 
 use super::state::State;
-use super::window::{refresh_tab_titles, sync_size};
+use super::window::{refresh_tab_titles, sync_size, sync_size_after_user_resize};
 use crate::render::renderer::WindowControl;
 
 use crate::platform::gui::{CursorIcon, ResizeDirection};
@@ -93,6 +93,38 @@ pub(super) fn update_edge_cursor(s: &mut State) -> bool {
 /// Logical radius of the rounded window corners.
 const CORNER_LOGICAL: f64 = 10.0;
 
+/// Whether Litty's title band is drawn: it stands in for a native title bar,
+/// so only with client-side decorations and not in full screen.
+fn title_band(csd: bool, fullscreen: bool) -> bool {
+    csd && !fullscreen
+}
+
+/// Draw or hide the band to match the frame and full screen. The renderer's
+/// flag is what `State::bands` and hit testing read.
+fn sync_title_band(s: &mut State) {
+    let band = title_band(s.csd, s.window.is_fullscreen());
+    if s.renderer.titlebar() != band {
+        s.renderer.set_titlebar(band);
+        refresh_tab_titles(s);
+    }
+}
+
+/// The window manager maximized or fullscreened the window, or undid it. On
+/// Wayland a full screen change carries the new size too, without a `Resized`.
+pub(super) fn follow_window_state(s: &mut State) {
+    let before = s.renderer.grid_size_for_tabs(s.bands());
+    let size = s.window.inner_size();
+    if size.width > 0 && size.height > 0 {
+        s.renderer.resize(size.width, size.height);
+    }
+    update_corner_radius(s);
+    sync_title_band(s);
+    if s.renderer.grid_size_for_tabs(s.bands()) != before {
+        sync_size_after_user_resize(s);
+    }
+    s.window.request_redraw();
+}
+
 /// Round the corners, except where the window fills the screen.
 pub(super) fn update_corner_radius(s: &mut State) {
     let full = s.window.is_maximized() || s.window.is_fullscreen();
@@ -112,12 +144,11 @@ pub(super) fn set_server_decorations(s: &mut State, server: bool) {
     let csd = !server;
     if s.csd != csd {
         s.csd = csd;
-        s.renderer.set_titlebar(csd);
         if std::mem::take(&mut s.pointer.on_edge) {
             s.window.set_cursor(s.pointer.pointer_icon);
         }
-        refresh_tab_titles(s);
     }
+    sync_title_band(s);
     update_corner_radius(s);
     sync_size(s);
     s.window.request_redraw();
@@ -170,6 +201,14 @@ mod tests {
         assert_eq!(resize_edge(800.0, 600.0, 5.0, 5.0, 5.0), None, "border is exclusive");
         assert_eq!(resize_edge(800.0, 600.0, -1.0, 300.0, 5.0), None);
         assert_eq!(resize_edge(800.0, 600.0, 800.0, 300.0, 5.0), None);
+    }
+
+    #[test]
+    fn full_screen_hides_the_title_band_and_leaving_it_brings_it_back() {
+        assert!(title_band(true, false));
+        assert!(!title_band(true, true), "no native window shows a title bar in full screen");
+        assert!(!title_band(false, false), "the window system draws the frame");
+        assert!(!title_band(false, true));
     }
 
     #[test]

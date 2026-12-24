@@ -614,8 +614,11 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   Also: no test sees that `scroll_alt_by_rows` clips row by row; an image two
   pixel rows tall over three rows (`v=2,r=3,C=1`) in `repeat_tests.rs` would.
   Fixed 2026-12-24 (`fix/print-cluster`); nothing left.
-- [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
+- [x] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
+  Fixed 2026-12-24 (`fix/linux-small`): full screen hides the band, its window
+  buttons and its hit area, and the grid takes the space. Not tried on a Linux
+  desktop (X11 or Wayland).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
   the window flips until the key is released (`src/app/actions.rs`).
   Fixed 2026-12-24 (`fix/fullscreen-repeat`) for every action that opens,

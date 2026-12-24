@@ -290,9 +290,9 @@ impl Reported {
     }
 
     /// Apply a configure (sizes in logical pixels), appending an event for
-    /// each change. A frame handed over or back carries the new size too
-    /// (sway resizes as it floats or tiles a window), so the terminal is
-    /// laid out once, for the right title band.
+    /// each change. A frame handed over or back and a full screen change
+    /// carry the new size too (sway resizes as it floats or tiles a window),
+    /// so the terminal is laid out once, for the right title band.
     fn apply(&mut self, c: Configure, out: &mut Vec<WindowEvent>) {
         // xdg-shell: a size binds only when maximized, fullscreen, tiled or
         // resizing; a floating window may pick its own (a size in cells).
@@ -300,7 +300,7 @@ impl Reported {
         self.client_sized = (c.width.is_none() || free, c.height.is_none() || free);
         self.logical = (c.width.unwrap_or(self.logical.0), c.height.unwrap_or(self.logical.1));
         let decorations = c.server_decorations != self.server_decorations;
-        self.rescale(out, decorations);
+        self.rescale(out, decorations || c.fullscreen != self.fullscreen);
         if (c.maximized, c.fullscreen) != (self.maximized, self.fullscreen) {
             (self.maximized, self.fullscreen) = (c.maximized, c.fullscreen);
             out.push(WindowEvent::StateChanged { maximized: c.maximized, fullscreen: c.fullscreen });
@@ -1232,6 +1232,18 @@ mod tests {
         let mut out = Vec::new();
         r.apply(configure(Some(1200), None), &mut out);
         assert!(matches!(out[..], [WindowEvent::Resized(PhysicalSize { width: 1200, height: 620 })]), "{out:?}");
+    }
+
+    /// Full screen hides Litty's title band: a `Resized` first would lay the
+    /// terminal out with the band at the full screen size.
+    #[test]
+    fn a_full_screen_change_carries_the_new_size_in_one_event() {
+        let mut r = reported(800, 600);
+        let mut out = Vec::new();
+        let full = Configure { width: Some(1920), height: Some(1080), fullscreen: true, ..configure(None, None) };
+        r.apply(full, &mut out);
+        assert!(matches!(out[..], [WindowEvent::StateChanged { fullscreen: true, .. }]), "{out:?}");
+        assert_eq!(r.size, PhysicalSize::new(1920, 1080));
     }
 
     /// Maximize from the compositor (a title-bar double-click, Super+Up)
