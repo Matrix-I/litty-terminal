@@ -596,12 +596,17 @@ fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
         }
         while at < end {
             let len = word_len(at);
-            let goes_on = |value: usize| value + opening_quote_len(&bytes[value..]) >= end;
-            if is_name(at, len)
-                && (open_value_start(bytes, at + len).is_some_and(goes_on)
-                    || annotated_value_start(text, at + len).is_some_and(goes_on))
-            {
-                return Some(start);
+            if is_name(at, len) {
+                let values = [open_value_start(bytes, at + len), annotated_value_start(text, at + len)];
+                if values.iter().flatten().any(|&value| value + opening_quote_len(&bytes[value..]) >= end) {
+                    return Some(start);
+                }
+                // A word in a code span can take its closing backtick with it. The last one here
+                // then opens the value of this name. What stands before the name still goes, since
+                // the backtick can also be the real end: `` `hunter2 token: ` ``.
+                if values.iter().flatten().any(|&value| value + 1 == end && bytes[value] == b'`') {
+                    return Some(whole_name_start(bytes, at, at + len));
+                }
             }
             at += len.max(1);
         }
@@ -627,6 +632,16 @@ fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
         at += len.max(1);
     }
     None
+}
+
+/// Start of the name whose last word is at `start..end`, with the quotes before it.
+fn whole_name_start(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut first = start;
+    if is_spaced_key(bytes, start, end) {
+        first -= 1;
+        first -= bytes[..first].iter().rev().take_while(|&&b| is_ident_char(b)).count();
+    }
+    first - bytes[..first].iter().rev().take_while(|b| matches!(b, b'"' | b'\'' | b'\\')).count()
 }
 
 /// Start of what stands behind the `:` or `=` after a name that ends at `at`. Quotes, a
@@ -1250,9 +1265,9 @@ fn skip_string_prefix(bytes: &[u8], start: usize) -> usize {
 }
 
 /// The value of a name in bold, italics or backticks, as in Markdown: `**password:** ...`,
-/// `**password**: ...`, ``**`password`** = ...`` or `` `password`: ... ``. Prose often
-/// follows such a name, so a bare word goes only if it holds a digit or stands alone on
-/// its line.
+/// `**password**: ...`, ``**`password`** = ...``, `` `password`: ... `` or
+/// `` `password:` ... ``. Prose often follows such a name, so a bare word goes only if it
+/// holds a digit or stands alone on its line.
 fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
     const MAX_MARKS: usize = 3;
     let bytes = text.as_bytes();
@@ -1269,7 +1284,8 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     if !(bytes.get(separator) == Some(&b':') || bytes.get(separator) == Some(&b'=') && (is_code || before > 1)) {
         return None;
     }
-    let after = if before == 0 { marks(separator + 1) } else { 0 };
+    let is_colon_in_code = !is_code && before == 0 && bytes.get(separator + 1) == Some(&b'`');
+    let after = if is_colon_in_code { 1 } else if before == 0 { marks(separator + 1) } else { 0 };
     let blank = separator + 1 + after;
     // The blank also ends the word before the next name, which keeps this linear.
     if !is_code && before + after == 0 || !bytes.get(blank).is_some_and(u8::is_ascii_whitespace) {
@@ -1286,13 +1302,13 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     if bytes.get(start) == Some(&b'`') {
         let end = closing_quote(bytes, start + 1, start + 1);
         #[cfg(test)]
-        crate::test_cost::charge(end.unwrap_or(bytes.len()) - start);
+        crate::test_cost::charge(end.unwrap_or_else(|| line_end(bytes, start)) - start);
         return end.filter(|end| text[start + 1..end - 1].chars().nth(3).is_some()).map(|end| (start, end));
     }
     let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
     // A name below a heading in backticks (`**password**:`) keeps its place: a marker there
     // would hide it from the next form of a compacted chat.
-    let is_only_code = is_code && before + after == 0;
+    let is_only_code = is_code && before + after == 0 || is_colon_in_code;
     #[cfg(test)]
     crate::test_cost::charge(end - start);
     if is_only_code
@@ -3474,6 +3490,8 @@ mod tests {
             ("`config.api_token`: FAKE1234", "`config.api_token`: [REDACTED:secret]", 1),
             ("`export TOKEN`: FAKE1234", "`export TOKEN`: [REDACTED:secret]", 1),
             ("`API key`: FAKE1234", "`API key`: [REDACTED:secret]", 1),
+            ("- `API_TOKEN:` FAKE1234 (old)", "- `API_TOKEN:` [REDACTED:secret] (old)", 1),
+            ("`API key:` `FAKE one`", "`API key:` [REDACTED:secret]", 1),
             ("`token`: FAKEé1ü", "`token`: [REDACTED:secret]", 1),
             // As after a bold name, a type alone on its line cannot be told from a password.
             ("- `token`: string", "- `token`: [REDACTED:secret]", 1),
@@ -3490,6 +3508,8 @@ mod tests {
         for text in [
             "- `token`: the access token to use",
             "- `token` (string): FAKE1234",
+            "`token:` the access token to use",
+            "`max_tokens:` 4096",
             "`max_tokens`: 4096",
             "`has_token`: true",
             "`export TOKEN`: sets it",
@@ -3517,6 +3537,10 @@ mod tests {
                 "`token`:\n\npassword: str = \"FAKE one\"",
                 "**token**:\n`password`: FAKE1234",
                 "`token`: `password`: FAKE1234",
+                "`token:`\n`password:` FAKE1234",
+                // The name at the end of the code span does not keep the text before it.
+                "**token**: `FAKE1234 password: `",
+                "`token`: `FAKE1234 API key: `",
             ] {
                 let text = format!("{heading}{entry}\nend");
                 let out = clean(&text).0;
@@ -3536,6 +3560,7 @@ mod tests {
             "`token`:", "`token`:a", "`token`=", "`token`", "`token`: ", "`token`: a", "`token`: a ", "`token` = ", "`token` ",
             "`token`      ", "`token`: `", "`token`: ` ", "`token`: `a ", "`token`: a1`token`:", "`token`: \"a ", "`token`: 'a\\' ",
             "`token`:\n", "- `token`: a\n", "`token`:\n**token**:\n",
+            "`token:` ", "`token:` a ", "`token:`\n", "`token`: `token: `\n", "`token`: `api key: `\n", "`token`: `token=a1b2`\n",
         ];
         for heading in ["", "Secrets:\n\n", "`tokens`:\n"] {
             for unit in units {

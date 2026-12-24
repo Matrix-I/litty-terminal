@@ -10,7 +10,7 @@ for a run on a real screen), then the low items RV-132, RV-133, RV-134, RV-143,
 RV-145 and RV-146. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89
 is dropped: the maintainer judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#316: the items up to RV-142, except those still open above and RV-44 to
+#317: the items up to RV-142, except those still open above and RV-44 to
 RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
@@ -385,12 +385,21 @@ was not checked.
   READMEs. The same for `<b>API_TOKEN</b>: x` and `[API_TOKEN]: x`
   (`src/ai/redact.rs`).
   Fixed 2026-12-24 (`fix/backtick-names`): a name in backticks counts like a bold
-  one, and a name inside the value of another one keeps its own value hidden.
+  one, also with the colon inside (`` `API_TOKEN:` x ``), and a name inside the
+  value of another one keeps its own value hidden. The review found that the
+  arguments of a tool call lost a value they had hidden before:
+  ``  `API_TOKEN`: `export TOKEN=x` `` below `Secrets:`, and a line
+  ``  access key: `y` `` under it. The first value was read up to the backtick
+  that opens the second one, and `readable_from` did not see that. The same
+  fault with a bold first name is older; it is fixed too.
   Left, in the guide: names in double backticks, in HTML tags or in brackets,
-  `` `NAME` (string): x ``, and no blank after the `:` or `=`. Hides less than
+  other characters around the name inside the backticks, `` `NAME` (string): x ``,
+  no blank after the `:` or `=`, values in double backticks, and a value that
+  looks like the next name (`` `API_TOKEN`: mysecret123= ``). Hides less than
   before, found only in generated text (about 1 in 100,000 in live text and
   replies, 1 in 25,000 in the arguments of a tool call): unbalanced quotes or
-  backticks, and text glued to a code span.
+  backticks, text glued to a code span, and a code span that ends in a name
+  and its colon (``**token**: `x password: ` ``, only in the arguments).
 - [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of
@@ -401,9 +410,11 @@ was not checked.
   with or without an empty line between: `TOKEN="FAKEaa a1"`, `TOKEN: "..."`,
   `"token": "..."`, `**API_TOKEN**: "..."`, `` `API_TOKEN`: "..." ``,
   `token := "..."`, `secret key = '...'`, `define('DB_PASSWORD', '...')`,
-  `setenv("token", x)`, `access key: x`, and a second heading (`Passwords:`) with
-  its value on the next line. In replies and input objects too:
-  `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with escaped quotes.
+  `setenv("token", x)` and `access key: x`. Below a second heading (`Passwords:`)
+  it is the other way round: the value on the next line is sent when it is
+  indented with spaces itself, and hidden when it is not. In replies and input
+  objects too: `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with
+  escaped quotes.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
@@ -1181,4 +1192,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Merged, in #283 to #300: RV-120 (#283), -123 (#284), -121, -122 (#286), -99 (#287), -124 (#288), -104 (#289), -87 (#290), -58 (#291), -57 (#292), -105 (#293), -63 (#294), -19 (#295), -36 (#296), -127 (#297), -73 (#298), -75 (#299), -109 (#300) | `cargo test` on macOS for the last commit (on the branch of #300): 1,513 passed, 0 failed, 23 ignored; CI passed on Linux for all with code; macOS runner not waited for; independent reviews of #283, #286, #289 and #290, most without one |
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
 | 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |
-| 2026-12-24 | Merged RV-141 (#316); RV-76 on `fix/arm-render`, RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 and RV-146 | `cargo test` on macOS for #316: 1,546 passed, 0 failed, 24 ignored; CI passed on Linux; two independent reviews of it |
+| 2026-12-24 | Merged RV-141 (#316) and RV-76 (#317); RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 and RV-146 | `cargo test` on macOS for #316: 1,546 passed, 0 failed, 24 ignored; CI passed on Linux; two independent reviews of it |

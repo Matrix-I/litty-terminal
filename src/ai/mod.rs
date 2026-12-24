@@ -1479,6 +1479,13 @@ mod integration_tests {
             "## API tokens:\n`API_TOKEN`: FAKE1234\n`DB_TOKEN`: `FAKE one`\nls end",
             "**Secrets:**\n\n`API_TOKEN` = FAKE1234\n`DB_TOKEN` = 'FAKE one'\nls end",
             "Secrets:\n\n`API_TOKEN`: `FAKE one`\nls end",
+            "Secrets:\n\n- `API_TOKEN:` FAKE1234\n- `DB_TOKEN:` `FAKE one`\nls end",
+            // The assignment takes the end of the first code span with it.
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  access key: `FAKE5horse`\nls end",
+            "Secrets:\n  `API key`: `export TOKEN=FAKE1234`\n  **password**: `FAKE5horse`\nls end",
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  **API key:** `FAKE5horse`\nls end",
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  \"API key\": `FAKE5horse`\nls end",
+            "Secrets:\n  **API key**: `export TOKEN=FAKE`\n  **password**: `FAKE5horse`\nls end",
         ] {
             let command = || json::obj([("command", text.into())]);
             let input = json::obj([("type", "tool_use".into()), ("input", command())]);
@@ -1486,6 +1493,7 @@ mod integration_tests {
                 json::obj([("role", "assistant".into()), ("content", text.into())]),
                 json::obj([("role", "assistant".into()), ("content", Json::Arr(vec![input]))]),
                 tool_call(&command().encode()),
+                tool_call(&command().encode().replace(r"\u000a", r"\n")),
             ] {
                 let sent = compacted_text(message);
                 let first = &sent[..sent.find("turn 0").unwrap()];
