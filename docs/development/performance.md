@@ -29,11 +29,15 @@ Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
 See [v0.16.0 validation](../validation/release-0.16.0.md) for coverage and gaps.
 
-`+bench-ram` first checks one idle window with one tab: the window floats above
-other apps and lets the pointer through, and after 3 s to settle the quietest of
-five 2 s slices may use at most 0.002 s of CPU time (a covered window fails,
-since its timers are off; cursor blinking is off in the benchmark config). It
-then closes every window and checks the idle app: after 5 s to settle, a
+After its four memory steps, step 5 of 6 of `+bench-ram` checks one idle window
+with one tab: the window floats above other apps and lets the pointer through,
+and after 3 s to settle the quietest of five 2 s slices may use at most 0.002 s
+of CPU time. The window must stay visible for the whole sample (a covered window
+fails, since its timers are off; a sleeping display or a locked screen may also
+count as covered). Cursor blinking is off in the benchmark config. A timer
+slower than 2 s or under 2 ms per slice passes, and if macOS refuses activation,
+timers that need focus may go unmeasured. Step 6 closes every window and checks
+the idle app: after 5 s to settle, a
 footprint below 50 MB (macOS; on Linux the RSS is printed, not judged) and at
 most 0.03 s of CPU time over the next 30 s. It runs the raw
 binary without the activation service and notification router, and its result

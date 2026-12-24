@@ -5,8 +5,7 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-144 (branch `fix/backtick-names`), RV-25 (a `+bench-ram` step is on
-branch `chore/idle-check` and waits for a run on a real screen), RV-76 (needs
+**Next up:** RV-144 (branch `fix/backtick-names`), RV-76 (needs
 the Linux container), then the low items RV-132, RV-133, RV-134, RV-139 and
 RV-143. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89 is
 dropped: the maintainer judged it not worth the effort.

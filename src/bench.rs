@@ -385,7 +385,11 @@ const OPEN_SETTLE: Duration = Duration::from_secs(3);
 /// The CPU time with one idle window is counted in [`OPEN_SLICES`] slices of
 /// this length, and the quietest one is judged: the pointer and keys of whoever
 /// is at the machine reach the focused window in bursts, while a wake-up loop
-/// is in every slice.
+/// with a period of up to one slice is in every slice. A slower timer passes,
+/// and so does one that stays under [`OPEN_CPU_BUDGET`] per slice. When
+/// activation is refused the window floats without focus, so timers that run
+/// only with focus (cursor blink, shader animation unless set to always) may go
+/// unmeasured.
 const OPEN_SLICE: Duration = Duration::from_secs(2);
 const OPEN_SLICES: usize = 5;
 /// "0% idle CPU" over one [`OPEN_SLICE`]: 0.1% of a core.
@@ -399,8 +403,8 @@ const CLOSED_SETTLE: Duration = Duration::from_secs(5);
 const CLOSED_QUIET: Duration = Duration::from_secs(30);
 /// "0% idle CPU" over [`CLOSED_QUIET`]: 0.1% of a core. An idle app used at
 /// most 10 ms by hand, so this is three times that; a 60 Hz wake-up loop
-/// passes it from about 17 us of work per wake-up. A slow, cheap timer stays
-/// under it.
+/// exceeds it, and so fails, from about 17 us of work per wake-up. A slow,
+/// cheap timer stays under it.
 const CLOSED_CPU_BUDGET: Duration = Duration::from_millis(30);
 
 /// The closed-window verdict. `footprint` is `None` where the figure is only
@@ -459,6 +463,19 @@ fn cpu_time_over(quiet: Duration) -> Option<Duration> {
 /// The least of the slices' CPU times; `None` when any could not be read.
 fn quietest(slices: &[Option<Duration>]) -> Option<Duration> {
     slices.iter().copied().collect::<Option<Vec<_>>>()?.into_iter().min()
+}
+
+/// The open window's CPU time to judge, from the visibility answers taken
+/// before the first slice and after each one. A covered window uses next to
+/// nothing, so one "no" would let its slice pass as the quietest: none is
+/// judged then.
+fn open_cpu_judged(shown: &[bool], slices: &[Option<Duration>]) -> Option<Duration> {
+    quietest(slices).filter(|_| shown.iter().all(|&shown| shown))
+}
+
+/// The verdict of the whole run: the memory checks and both idle checks.
+fn ram_passed(memory: [bool; 4], open_cpu: bool, closed: &ClosedIdleVerdict) -> bool {
+    memory.iter().all(|&pass| pass) && open_cpu && closed.passed()
 }
 
 fn cpu_time_text(used: Option<Duration>) -> String {
@@ -529,12 +546,16 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             outln!("  [Step 5/6] 1 Window,  1 Tab  idle: {} s to settle, then {OPEN_SLICES} slices of {} s idle. Do not touch the machine.", OPEN_SETTLE.as_secs(), OPEN_SLICE.as_secs());
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::ShowWindow));
             std::thread::sleep(OPEN_SETTLE);
-            let shown_before = window_shown(&proxy);
-            let slices: [Option<Duration>; OPEN_SLICES] = std::array::from_fn(|_| cpu_time_over(OPEN_SLICE));
-            let shown = window_shown(&proxy) && shown_before;
-            let used = quietest(&slices);
-            let open_cpu = used.filter(|_| shown);
-            let open_cpu_text = if shown { cpu_time_text(used) } else { "not measured, the window was covered".to_owned() };
+            // Asked before the first slice and after each, outside the sampled time.
+            let mut shown = [false; OPEN_SLICES + 1];
+            shown[0] = window_shown(&proxy);
+            let slices: [Option<Duration>; OPEN_SLICES] = std::array::from_fn(|i| {
+                let used = cpu_time_over(OPEN_SLICE);
+                shown[i + 1] = window_shown(&proxy);
+                used
+            });
+            let open_cpu = open_cpu_judged(&shown, &slices);
+            let open_cpu_text = if shown.contains(&false) { "not measured, the window was covered".to_owned() } else { cpu_time_text(open_cpu) };
             outln!("             Open and idle, per slice           : {}", slices.map(cpu_time_text).join(", "));
             outln!("             Open and idle, quietest slice      : {bold}CPU time = {}{reset}", open_cpu_text);
 
@@ -558,7 +579,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let pass_2w_6t = fp_2w_6t <= 145.0;
             let pass_leak = leak_delta <= 10.0;
             let pass_open_cpu = cpu_within(open_cpu, OPEN_CPU_BUDGET);
-            let passed = pass_1w_1t && pass_1w_3t && pass_2w_6t && pass_leak && pass_open_cpu && closed.passed();
+            let passed = ram_passed([pass_1w_1t, pass_1w_3t, pass_2w_6t, pass_leak], pass_open_cpu, &closed);
 
             outln!("\n{bold}RAM SLA Evaluation:{reset}");
             outln!("  • 1 Window 1 Tab  <= 85 MB  : {}", if pass_1w_1t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_1t) } else { format!("{red}FAIL ({:.2} MB > 85 MB){reset}", fp_1w_1t) });
@@ -1264,6 +1285,48 @@ mod tests {
     fn a_slice_that_could_not_be_read_leaves_no_quietest_one() {
         assert_eq!(quietest(&[Some(Duration::ZERO), None]), None);
         assert_eq!(quietest(&[]), None);
+    }
+
+    fn slices_ms(values: [u64; 3]) -> [Option<Duration>; 3] {
+        values.map(|ms| Some(Duration::from_millis(ms)))
+    }
+
+    #[test]
+    fn a_window_covered_at_any_point_leaves_no_open_cpu_time() {
+        let slices = slices_ms([5, 0, 5]);
+        for covered in 0..4 {
+            let mut shown = [true; 4];
+            shown[covered] = false;
+            assert_eq!(open_cpu_judged(&shown, &slices), None, "answer {covered}");
+        }
+    }
+
+    #[test]
+    fn a_window_shown_throughout_is_judged_by_its_quietest_slice() {
+        assert_eq!(open_cpu_judged(&[true; 4], &slices_ms([9, 1, 5])), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn an_unreadable_slice_leaves_no_open_cpu_time() {
+        assert_eq!(open_cpu_judged(&[true; 3], &[Some(Duration::ZERO), None]), None);
+    }
+
+    #[test]
+    fn the_overall_verdict_needs_every_check() {
+        let closed = ClosedIdleVerdict { footprint: Some(true), cpu: true };
+        assert!(ram_passed([true; 4], true, &closed));
+        assert!(!ram_passed([true; 4], false, &closed), "open CPU");
+        for failed in [
+            ClosedIdleVerdict { footprint: Some(false), cpu: true },
+            ClosedIdleVerdict { footprint: Some(true), cpu: false },
+        ] {
+            assert!(!ram_passed([true; 4], true, &failed), "{failed:?}");
+        }
+        for failed in 0..4 {
+            let mut memory = [true; 4];
+            memory[failed] = false;
+            assert!(!ram_passed(memory, true, &closed), "memory check {failed}");
+        }
     }
 
     #[test]
