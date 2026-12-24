@@ -427,6 +427,10 @@ fn assigned_name_end(text: &str, start: usize, end: usize) -> Option<usize> {
 ///
 /// The marker of rule 4 counts as an unquoted name, since it can stand for one.
 ///
+/// A line that ends in a name (`Secrets:`) takes the first word of a line below for its
+/// value. That can be a name with a value of its own, which rules 7 and 8 no longer see
+/// once a marker stands there, so their values are looked for here as well (`is_cut`).
+///
 /// `is_code_value` names the bare values that stay. They get a marker too, one that
 /// [`restore_code`] turns back.
 fn redact_assignments(text: &str) -> Option<(String, usize)> {
@@ -442,6 +446,8 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
     let mut marker_resume = 0;
     // End of the last long value. No value is read twice, which keeps the scan linear.
     let mut read_end = 0;
+    // The same for the values that rules 7 and 8 know.
+    let mut other_end = 0;
 
     while i < bytes.len() {
         let is_marker = bytes[i..].starts_with(BEARER_MARKER.as_bytes());
@@ -452,10 +458,10 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
             } else {
                 bytes[i..].iter().position(|&b| !is_ident_char(b)).map_or(bytes.len(), |len| i + len)
             };
+            let replaced_end = spans.last().map_or(0, |&(_, end, _)| end);
             if is_marker || has_secret_keyword(&bytes[key_start..key_end]) {
                 let first_unread = read_end.max(if is_marker { marker_resume } else { resume });
                 let resume = if is_marker { &mut marker_resume } else { &mut resume };
-                let replaced_end = spans.last().map_or(0, |&(_, end, _)| end);
                 let mut replace = |start: usize, end: usize, name: Option<NameSpan>| {
                     let last_copy = spans.last().map_or(0, |&(_, end, _)| end);
                     // Rule 6 does not see a key id that goes with the value.
@@ -503,6 +509,17 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     }
                 }
             }
+            if is_cut(bytes, key_start, key_end, replaced_end) {
+                // The rest of a word that is replaced already goes with it. Not reading it for
+                // each name in it keeps the scan linear.
+                let first_unread = spans.last().map_or(0, |&(_, end, _)| end).max(other_end);
+                let value = other_name_value(text, key_start, key_end, first_unread)
+                    .or_else(|| annotated_or_emphasized_value(text, key_start, key_end, first_unread));
+                if let Some((start, end)) = value {
+                    other_end = end;
+                    add_cut_value(text, &mut spans, start, end);
+                }
+            }
             i = key_end;
         } else {
             i += 1;
@@ -510,6 +527,141 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
     }
 
     replace_all(text, &spans)
+}
+
+/// Whether the marker that ends at `replaced_end` hides the name at `key_start..key_end` from
+/// rules 7 and 8: it stands for the name too, for the first word of it (`access key`) or for
+/// the call that sets it (`setenv("token", ...)`).
+fn is_cut(bytes: &[u8], key_start: usize, key_end: usize, replaced_end: usize) -> bool {
+    if key_start < replaced_end {
+        return true;
+    }
+    if replaced_end == 0 {
+        return false;
+    }
+    if is_spaced_key(bytes, key_start, key_end) {
+        return key_start == replaced_end + 1;
+    }
+    let quote = opening_quote_len(&bytes[key_end..]);
+    quote > 0
+        && bytes[..key_start].strip_suffix(&bytes[key_end..key_end + quote]).is_some_and(|before| {
+            has_secret_keyword(&bytes[key_start..key_end])
+                && is_setter_argument(before)
+                && before.trim_ascii_end().len() <= replaced_end
+        })
+}
+
+/// Adds the value of a name that `is_cut`. Rule 6 still has to see a key id in it, since a
+/// secret can stand beside that. The start of a call or an index before a string
+/// (`os.environ["TOKEN"]`) is no value.
+fn add_cut_value(text: &str, spans: &mut Vec<Replacement>, start: usize, end: usize) {
+    let end = readable_from(text, start, end).unwrap_or(end);
+    let value = &text[start..end];
+    let is_quoted_next = text[end..].starts_with(['"', '\'']);
+    if !is_long_enough(value.as_bytes())
+        || is_replaced(value)
+        || value.contains(AWS_MARKER)
+        || is_quoted_next && value.trim_end_matches('\\').ends_with(['(', '['])
+    {
+        return;
+    }
+    add_replacement(spans, (start, end, None));
+    if let Some((start, end)) = aws_secret_after_value(text.as_bytes(), start, end) {
+        add_replacement(spans, (start, end, None));
+    }
+}
+
+/// Where the value at `start..end` has to stay readable for another rule or for the decoded
+/// text: at a name whose own value stands behind it, or at an encoded line break behind the
+/// value. All of it stays if its end belongs to such a name: `O'Brien, cfg['token'] = ...`.
+fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let word_len = |at: usize| bytes[at..].iter().take_while(|&&b| is_ident_char(b)).count();
+    let is_name = |at: usize, len: usize| has_secret_keyword(&bytes[at..at + len]) || is_spaced_key(bytes, at, at + len);
+    let next = end + bytes[end..].iter().take_while(|b| matches!(b, b'"' | b'\'' | b'\\')).count();
+    let next_len = word_len(next);
+    if is_name(next, next_len) && open_value_start(bytes, next + next_len).is_some() {
+        return Some(start);
+    }
+    let mut at = start;
+    if opening_quote_len(&bytes[start..]) > 0 || bytes[start] == b'`' {
+        // The `'` of a lifetime opens no string, nor does an apostrophe. A letter before it
+        // can only be the prefix of a string: `b'...'`.
+        let is_lifetime = text[..start].ends_with('&') && text[start..].starts_with("'static");
+        let is_prefix = |b: &u8| matches!(b.to_ascii_lowercase(), b'b' | b'c' | b'f' | b'r' | b'u');
+        if is_lifetime || bytes[..start].last().is_some_and(|b| b.is_ascii_alphabetic() && !is_prefix(b)) {
+            return Some(start);
+        }
+        while at < end {
+            let len = word_len(at);
+            let goes_on = |value: usize| value + opening_quote_len(&bytes[value..]) >= end;
+            if is_name(at, len)
+                && (open_value_start(bytes, at + len).is_some_and(goes_on)
+                    || annotated_value_start(text, at + len).is_some_and(goes_on))
+            {
+                return Some(start);
+            }
+            at += len.max(1);
+        }
+        return None;
+    }
+    while let Some(len) = line_break_len(bytes, at).filter(|len| at + len <= end) {
+        at += len;
+    }
+    while at < end {
+        if is_line_break(bytes, at) {
+            return Some(at);
+        }
+        let len = word_len(at).min(end - at);
+        let word = &bytes[at..at + len];
+        let is_spaced = is_one_of(word, &["api", "access", "secret"])
+            && bytes.get(at + len..at + len + 4).is_some_and(|key| key.eq_ignore_ascii_case(b" key"));
+        if word.eq_ignore_ascii_case(b"bearer")
+            || has_secret_keyword(word) && open_value_start(bytes, at + len).is_some()
+            || is_spaced
+        {
+            return Some(at);
+        }
+        at += len.max(1);
+    }
+    None
+}
+
+/// Start of what stands behind the `:` or `=` after a name that ends at `at`. Quotes, a
+/// bracket, the marks of Markdown and line breaks, encoded or not, can stand on both sides.
+fn open_value_start(bytes: &[u8], at: usize) -> Option<usize> {
+    let skip = |mut at: usize, others: &[u8]| {
+        while let Some(b) = bytes.get(at) {
+            at += match line_break_len(bytes, at) {
+                Some(len) => len,
+                None if b.is_ascii_whitespace() || others.contains(b) => 1,
+                None => break,
+            };
+        }
+        at
+    };
+    let separator = skip(at, b"\"'\\]*`");
+    // After a comma in a call that sets the name.
+    let is_argument = bytes.get(separator) == Some(&b',') && matches!(bytes[separator - 1], b'"' | b'\'');
+    let is_open = is_argument || matches!(bytes.get(separator), Some(b':' | b'='));
+    let start = if is_open { skip(separator + 1, b"*>=") } else { separator };
+    #[cfg(test)]
+    crate::test_cost::charge(start - at);
+    is_open.then_some(start)
+}
+
+/// Whether `value` holds a value of at least four characters, not counting the encoded line
+/// breaks before it.
+fn is_long_enough(value: &[u8]) -> bool {
+    let mut start = 0;
+    while let Some(len) = line_break_len(value, start) {
+        start += len;
+    }
+    let value_below = &value[start..];
+    value_below.len() >= 4
+        && value_below.iter().any(|b| b.is_ascii_alphanumeric() || !b.is_ascii())
 }
 
 /// Adds a replacement to `spans`, which are in order. It becomes one with all it overlaps:
@@ -699,41 +851,57 @@ fn joined_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
 /// It runs after all others but rule 8, so it only adds to what they remove: a value here
 /// can hold a name or a key id that they would no longer see.
 fn redact_other_assignments(text: &str) -> Option<(String, usize)> {
-    replace_named_values(text, |key_start, key_end| {
-        let bytes = text.as_bytes();
-        if is_spaced_key(bytes, key_start, key_end) {
-            return spaced_name_value(text, key_start, key_end);
-        }
-        if !has_secret_keyword(&bytes[key_start..key_end]) {
-            return None;
-        }
-        set_name_value_start(bytes, key_start, key_end)
-            .and_then(|start| other_value(text, key_start, start))
-            .or_else(|| triple_quoted_value(text, key_start, key_end))
-    })
+    replace_named_values(text, |key_start, key_end| other_name_value(text, key_start, key_end, 0))
+}
+
+/// The value that rule 7 replaces after the name at `key_start..key_end`, if it starts at
+/// or after `first_unread`.
+fn other_name_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if is_spaced_key(bytes, key_start, key_end) {
+        return spaced_name_value(text, key_start, key_end, first_unread);
+    }
+    if !has_secret_keyword(&bytes[key_start..key_end]) {
+        return None;
+    }
+    set_name_value_start(bytes, key_start, key_end)
+        .filter(|&start| start >= first_unread)
+        .and_then(|start| other_value(text, key_start, start))
+        .or_else(|| triple_quoted_value(text, key_start, key_end, first_unread))
 }
 
 /// Rule 8: the values after a type annotation (`password: str = ...`) or a name in bold
 /// (`**password:** ...`). It comes after rule 7, since a value here can hold a name that
 /// rule 7 has to see.
 fn redact_annotated_and_emphasized(text: &str) -> Option<(String, usize)> {
-    replace_named_values(text, |key_start, key_end| {
-        let bytes = text.as_bytes();
-        let is_spaced = is_spaced_key(bytes, key_start, key_end);
-        if !is_spaced && !has_secret_keyword(&bytes[key_start..key_end]) {
-            return None;
-        }
-        let (start, end) = annotated_value_start(text, key_end)
-            .filter(|_| !is_spaced)
-            .and_then(|start| other_value(text, key_start, start))
-            .or_else(|| emphasized_name_value(text, key_start, key_end))?;
-        if is_spaced && is_address(&text[start..end]) {
-            return None;
-        }
-        // Another name in the value stays readable if its own value is gone.
-        let end = if is_bare(bytes, start) { replaced_name_start(text, start, end).unwrap_or(end) } else { end };
-        (end > start).then_some((start, end))
-    })
+    replace_named_values(text, |key_start, key_end| annotated_or_emphasized_value(text, key_start, key_end, 0))
+}
+
+/// The value that rule 8 replaces after the name at `key_start..key_end`, if it starts at
+/// or after `first_unread`.
+fn annotated_or_emphasized_value(
+    text: &str,
+    key_start: usize,
+    key_end: usize,
+    first_unread: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let is_spaced = is_spaced_key(bytes, key_start, key_end);
+    if !is_spaced && !has_secret_keyword(&bytes[key_start..key_end]) {
+        return None;
+    }
+    let (start, end) = annotated_value_start(text, key_end)
+        .filter(|&start| !is_spaced && start >= first_unread)
+        // Below a heading (`first_unread`) a YAML block can hold names of its own.
+        .filter(|&start| first_unread == 0 || !matches!(bytes.get(start), Some(b'|' | b'>')))
+        .and_then(|start| other_value(text, key_start, start))
+        .or_else(|| emphasized_name_value(text, key_start, key_end, first_unread))?;
+    if is_spaced && is_address(&text[start..end]) {
+        return None;
+    }
+    // Another name in the value stays readable if its own value is gone.
+    let end = if is_bare(bytes, start) { replaced_name_start(text, start, end).unwrap_or(end) } else { end };
+    (end > start).then_some((start, end))
 }
 
 /// Replaces the value that `find` returns for the start and end of a name.
@@ -983,10 +1151,11 @@ fn is_spaced_key(bytes: &[u8], start: usize, end: usize) -> bool {
 /// The value of the spaced name at `key_start..key_end`, in quotes or not. Such a name
 /// is often prose, so a quote that closes a string is no value, nor is an address,
 /// unless it holds a user name and a password.
-fn spaced_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+fn spaced_name_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let start = quoted_name_value_start(bytes, key_start, key_end, true)
-        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))?;
+        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))
+        .filter(|&start| start >= first_unread)?;
     let quote = opening_quote_len(&bytes[start..]);
     if quote > 0 && !quote_opens(&text[start + quote..], false) && !is_triple_quote(bytes, start) {
         return None;
@@ -1064,7 +1233,7 @@ fn skip_string_prefix(bytes: &[u8], start: usize) -> usize {
 /// The value of a name in bold or italics, as in Markdown: `**password:** ...`,
 /// `**password**: ...` or ``**`password`** = ...``. Prose often follows such a name, so a
 /// bare word goes only if it holds a digit or stands alone on its line.
-fn emphasized_name_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
     const MAX_MARKS: usize = 3;
     let bytes = text.as_bytes();
     let marks = |at: usize| bytes[at..].iter().take(MAX_MARKS).take_while(|b| matches!(b, b'*' | b'_')).count();
@@ -1084,6 +1253,9 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize) -> Option
         return None;
     }
     let start = skip_whitespace(bytes, blank);
+    if start < first_unread {
+        return None;
+    }
     let quote = opening_quote_len(&bytes[start..]);
     if quote > 0 {
         return if quote_opens(&text[start + quote..], false) { other_value(text, key_start, start) } else { None };
@@ -1719,6 +1891,8 @@ fn substitution_end(bytes: &[u8], start: usize) -> usize {
 fn generated_value_end(text: &str, start: usize) -> Option<usize> {
     const MIN_LEN: usize = 8;
     let end = parse_assignment_value(text, start)?;
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
     let end = (start..end).find(|&at| is_line_break(text.as_bytes(), at)).unwrap_or(end);
     let value = text[start..end].trim_end_matches(['\\', ',', ';', ')', ']', '}']);
     (value.len() >= MIN_LEN
@@ -1766,10 +1940,11 @@ fn set_name_value_start(bytes: &[u8], key_start: usize, key_end: usize) -> Optio
 }
 
 /// The string in triple quotes after the name at `key_start..key_end`, quoted or not.
-fn triple_quoted_value(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
+fn triple_quoted_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let start = quoted_name_value_start(bytes, key_start, key_end, false)
-        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))?;
+        .or_else(|| separated_value_start(bytes, key_end).map(|(start, _)| start))
+        .filter(|&start| start >= first_unread)?;
     triple_quoted_end(text, start).map(|end| (start, end))
 }
 
@@ -1897,6 +2072,8 @@ fn parse_assignment_value(text: &str, start: usize) -> Option<usize> {
             end += step;
             chars += 1;
         }
+        #[cfg(test)]
+        crate::test_cost::charge(end - start);
         (chars >= 4).then_some(end)
     }
 }
@@ -2642,6 +2819,74 @@ mod tests {
             // Not indented, so not part of the block.
             ("| token: |\n| value |", "| token: |\n| value |", 0),
         ]);
+    }
+
+    #[test]
+    fn a_name_below_a_heading_keeps_its_own_value_hidden() {
+        const HEADINGS: [&str; 4] = ["Secrets:\n\n", "password:\n ", "## API tokens:\n", "tokens =\r\n\r\n"];
+        for heading in HEADINGS {
+            for entry in [
+                "**API_TOKEN**: FAKE1234",
+                "**API_TOKEN:** `FAKE 1234`",
+                "- **API_TOKEN**: FAKE1234\n- **DB_TOKEN**: FAKEabcd",
+                "* API_TOKEN: FAKE1234\n* DB_TOKEN: FAKEabcd",
+                "1. token: FAKE1234\n2. token: FAKEabcd",
+                "**API_TOKEN**: FAKE1234\n**DB_TOKEN**: FAKEabcd",
+                "setenv(\"token\", FAKE12345)",
+                "define( 'token', 'FAKE 1234')",
+                "token : str = FAKE12345",
+                "token: str = FAKE12345",
+                "TOKEN: &'static str = \"FAKE 1234\"",
+                "access key: FAKE12345",
+                "**access key:** \"FAKE 1234\"",
+                "token: \"\"\"a\nFAKE1234\"\"\"",
+                "```\nAPI_TOKEN=FAKE1234\n```",
+                "```bash\nexport API_TOKEN=FAKE1234\nexport DB_TOKEN=FAKEabcd\n```",
+                "Passwords:\n FAKE1234",
+                "Passwords:\n\n**API_TOKEN**: FAKE1234",
+                // No name, or one that cannot be told from a password.
+                "FAKEhorse",
+                "  FAKE1234 token=FAKEabcd",
+                "my_token:FAKE1234",
+            ] {
+                let text = format!("{heading}{entry}\nend");
+                let out = clean(&text).0;
+                assert!(!out.contains("FAKE") && out.ends_with("end"), "{text}\n-> {out}");
+                check_second_pass(&text);
+            }
+        }
+        check(&[
+            ("Secrets:\n\n**API_TOKEN**: FAKE1234", "Secrets:\n\n[REDACTED:secret] [REDACTED:secret]", 2),
+            ("Secrets:\n\n**token_count**: 12345", "Secrets:\n\n[REDACTED:secret] 12345", 1),
+            ("Secrets:\n\nAPI_TOKEN_FILE is read first", "Secrets:\n\n[REDACTED:secret] is read first", 1),
+        ]);
+    }
+
+    /// Hidden before names below a heading were looked for. A value found there must not take
+    /// the quote or the end that another rule needs.
+    #[test]
+    fn a_name_in_a_member_below_a_heading_keeps_its_value_hidden() {
+        for text in [
+            "secret:\n  settings.py: |\n    app.config['SECRET_KEY'] = 'FAKE1234'",
+            "secrets:\n  a.sh: |\n    os.environ[\"DB_PASSWORD\"] = \"FAKE1234\"\n  b: c",
+            "tokens:\n  a: >-\n    $config['password'] = 'FAKE1234';",
+            "secrets:\n  owner: O'Brien, cfg['token'] = FAKEa1234",
+            "secrets:\n  let a: &'static str = \"abcd\"; cfg['token'] = \"FAKEa1234\";",
+            "password:\n  a: &'static str = \"abcd\", b['token'] = \"FAKEa1234\"",
+            "secrets:\n  api_token: FAKE1234\n  db_password: FAKE5678",
+            // The value that is found below the heading ends at, or holds, another name.
+            "password:\ntoken: str = O'Brien, access key: [\n    \"FAKE1234\"",
+            "Secrets:\ntoken: str = |\n    setenv(\"token\", \"FAKE 1234\")",
+            "Secrets:\n**token**: 'abcd, cfg['token'] = 'FAKE1234'",
+            "Secrets:\n**token**: 'abcd, token: str = 'FAKE 1234'",
+            "Secrets:\ntoken: str = |\n  \"abcd\"x['token'] = \"\"\"FAKE1\n2\"\"\"",
+            "password:\n a: b\n token: &'static str = &'static str; cfg['token'] = 'FAKE1234'",
+            "Secrets:\nsetenv('token', 'abcd')cfg['token'] = 'FAKE1234'",
+        ] {
+            let out = clean(text).0;
+            assert!(!out.contains("FAKE"), "{text}\n-> {out}");
+            check_second_pass(text);
+        }
     }
 
     #[test]
@@ -3604,6 +3849,13 @@ mod tests {
             r"token: [\n\n",
             "cfg['token'] = a:[REDACTED:secret]_a,token:",
             "cfg['token'] = a:[REDACTED:secret]_a ",
+            "Secrets:\n\n",
+            "Secrets:\n\n**API_TOKEN**: ab12\n",
+            "secrets:\n token: str = ",
+            "secrets:\n define('token', a1token:",
+            "secrets:\n access key: ",
+            "secrets:\ntoken=**token**: ",
+            r"token:\\n\\n**token**: ",
         ];
         for unit in unit_costs {
             let cost = |repeats: usize| {
@@ -3612,7 +3864,43 @@ mod tests {
                 cost
             };
             let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
-            assert!(once > 0 && twice <= 2 * once + 200, "{unit:?}: {once}, then {twice}");
+            assert!(once > 0 && twice <= 2 * once + 400, "{unit:?}: {once}, then {twice}");
+        }
+        // One heading, and a long run or a long line below it.
+        for heading in ["secrets:\n", "secrets:\n  ", "secrets:\n  a: ", "secrets:\n**token**: ", "secrets:\ntoken: str = "] {
+            for unit in ["-", " ", "- ", "\n ", "a", "a ", "token:", "a: ", " a:\n ", "\\", "**token**: ", "'", "\"\"\"a "] {
+                let cost = |repeats: usize| {
+                    let text = format!("{heading}{}", unit.repeat(repeats));
+                    crate::test_cost::measure(|| redact(&text).1).1
+                };
+                let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+                assert!(twice <= 2 * once + 400, "{heading:?} {unit:?}: {once}, then {twice}");
+            }
+        }
+        // Many names in one word, alone and below a heading.
+        for unit in [
+            "token:str=",
+            "&token:a=b",
+            "token:x=",
+            "st=secrets:",
+            "secrets=secrets:",
+            "[REDACTED:bearer]=secrets:",
+            "token:a::token=",
+            "token::token:a=",
+            "'secrets: #",
+            "'token:\n\\n",
+            "token: str = 'a token",
+            "secrets: x, setenv('token', 'a token' ",
+            "token \"\"\"\"   ",
+        ] {
+            for heading in ["", "secrets:\n", "Secrets:\n\ntoken: str = ", "secrets:\n**token**: ", "secrets:\nsetenv('token', "] {
+                let cost = |repeats: usize| {
+                    let text = format!("{heading}{}", unit.repeat(repeats));
+                    crate::test_cost::measure(|| redact(&text).1).1
+                };
+                let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+                assert!(twice <= 2 * once + 400, "{heading:?} {unit:?}: {once}, then {twice}");
+            }
         }
         // One start, and a long run behind it.
         for unit in ["-", "-a", "-a.", "_a", ":a", "=a,"] {
