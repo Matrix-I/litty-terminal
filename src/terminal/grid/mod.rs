@@ -8,7 +8,7 @@
 //! printing or scrolling; allocation only happens on window resize.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use vte::Params;
 
 pub mod cell;
