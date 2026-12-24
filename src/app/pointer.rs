@@ -14,13 +14,15 @@ use crate::platform::gui::CursorIcon;
 
 /// Pane under the mouse pointer and the pane-relative `(row, col)` cell.
 /// Pane whose visible scrollbar (shown while scrolled back) is under the mouse.
-pub(super) fn scrollbar_at_mouse(s: &State) -> Option<u64> {
+pub(super) fn scrollbar_at_mouse(s: &mut State) -> Option<u64> {
     let bands = s.bands();
     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
     let tab = s.tabs.get(s.active)?;
     let (mx, my) = s.pointer.mouse_pos;
-    tab.compute_pane_rects(cols, rows).into_iter().find_map(|r| {
-        let (right, top, bottom) = s.renderer.scrollbar_track(&r, bands);
+    // The frame's buffer, refilled by each user: a mouse event allocates no list.
+    tab.compute_pane_rects_into(cols, rows, &mut s.pane_rects);
+    s.pane_rects.iter().find_map(|r| {
+        let (right, top, bottom) = s.renderer.scrollbar_track(r, bands);
         let over = mx <= right && mx >= right - renderer::SCROLLBAR_WIDTH && my >= top && my < bottom;
         let scrolled = tab.pane(r.id).is_some_and(|p| p.grid.lock().scroll_position().1 > 0);
         (over && scrolled).then_some(r.id)
@@ -32,9 +34,10 @@ pub(super) fn drag_scrollbar(s: &mut State, pane_id: u64) {
     let bands = s.bands();
     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
     let Some(tab) = s.tabs.get(s.active) else { return };
-    let Some(rect) = tab.compute_pane_rects(cols, rows).into_iter().find(|r| r.id == pane_id) else { return };
+    tab.compute_pane_rects_into(cols, rows, &mut s.pane_rects);
+    let Some(rect) = s.pane_rects.iter().find(|r| r.id == pane_id) else { return };
     let Some(pane) = tab.pane(pane_id) else { return };
-    let (_, top, bottom) = s.renderer.scrollbar_track(&rect, bands);
+    let (_, top, bottom) = s.renderer.scrollbar_track(rect, bands);
     let mut g = pane.grid.lock();
     let (history, offset) = g.scroll_position();
     let track_height = (bottom - top).max(0.0);
@@ -46,13 +49,14 @@ pub(super) fn drag_scrollbar(s: &mut State, pane_id: u64) {
     s.window.request_redraw();
 }
 
-pub(super) fn pane_cell_at_mouse(s: &State) -> Option<(u64, usize, usize)> {
+pub(super) fn pane_cell_at_mouse(s: &mut State) -> Option<(u64, usize, usize)> {
     let bands = s.bands();
     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
     let (row, col) = s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows)?;
     let tab = s.tabs.get(s.active)?;
-    tab.compute_pane_rects(cols, rows)
-        .into_iter()
+    tab.compute_pane_rects_into(cols, rows, &mut s.pane_rects);
+    s.pane_rects
+        .iter()
         .find(|r| col >= r.col && col < r.col + r.cols && row >= r.row && row < r.row + r.rows)
         .map(|r| {
             // Right-to-left rows are drawn reordered: hit-test the logical cell.
@@ -166,8 +170,8 @@ pub(super) fn link_under_pointer(s: &mut State, wait: Wait) -> Option<HoveredPan
     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
     let (cell_row, cell_col) = s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows)?;
     let tab = s.tabs.get_mut(s.active)?;
-    let rects = tab.compute_pane_rects(cols, rows);
-    let target = rects.iter().find(|r| {
+    tab.compute_pane_rects_into(cols, rows, &mut s.pane_rects);
+    let target = s.pane_rects.iter().find(|r| {
         cell_col >= r.col
             && cell_col < r.col + r.cols
             && cell_row >= r.row

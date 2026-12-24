@@ -1072,6 +1072,43 @@ mod custom_shader_pixels {
             ]
         }
 
+        /// The render loop must not allocate once its buffers have grown:
+        /// whole frames and one changed row, two panes, the tab strip, an
+        /// image and the find box.
+        #[test]
+        fn a_warm_frame_allocates_nothing() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.renderer.grid_size_for_tabs(1).0, stage.renderer.grid_size_for_tabs(1).1);
+            let half = cols / 2;
+            let panes = [(1, 0, half), (2, half, cols - half)].map(|(id, col, width)| {
+                let mut grid = Grid::new(width, rows);
+                feed(&mut grid, &format!("hello world\r\n{}", image(id as u32, 0, 2, 2, 0)));
+                let rect = PaneRect { id, col, row: 0, cols: width, rows, has_border_right: id == 1, has_border_bottom: false };
+                RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 1 }
+            });
+            let titles = ["one".to_string(), "two".to_string()];
+            let mut search = SearchBar::new();
+            search.is_open = true;
+            let renderer = &mut stage.renderer;
+            let mut frames = || {
+                for full in [true, false] {
+                    if full {
+                        renderer.invalidate();
+                    } else {
+                        panes[0].grid.lock().dirty.set(0, true);
+                    }
+                    let tabs = Some(TabBarView::new(&titles, 0));
+                    assert!(renderer.render_panes(&panes, tabs, None, true, None, &search, "", None, &[], &[]));
+                }
+            };
+            // Grows the glyph atlas, the textures and every reused buffer.
+            for _ in 0..4 {
+                frames();
+            }
+            assert_eq!(crate::test_alloc::allocations(|| (0..4).for_each(|_| frames())), 0);
+        }
+
         #[test]
         fn an_image_keeps_its_order_with_the_text_without_a_popup() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
