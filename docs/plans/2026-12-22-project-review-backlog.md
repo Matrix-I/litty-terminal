@@ -41,9 +41,9 @@ was not checked.
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 1 |
 | 8 | Privacy: history and AI | Medium | S–M | 15 | 12 |
-| 9 | Performance guards | Medium | S–M | 4 | 2 |
-| 10 | Structure and small features | Medium | S–M | 5 | 3 |
-| 11 | Low priority | Low | S–M | 50 | 5 |
+| 9 | Performance guards | Medium | S–M | 5 | 3 |
+| 10 | Structure and small features | Medium | S–M | 5 | 4 |
+| 11 | Low priority | Low | S–M | 50 | 7 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -346,10 +346,13 @@ Take these when working nearby.
 - [ ] **RV-31** (S, unconfirmed) — the PTY master is inheritable until exec is
   confirmed (`src/terminal/pty.rs:1052` to `:1218`). Ordinary spawns only;
   the strict path already sets close-on-exec.
-- [ ] **RV-32** (M, code) — opening a window after a config edit recolours the
+- [x] **RV-32** (M, code) — opening a window after a config edit recolours the
   older windows until they are focused (`src/app/window.rs:60`).
-- [ ] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
+  Fixed 2026-12-24 (`fix/config-reload`). Left: no test for a window that
+  fails to open.
+- [x] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
   as a new window does (`src/app/window.rs:549`).
+  Fixed 2026-12-24 (`fix/config-reload`). Nothing left.
 - [ ] **RV-34** (S, code) — the OSC 7 emitters in `src/shell/` encode spaces
   but not `%`, so a directory named `a%41` is reported as `aA`.
 - [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
@@ -504,13 +507,22 @@ Found while doing group 13:
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
 - [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
   template leaves out fish, nushell and elvish (`TEMPLATE`, `src/config.rs`).
-- [ ] **RV-103** (S-M, run) — the 16 MiB budget of #234 bounds only the visited
+- [x] **RV-103** (S-M, run) — the 16 MiB budget of #234 bounds only the visited
   bitset, not the job stack
   (`src/terminal/regex_lite/backtrack.rs:107,154,196`): Find with `[^"]*` on
   output without a `"` peaks at 24 MiB on 0.83 MB of text (12 MiB before) and
   at 389 MiB on 12 MB (`scrollback-limit` = 100 MB; 12 MiB before). The memory
   is freed when the search ends. Found by the independent review of #234, which
   found no release blocker.
+  Fixed 2026-12-24 (`fix/find-memory`): the peak heap for `[^"]*` went from 24
+  to 0.4 MiB (0.83 MB of text) and from 390 to 5.7 MiB (12 MB); the job stack
+  stops at 12 MiB (18 while it grows). Left: a loop over more than one char
+  whose exit may go on (`(?:ab)*a[@#]|a`) falls back to the PikeVM past 2^19
+  jobs. Listing all its matches on 6 to 12 MB then takes 1.4 to 2.6 times as
+  long as before, with up to 34 MiB of heap. A loop with a fixed step of
+  several chars over unbroken runs of 100,000 chars or more can overflow many
+  times and read the same tail each time (5 MB of made-up text: 0.33 to 2.1 s).
+  No pattern on ordinary text did that in the review.
 - [ ] **RV-106** (S, code) — images in an unfocused split are not faded like
   its cells: the cell shader fades by `unfocused_dim`
   (`src/render/shaders/shader.metal:695`), the image shaders only sample

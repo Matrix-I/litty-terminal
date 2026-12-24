@@ -181,6 +181,11 @@ pub struct Config {
 
 pub const DEFAULT_FONT_PT: f32 = 14.0;
 
+/// The font sizes a window can draw with, from the config or from zoom.
+pub fn clamp_font_pt(pt: f32) -> f32 {
+    pt.clamp(6.0, 72.0)
+}
+
 /// Grid of every window in a `+bench-ram` run: the GPU surfaces, and so the
 /// footprint, grow with the window.
 const BENCHMARK_COLUMNS: u32 = 100;
@@ -205,8 +210,8 @@ impl Default for Config {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|f| f.is_finite())
-            .unwrap_or(DEFAULT_FONT_PT)
-            .clamp(6.0, 72.0);
+            .unwrap_or(DEFAULT_FONT_PT);
+        let font_size = clamp_font_pt(font_size);
         Config {
             ai: crate::ai::config::Settings::default(),
             background: 0x0000_0000,
@@ -415,7 +420,7 @@ impl Config {
                     if !(1.0..=255.0).contains(&v) {
                         return Err(format!("out of range `{value}`"));
                     }
-                    v
+                    clamp_font_pt(v)
                 }
             }
             "window-width" => {
@@ -1168,6 +1173,14 @@ mod tests {
         assert_eq!((cfg.window_width, cfg.window_height), (Some(100), Some(30)));
         assert_eq!(cfg.font_size, DEFAULT_FONT_PT);
         assert_eq!(cfg.auto_update, AutoUpdateMode::Off);
+    }
+
+    #[test]
+    fn a_font_size_outside_6_to_72_is_clamped() {
+        for (value, expected) in [("2", 6.0), ("6", 6.0), ("15.5", 15.5), ("72", 72.0), ("100", 72.0)] {
+            let (cfg, errors) = Config::parse(&format!("font-size = {value}"));
+            assert_eq!((cfg.font_size, errors.len()), (expected, 0), "font-size = {value}");
+        }
     }
 
     #[test]

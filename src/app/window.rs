@@ -66,8 +66,8 @@ fn build_window(
 
     apply_font_settings(&cfg);
     let font = atlas::load_font(&cfg.font_family);
-    // A torn-off tab keeps the font size (zoom) of the window it came from.
-    let font_pt = adopt.as_ref().map_or_else(|| cfg.font_size.clamp(6.0, 72.0), |torn| torn.font_pt);
+    // A torn-off tab keeps the zoom of the window it came from.
+    let font_pt = adopt.as_ref().and_then(|torn| torn.zoom_pt).unwrap_or(cfg.font_size);
 
     // Linux draws its own title bar in the terminal's colors (the native frame
     // cannot be recolored); macOS makes its native title bar transparent instead.
@@ -765,7 +765,7 @@ pub(super) fn zoom(s: &mut State, delta_pt: f32) {
     s.font_pt = if delta_pt == 0.0 {
         s.config.font_size
     } else {
-        (s.font_pt + delta_pt).clamp(6.0, 72.0)
+        config::clamp_font_pt(s.font_pt + delta_pt)
     };
     let sf = s.window.scale_factor();
     s.renderer.set_font_px((s.font_pt * sf as f32).round(), sf);
