@@ -1,5 +1,6 @@
 //! Provider wire formats, preserving complete reasoning and tool-call messages.
 use super::config::{Config, Provider};
+use super::redact::redact;
 use crate::json::{Json as J, obj};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -379,6 +380,84 @@ pub fn parse(s: Style, body: &str) -> Result<Response, String> {
     }
     Ok(response)
 }
+/// Removes secrets from the texts and tool calls of a reply that is sent again with the
+/// next request, and returns how many. All else stays as it came: a provider rejects
+/// signed or encrypted reasoning that was changed.
+pub fn redact_replay(s: Style, replay: &mut [J]) -> usize {
+    let mut hits = 0;
+    for item in replay {
+        match s {
+            Style::Anthropic => {
+                for block in members(item, "content") {
+                    hits += match block.text("type") {
+                        "text" => member(block, "text").map_or(0, redact_strings),
+                        "tool_use" => member(block, "input").map_or(0, redact_strings),
+                        _ => 0,
+                    };
+                }
+            }
+            Style::Responses => match item.text("type") {
+                "message" => {
+                    for part in members(item, "content") {
+                        hits += member(part, "text").map_or(0, redact_strings);
+                        hits += member(part, "refusal").map_or(0, redact_strings);
+                    }
+                }
+                "function_call" => hits += member(item, "arguments").map_or(0, redact_arguments),
+                _ => {}
+            },
+            Style::Chat => {
+                if let Some(content @ J::Str(_)) = member(item, "content") {
+                    hits += redact_strings(content);
+                }
+                hits += member(item, "refusal").map_or(0, redact_strings);
+                for part in members(item, "content") {
+                    hits += member(part, "text").map_or(0, redact_strings);
+                }
+                for call in members(item, "tool_calls") {
+                    let arguments = member(call, "function").and_then(|f| member(f, "arguments"));
+                    hits += arguments.map_or(0, redact_arguments);
+                }
+            }
+        }
+    }
+    hits
+}
+fn member<'a>(value: &'a mut J, key: &str) -> Option<&'a mut J> {
+    let J::Obj(pairs) = value else { return None };
+    pairs.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+fn members<'a>(value: &'a mut J, key: &str) -> &'a mut [J] {
+    match member(value, key) {
+        Some(J::Arr(items)) => items,
+        _ => &mut [],
+    }
+}
+fn redact_strings(value: &mut J) -> usize {
+    match value {
+        J::Str(text) => {
+            let (clean, hits) = redact(text);
+            if hits > 0 {
+                *value = clean.into_owned().into();
+            }
+            hits
+        }
+        J::Arr(items) => items.iter_mut().map(redact_strings).sum(),
+        J::Obj(pairs) => pairs.iter_mut().map(|(_, v)| redact_strings(v)).sum(),
+        _ => 0,
+    }
+}
+/// The arguments of a tool call are JSON in a string: it must stay valid.
+fn redact_arguments(value: &mut J) -> usize {
+    let Some(Ok(mut arguments)) = value.as_str().map(J::parse) else {
+        return redact_strings(value);
+    };
+    let hits = redact_strings(&mut arguments);
+    if hits > 0 {
+        *value = arguments.encode().into();
+    }
+    hits
+}
 pub fn tool_results(s: Style, results: Vec<(String, String)>) -> Vec<J> {
     match s {
         Style::Anthropic => vec![obj([
@@ -466,6 +545,49 @@ mod tests {
             assert_eq!(r.calls[0].action, Action::Docs);
             assert!(!r.replay.is_empty());
             assert!(!tool_results(s, vec![("1".into(), "done".into())]).is_empty());
+        }
+    }
+    #[test]
+    fn a_reply_changes_only_where_a_secret_was() {
+        for (style, reply, expected, hits) in [
+            // Nothing to remove: not even the spaces in the arguments change.
+            (
+                Style::Chat,
+                r#"{"content":null,"reasoning_content":"token=FAKE_0123","tool_calls":[{"id":"1","function":{"name":"x","arguments":"{ \"command\" : \"ls\" }"}}]}"#,
+                None,
+                0,
+            ),
+            (Style::Anthropic, r#"{"content":[{"type":"redacted_thinking","data":"token=FAKE_0123"},{"type":"web_search_tool_result","content":[{"encrypted_content":"token=FAKE_0123"}]}]}"#, None, 0),
+            (Style::Responses, r#"{"type":"reasoning","encrypted_content":"token=FAKE_0123"}"#, None, 0),
+            (
+                Style::Chat,
+                r#"{"content":[{"type":"text","text":"token=FAKE_0123"}],"tool_calls":[{"function":{"arguments":"{\"command\":\"x token=\\\"FAKE 1\\\" y\"}"}}]}"#,
+                Some(r#"{"content":[{"type":"text","text":"token=[REDACTED:secret]"}],"tool_calls":[{"function":{"arguments":"{\"command\":\"x token=[REDACTED:secret] y\"}"}}]}"#),
+                2,
+            ),
+            (
+                Style::Chat,
+                r#"{"content":null,"refusal":"No: token=FAKE_0123"}"#,
+                Some(r#"{"content":null,"refusal":"No: token=[REDACTED:secret]"}"#),
+                1,
+            ),
+            (
+                Style::Responses,
+                r#"{"type":"message","content":[{"type":"refusal","refusal":"No: token=FAKE_0123"}]}"#,
+                Some(r#"{"type":"message","content":[{"type":"refusal","refusal":"No: token=[REDACTED:secret]"}]}"#),
+                1,
+            ),
+            // Not valid JSON.
+            (
+                Style::Responses,
+                r#"{"type":"function_call","arguments":"{token=FAKE_0123 "}"#,
+                Some(r#"{"type":"function_call","arguments":"{token=[REDACTED:secret] "}"#),
+                1,
+            ),
+        ] {
+            let mut replay = [J::parse(reply).unwrap()];
+            assert_eq!(redact_replay(style, &mut replay), hits, "{reply}");
+            assert_eq!(replay[0].encode(), J::parse(expected.unwrap_or(reply)).unwrap().encode());
         }
     }
     #[test]
