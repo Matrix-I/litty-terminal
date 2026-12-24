@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::platform::gui::{CursorIcon, Ime, LogicalSize, PhysicalPosition, PhysicalSize, RawHandle, WindowEvent, WindowSpec};
 use super::sym;
 use super::xim::{with_xlib_locale, XimContext};
-use super::events::{wm_state_event, wm_state_hidden, OcclusionTracker, WmStateAtoms, convert_linux_key, keysym_char, mods_after_key, mods_from_state, x11_button_event, HeldKeys};
+use super::events::{wm_state_event, wm_state_hidden, OcclusionTracker, WmStateAtoms, convert_linux_key, keysym_char, types_ascii_punctuation, mods_after_key, mods_from_state, x11_button_event, HeldKeys};
 use crate::platform::input::{Key, KeyInput, KeyLocation, Mods, NamedKey};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Once, OnceLock};
@@ -353,6 +353,9 @@ fn xkb_keysym_to_utf8() -> Option<unsafe extern "C" fn(u32, *mut c_char, usize) 
 /// Ctrl, Alt and Super select no level in standard layouts; leaving them out
 /// of the lookup keeps the printable character the keymap matches against.
 const CTRL_ALT_SUPER: u32 = 4 | 8 | 64;
+const CTRL_SUPER: u32 = 4 | 64;
+/// The C key (evdev code 46), whose character tells the script of a layout.
+const X11_KEYCODE_C: c_int = 46 + 8;
 
 /// The key event for an X11 key press or release. `lookup(state)` is
 /// `XLookupString` under `state`: the keysym and the text it types.
@@ -1405,7 +1408,12 @@ impl X11Window {
                             continue;
                         }
                         let repeat = pressed && was_held;
-                        let key_input = x11_key_input(evdev_code, state, pressed, repeat, |s| self.lookup(kev, s));
+                        let mut key_input = x11_key_input(evdev_code, state, pressed, repeat, |s| self.lookup(kev, s));
+                        // Chords only: the lookup allocates.
+                        if state & CTRL_SUPER != 0 && types_ascii_punctuation(&key_input) {
+                            let c_key = XKeyEvent { keycode: X11_KEYCODE_C, ..*kev };
+                            key_input.layout_c = self.lookup(&c_key, state & !CTRL_ALT_SUPER).1.and_then(|s| s.chars().next());
+                        }
                         events.push(WindowEvent::Key(key_input));
                     }
                     // ButtonPress = 4, ButtonRelease = 5

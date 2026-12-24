@@ -185,6 +185,12 @@ fn keypad_logical(evdev: u32, digits: bool) -> Option<Key> {
     Some(if digits { Key::Character(digit.into()) } else { Key::Named(nav) })
 }
 
+/// Whether a key types one ASCII punctuation character, which a non-Latin
+/// layout may put on a letter key: only then is `KeyInput::layout_c` needed.
+pub fn types_ascii_punctuation(key: &KeyInput) -> bool {
+    matches!(&key.logical, Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_punctuation())
+}
+
 /// A keypad key event, or `None` for keys outside the keypad. With Num Lock
 /// on the keypad types digits; Shift inverts that, as in the X core keymap.
 fn keypad_key(evdev: u32, state: u32, pressed: bool, repeat: bool) -> Option<KeyInput> {
@@ -205,6 +211,7 @@ fn keypad_key(evdev: u32, state: u32, pressed: bool, repeat: bool) -> Option<Key
         pressed,
         repeat,
         composed: false,
+        layout_c: None,
     })
 }
 
@@ -393,6 +400,7 @@ pub fn convert_linux_key(keycode: u32, state: u32, pressed: bool, repeat: bool) 
         pressed,
         repeat,
         composed: false,
+        layout_c: None,
     }
 }
 

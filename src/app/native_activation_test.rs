@@ -352,6 +352,7 @@ impl ConfigBox {
             pressed: true,
             repeat,
             composed: false,
+            layout_c: None,
         }));
     }
 
@@ -385,6 +386,7 @@ impl ConfigBox {
             pressed,
             repeat,
             composed: false,
+            layout_c: None,
         }));
     }
 

@@ -182,6 +182,7 @@ mod tests {
             pressed,
             repeat,
             composed: false,
+            layout_c: None,
         };
         let comma = || Key::Character(",".into());
         assert!(is_typing(&key(comma(), true, false)));

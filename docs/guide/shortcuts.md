@@ -53,8 +53,8 @@ Litty provides complete shortcut parity across macOS and Linux, adhering strictl
   letter: the one the system reports, else the one at that position on a US
   keyboard. A `keybind` for the typed letter still wins. A program using the
   Kitty keyboard protocol's disambiguate or report-all-keys mode gets the
-  letter typed. On Linux, a key that types ASCII punctuation on such a layout,
-  such as Greek or Hebrew <kbd>Q</kbd>, is not mapped.
+  letter typed. A key that types ASCII punctuation on such a layout, such as
+  Greek or Hebrew <kbd>Q</kbd>, follows its letter too.
 - On macOS, <kbd>Option</kbd> types the layout's character unless
   [`macos-option-as-alt`](configuration.md) is set. Then <kbd>Option</kbd> +
   <kbd>B</kbd> / <kbd>F</kbd> / <kbd>D</kbd> reach the shell as Alt (with

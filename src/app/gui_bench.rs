@@ -44,6 +44,7 @@ fn key_event(index: usize, pressed: bool) -> (u8, KeyInput) {
         pressed,
         repeat: false,
         composed: false,
+        layout_c: None,
     };
     (ch as u8, ev)
 }

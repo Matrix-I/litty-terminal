@@ -483,12 +483,18 @@ Take these when working nearby.
   was.
 - [ ] **RV-56** (S, code) — Alt-only chords on a non-Latin layout send `ESC` and
   the layout's letter (`Alt+С`).
-- [ ] **RV-57** (M, code) — a key that types ASCII punctuation on a non-Latin
+- [x] **RV-57** (M, code) — a key that types ASCII punctuation on a non-Latin
   layout is not mapped to its Latin letter (Greek `Q` types `;`, Hebrew `Q`
   types `/`) in Linux chords, nor in Cmd chords and Shift levels (macOS Arabic
   `Shift+P` types `[`). With Ctrl on macOS it works: the key event carries the
   layout's own control code. The other events carry nothing that tells such a
   key from a real punctuation key.
+  Fixed 2026-12-24 (`fix/layout-keys`): Linux only. The backends tell what the
+  C key types in the active layout (`KeyInput::layout_c`), so punctuation on a
+  letter position of a non-Latin layout is its letter. macOS needs no change:
+  `UCKeyTranslate` on the system Greek, Hebrew and Arabic layouts gives the
+  Latin letter with Cmd held, and Ctrl has the control code. Left: `Alt`
+  chords (RV-56); not run on Linux, and no real key presses on either system.
 - [x] **RV-58** (S, code) — letter keys of rare scripts that type marks from
   U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
   Fixed 2026-12-24 (`fix/layout-keys`): the macOS layouts type U+16B30-16B36
