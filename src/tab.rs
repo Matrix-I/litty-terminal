@@ -1,8 +1,8 @@
 //! Tab and Split-Pane models, pane rect calculations and working directory tracking.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::terminal::grid::{Grid, Hyperlink, HyperlinkCandidate};
@@ -25,6 +25,8 @@ pub struct Pane {
     pub cached_running: bool,
     pub last_running_check: std::time::Instant,
     cwd_probe: Probe<CwdQuestion, Cwd>,
+    /// The deadline of the last refresh that asked for the directory.
+    cwd_refresh: Option<Instant>,
     link_probe: Probe<LinkQuestion, Option<Hyperlink>>,
     /// Whether a directory exists; a field so tests can replace it.
     pub(crate) dir_check: fn(&str) -> bool,
@@ -60,6 +62,9 @@ struct CwdQuestion {
     reported: Option<String>,
     is_dir: fn(&str) -> bool,
     os: CwdQuery,
+    /// Gets the OS's answer before it is checked, which can take longer than
+    /// the caller waits. Not part of what is asked.
+    found: Option<Arc<OnceLock<String>>>,
 }
 
 impl PartialEq for CwdQuestion {
@@ -87,7 +92,11 @@ fn resolve_cwd(question: CwdQuestion) -> Cwd {
     if let Some(dir) = question.reported.filter(|d| (question.is_dir)(d)) {
         return Cwd::Confirmed(dir);
     }
-    match question.os.run() {
+    let os = question.os.run();
+    if let (Some(found), Some(dir)) = (&question.found, &os) {
+        let _ = found.set(dir.clone());
+    }
+    match os {
         Some(dir) if (question.is_dir)(&dir) => Cwd::Confirmed(dir),
         Some(dir) => Cwd::Assumed(dir),
         None => Cwd::Unknown,
@@ -110,6 +119,7 @@ impl Pane {
             cached_running: false,
             last_running_check: past,
             cwd_probe: Probe::new(resolve_cwd),
+            cwd_refresh: None,
             link_probe: Probe::new(|q: LinkQuestion| {
                 q.candidate.resolve_with(q.cwd.as_deref().map(std::path::Path::new), q.exists)
             }),
@@ -125,14 +135,21 @@ impl Pane {
     }
 
     /// The pane's directory, asked for again after 500 ms. Without an answer it
-    /// is `Assumed` and the next call asks again.
+    /// is `Assumed` and the next refresh or user action asks again.
     pub fn cwd_state(&mut self, wait: Wait) -> &Cwd {
         if self.last_cwd_check.elapsed().as_millis() < 500 {
             return &self.cached_cwd;
         }
+        // The title and the document icon share a refresh. A second question
+        // would find its deadline spent and drop what the first one got.
+        if let Wait::Refresh(deadline) = wait
+            && self.cwd_refresh.replace(deadline) == Some(deadline)
+        {
+            return &self.cached_cwd;
+        }
         // Prefer the directory the shell reports via OSC 7; fall back to asking the OS.
         let reported = self.grid.lock().reported_cwd.clone();
-        let question = CwdQuestion { reported: reported.clone(), is_dir: self.dir_check, os: self.pty.cwd_query() };
+        let question = CwdQuestion { reported: reported.clone(), is_dir: self.dir_check, os: self.pty.cwd_query(), found: None };
         match self.cwd_probe.ask(question, wait) {
             Some(answer) => {
                 self.cached_cwd = answer;
@@ -152,12 +169,19 @@ impl Pane {
     }
 
     /// The foreground program's directory as the OS knows it, ignoring what the
-    /// shell reported. Without an answer: the report, else the last path.
+    /// shell reported. A living process's directory needs no check, so it is
+    /// taken even if the check is out. Without it: the report, else the last
+    /// path.
     pub fn os_cwd(&mut self) -> Option<String> {
-        let question = CwdQuestion { reported: None, is_dir: self.dir_check, os: self.pty.cwd_query() };
+        let found = Arc::new(OnceLock::new());
+        let question = CwdQuestion { reported: None, is_dir: self.dir_check, os: self.pty.cwd_query(), found: Some(found.clone()) };
         match self.cwd_probe.ask(question, Wait::Action(self.probe_wait)) {
             Some(answer) => answer.path().map(String::from),
-            None => self.grid.lock().reported_cwd.clone().or_else(|| self.cached_cwd.path().map(String::from)),
+            None => found
+                .get()
+                .cloned()
+                .or_else(|| self.grid.lock().reported_cwd.clone())
+                .or_else(|| self.cached_cwd.path().map(String::from)),
         }
     }
 
@@ -178,6 +202,17 @@ impl Pane {
                 self.link_probe.ask(question, wait).flatten()
             }
         }
+    }
+
+    /// The directory to open `link` from. Only a relative path needs one, so
+    /// nothing else makes a click wait for it.
+    pub fn link_cwd(&mut self, link: &Hyperlink) -> Option<String> {
+        // The cases `open_target` resolves without a directory.
+        let relative = link.is_path
+            && std::path::Path::new(&link.url).is_relative()
+            && link.url != "~"
+            && !link.url.starts_with("~/");
+        if relative { self.cwd() } else { None }
     }
 
     /// What the last `cwd_state` found, without asking.
@@ -545,6 +580,37 @@ mod tests {
             assert_eq!(pane.cwd().as_deref(), Some("/"), "new tab, refresh first: {refresh_picks_it_up}");
             assert_eq!(pane.os_cwd().as_deref(), Some("/"), "split, refresh first: {refresh_picks_it_up}");
         }
+    }
+
+    /// RV-110: the directory of a living process needs no check, so a check
+    /// that gives no answer must not cost a split the directory the OS gave.
+    #[test]
+    fn a_split_keeps_the_os_directory_when_its_check_gives_no_answer() {
+        /// Ends the worker, so the wait is over as soon as the check is
+        /// reached: a wait that ran out could end before the OS had answered.
+        fn check(_: &str) -> bool {
+            panic!("no answer from this check");
+        }
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", "cd /usr; read x"], &[], (80, 24), (8, 16)).unwrap();
+        let mut pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
+        wait_for_shell_in(&pane, "/usr");
+        pane.dir_check = check;
+        pane.probe_wait = Duration::from_secs(30);
+        report(&mut pane, "/mnt/elsewhere");
+        assert_eq!(pane.os_cwd().as_deref(), Some("/usr"));
+    }
+
+    /// RV-110: a click waits for the directory only when the link needs it.
+    #[test]
+    fn only_a_relative_path_asks_for_the_directory_of_a_link() {
+        let mut pane = patient_pane();
+        report(&mut pane, "/");
+        let link = |url: &str, is_path| Hyperlink { spans: Default::default(), url: url.into(), is_path };
+        for (url, is_path) in [("https://example.com", false), ("/etc/hosts", true), ("~", true), ("~/notes", true)] {
+            assert_eq!(pane.link_cwd(&link(url, is_path)), None, "{url}");
+        }
+        assert_eq!(pane.cwd_waits_asked(), Duration::ZERO);
+        assert_eq!(pane.link_cwd(&link("./notes", true)).as_deref(), Some("/"));
     }
 
     /// New tabs, splits and the title all start from `cwd()`.

@@ -1353,36 +1353,61 @@ pub(super) mod tests {
     struct PrivateBus {
         daemon: std::process::Child,
         address: std::ffi::CString,
-        dir: std::path::PathBuf,
+        /// Removed once `drop` has stopped the daemon.
+        _dir: BusDir,
+    }
+
+    /// The directory of one [`PrivateBus`], removed however `start` ends.
+    struct BusDir(std::path::PathBuf);
+
+    impl BusDir {
+        /// A directory of its own for each start: tests of one process
+        /// share its id and run at the same time.
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir()
+                .join(format!("litty-portal-bus-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for BusDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("{} left behind: {error}", self.0.display());
+            }
+        }
     }
 
     impl PrivateBus {
         fn start() -> Option<Self> {
             use std::io::BufRead;
-            let dir = std::env::temp_dir().join(format!("litty-portal-bus-{}", std::process::id()));
-            std::fs::create_dir(&dir).unwrap();
-            let config = dir.join("bus.conf");
-            std::fs::write(&config, PRIVATE_BUS_CONFIG.replace("DIR", &dir.display().to_string())).unwrap();
+            let dir = BusDir::new();
+            let config = dir.0.join("bus.conf");
+            std::fs::write(&config, PRIVATE_BUS_CONFIG.replace("DIR", &dir.0.display().to_string())).unwrap();
             let spawned = std::process::Command::new("dbus-daemon")
                 .args(["--nofork", "--print-address=1"])
                 .arg(format!("--config-file={}", config.display()))
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn();
-            let mut daemon = match spawned {
+            let daemon = match spawned {
                 Ok(daemon) => daemon,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     eprintln!("dbus-daemon not installed; skipping");
-                    std::fs::remove_dir(&dir).unwrap();
                     return None;
                 }
                 Err(error) => panic!("dbus-daemon did not start: {error}"),
             };
+            // Owned from here on, so that a panic below stops the daemon.
+            let mut bus = Self { daemon, address: Default::default(), _dir: dir };
             let mut line = String::new();
-            let stdout = daemon.stdout.take().unwrap();
+            let stdout = bus.daemon.stdout.take().unwrap();
             std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
-            let address = std::ffi::CString::new(line.trim()).unwrap();
-            Some(Self { daemon, address, dir })
+            bus.address = std::ffi::CString::new(line.trim()).unwrap();
+            Some(bus)
         }
     }
 
@@ -1393,9 +1418,6 @@ pub(super) mod tests {
                 && let Err(error) = self.daemon.kill().and_then(|()| self.daemon.wait().map(drop))
             {
                 eprintln!("dbus-daemon {} left running: {error}", self.daemon.id());
-            }
-            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
-                eprintln!("{} left behind: {error}", self.dir.display());
             }
         }
     }
