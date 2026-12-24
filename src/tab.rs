@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 
 use crate::terminal::grid::{Grid, Hyperlink};
 use crate::terminal::pty::Pty;
-use crate::split::{PaneRect, Rect, SplitNode};
+use crate::split::{find_directional_neighbor, Direction, PaneRect, Rect, SplitNode};
 
 /// Tab and pane ids are unique across windows, so `ChildExit` finds its pane.
 pub fn next_id() -> u64 {
@@ -93,6 +93,44 @@ impl Tab {
         true
     }
 
+    /// Remove a split pane, whether it was closed or its program exited. The
+    /// focus moves only if the pane had it. `total_cols` and `total_rows` size
+    /// the tab, to find the pane's neighbors. The caller closes the whole tab
+    /// instead of removing its last pane.
+    pub(crate) fn remove_pane(&mut self, id: u64, total_cols: usize, total_rows: usize) {
+        let next = (self.active_pane_id == id)
+            .then(|| self.focus_after_closing(id, total_cols, total_rows));
+        self.panes.retain(|p| p.id != id);
+        self.layout.remove_pane(id);
+        if self.zoomed_pane_id == Some(id) {
+            self.zoomed_pane_id = None;
+        }
+        if let Some(next) = next
+            && let Some(pane) = next.and_then(|n| self.pane(n)).or_else(|| self.panes.first())
+        {
+            self.active_pane_id = pane.id;
+        }
+    }
+
+    /// The neighbor above, then left, then the previous (or, for the first, the
+    /// next) pane in layout order, then right, then below.
+    fn focus_after_closing(&self, id: u64, total_cols: usize, total_rows: usize) -> Option<u64> {
+        // The split layout, not `compute_pane_rects`: a zoomed pane covers the
+        // whole tab there and has no neighbors.
+        let mut rects = Vec::with_capacity(self.panes.len());
+        self.layout.compute_rects(Rect { col: 0, row: 0, cols: total_cols, rows: total_rows }, &mut rects);
+        // `compute_rects` lists the panes in layout order.
+        let in_order = rects.iter().position(|r| r.id == id).and_then(|i| {
+            rects.get(if i > 0 { i - 1 } else { 1 }).map(|r| r.id)
+        });
+        let neighbor = |direction| find_directional_neighbor(&rects, id, direction);
+        neighbor(Direction::Up)
+            .or_else(|| neighbor(Direction::Left))
+            .or(in_order)
+            .or_else(|| neighbor(Direction::Right))
+            .or_else(|| neighbor(Direction::Down))
+    }
+
     pub fn active_pane(&self) -> Option<&Pane> {
         self.panes
             .iter()
@@ -172,12 +210,15 @@ pub struct HoveredPaneLink {
 mod tests {
     use super::*;
 
+    fn cat_pane(id: u64) -> Pane {
+        Pane::new(id, Arc::new(Mutex::new(Grid::new(80, 24))),
+            Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap())
+    }
+
     #[test]
     fn pane_selection_follows_identity_and_reveals_hidden_split() {
-        let pane = |id| Pane::new(id, Arc::new(Mutex::new(Grid::new(80, 24))),
-            Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap());
-        let mut tab = Tab::new(10, pane(1));
-        tab.panes.push(pane(2));
+        let mut tab = Tab::new(10, cat_pane(1));
+        tab.panes.push(cat_pane(2));
         tab.layout.split_pane(1, 2, crate::split::SplitDirection::Vertical);
         tab.zoomed_pane_id = Some(2);
         tab.bell = true;
@@ -185,7 +226,7 @@ mod tests {
         assert_eq!(tab.active_pane_id, 1);
         assert_eq!(tab.zoomed_pane_id, None);
         assert!(!tab.bell);
-        let mut tabs = [Tab::new(20, pane(3)), tab];
+        let mut tabs = [Tab::new(20, cat_pane(3)), tab];
         tabs.swap(0, 1);
         assert_eq!(tabs.iter_mut().position(|tab| tab.select_pane(2)), Some(0));
         tabs[0].panes.retain(|pane| pane.id != 2);
@@ -223,5 +264,97 @@ mod tests {
         tab.prepare_render_panes(160, 50, &mut rects, &mut render);
         assert_eq!(render.len(), 2);
         render.clear();
+    }
+
+    /// 1 over 3 on the left, 2 on the right; layout order 1, 3, 2.
+    fn three_panes() -> Tab {
+        use crate::split::SplitDirection::{Horizontal, Vertical};
+        let mut tab = Tab::new(1, cat_pane(1));
+        tab.layout.split_pane(1, 2, Vertical);
+        tab.layout.split_pane(1, 3, Horizontal);
+        tab.panes.push(cat_pane(2));
+        tab.panes.push(cat_pane(3));
+        tab
+    }
+
+    fn assert_panes(tab: &Tab, ids: &[u64]) {
+        let mut in_layout = Vec::new();
+        tab.layout.all_pane_ids(&mut in_layout);
+        assert_eq!(in_layout, ids);
+        assert_eq!(tab.panes.len(), ids.len());
+        assert!(ids.iter().all(|&id| tab.pane(id).is_some()));
+    }
+
+    #[test]
+    fn closing_the_focused_pane_prefers_the_neighbor_to_the_left() {
+        let mut tab = three_panes();
+        tab.active_pane_id = 2;
+        tab.remove_pane(2, 100, 40);
+        // Pane 1, not pane 3 which precedes 2 in layout order.
+        assert_eq!(tab.active_pane_id, 1);
+        assert_panes(&tab, &[1, 3]);
+    }
+
+    #[test]
+    fn closing_the_focused_pane_prefers_the_neighbor_above_in_nested_splits() {
+        use crate::split::SplitDirection::{Horizontal, Vertical};
+        // 1 and 2 side by side over 3.
+        let mut tab = Tab::new(1, cat_pane(1));
+        tab.layout.split_pane(1, 3, Horizontal);
+        tab.layout.split_pane(1, 2, Vertical);
+        tab.panes.push(cat_pane(2));
+        tab.panes.push(cat_pane(3));
+        tab.active_pane_id = 3;
+        tab.remove_pane(3, 100, 40);
+        // Pane 1 above, not pane 2 which precedes 3 in layout order.
+        assert_eq!(tab.active_pane_id, 1);
+        assert_panes(&tab, &[1, 2]);
+    }
+
+    #[test]
+    fn closing_the_first_or_last_pane_in_order_focuses_its_neighbor() {
+        use crate::split::SplitDirection::Vertical;
+        for (closed, focused, left) in [(1, 2, [2, 3]), (3, 2, [1, 2])] {
+            let mut tab = Tab::new(1, cat_pane(1));
+            tab.layout.split_pane(1, 2, Vertical);
+            tab.layout.split_pane(2, 3, Vertical);
+            tab.panes.push(cat_pane(2));
+            tab.panes.push(cat_pane(3));
+            tab.active_pane_id = closed;
+            tab.remove_pane(closed, 100, 40);
+            assert_eq!(tab.active_pane_id, focused, "closing {closed}");
+            assert_panes(&tab, &left);
+        }
+    }
+
+    #[test]
+    fn removing_an_unfocused_pane_keeps_the_focus() {
+        let mut tab = three_panes();
+        tab.active_pane_id = 3;
+        tab.remove_pane(2, 100, 40);
+        assert_eq!(tab.active_pane_id, 3);
+        assert_panes(&tab, &[1, 3]);
+    }
+
+    #[test]
+    fn closing_a_zoomed_pane_focuses_its_neighbor_in_the_split_layout() {
+        let mut tab = three_panes();
+        tab.active_pane_id = 2;
+        tab.zoomed_pane_id = Some(2);
+        tab.remove_pane(2, 100, 40);
+        assert_eq!(tab.active_pane_id, 1);
+        assert_eq!(tab.zoomed_pane_id, None);
+        assert_panes(&tab, &[1, 3]);
+    }
+
+    #[test]
+    fn removing_a_hidden_pane_keeps_the_zoomed_pane() {
+        let mut tab = three_panes();
+        tab.active_pane_id = 3;
+        tab.zoomed_pane_id = Some(3);
+        tab.remove_pane(2, 100, 40);
+        assert_eq!(tab.active_pane_id, 3);
+        assert_eq!(tab.zoomed_pane_id, Some(3));
+        assert_panes(&tab, &[1, 3]);
     }
 }

@@ -40,7 +40,7 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 1 |
-| 8 | Privacy: history and AI | Medium | S–M | 14 | 8 |
+| 8 | Privacy: history and AI | Medium | S–M | 15 | 12 |
 | 9 | Performance guards | Medium | S–M | 4 | 2 |
 | 10 | Structure and small features | Medium | S–M | 5 | 3 |
 | 11 | Low priority | Low | S–M | 50 | 5 |
@@ -226,36 +226,45 @@ was not checked.
 - [x] **RV-80** (Medium, M, run) — when a long conversation was compacted, a
   secret in escaped quotes in the assistant's own reply was sent again.
   Merged 2026-12-23 (#220).
-- [ ] **RV-81** (Low, S, run) — a private key without its end line is sent when
+- [x] **RV-81** (Low, S, run) — a private key without its end line is sent when
   a `[REDACTED:...]` marker follows it (`redact_private_keys`). A key with both
   lines is sent too when such a marker stands between them.
+  Fixed 2026-12-24 (`fix/ai-redaction-gaps`). Nothing left.
 - [x] **RV-84** (Medium, S, run) — a private key is sent without its first line
   when the line limit cuts that line off: the limit comes before the redaction
   (`extract_scrollback_lines`, `src/terminal/grid/prompt.rs:76`), and the rest
   is not recognised.
   Merged 2026-12-23 (#225): in terminal output, an `END ... PRIVATE KEY` line
   without a start counts as a key. The PR lists what is still sent.
-- [ ] **RV-85** (Low, S, run) — the working directory goes into the system prompt
+- [x] **RV-85** (Low, S, run) — the working directory goes into the system prompt
   without redaction, and so do the assistant's earlier replies in a follow-up
   question, while `docs/guide/ai-assistant.md` says that everything sent is
   filtered. Signed reasoning blocks must stay as they are.
-- [ ] **RV-86** (Low, S, run) — a `BEGIN ... PRIVATE KEY` line without an end,
+  Fixed 2026-12-24 (`fix/ai-redaction-gaps`). Left: unsigned
+  `reasoning_content`, which the guide names.
+- [x] **RV-86** (Low, S, run) — a `BEGIN ... PRIVATE KEY` line without an end,
   even one only mentioned in prose, removes the rest of the conversation from
   the summary of a compaction (`redact_private_keys`). The quadratic time noted
   here before is gone since #225: 512 KB of such lines took 23 µs.
+  Fixed 2026-12-24 (`fix/ai-redaction-gaps`). Left: a mention
+  still hides the rest of its own message, and all up to an `END` line that is
+  mentioned later.
 - [ ] **RV-87** (Low, M, run) — ordinary code is replaced without need, so the
   model misses it: `src/token.rs:12:5` in compiler output,
   `let token_count = 12345;`, `secretName:` and
   `automountServiceAccountToken: false` in YAML, and the text between two
   `&'static` after `token:`. Fix: leave numbers, booleans, types and file
   positions alone, without sending more secrets.
-- [ ] **RV-88** (Low, M, run) — secrets in these forms are still sent. Not named
+- [x] **RV-88** (Low, M, run) — secrets in these forms are still sent. Not named
   in the guide: a secret before its key id, `KEY%3Asecret`,
   `$config['password'] = '...'`, `define('DB_PASSWORD', '...')`, triple quotes;
   in a compacted chat also quotes escaped twice, and a name and its value in
   separate blocks. Named there: names with a space (`API KEY = ...`), two joined
   strings that both hold a space, and what follows a literal `\n`, `\r` or `\t`
   in some values. Fix the common ones, name the others in the guide.
+  Fixed 2026-12-24 (`fix/ai-redaction-gaps`). Left, in the
+  guide: joined strings, literal `\n`, `\r` and `\t`, quotes escaped twice, a
+  name and its value in separate blocks, a secret before a GitHub token.
 - [ ] **RV-89** (Medium, S, run) — a private key pasted into a zsh command line
   that is taller than the pane is sent without its first line: zsh hides the
   top of the line, and the command is read from the grid (`full_prompt_input`,
@@ -264,6 +273,14 @@ was not checked.
   in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
   bash and fish were not tried. The guide names it as not covered.
   Dropped 2026-12-23 by the maintainer: not worth the effort.
+- [ ] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
+  a Python type annotation (`password: str = "..."`) and after a bold name in
+  Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
+  An AWS secret is also sent when a named value or another name stands
+  between it and its key id (`token="AKIA... and more" SECRET`,
+  `SECRET aws_access_key_id=AKIA...`). Still to do in the same code: a test
+  that fails when `redact_first` and `redact` are merged in `src/ai/mod.rs`,
+  and the end of a `%3A` value at an encoded line break.
 
 ## 9. Performance guards
 
@@ -284,9 +301,10 @@ was not checked.
 
 ## 10. Structure and small features
 
-- [ ] **RV-26** (Low, S, code) — pane removal exists twice with different
+- [x] **RV-26** (Low, S, code) — pane removal exists twice with different
   focus rules (`src/app/tabs.rs:298`, `src/app/user_event.rs:36`), so closing
   by shortcut and by `exit` focus different panes. Fix: one `Tab::remove_pane`.
+  Fixed 2026-12-24 (`fix/pane-close-focus`). Left: a manual check in the app.
 - [x] **RV-27** (Medium, S) — no bindable `toggle_fullscreen` action, and no
   way to enter full screen from Litty on Linux.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
