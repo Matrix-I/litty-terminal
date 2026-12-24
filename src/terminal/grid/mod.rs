@@ -130,6 +130,9 @@ pub struct Grid {
     /// APC filter state in front of vte (which drops APC strings): 0 ground,
     /// 1 after ESC, 2 inside `ESC _`, 3 ESC inside it.
     apc_state: u8,
+    /// The current APC was cancelled (see `discard_apc`): the rest of it is
+    /// consumed and dropped.
+    apc_discard: bool,
     apc_buf: Vec<u8>,
     apc_start: Option<std::time::Instant>,
 
@@ -278,6 +281,7 @@ impl Grid {
             dcs_start: None,
             graphics: crate::terminal::graphics::Store::default(),
             apc_state: 0,
+            apc_discard: false,
             apc_buf: Vec::new(),
             apc_start: None,
             title: String::new(),
@@ -1031,10 +1035,7 @@ impl Grid {
             && (self.apc_buf.len() & 0x03ff == 0)
             && self.apc_start.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(5))
         {
-            self.apc_state = 0;
-            self.apc_buf.clear();
-            self.apc_buf.shrink_to_fit();
-            self.apc_start = None;
+            self.discard_apc();
         }
 
         match (self.apc_state, b) {
@@ -1059,6 +1060,7 @@ impl Grid {
                 // vte does not see the APC, so must not wait in what it ends.
                 self.end_vte_sequence(parser);
                 self.apc_state = 2;
+                self.apc_discard = false;
                 self.apc_buf.clear();
                 self.apc_start = Some(std::time::Instant::now());
             }
@@ -1086,19 +1088,19 @@ impl Grid {
                 self.apc_start = None;
             }
             (2, _) => {
-                if self.apc_buf.len() < MAX_IMAGE_STRING {
+                if self.apc_discard {
+                } else if self.apc_buf.len() < MAX_IMAGE_STRING {
                     self.apc_buf.push(b);
                 } else {
-                    self.apc_state = 0;
-                    self.apc_buf.clear();
-                    self.apc_buf.shrink_to_fit();
-                    self.apc_start = None;
+                    self.discard_apc();
                 }
             }
             (_, b'\\') => {
                 self.apc_state = 0;
                 self.apc_start = None;
-                self.apc_dispatch();
+                if !self.apc_discard {
+                    self.apc_dispatch();
+                }
             }
             // Any other ESC sequence ends the string unfinished.
             (_, _) => {
@@ -1109,6 +1111,17 @@ impl Grid {
                 self.feed_byte(parser, b);
             }
         }
+    }
+
+    /// Cancel the APC being collected. The state stays, so that what is left of
+    /// the string is not printed; as for an OSC, any `ESC` still ends it. Its
+    /// chunked transfer goes with it: what follows would not be its rest.
+    fn discard_apc(&mut self) {
+        self.apc_discard = true;
+        self.apc_buf.clear();
+        self.apc_buf.shrink_to_fit();
+        self.apc_start = None;
+        self.graphics.abandon_transfer();
     }
 
     /// Give vte the `ESC` that `feed_byte` holds back and cancel its escape

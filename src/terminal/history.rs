@@ -73,7 +73,10 @@ pub enum DeletionNotice {
     NotFound,
     /// A history file that deletions do not touch still holds the command.
     StillElsewhere,
-    /// Several deletions: one left `NotFound`, another `StillElsewhere`.
+    /// The history file of the running shell still holds the command: it is a link
+    /// to another shell's file, which deletions do not touch.
+    LinkedElsewhere,
+    /// Several deletions with different outcomes.
     Both,
 }
 
@@ -92,6 +95,7 @@ impl DeletionNotice {
         match self {
             DeletionNotice::NotFound => "Not found in the files Litty reads; your shell may save it",
             DeletionNotice::StillElsewhere => "Another history file still has deleted commands",
+            DeletionNotice::LinkedElsewhere => "Still in your history file: it links to another shell's",
             DeletionNotice::Both => "Some deleted commands are still in a file or may be saved",
         }
     }
@@ -346,19 +350,19 @@ impl HistoryWorker {
 
     #[cfg(test)]
     fn start_with(wake: Arc<dyn Fn() + Send + Sync>, discover: impl Fn() -> Vec<PathBuf> + Send + 'static, deletion_files: impl Fn() -> Vec<PathBuf> + Send + 'static) -> std::io::Result<Self> {
-        Ok(Self::client(Self::spawn_service(discover, deletion_files)?, wake))
+        Ok(Self::client(Self::spawn_service(discover, move || DeletionFiles { edit: deletion_files(), ..Default::default() })?, wake))
     }
 
     fn spawn_service(
         discover: impl Fn() -> Vec<PathBuf> + Send + 'static,
-        deletion_files: impl Fn() -> Vec<PathBuf> + Send + 'static,
+        deletion_files: impl Fn() -> DeletionFiles + Send + 'static,
     ) -> std::io::Result<SyncSender<HistoryOperation>> {
         Self::spawn_service_using(discover, deletion_files, |work| std::thread::Builder::new().name("litty-history".into()).stack_size(128 * 1024).spawn(work).map(|_| ()))
     }
 
     fn spawn_service_using(
         discover: impl Fn() -> Vec<PathBuf> + Send + 'static,
-        deletion_files: impl Fn() -> Vec<PathBuf> + Send + 'static,
+        deletion_files: impl Fn() -> DeletionFiles + Send + 'static,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> std::io::Result<SyncSender<HistoryOperation>> {
         let (requests, rx) = mpsc::sync_channel::<HistoryOperation>(HISTORY_QUEUE_CAPACITY);
@@ -369,7 +373,7 @@ impl HistoryWorker {
                     HistoryRequest::Reload(revision) => HistoryResult::Reload(revision, load_history(discover(), &mut cache).map_err(|_| ())),
                     HistoryRequest::Delete(command) => {
                         cache = None;
-                        HistoryResult::Delete(delete_command(&command, &deletion_files(), &discover).map_err(|error| deletion_error_text(&error)))
+                        HistoryResult::Delete(delete_command(&command, deletion_files(), &discover).map_err(|error| deletion_error_text(&error)))
                     }
                 };
                 if operation.results.send(result).is_ok() { (operation.wake)(); }
@@ -743,17 +747,38 @@ fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Option<Vec<u8>
     Some(out)
 }
 
-/// Remove `cmd` from `targets`, then look for it in the other `discover`ed files,
-/// which are only read. One that is missing or unreadable does not count as
-/// holding the command.
-fn delete_command(cmd: &str, targets: &[PathBuf], discover: impl Fn() -> Vec<PathBuf>) -> std::io::Result<Option<DeletionNotice>> {
+/// The files the running shell keeps its history in.
+#[derive(Debug, Default)]
+struct DeletionFiles {
+    /// The ones a deletion rewrites.
+    edit: Vec<PathBuf>,
+    /// Links to the file of another shell: only read.
+    linked: Vec<PathBuf>,
+    /// Why it is not known whose one more file is. Its path is not kept: the
+    /// deletion fails, also if the file can be read by then.
+    unknown: Option<std::io::Error>,
+}
+
+/// Remove `cmd` from the files to edit, then look for it in the linked ones and
+/// the other `discover`ed ones, which are only read. One of the latter that is
+/// missing or unreadable does not count as holding the command.
+fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>) -> std::io::Result<Option<DeletionNotice>> {
     let mut removed = false;
-    for path in targets {
+    for path in &files.edit {
         removed |= remove_command_from_file(path, cmd)?;
     }
-    let still_elsewhere = discover().iter().filter(|path| !targets.contains(path))
+    let mut still_linked = false;
+    for path in &files.linked {
+        still_linked |= strip_command_entries(path, &std::fs::read(path)?, cmd).is_some();
+    }
+    if let Some(error) = files.unknown {
+        return Err(error);
+    }
+    let still_elsewhere = discover().iter().filter(|path| !files.edit.contains(path))
         .any(|path| std::fs::read(path).is_ok_and(|bytes| strip_command_entries(path, &bytes, cmd).is_some()));
-    Ok(if still_elsewhere {
+    Ok(if still_linked {
+        Some(DeletionNotice::LinkedElsewhere)
+    } else if still_elsewhere {
         Some(DeletionNotice::StillElsewhere)
     } else if removed {
         None
@@ -844,27 +869,35 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
 /// Whether `shell` keeps its history in `path` when `$HISTFILE` names it. The
 /// variable can be inherited from another shell, so the shell must be one that
 /// uses it, and neither the path nor the file it leads to may name only others.
-fn is_own_histfile(shell: &str, path: &Path, home: &Path) -> bool {
+fn is_own_histfile(shell: &str, path: &Path, home: &Path) -> std::io::Result<bool> {
+    // ksh93 and mksh write only a binary file, which the deletion then refuses
+    // and reports. A text file is another shell's, whatever its name.
+    let writes_binary = Path::new(shell).file_name().is_some_and(|name| name == "ksh93" || name == "mksh");
+    Ok(match histfile_name_of(shell, path, home) {
+        Some(shell) => (!writes_binary || has_binary_ksh_history(path)?) && leads_to_file_of(shell, path, home)?,
+        None => false,
+    })
+}
+
+/// The name `is_named_for` knows `shell` by, if `shell` uses `$HISTFILE` and
+/// `path` as written does not name only others.
+fn histfile_name_of(shell: &str, path: &Path, home: &Path) -> Option<&'static str> {
     let shell = match Path::new(shell).file_name().and_then(std::ffi::OsStr::to_str) {
         Some("zsh") => "zsh",
         Some("bash" | "rbash") => "bash",
         Some("sh") => "sh",
-        Some("ksh") => "ksh",
-        // These write only a binary file, which the deletion then refuses and
-        // reports. A text file is another shell's, whatever its name.
-        Some("ksh93" | "mksh") if has_binary_ksh_history(path) => "ksh",
-        _ => return false,
+        Some("ksh" | "ksh93" | "mksh") => "ksh",
+        _ => return None,
     };
-    is_named_for(shell, path, home) && leads_to_file_of(shell, path, home)
+    is_named_for(shell, path, home).then_some(shell)
 }
 
 /// Whether a deletion from `path` would edit a file of `shell`: it rewrites the
 /// one a symlink leads to, which can be another shell's whatever the link is called.
-fn leads_to_file_of(shell: &str, path: &Path, home: &Path) -> bool {
-    // What does not resolve cannot be edited either (`remove_command_from_file`).
-    let Ok(real) = std::fs::canonicalize(path) else { return true };
+fn leads_to_file_of(shell: &str, path: &Path, home: &Path) -> std::io::Result<bool> {
+    let real = std::fs::canonicalize(path)?;
     let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
-    is_named_for(shell, &real, &home)
+    Ok(is_named_for(shell, &real, &home))
 }
 
 /// Whether `path` names `shell` or no shell at all. The file name and its
@@ -896,49 +929,64 @@ fn is_named_for(shell: &str, path: &Path, home: &Path) -> bool {
     named.is_empty() || named.contains(&shell)
 }
 
-/// `is_binary_ksh_history` for a file; an unreadable one is not.
-fn has_binary_ksh_history(path: &Path) -> bool {
-    let mut magic = [0; 2];
-    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && is_binary_ksh_history(&magic)
+/// `is_binary_ksh_history` for a file.
+fn has_binary_ksh_history(path: &Path) -> std::io::Result<bool> {
+    let mut magic = Vec::with_capacity(2);
+    std::fs::File::open(path)?.take(2).read_to_end(&mut magic)?;
+    Ok(is_binary_ksh_history(&magic))
 }
 
-/// The history files deletions may edit: an existing `$HISTFILE` that is the
-/// running shell's own (`is_own_histfile`), else the default ones that shell
-/// writes, unless they are links to another shell's. Empty when it has none yet
-/// or is one Litty does not know (e.g. nushell): another shell's file is never a
-/// substitute.
-fn active_shell_history_files() -> Vec<PathBuf> {
+/// Whether there is a file at `path`, or an error other than its absence hides
+/// it: that one must be reported, not taken for "no history yet".
+fn may_exist(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    std::fs::metadata(path).map_or_else(|error| !matches!(error.kind(), NotFound | NotADirectory), |_| true)
+}
+
+/// The history files of the running shell: an existing `$HISTFILE` that is its
+/// own (`is_own_histfile`), else the default ones it writes. Those that are links
+/// to another shell's file are not edited. Empty when it has none yet or is one
+/// Litty does not know (e.g. nushell): another shell's file is never a substitute.
+fn active_shell_history_files() -> DeletionFiles {
     let shell = crate::terminal::pty::running_shell().unwrap_or_default();
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    if let Ok(histfile) = std::env::var("HISTFILE") {
-        let p = PathBuf::from(histfile.trim());
-        if !histfile.trim().is_empty() && p.exists() && is_own_histfile(&shell, &p, home.as_deref().unwrap_or(Path::new(""))) {
-            return vec![p];
-        }
-    }
-    let Some(h) = home else { return Vec::new(); };
-    let mut files = Vec::new();
-    if shell.ends_with("zsh") {
-        let p = h.join(".zsh_history");
-        if p.exists() && leads_to_file_of("zsh", &p, &h) {
-            files.push(p);
-        }
-    } else if shell.ends_with("fish") {
-        let p = h.join(".local/share/fish/fish_history");
-        if p.exists() && leads_to_file_of("fish", &p, &h) {
-            files.push(p);
-        }
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            let p2 = PathBuf::from(xdg).join("fish/fish_history");
-            if p2.exists() && !files.contains(&p2) && leads_to_file_of("fish", &p2, &h) {
-                files.push(p2);
+    let var = |name| std::env::var(name).ok();
+    history_files_of(&shell, var("HISTFILE"), var("HOME").map(PathBuf::from), var("XDG_DATA_HOME"))
+}
+
+/// `active_shell_history_files` for `shell` and the variables it depends on.
+fn history_files_of(shell: &str, histfile: Option<String>, home: Option<PathBuf>, xdg_data: Option<String>) -> DeletionFiles {
+    if let Some(histfile) = histfile {
+        let blank = histfile.trim().is_empty();
+        let p = PathBuf::from(histfile);
+        if !blank && may_exist(&p) {
+            match is_own_histfile(shell, &p, home.as_deref().unwrap_or(Path::new(""))) {
+                Ok(true) => return DeletionFiles { edit: vec![p], ..Default::default() },
+                Ok(false) => {}
+                Err(error) => return DeletionFiles { unknown: Some(error), ..Default::default() },
             }
         }
-    } else if shell.ends_with("bash") {
-        let p = h.join(".bash_history");
-        if p.exists() && leads_to_file_of("bash", &p, &h) {
-            files.push(p);
+    }
+    let mut files = DeletionFiles::default();
+    let Some(h) = home else { return files; };
+    let mut add = |shell: &str, p: PathBuf| {
+        if may_exist(&p) {
+            let list = match leads_to_file_of(shell, &p, &h) {
+                Ok(true) => &mut files.edit,
+                Ok(false) => &mut files.linked,
+                Err(error) => { files.unknown = Some(error); return; }
+            };
+            if !list.contains(&p) { list.push(p); }
         }
+    };
+    if shell.ends_with("zsh") {
+        add("zsh", h.join(".zsh_history"));
+    } else if shell.ends_with("fish") {
+        add("fish", h.join(".local/share/fish/fish_history"));
+        if let Some(xdg) = xdg_data {
+            add("fish", PathBuf::from(xdg).join("fish/fish_history"));
+        }
+    } else if shell.ends_with("bash") {
+        add("bash", h.join(".bash_history"));
     }
     files
 }
@@ -1419,7 +1467,7 @@ mod tests {
 
     #[test]
     fn closing_a_client_with_a_full_reply_queue_does_not_strand_the_service() {
-        let requests = HistoryWorker::spawn_service(Vec::new, Vec::new).unwrap();
+        let requests = HistoryWorker::spawn_service(Vec::new, DeletionFiles::default).unwrap();
         let first = HistoryWorker::client(requests.clone(), Arc::new(|| {}));
         for revision in 0..=HISTORY_QUEUE_CAPACITY {
             requests.send(HistoryOperation { request: HistoryRequest::Reload(revision as u64), results: first.reply.clone(), wake: first.wake.clone() }).unwrap();
@@ -1440,7 +1488,7 @@ mod tests {
         let requests = HistoryWorker::spawn_service(move || {
             assert_ne!(std::thread::current().id(), caller);
             vec![read_path.clone()]
-        }, move || vec![delete_path.clone()]).unwrap();
+        }, move || DeletionFiles { edit: vec![delete_path.clone()], ..Default::default() }).unwrap();
         let mut first = HistoryStore::new();
         let mut second = HistoryStore::new();
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = wake_tx.send(()); });
@@ -1604,13 +1652,17 @@ mod tests {
     fn deletion_texts_say_only_what_litty_knows() {
         assert_eq!(DeletionNotice::StillElsewhere.text(), "Another history file still has deleted commands");
         assert_eq!(DeletionNotice::NotFound.text(), "Not found in the files Litty reads; your shell may save it");
+        assert_eq!(DeletionNotice::LinkedElsewhere.text(), "Still in your history file: it links to another shell's");
         assert_eq!(DeletionNotice::Both.text(), "Some deleted commands are still in a file or may be saved");
     }
 
     #[test]
     fn deletion_outcomes_merge_without_hiding_one() {
-        use DeletionNotice::{Both, NotFound, StillElsewhere};
+        use DeletionNotice::{Both, LinkedElsewhere, NotFound, StillElsewhere};
         let cases = [
+            ([Some(LinkedElsewhere), Some(NotFound)], Some(Both)),
+            ([Some(StillElsewhere), Some(LinkedElsewhere)], Some(Both)),
+            ([None, Some(LinkedElsewhere)], Some(LinkedElsewhere)),
             ([Some(StillElsewhere), Some(NotFound)], Some(Both)),
             ([Some(NotFound), Some(StillElsewhere)], Some(Both)),
             ([Some(StillElsewhere), Some(StillElsewhere)], Some(StillElsewhere)),
@@ -1934,7 +1986,7 @@ mod tests {
         let running = documented_fallback_shell();
         // The AI context names this shell too (`app::ai_bridge`).
         assert_eq!(crate::terminal::pty::running_shell().as_deref(), Some(running.as_str()));
-        assert_eq!(active_shell_history_files(), Vec::from_iter(history_file_of(&home, &running)), "running shell {running}");
+        assert_eq!(active_shell_history_files().edit, Vec::from_iter(history_file_of(&home, &running)), "running shell {running}");
         let histfile = home.join("custom_history");
         assert_eq!(is_zsh_history(&histfile), running.ends_with("zsh"), "HISTFILE format for running shell {running}");
         std::fs::write(home.with_extension("ran"), b"").unwrap();
@@ -1985,7 +2037,7 @@ mod tests {
         wake_rx.recv().unwrap();
         store.poll();
         let report = store.take_error().or(store.take_notice().map(DeletionNotice::text));
-        assert_eq!(active_shell_history_files(), Vec::from_iter(std::env::var_os("LITTY_DELETION_TARGET").map(PathBuf::from)));
+        assert_eq!(active_shell_history_files().edit, Vec::from_iter(std::env::var_os("LITTY_DELETION_TARGET").map(PathBuf::from)));
         std::fs::write(marker, report.unwrap_or("")).unwrap();
     }
 
@@ -2095,6 +2147,25 @@ mod tests {
     /// The format of `writehistline` in mksh's `histrap.c`: `0xFF`, a number, the command.
     const MKSH_HISTORY: &[u8] = b"\xAB\xCD\xFF\0\0\0\x01for i in 1; do\necho hi\ndone\0\xFF\0\0\0\x02pwd\0";
 
+    /// Shells take the variable as it is: `.histfile ` is another file.
+    #[test]
+    fn blanks_around_histfile_are_part_of_its_name() {
+        const CONTENT: &[u8] = b"echo hi\npwd\n";
+        let trimmed = temp_history(".histfile", CONTENT);
+        let home = trimmed.parent().unwrap();
+        let histfile = home.join(".histfile ");
+        let (passed, notice) = delete_in_child("/bin/zsh", home, &histfile, None);
+        assert_eq!(std::fs::read(&trimmed).unwrap(), CONTENT, "a file the shell does not use");
+        assert!(passed);
+        assert_eq!(notice.as_deref(), Some(DeletionNotice::NotFound.text()));
+        std::fs::write(&histfile, CONTENT).unwrap();
+        let (passed, notice) = delete_in_child("/bin/zsh", home, &histfile, Some(&histfile));
+        assert!(passed);
+        assert_eq!(notice.as_deref(), Some(""));
+        assert_eq!(std::fs::read(&histfile).unwrap(), b"pwd\n");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn a_binary_ksh_history_is_refused_and_the_reason_is_reported() {
         let refused = deletion_error_text(&std::io::ErrorKind::InvalidData.into());
@@ -2144,7 +2215,11 @@ mod tests {
                 std::os::unix::fs::symlink(&file, &link).unwrap();
                 let (passed, report) = delete_in_child(shell, home, &home.join(histfile), own.then_some(&link));
                 let content = std::fs::read(&file).unwrap();
-                let expected = if own { (&b"pwd\n"[..], "") } else { (CONTENT, DeletionNotice::StillElsewhere.text()) };
+                let expected = if own { (&b"pwd\n"[..], "") } else {
+                    // Only a default file is the shell's although it links elsewhere.
+                    let notice = if link.ends_with(".histfile") { DeletionNotice::StillElsewhere } else { DeletionNotice::LinkedElsewhere };
+                    (CONTENT, notice.text())
+                };
                 if !passed || (&content[..], report.as_deref()) != (expected.0, Some(expected.1)) {
                     wrong.push(format!("{shell}, HISTFILE={histfile}: {} -> {}, own: {own}, edited: {}",
                         link.strip_prefix(home).unwrap().display(), file.strip_prefix(home).unwrap().display(), content != CONTENT));
@@ -2154,6 +2229,58 @@ mod tests {
             }
         }
         assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_history_file_that_cannot_be_read_is_an_error() {
+        let failed = deletion_error_text(&std::io::Error::other("any"));
+        // A directory and a link to itself fail to read for root as well.
+        let cases = [
+            ("/bin/zsh", ".zsh_history", ".config/bash/history", "missing"),
+            ("/bin/bash", ".bash_history", ".zsh/history", "missing"),
+            ("/bin/zsh", ".zsh_history", ".zsh_history", "missing"),
+            ("/bin/ksh93", ".sh_history", ".ksh/history", ".sh_history"),
+            ("/bin/mksh", ".histfile", "history", ".histfile"),
+            ("/bin/mksh", ".histfile", ".histfile", ".histfile"),
+        ];
+        for (shell, link, leads_to, histfile) in cases {
+            let marker = temp_history("unused", b"");
+            let home = marker.parent().unwrap();
+            let (link, leads_to) = (home.join(link), home.join(leads_to));
+            if link != leads_to { std::fs::create_dir_all(&leads_to).unwrap(); }
+            std::os::unix::fs::symlink(&leads_to, &link).unwrap();
+            let (passed, report) = delete_in_child(shell, home, &home.join(histfile), None);
+            let case = format!("{shell}: {} -> {}", link.display(), leads_to.display());
+            assert_eq!(report.as_deref(), Some(failed), "{case}");
+            assert!(passed, "{case}: child failed");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    /// The file can be read again when the deletion looks for the command, but by
+    /// then nobody knows whose it is.
+    #[test]
+    fn a_file_that_could_not_be_judged_is_never_edited() {
+        const CONTENT: &[u8] = b"echo hi\npwd\n";
+        for (shell, name, histfile) in [
+            ("/bin/ksh93", ".sh_history", true),
+            ("/bin/mksh", ".histfile", true),
+            ("/bin/zsh", ".histfile", true),
+            ("/bin/zsh", ".zsh_history", false),
+            ("/bin/bash", ".bash_history", false),
+        ] {
+            let marker = temp_history("unused", b"");
+            let home = marker.parent().unwrap();
+            let path = home.join(name);
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+            let files = history_files_of(shell, histfile.then(|| path.to_str().unwrap().to_string()), Some(home.to_owned()), None);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, CONTENT).unwrap();
+            let result = delete_command("echo hi", files, Vec::new);
+            assert_eq!(std::fs::read(&path).unwrap(), CONTENT, "{shell}, {name}");
+            assert!(result.is_err(), "{shell}, {name}: {result:?}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     /// `/var` is a symlink on macOS, and a home directory can be one anywhere.
@@ -2186,7 +2313,7 @@ mod tests {
             // Without HOME every directory counts: when in doubt, no edit.
             ("/bin/bash", "", "/home/fish/.cache/history", false),
         ] {
-            assert_eq!(is_own_histfile(shell, Path::new(path), Path::new(home)), own, "{shell}, HOME={home}, {path}");
+            assert_eq!(histfile_name_of(shell, Path::new(path), Path::new(home)).is_some(), own, "{shell}, HOME={home}, {path}");
         }
     }
 
@@ -2210,9 +2337,9 @@ mod tests {
             ("/bin/bash", "/home/u/.local/share/fish/x/history", false),
             ("/bin/zsh", "/home/u/.zsh/bash/x/history", false),
             ("/bin/bash", "/etc/zsh/cache/history", false),
-            // Their file is binary; one that is missing or text is not theirs.
-            ("/bin/ksh93", "/home/u/.sh_history", false),
-            ("/bin/mksh", "/home/u/.histfile", false),
+            // Whether the file is binary is checked as well (`is_own_histfile`).
+            ("/bin/ksh93", "/home/u/.sh_history", true),
+            ("/bin/mksh", "/home/u/.bash_history", false),
             ("/bin/zsh", "/home/u/.histfile", true),
             ("/bin/bash", "/home/u/.histfile", true),
             ("/bin/sh", "/home/u/.histfile", true),
@@ -2249,7 +2376,7 @@ mod tests {
             ("/opt/homebrew/bin/nu", "/home/u/.histfile", false),
             ("", "/home/u/.histfile", false),
         ];
-        let wrong: Vec<_> = cases.into_iter().filter(|(shell, path, own)| is_own_histfile(shell, Path::new(path), Path::new("/home/u")) != *own).collect();
+        let wrong: Vec<_> = cases.into_iter().filter(|(shell, path, own)| histfile_name_of(shell, Path::new(path), Path::new("/home/u")).is_some() != *own).collect();
         assert_eq!(wrong, [], "(shell, HISTFILE, expected)");
     }
 
