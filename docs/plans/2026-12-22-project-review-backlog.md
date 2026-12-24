@@ -316,11 +316,15 @@ was not checked.
   in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
   bash and fish were not tried. The guide names it as not covered.
   Dropped 2026-12-23 by the maintainer: not worth the effort.
-- [ ] **RV-130** (Low, S, code) — fish can have two history files (under
+- [x] **RV-130** (Low, S, code) — fish can have two history files (under
   `$HOME` and `$XDG_DATA_HOME`). When a read error hides whose one of them is,
   a deletion edits the other and then says "Unable to save", although the
   entry left that file (`delete_command` returns `unknown` after the edits;
   `history_files_of`, `src/terminal/history.rs`).
+  Fixed 2026-12-24 (`fix/history-small`): when an error follows after the command
+  left one file, the alert says that, and that another file may still have it.
+  Left: a file that is not the running shell's and cannot be read is not
+  mentioned.
 - [ ] **RV-131** (Low, S-M, code) — ksh93 entries in the history popup start
   with NUL bytes and a record of several lines is split: the file is read line
   by line (`parse_history_file_dedup`, `split_line_entries`,

@@ -373,7 +373,7 @@ impl HistoryWorker {
                     HistoryRequest::Reload(revision) => HistoryResult::Reload(revision, load_history(discover(), &mut cache).map_err(|_| ())),
                     HistoryRequest::Delete(command) => {
                         cache = None;
-                        HistoryResult::Delete(delete_command(&command, deletion_files(), &discover).map_err(|error| deletion_error_text(&error)))
+                        HistoryResult::Delete(delete_command(&command, deletion_files(), &discover))
                     }
                 };
                 if operation.results.send(result).is_ok() { (operation.wake)(); }
@@ -761,11 +761,20 @@ struct DeletionFiles {
 
 /// Remove `cmd` from the files to edit, then look for it in the linked ones and
 /// the other `discover`ed ones, which are only read. One of the latter that is
-/// missing or unreadable does not count as holding the command.
-fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>) -> std::io::Result<Option<DeletionNotice>> {
+/// missing or unreadable does not count as holding the command. The error is the
+/// text to show.
+fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>) -> Result<Option<DeletionNotice>, &'static str> {
     let mut removed = false;
+    delete_and_look(cmd, files, discover, &mut removed).map_err(|error| {
+        if removed { PARTLY_DELETED } else { deletion_error_text(&error) }
+    })
+}
+
+/// `delete_command`; `removed` is set once the command has left a file, also when
+/// another one fails after that.
+fn delete_and_look(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>, removed: &mut bool) -> std::io::Result<Option<DeletionNotice>> {
     for path in &files.edit {
-        removed |= remove_command_from_file(path, cmd)?;
+        *removed |= remove_command_from_file(path, cmd)?;
     }
     let mut still_linked = false;
     for path in &files.linked {
@@ -780,12 +789,15 @@ fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<Pa
         Some(DeletionNotice::LinkedElsewhere)
     } else if still_elsewhere {
         Some(DeletionNotice::StillElsewhere)
-    } else if removed {
+    } else if *removed {
         None
     } else {
         Some(DeletionNotice::NotFound)
     })
 }
+
+/// The error of a deletion that failed after the command left one file.
+const PARTLY_DELETED: &str = "Deleted from one history file. Another one could not be read or changed and may still have the command.";
 
 /// Never names the command: it may be a password.
 fn deletion_error_text(error: &std::io::Error) -> &'static str {
@@ -2281,6 +2293,53 @@ mod tests {
             assert!(result.is_err(), "{shell}, {name}: {result:?}");
             std::fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    /// fish can have a file under `$HOME` and one under `$XDG_DATA_HOME`. The
+    /// deletion must not sound undone when one of them no longer has the entry,
+    /// nor complete when the other could not be read or changed.
+    #[test]
+    fn a_deletion_from_only_one_of_two_files_says_so() {
+        const CONTENT: &[u8] = b"- cmd: echo hi\n  when: 1\n- cmd: pwd\n  when: 2\n";
+        const KEPT: &[u8] = b"- cmd: pwd\n  when: 2\n";
+        #[derive(Debug)]
+        enum Broken { LoopHome, LoopXdg, DirectoryXdg, BinaryXdg, UnreadableLinkXdg }
+        use Broken::*;
+        for (broken, held, expected) in [
+            (LoopHome, true, PARTLY_DELETED),
+            (LoopXdg, true, PARTLY_DELETED),
+            (DirectoryXdg, true, PARTLY_DELETED),
+            (BinaryXdg, true, PARTLY_DELETED),
+            (UnreadableLinkXdg, true, PARTLY_DELETED),
+            // Nothing left the readable file, so nothing was deleted.
+            (LoopHome, false, deletion_error_text(&std::io::Error::other("any"))),
+            (LoopXdg, false, deletion_error_text(&std::io::Error::other("any"))),
+        ] {
+            let case = format!("{broken:?}, in the good file: {held}");
+            let marker = temp_history("unused", b"");
+            let home = marker.parent().unwrap();
+            let in_home = home.join(".local/share/fish/fish_history");
+            let in_xdg = home.join("xdg/fish/fish_history");
+            for file in [&in_home, &in_xdg] { std::fs::create_dir_all(file.parent().unwrap()).unwrap(); }
+            let (good, bad) = if matches!(broken, LoopHome) { (&in_xdg, &in_home) } else { (&in_home, &in_xdg) };
+            std::fs::write(good, if held { CONTENT } else { KEPT }).unwrap();
+            match broken {
+                LoopHome | LoopXdg => std::os::unix::fs::symlink(bad, bad).unwrap(),
+                DirectoryXdg => std::fs::create_dir(bad).unwrap(),
+                BinaryXdg => std::fs::write(bad, KSH93_HISTORY).unwrap(),
+                UnreadableLinkXdg => {
+                    let other = home.join("bash/history");
+                    std::fs::create_dir_all(&other).unwrap();
+                    std::os::unix::fs::symlink(&other, bad).unwrap();
+                }
+            }
+            let xdg = home.join("xdg").to_str().unwrap().to_string();
+            let files = history_files_of("/usr/bin/fish", None, Some(home.to_owned()), Some(xdg));
+            assert_eq!(delete_command("echo hi", files, Vec::new), Err(expected), "{case}");
+            assert_eq!(std::fs::read(good).unwrap(), KEPT, "{case}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+        assert!(!PARTLY_DELETED.contains("Unable to save") && PARTLY_DELETED.contains("may still have"));
     }
 
     /// `/var` is a symlink on macOS, and a home directory can be one anywhere.
