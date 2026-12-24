@@ -300,7 +300,7 @@ was not checked.
   in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
   bash and fish were not tried. The guide names it as not covered.
   Dropped 2026-12-23 by the maintainer: not worth the effort.
-- [ ] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
+- [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
   An AWS secret is also sent when a named value or another name stands
@@ -308,6 +308,10 @@ was not checked.
   `SECRET aws_access_key_id=AKIA...`). Still to do in the same code: a test
   that fails when `redact_first` and `redact` are merged in `src/ai/mod.rs`,
   and the end of a `%3A` value at an encoded line break.
+  Fixed 2026-12-24 (`fix/redact-precision`). Left, in the guide: a value in a
+  fenced code block below its name, and one joined to a bold name
+  (`**password**:...`). The test covers the merge in `redact_whole`; for the one
+  in `redact_texts` a random search of 500,000 commands found no difference.
 
 ## 9. Performance guards
 
