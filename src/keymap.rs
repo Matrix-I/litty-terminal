@@ -1052,11 +1052,28 @@ fn kitty_code(k: &KittyKey) -> Option<KittyCode> {
 /// Marks are not alphabetic, so the blocks of those that letter keys type are
 /// named: combining diacritics (Osage, Syriac), Pahawh Hmong and Wancho tones.
 fn is_non_latin(key: &Key) -> bool {
-    let other_script = |c: char| {
-        matches!(c, '\u{2bc}' | '\u{300}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}' | '\u{16b30}'..='\u{16b36}' | '\u{1e2ec}'..='\u{1e2ef}')
-            || (c >= '\u{2c00}' && c.is_alphabetic())
+    matches!(key, Key::Character(s) if !s.is_empty() && s.chars().all(is_other_script))
+}
+
+fn is_other_script(c: char) -> bool {
+    matches!(c, '\u{2bc}' | '\u{300}'..='\u{1dff}' | '\u{1f00}'..='\u{1fff}' | '\u{16b30}'..='\u{16b36}' | '\u{1e2ec}'..='\u{1e2ef}')
+        || (c >= '\u{2c00}' && c.is_alphabetic())
+}
+
+/// The letter of a key that types ASCII punctuation in a non-Latin layout
+/// (Greek `Q` types `;`), where the backend tells the layout: the first
+/// layout's letter, else the US one. Only on a US letter position, as other
+/// keys have no letter to stand for.
+fn script_punctuation_letter(ev: &KeyInput) -> Option<char> {
+    ev.layout_c.filter(|&c| is_other_script(c))?;
+    let Key::Character(typed) = &ev.logical else { return None };
+    single_char(typed).filter(char::is_ascii_punctuation)?;
+    let us = us_layout_char(ev.physical.code()?).filter(char::is_ascii_alphabetic)?;
+    let first = match &ev.unshifted {
+        Key::Character(s) => single_char(s).filter(char::is_ascii_alphabetic),
+        _ => None,
     };
-    matches!(key, Key::Character(s) if !s.is_empty() && s.chars().all(other_script))
+    Some(first.unwrap_or(us))
 }
 
 /// The letter a Ctrl press means when its key types ASCII punctuation or nothing
@@ -1080,12 +1097,13 @@ fn ctrl_letter(ev: &KeyInput) -> Option<char> {
 /// The event's own Latin character wins (Linux reports the first layout's, AppKit
 /// a letter with Cmd held), so a Dvorak user keeps their letters; else the US
 /// position. Punctuation the layout types with Shift says nothing about the key.
-/// With Ctrl, the layout's control code comes first (see `ctrl_letter`).
+/// With Ctrl, the layout's control code comes first (see `ctrl_letter`); then a
+/// punctuation key of a layout the backend names (see `script_punctuation_letter`).
 pub fn latin_chord(ev: &KeyInput, m: Mods) -> Option<KeyInput> {
     if !m.ctrl && !m.sup {
         return None;
     }
-    let letter = if m.ctrl { ctrl_letter(ev) } else { None };
+    let letter = if m.ctrl { ctrl_letter(ev) } else { None }.or_else(|| script_punctuation_letter(ev));
     let (logical, unshifted) = (is_non_latin(&ev.logical), letter.is_some() || is_non_latin(&ev.unshifted));
     if !logical && !unshifted {
         return None;
@@ -1199,6 +1217,7 @@ mod tests {
             pressed: true,
             repeat: false,
             composed: false,
+            layout_c: None,
         }
     }
 
@@ -1254,6 +1273,27 @@ mod tests {
         ] {
             assert_eq!(keys(&typed(code, mark, mark)), Some((ch(us), ch(us))), "{what}");
         }
+    }
+
+    #[test]
+    fn a_non_latin_layouts_punctuation_on_a_letter_key_is_that_letter() {
+        let keys = |ev: &KeyInput, m| latin_chord(ev, m).map(|k| (k.logical, k.unshifted));
+        let on = |c: char, code, key: &str, unshifted: &str| KeyInput { layout_c: Some(c), ..typed(code, key, unshifted) };
+        let both = |c: &str| Some((ch(c), ch(c)));
+        let greek = '\u{3c8}';
+        assert_eq!(keys(&on(greek, KeyCode::KeyQ, ";", ";"), CTRL), both("q"), "Greek alone");
+        assert_eq!(keys(&on(greek, KeyCode::KeyQ, ":", ";"), CTRL_SHIFT), Some((ch("Q"), ch("q"))), "Shift");
+        assert_eq!(keys(&on('\u{5d1}', KeyCode::KeyW, "'", "w"), CTRL), both("w"), "us,il");
+        assert_eq!(keys(&on(greek, KeyCode::KeyQ, ";", "a"), CTRL), both("a"), "fr,gr keeps the first layout's letter");
+        assert_eq!(keys(&on('\u{644}', KeyCode::KeyP, "[", "\u{62d}"), CMD), both("p"), "Arabic Shift level");
+        for (what, ev) in [
+            ("Latin layout: us,fr comma on M", on('c', KeyCode::KeyM, ",", "m")),
+            ("not a letter position", on('\u{441}', KeyCode::Slash, ".", ".")),
+            ("layout not told", typed(KeyCode::KeyQ, ";", ";")),
+        ] {
+            assert_eq!(keys(&ev, CTRL), None, "{what}");
+        }
+        assert_eq!(keys(&on(greek, KeyCode::KeyQ, ";", ";"), ALT), None, "not a chord");
     }
 
     /// A Ctrl press as AppKit reports it: `text` holds the layout's control code.

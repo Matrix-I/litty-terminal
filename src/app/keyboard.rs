@@ -688,6 +688,7 @@ mod tests {
             pressed: true,
             repeat: false,
             composed: false,
+            layout_c: None,
         }
     }
 
