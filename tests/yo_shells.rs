@@ -363,7 +363,12 @@ fn run(shell: &str) {
         }
         output
     };
-    assert!(!has(&output, b"command not found"), "{shell}: {}", text(&output));
+    // Nothing may be run that the shell cannot find, `yo` included. zsh, Bash
+    // and nushell say `not found`; fish says `Unknown command`.
+    let plain = strip_ansi(&output);
+    for message in ["not found", "Unknown command"] {
+        assert!(!has(&plain, message.as_bytes()), "{shell}: {}", text(&output));
+    }
 
     // The private repaint chord must emit prompt-ready, not insert literal escape text.
     session.write(b"\x1b[24;8~");
