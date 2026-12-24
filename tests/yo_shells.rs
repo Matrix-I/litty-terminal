@@ -607,6 +607,54 @@ fn accept_hook_status_is_zero_without_title() {
     assert!(has(&output, b"hook-status=0\r"), "non-zero hook status: {}", text(&output));
 }
 
+/// The OSC 7 report must encode what the terminal would otherwise decode or
+/// split (`%`, `;`, space) and leave every other byte alone.
+fn run_directory_report(shell: &str) {
+    let Some((mut session, _)) = launch(shell, &[]) else { return };
+    fs::create_dir(session.home.join("a%41 %;b &c \u{e9}")).expect("create directory");
+
+    // A glob, so that no shell has to read the name from its input.
+    session.write(b"cd a*\r");
+    let output = session.read_command();
+    let marker: &[u8] = b"\x1b]7;file://";
+    let start = output
+        .windows(marker.len())
+        .rposition(|window| window == marker)
+        .unwrap_or_else(|| panic!("{shell}: {}", text(&output)));
+    let report = output[start + marker.len()..].split(|&byte| byte == 0x07).next().unwrap_or_default();
+    let expected = "/a%2541%20%25%3Bb%20&c%20\u{e9}";
+    assert!(report.ends_with(expected.as_bytes()), "{shell}: {}", text(report));
+}
+
+#[test]
+fn directory_report_zsh() {
+    run_directory_report("zsh");
+}
+
+#[test]
+fn directory_report_bash() {
+    run_directory_report("bash");
+}
+
+#[test]
+fn directory_report_fish() {
+    run_directory_report("fish");
+}
+
+/// Litty's `XDG_DATA_DIRS` entry must not reach programs started from fish,
+/// which only splits that variable into a list from version 4.10.
+#[test]
+fn fish_removes_its_data_dir_entry() {
+    let ours = Path::new("/nonexistent/litty-data");
+    let dirs = Path::new("/nonexistent/litty-data:/usr/local/share:/usr/share");
+    let env = [("LITTY_SHELL_INTEGRATION_XDG_DIR", ours), ("XDG_DATA_DIRS", dirs)];
+    let Some((mut session, _)) = launch("fish", &env) else { return };
+
+    session.write(b"env | grep '^XDG_DATA_DIRS='\r");
+    let output = session.read_command();
+    assert!(has(&output, b"XDG_DATA_DIRS=/usr/local/share:/usr/share"), "{}", text(&output));
+}
+
 #[test]
 fn strip_ansi_joins_highlighted_tokens() {
     let raw = b"\x1b7\x1b[1;36myo\x1b[0m \x1b[32mfind\x1b[0m\x1b]133;P;k=r\x1b\\\x1b]778;x\x07 a\x1b[1;98H\x1b8";
