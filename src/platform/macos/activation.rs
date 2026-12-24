@@ -1,6 +1,6 @@
 //! macOS primitives of the activation sockets in `platform::activation`.
 use crate::platform::activation::{self as wire, ActivationRequest, uid};
-use std::{io, os::{fd::AsRawFd, unix::net::UnixStream}, path::PathBuf};
+use std::{io, os::{fd::{AsRawFd, FromRawFd}, unix::net::UnixStream}, path::PathBuf};
 
 pub(crate) fn nonce() -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
@@ -11,6 +11,22 @@ pub(crate) fn nonce() -> io::Result<[u8; 16]> {
 /// A fixed per-user name in /tmp.
 pub(crate) fn default_root() -> PathBuf {
     PathBuf::from(format!("/tmp/litty-a1-{}", uid()))
+}
+/// An unconnected socket. macOS has no `SOCK_CLOEXEC`: a process started
+/// between the two calls still inherits it.
+pub(crate) fn stream_socket() -> io::Result<UnixStream> {
+    // SAFETY: no pointers; returns a newly owned descriptor on success.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is fresh, and nothing else owns it.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: sets a flag of the descriptor `stream` owns.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stream)
 }
 /// The user at the other end of a connected socket.
 pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
