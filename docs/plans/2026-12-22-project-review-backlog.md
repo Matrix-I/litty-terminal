@@ -439,8 +439,15 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   segment, as printed ASCII runs do (`src/terminal/grid/mod.rs`).
 - [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
-- [ ] **RV-74** (S, code) — holding the full screen key repeats the action, so
+- [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
   the window flips until the key is released (`src/app/actions.rs`).
+  Fixed 2026-12-24 (`fix/fullscreen-repeat`) for every action that opens,
+  closes or toggles. Not tried with a real held key.
+- [ ] **RV-109** (S, Linux X11, code) — a key held while another window gets
+  the focus counts as a new press there, so holding the new window key can
+  open one window after another. Tell `HeldShortcut` about the held keys on
+  focus-in, without marking their events as repeats
+  (`src/platform/linux/native/x11.rs`). Found while fixing RV-74.
 - [ ] **RV-75** (S, run) — `scripts/linux/test.sh` stops at clippy on arm64
   Linux: `src/platform/linux/native/xim.rs:383` converts a `wchar_t` that is
   already `u32` there.

@@ -1,5 +1,6 @@
 //! Per-window state.
 
+use super::keyboard::HeldShortcut;
 use std::sync::Arc;
 
 use crate::render::renderer;
@@ -46,6 +47,8 @@ pub(super) struct State {
     /// Keys whose press Litty handled itself (shortcuts, search box), so their
     /// release is not reported to a Kitty-protocol application either.
     pub(super) consumed_keys: Vec<PhysicalKey>,
+    /// Which shortcut press the arriving key repeats belong to.
+    pub(super) held_shortcut: HeldShortcut,
     /// Caps / Num Lock inferred from key presses (`keymap::infer_locks`), for
     /// platforms that do not report them.
     pub(super) locks: u8,

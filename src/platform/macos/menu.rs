@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use crate::platform::{MenuCommand, PlatformEvent};
 
 use super::app::EVENTS;
+use super::native::events::current_event_is_key_repeat;
 use super::objc::*;
 
 /// A menu entry: one of Litty's own actions (sent to the event loop), an
@@ -42,7 +43,9 @@ pub fn install_menu() {
         // SAFETY: `sender` is the NSMenuItem that was chosen.
         let tag = unsafe { msg_send!(sender, c"tag"; -> isize) };
         if let Some(&action) = usize::try_from(tag).ok().and_then(|i| MENU_ACTIONS.get(i)) {
-            EVENTS.emit(PlatformEvent::Menu(action));
+            // SAFETY: AppKit calls menu actions on the main thread.
+            let key_repeat = unsafe { current_event_is_key_repeat() };
+            EVENTS.emit(PlatformEvent::Menu(action, key_repeat));
         }
     }
 

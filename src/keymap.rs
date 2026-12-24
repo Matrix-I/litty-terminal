@@ -80,6 +80,34 @@ pub enum Action {
     CheckUpdate,
 }
 
+impl Action {
+    /// Whether the key repeats of a held shortcut run the action again. The
+    /// others toggle something or happen once per press.
+    pub fn repeats_while_held(self) -> bool {
+        use Action as A;
+        match self {
+            A::PrevTab | A::NextTab | A::SelectTab(_) => true,    // navigation
+            A::PrevSplit | A::NextSplit | A::Navigate(_) => true, // navigation
+            A::JumpToPrompt(_) => true,                           // navigation
+            A::ScrollPageUp | A::ScrollPageDown => true,          // scrolling
+            A::ZoomIn | A::ZoomOut | A::ResizeSplit(_) => true,   // stepping
+            A::Paste => true,                                     // sends bytes
+            A::ToggleFullscreen => false,                         // toggle
+            A::ToggleSplitZoom | A::ToggleInspector => false,     // toggle
+            A::ToggleSecureInput => false,                        // toggle
+            A::NewTab | A::NewWindow => false,                    // opens
+            A::SplitRight | A::SplitDown => false,                // opens
+            A::Find | A::HistorySearch => false,                  // opens
+            A::OpenConfig | A::CheckUpdate => false,              // opens
+            A::CloseTab | A::Quit => false,                       // closes
+            A::ClearScreen => false,                              // destructive
+            A::Copy | A::SelectAll | A::SelectLastOutput => false, // idempotent
+            A::Minimize | A::EqualizeSplits => false,             // idempotent
+            A::ZoomReset | A::ReloadConfig => false,              // idempotent
+        }
+    }
+}
+
 /// Resolve a key press to a shortcut. `alt_screen` is true while a full-screen
 /// application runs (so plain `Ctrl+R` reaches vim as redo).
 pub fn resolve(platform: Platform, key: &Key, m: Mods, alt_screen: bool) -> Option<Action> {
@@ -1120,6 +1148,28 @@ mod tests {
     const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, ..NONE };
     const CTRL_ALT: Mods = Mods { ctrl: true, alt: true, ..NONE };
     const ALT: Mods = Mods { alt: true, ..NONE };
+
+    #[test]
+    fn only_actions_held_on_purpose_repeat() {
+        use Action as A;
+        let held = [
+            A::PrevTab, A::NextTab, A::SelectTab(0), A::PrevSplit, A::NextSplit, A::Navigate(Direction::Left),
+            A::JumpToPrompt(1), A::ScrollPageUp, A::ScrollPageDown, A::ZoomIn, A::ZoomOut,
+            A::ResizeSplit(Direction::Up), A::Paste,
+        ];
+        let once = [
+            A::ToggleFullscreen, A::ToggleSplitZoom, A::ToggleInspector, A::ToggleSecureInput, A::NewTab,
+            A::NewWindow, A::SplitRight, A::SplitDown, A::Find, A::HistorySearch, A::OpenConfig, A::CheckUpdate,
+            A::CloseTab, A::Quit, A::ClearScreen, A::Copy, A::SelectAll, A::SelectLastOutput,
+            A::Minimize, A::EqualizeSplits, A::ZoomReset, A::ReloadConfig,
+        ];
+        for action in held {
+            assert!(action.repeats_while_held(), "{action:?}");
+        }
+        for action in once {
+            assert!(!action.repeats_while_held(), "{action:?}");
+        }
+    }
 
     #[test]
     fn user_binding_takes_the_last_matching_entry() {

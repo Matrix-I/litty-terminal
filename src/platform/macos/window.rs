@@ -8,6 +8,7 @@ use crate::platform::gui::Window;
 
 use crate::platform::{ColorSpace, OptionAsAlt, WindowBorderStyle, WindowLook};
 
+use super::native::events::current_event_is_key_repeat;
 use super::objc::*;
 
 pub fn apply_window_config(window: &Window, look: &WindowLook) {
@@ -271,9 +272,28 @@ extern "C" fn custom_send_event(this: Id, cmd: Id, event: Id) {
     }
 }
 
+/// A held Ctrl+Cmd+F (or Globe+F) reaches the window from the menu once per key
+/// repeat, which would flip full screen until the key is released. Litty's own
+/// `set_fullscreen` passes no sender and is never dropped.
+extern "C" fn custom_toggle_full_screen(this: Id, cmd: Id, sender: Id) {
+    // SAFETY: AppKit and `set_fullscreen` send this on the main thread.
+    if !sender.is_null() && unsafe { current_event_is_key_repeat() } {
+        return;
+    }
+    let superclass = WINDOW_SUPERCLASS.load(Ordering::Acquire);
+    // SAFETY: only `LittyWindow` instances run this method, after
+    // `register_litty_window_class` stored NSWindow here, whose
+    // `toggleFullScreen:` is `v@:@`, matching `f`.
+    unsafe {
+        let f: extern "C" fn(Id, Id, Id) = std::mem::transmute(class_getMethodImplementation(superclass, cmd));
+        f(this, cmd, sender);
+    }
+}
+
 /// Register `LittyWindow`, the `NSWindow` subclass every Litty window is
 /// created from: its `sendEvent:` turns a header double-click into a zoom and
-/// its `zoom:` runs Litty's toggle. Overriding in a subclass, not swizzling
+/// its `zoom:` runs Litty's toggle and its `toggleFullScreen:` ignores key
+/// repeats. Overriding in a subclass, not swizzling
 /// NSWindow, keeps AppKit's own windows (alerts, open/save panels) untouched.
 pub(super) fn ensure_litty_window_class() {
     LITTY_WINDOW_CLASS_REGISTERED.call_once(register_litty_window_class);
@@ -284,15 +304,18 @@ fn register_litty_window_class() {
     // SAFETY: the Once runs this fn once and blocks other callers until it
     // returns, so LittyWindow is allocated and registered once and nobody
     // instantiates it before `objc_registerClassPair`; WINDOW_SUPERCLASS is
-    // stored before the class exists. `cls` is checked non-null; both methods'
+    // stored before the class exists. `cls` is checked non-null; the methods'
     // `v@:@` encoding matches their `extern "C" fn(Id, Id, Id)` signature.
     unsafe {
         let superclass = class(c"NSWindow").expect("NSWindow class exists");
         WINDOW_SUPERCLASS.store(superclass, Ordering::Release);
         let cls = objc_allocateClassPair(superclass, c"LittyWindow".as_ptr(), 0);
         assert!(!cls.is_null(), "failed to allocate LittyWindow class");
-        let methods: [(&std::ffi::CStr, *const ()); 2] =
-            [(c"sendEvent:", custom_send_event as *const ()), (c"zoom:", custom_zoom as *const ())];
+        let methods: [(&std::ffi::CStr, *const ()); 3] = [
+            (c"sendEvent:", custom_send_event as *const ()),
+            (c"zoom:", custom_zoom as *const ()),
+            (c"toggleFullScreen:", custom_toggle_full_screen as *const ()),
+        ];
         for (name, imp) in methods {
             // A fresh subclass has no methods of its own, so adding cannot fail.
             assert!(class_addMethod(cls, sel(name), imp, c"v@:@".as_ptr()), "LittyWindow already has {name:?}");
@@ -422,7 +445,8 @@ mod tests {
     fn header_zoom_hooks_stay_off_appkit_window_classes() {
         let ns_window = class(c"NSWindow").expect("NSWindow class exists");
         let ns_panel = class(c"NSPanel").expect("NSPanel class exists");
-        let hooked = [(ns_window, c"sendEvent:"), (ns_window, c"zoom:"), (ns_panel, c"sendEvent:"), (ns_panel, c"zoom:")];
+        let hooked = [(ns_window, c"sendEvent:"), (ns_window, c"zoom:"), (ns_panel, c"sendEvent:"), (ns_panel, c"zoom:"),
+            (ns_window, c"toggleFullScreen:")];
         let before = hooked.map(|(cls, s)| imp(cls, s));
 
         ensure_litty_window_class();
@@ -434,10 +458,12 @@ mod tests {
             let current = imp(cls, s);
             assert_ne!(current, custom_send_event as *const (), "{s:?} on an AppKit class runs custom_send_event");
             assert_ne!(current, custom_zoom as *const (), "{s:?} on an AppKit class runs custom_zoom");
+            assert_ne!(current, custom_toggle_full_screen as *const (), "{s:?} on an AppKit class");
         }
         let litty = class(c"LittyWindow").expect("LittyWindow is registered");
         assert_eq!(imp(litty, c"sendEvent:"), custom_send_event as *const ());
         assert_eq!(imp(litty, c"zoom:"), custom_zoom as *const ());
+        assert_eq!(imp(litty, c"toggleFullScreen:"), custom_toggle_full_screen as *const ());
     }
 
     #[test]

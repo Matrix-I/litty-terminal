@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::input::{Key, KeyInput, KeyLocation, NamedKey, PhysicalKey};
+use crate::input::{Key, KeyCode, KeyInput, KeyLocation, NamedKey, PhysicalKey};
+use crate::keymap::Mods;
 use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition};
 
 struct Lifecycle {
@@ -89,14 +90,14 @@ impl Lifecycle {
         use platform::{MenuCommand, PlatformEvent};
         let target = self.app.windows[0].tabs[0].active_pane().expect("first tab pane").id;
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
-        self.app.user_event(ctx, PlatformEvent::Menu(MenuCommand::SplitRight).into());
+        self.app.user_event(ctx, PlatformEvent::Menu(MenuCommand::SplitRight, false).into());
         let s = &mut self.app.windows[0];
         assert_eq!(s.tabs[0].panes.len(), 2, "split did not add a pane");
         assert_ne!(s.tabs[0].active_pane_id, target);
         tabs::toggle_split_zoom(s);
         assert!(s.tabs[0].zoomed_pane_id.is_some_and(|id| id != target));
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
-        self.app.user_event(ctx, PlatformEvent::Menu(MenuCommand::NewTab).into());
+        self.app.user_event(ctx, PlatformEvent::Menu(MenuCommand::NewTab, false).into());
         let s = &mut self.app.windows[0];
         // A render titles the window after the newly active tab.
         window::refresh_tab_titles(s);
@@ -151,7 +152,7 @@ impl EventHandler<AppEvent> for Lifecycle {
 
         // Retain coverage of the windowless menu starting a missing service.
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
-        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow).into());
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow, false).into());
         assert_eq!(self.app.windows.len(), 1, "windowless menu did not create a window");
         let pane = self.app.windows[0].tabs[0].active_pane().expect("real pane");
         assert!(pane.pty.pid > 0);
@@ -196,7 +197,7 @@ impl ConfigBox {
     }
 
     fn open_window(&mut self, ctx: &LoopCtx) {
-        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow).into());
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow, false).into());
         self.app.about_to_wait(ctx);
     }
 
@@ -297,6 +298,122 @@ impl ConfigBox {
         self.press(ctx, Key::Character(c.into()), false);
     }
 
+    fn pane_count(&self) -> usize {
+        let s = &self.app.windows[0];
+        s.tabs[s.active].panes.len()
+    }
+
+    /// One press of `code` with `mods` held, then `repeats` key repeats of it.
+    fn hold(&mut self, ctx: &LoopCtx, mods: Mods, code: KeyCode, ch: &str, repeats: usize) {
+        self.send(ctx, WindowEvent::ModifiersChanged(mods));
+        for i in 0..=repeats {
+            self.key(ctx, code, ch, true, i > 0);
+        }
+        self.key(ctx, code, ch, false, false);
+    }
+
+    fn key(&mut self, ctx: &LoopCtx, code: KeyCode, ch: &str, pressed: bool, repeat: bool) {
+        // A shortcut that splits must never start the user's shell.
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        self.send(ctx, WindowEvent::Key(KeyInput {
+            logical: Key::Character(ch.into()),
+            unshifted: Key::Character(ch.into()),
+            physical: PhysicalKey::Code(code),
+            location: KeyLocation::Standard,
+            text: Some(ch.into()),
+            pressed,
+            repeat,
+            composed: false,
+        }));
+    }
+
+    /// Holding a shortcut: only actions held on purpose run again on the key
+    /// repeats, and an ignored repeat never reaches the program.
+    fn assert_held_shortcuts(&mut self, ctx: &LoopCtx) {
+        let cmd = Mods { sup: true, ..Mods::default() };
+        let cmd_alt = Mods { alt: true, ..cmd };
+        let cmd_shift = Mods { shift: true, ..cmd };
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let mut got = Vec::new();
+
+        self.hold(ctx, cmd, KeyCode::KeyD, "d", 2);
+        got.push(("split, panes", self.pane_count()));
+        let before = self.pane_count();
+        self.hold(ctx, cmd, KeyCode::KeyW, "w", 1);
+        got.push(("close, panes closed", before - self.pane_count()));
+        self.hold(ctx, cmd_alt, KeyCode::KeyI, "i", 1);
+        got.push(("inspector shown", usize::from(self.app.windows[0].inspector.shown)));
+        let font = self.app.windows[0].font_pt;
+        self.hold(ctx, cmd, KeyCode::Equal, "=", 2);
+        got.push(("zoom steps", (self.app.windows[0].font_pt - font) as usize));
+
+        // The repeats of the chord that opened the history popup arrive in it,
+        // where Ctrl+R toggles the sort order.
+        let sort = self.app.windows[0].history_search.view().sort_mode;
+        self.hold(ctx, ctrl, KeyCode::KeyR, "r", 1);
+        let view = self.app.windows[0].history_search.view();
+        got.push(("history sort kept", usize::from(view.sort_mode == sort)));
+        self.app.windows[0].history_search.close();
+
+        // A repeat whose press this window never saw (it was opened by it).
+        let windows = self.app.windows.len();
+        self.send(ctx, WindowEvent::ModifiersChanged(cmd));
+        self.key(ctx, KeyCode::KeyN, "n", true, true);
+        got.push(("windows opened by a repeat", self.app.windows.len() - windows));
+        self.app.windows.truncate(windows);
+
+        // AppKit repeats a held menu key equivalent too.
+        let windows = self.app.windows.len();
+        let panes = self.pane_count();
+        for command in [platform::MenuCommand::SplitRight, platform::MenuCommand::NewWindow] {
+            self.app.user_event(ctx, platform::PlatformEvent::Menu(command, true).into());
+        }
+        got.push(("menu repeats acted", self.app.windows.len() - windows + self.pane_count() - panes));
+
+        let panes = self.pane_count();
+        self.send(ctx, WindowEvent::ModifiersChanged(cmd));
+        self.key(ctx, KeyCode::KeyD, "d", true, false);
+        // With Kitty event reporting every key that reaches the program shows
+        // in the inspector. The split just focused the pane that now asks.
+        {
+            let s = &self.app.windows[0];
+            let pane = s.tabs[s.active].active_pane().expect("pane");
+            let mut parser = vte::Parser::new();
+            let mut grid = pane.grid.lock();
+            for b in *b"\x1b[>3u" {
+                grid.feed_byte(&mut parser, b);
+            }
+        }
+        self.app.windows[0].inspector.last_key.clear();
+        self.key(ctx, KeyCode::KeyD, "d", true, true);
+        got.push(("ignored repeat reached the program", usize::from(!self.app.windows[0].inspector.last_key.is_empty())));
+        got.push(("panes split", self.pane_count() - panes));
+        self.key(ctx, KeyCode::KeyD, "d", false, false);
+
+        // No command output to select: the key goes to the program, and so do
+        // its repeats.
+        self.send(ctx, WindowEvent::ModifiersChanged(cmd_shift));
+        for repeat in [false, true] {
+            self.app.windows[0].inspector.last_key.clear();
+            self.key(ctx, KeyCode::KeyO, "o", true, repeat);
+            got.push(("fallen-through key reached the program", usize::from(!self.app.windows[0].inspector.last_key.is_empty())));
+        }
+
+        assert_eq!(got, [
+            ("split, panes", 2),
+            ("close, panes closed", 1),
+            ("inspector shown", 1),
+            ("zoom steps", 3),
+            ("history sort kept", 1),
+            ("windows opened by a repeat", 0),
+            ("menu repeats acted", 0),
+            ("ignored repeat reached the program", 0),
+            ("panes split", 1),
+            ("fallen-through key reached the program", 1),
+            ("fallen-through key reached the program", 1),
+        ]);
+    }
+
     /// The title of the box in each window, `None` where it is closed.
     fn titles(&self) -> Vec<Option<&str>> {
         self.app.windows.iter().map(|s| s.config_notice.lines().first().map(String::as_str)).collect()
@@ -341,7 +458,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         assert_eq!(self.titles(), [TWO], "a new bad line");
 
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
-        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow).into());
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow, false).into());
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO, None], "a new window repeats the problems");
         self.app.windows.truncate(1);
@@ -371,6 +488,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         assert_eq!(self.titles(), [TWO]);
 
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
+        self.assert_held_shortcuts(ctx);
         ctx.exit();
     }
     fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}
@@ -543,5 +661,5 @@ pub(crate) fn run() {
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems, held shortcuts");
 }
