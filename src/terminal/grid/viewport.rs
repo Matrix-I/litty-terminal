@@ -95,13 +95,23 @@ impl Grid {
         // may still reference cluster ids.
         self.gc_clusters();
         self.trim_extras();
-        // An `ESC` still held back is kept: vte may be inside the string it ends.
+        // The first clear discards an APC being collected. A string already
+        // being discarded is ended, so that a program that died in it cannot
+        // leave the pane blank; vte is in its ground state for both kinds. An
+        // `ESC` held back is kept: vte may be inside the string it ends.
         if self.apc_state > 1 {
-            self.apc_state = 0;
+            if self.apc_discard {
+                self.apc_discard = false;
+                self.apc_state = if self.apc_state == 3 { 1 } else { 0 };
+            } else {
+                self.discard_apc();
+            }
         }
-        self.apc_buf.clear();
-        self.apc_buf.shrink_to_fit();
-        self.apc_start = None;
+        if self.osc_discard {
+            self.osc_len = None;
+            self.osc_start = None;
+            self.osc_discard = false;
+        }
         self.dcs = None;
         self.dcs_buf.clear();
         self.dcs_buf.shrink_to_fit();
