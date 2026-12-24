@@ -43,7 +43,7 @@ was not checked.
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
 | 8 | Privacy: history and AI | Medium | S–M | 25 | 19 |
-| 9 | Performance guards | Medium | S–M | 5 | 4 |
+| 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
 | 11 | Low priority | Low | S–M | 75 | 69 |
 | 13 | Improvements | — | S–M | 5 | 5 |
@@ -446,8 +446,13 @@ was not checked.
 - [x] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22 (PTY
   spawn 6.77 and 6.57 ms, limit 6; DSR in one run) at load 22–33. Closed, not
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
-- [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
+- [x] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
+  Fixed 2026-12-24 (`chore/idle-check`): `+bench-ram`, and so the pre-release
+  script, checks both with every window closed. Two runs on macOS (release, load
+  about 30): 29 and 32 MB, 0.001 s of CPU time in 30 s; `footprint` from outside
+  showed 27 and 28 MB. Left: CI does not run it, since it needs a GUI session,
+  and it was not run on Linux.
 - [x] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
   lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
   while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment
