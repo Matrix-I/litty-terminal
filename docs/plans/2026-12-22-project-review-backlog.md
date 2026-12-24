@@ -325,12 +325,15 @@ was not checked.
   left one file, the alert says that, and that another file may still have it.
   Left: a file that is not the running shell's and cannot be read is not
   mentioned.
-- [ ] **RV-131** (Low, S-M, code) — ksh93 entries in the history popup start
+- [x] **RV-131** (Low, S-M, code) — ksh93 entries in the history popup start
   with NUL bytes and a record of several lines is split: the file is read line
   by line (`parse_history_file_dedup`, `split_line_entries`,
   `src/terminal/history.rs`). The "still elsewhere" check of a deletion splits
   the same way, so it can miss the command. Such files stay uneditable
   (RV-92).
+  Fixed 2026-12-24 (`fix/history-small`): records are read whole, and the command
+  numbers between them are skipped. The format was checked against what macOS'
+  `/bin/ksh` (93u+) writes. Left: mksh files are still read line by line.
 - [ ] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
   These are sent: `API key: str = "..."` (spaced name with a type),
   `password!: string = '...'` (TypeScript), `password: str = (b"...")` and
