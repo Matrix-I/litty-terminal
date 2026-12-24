@@ -76,8 +76,6 @@ Not covered, among others:
 - what follows a literal `\n`, `\r` or `\t` in a value that is more than one plain or quoted word after `=` or `:`
 - values in quotes that are escaped twice (`\\\"...\\\"`)
 - a name and its value in separate blocks of a reply
-- when a long chat is compacted, in the arguments of a tool call: on a line that is not indented below a name (`Secrets:`), the value in quotes of another name (`TOKEN="..."`, `**API_TOKEN**: "..."`, `define('DB_PASSWORD', '...')`), and also `setenv("token", ...)` and `access key: ...`; a value that is indented with spaces on the line below a second name (`Secrets:`, `Passwords:` and the value under them); and a value below its name (`password:` and the value under it), if its line also holds a secret name with a value of its own (`FAKE token=...`) and an empty line, a carriage return or a line break written as `\u000a` stands between the two
-- when a long chat is compacted, also in replies: below such a name, an index in double quotes (`os.environ["TOKEN"] = "..."`), and a value in escaped quotes after a name in bold or backticks (`**password:** \"...\"`)
 - a list or a block whose line breaks are a literal `\n` inside a string (`"tokens: [\n  'a'"`)
 - after a bold name, and when a long chat is compacted: text joined to the end of an AWS secret access key by anything but `_`, `-`, `:` or `=` (`<secret>,more`, `<secret>.more`, `<secret>@more`), and a joined word that holds the keyword of a secret name (`<secret>_mytoken1`)
 

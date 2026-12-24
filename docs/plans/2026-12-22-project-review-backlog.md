@@ -386,14 +386,8 @@ was not checked.
   (`src/ai/redact.rs`).
   Fixed 2026-12-24 (`fix/backtick-names`): a name in backticks counts like a bold
   one, also with the colon inside (`` `API_TOKEN:` x ``), and a name inside the
-  value of another one keeps its own value hidden. The review found that the
-  arguments of a tool call lost a value they had hidden before:
-  ``  `API_TOKEN`: `export TOKEN=x` `` below `Secrets:`, and a line
-  ``  access key: `y` `` under it. The first value was read up to the backtick
-  that opens the second one. Such a value is now replaced together with the
-  code span behind it (`next_code_end`), since that backtick can also be the
-  real end: `` `mytoken==` ``. The same fault with a bold first name is older;
-  it is fixed too.
+  value of another one keeps its own value hidden. What stands before an
+  assignment in a code span is hidden too: `` `token`: `curl -u x -H token=y` ``.
   Left, in the guide: names in double backticks, in HTML tags or in brackets,
   other characters around the name inside the backticks, `` `NAME` (string): x ``,
   `` "`NAME`": x ``, no blank after the `:` or `=`, values in double backticks,
@@ -401,13 +395,22 @@ was not checked.
   Hides less than before:
   - text with unbalanced quotes or backticks, or glued to a code span
   - a second value that was hidden only by accident, since the wrong name or
-    quote matched: ``- `password`: `my token: x` or cfg[token] = `y` ``, and
-    ``  `API_TOKEN:` `token: x` [access key] = 'y' `` below `Secrets:`
-  - `` `password:` `` and `"API_TOKEN:" x` on the next line, when a chat is
-    compacted; before, x was sent in the live turn already
-  - only in the arguments of a tool call that were not redacted before, which
-    the app does not store: below a heading, a code span that ends in a name or
-    in a value like `mytoken=`, and a name in backticks on the next line
+    quote matched: ``- `password`: `my token: abcd` or cfg[token] = `FAKE1234` ``,
+    and ``  `API_TOKEN:` `token: abcd` [access key] = 'y' `` below `Secrets:`
+  - below `Secrets:`, a code span that ends in a name and `:` (`` `x_secret:` ``),
+    and on the lines under it `` _`token`_: `` and a value that ends in `token=`
+  - only when a chat is compacted, a value that the live turn has sent already,
+    before this change too: the line after a code span with an assignment or a
+    name at its end (`` `API_TOKEN`: `export TOKEN=x` ``, then
+    `` `DB_PASSWORD`=`y` ``), and `"API_TOKEN:" x` on the line after
+    `` `password:` ``. The backtick that such a span lost hid the next line by
+    accident
+  Not reachable in the app: in arguments of a tool call that were not redacted
+  before, y in ``  `API_TOKEN`: `export TOKEN=x` `` and ``  access key: `y` ``
+  below `Secrets:` is sent, and main hides it. `compact` never gets such
+  arguments: `redact_replay` cleans each reply before it is stored, arguments
+  that are no valid JSON end the turn, and a session is only kept in memory.
+  Three attempts to cover it each made live text be sent that main hides.
 - [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of

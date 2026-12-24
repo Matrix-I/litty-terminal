@@ -555,7 +555,7 @@ fn is_cut(bytes: &[u8], key_start: usize, key_end: usize, replaced_end: usize) -
 /// secret can stand beside that. The start of a call or an index before a string
 /// (`os.environ["TOKEN"]`) is no value.
 fn add_cut_value(text: &str, spans: &mut Vec<Replacement>, start: usize, end: usize) {
-    let end = readable_from(text, start, end).or_else(|| next_code_end(text, start, end)).unwrap_or(end);
+    let end = readable_from(text, start, end).unwrap_or(end);
     let value = &text[start..end];
     let is_quoted_next = text[end..].starts_with(['"', '\'']);
     if !is_long_enough(value.as_bytes())
@@ -627,44 +627,6 @@ fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
         at += len.max(1);
     }
     None
-}
-
-/// End of the code span behind the one at `start..end`, if the last backtick of that one opens
-/// it: a word can take the closing backtick with it, as in `` `export TOKEN=hunter2` ``, and the
-/// span then reaches to the value of the name below. It can also be the real end after a name or
-/// a value like `mytoken==`, so the span itself always goes.
-fn next_code_end(text: &str, start: usize, end: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(start) != Some(&b'`') || !opens_value_at_end(text, start, end) {
-        return None;
-    }
-    let next_end = closing_quote(bytes, end, end);
-    #[cfg(test)]
-    crate::test_cost::charge(next_end.unwrap_or_else(|| line_end(bytes, end)) - end);
-    // Else that backtick opens the next value, and the name before it has to stay readable.
-    next_end.filter(|&next_end| !opens_value_at_end(text, end, next_end))
-}
-
-/// Whether the text at `start..end` ends in a backtick that a name before it takes for the
-/// start of its value.
-fn opens_value_at_end(text: &str, start: usize, end: usize) -> bool {
-    let bytes = text.as_bytes();
-    if end < start + 2 || bytes[end - 1] != b'`' {
-        return false;
-    }
-    #[cfg(test)]
-    crate::test_cost::charge(end - start);
-    let mut at = start;
-    while at < end {
-        let len = bytes[at..].iter().take_while(|&&b| is_ident_char(b)).count();
-        if (has_secret_keyword(&bytes[at..at + len]) || is_spaced_key(bytes, at, at + len))
-            && [open_value_start(bytes, at + len), annotated_value_start(text, at + len)].contains(&Some(end - 1))
-        {
-            return true;
-        }
-        at += len.max(1);
-    }
-    false
 }
 
 /// Start of what stands behind the `:` or `=` after a name that ends at `at`. Quotes, a
@@ -1307,7 +1269,7 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     if !(bytes.get(separator) == Some(&b':') || bytes.get(separator) == Some(&b'=') && (is_code || before > 1)) {
         return None;
     }
-    let is_colon_in_code = !is_code && before == 0 && bytes.get(separator + 1) == Some(&b'`');
+    let is_colon_in_code = before == 0 && bytes.get(separator + 1) == Some(&b'`');
     let after = if is_colon_in_code { 1 } else if before == 0 { marks(separator + 1) } else { 0 };
     let blank = separator + 1 + after;
     // The blank also ends the word before the next name, which keeps this linear.
@@ -1337,7 +1299,7 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
     // A name below a heading in backticks (`**password**:`) keeps its place: a marker there
     // would hide it from the next form of a compacted chat.
-    let is_only_code = is_code && before + after == 0;
+    let is_only_code = before + after == 0;
     #[cfg(test)]
     crate::test_cost::charge(end - start);
     if is_only_code
@@ -3526,9 +3488,14 @@ mod tests {
             // As after a bold name, a type alone on its line cannot be told from a password.
             ("- `token`: string", "- `token`: [REDACTED:secret]", 1),
             ("**token**: `FAKE8x token=[REDACTED:secret] b", "**token**: [REDACTED:secret][REDACTED:secret] b", 1),
+            ("`token`: `curl -u FAKEuser1 -H token=FAKE1234`", "`token`: [REDACTED:secret][REDACTED:secret]", 2),
+            // A value that ends like a name.
+            ("`password`: FAKE1234=", "`password`: [REDACTED:secret]", 1),
+            ("**`password`**: mysecret123=", "**`password`**: [REDACTED:secret]", 1),
             // A name in the value of another one has its own value.
             ("`token`:\n`password`: FAKE1234", "`token`:\n[REDACTED:secret]: [REDACTED:secret]", 2),
             ("`token`: ` **password:** `FAKE1234`", "`token`: [REDACTED:secret]", 1),
+            ("`token`: `API key`: FAKE1234", "`token`: [REDACTED:secret]: [REDACTED:secret]", 2),
         ]);
         // A string after the name can hold another name, whose value goes on behind it. The
         // marker of rule 5 in `password: string` is no name.
@@ -3546,6 +3513,7 @@ mod tests {
             "`export TOKEN`: sets it",
             "x=`get_token`: done now",
             "`token`: `id` is short",
+            "`token`: `id[REDACTED:secret] b",
             "`token`:\n```bash\nls\n```",
             "`token` == 12345",
             "`API key`: https://platform.example.com/keys/v2",
@@ -3578,6 +3546,11 @@ mod tests {
                 "**API_TOKEN**: `FAKE-token-1:`",
                 "**API_TOKEN**: `FAKE8xTokenQ9=`, **password**: `FAKE5token=`",
                 "**API_TOKEN:** `FAKE one FAKEmysecret=`",
+                "**API_TOKEN**: `X-Auth-Token:`, _password:_ `FAKEhorse5`",
+                "**API_TOKEN**: `DB_PASSWORD=`, **password:** \"`FAKEhorse5`\"",
+                "**API_TOKEN**: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`",
+                "`API_TOKEN`: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`",
+                "**API_TOKEN**: `FAKE8xTokenQ9=`, password: str = `FAKE5horse`",
                 "access key: `FAKEmysecret123=`",
                 "token: str = `FAKE8xTokenQ9=`",
                 "setenv(\"token\", `FAKE8xTokenQ9=`)",
