@@ -539,7 +539,7 @@ impl Perform for Grid {
         let limit = if matches!(self.dcs, Some(DcsRequest::Sixel(_))) { MAX_IMAGE_STRING } else { 1024 };
         if self.dcs.is_some() {
             let timed_out = (self.dcs_buf.len() & 0x03ff == 0)
-                && self.dcs_start.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(5));
+                && self.dcs_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT);
             if !timed_out && self.dcs_buf.len() < limit {
                 self.dcs_buf.push(byte);
             } else {

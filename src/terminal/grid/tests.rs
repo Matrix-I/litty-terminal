@@ -4585,6 +4585,44 @@ fn clearing_the_screen_ends_a_string_already_being_discarded() {
     }
 }
 
+/// A program that died in an OSC: the timeout is only checked every 1024th
+/// byte, and a prompt is far shorter.
+#[test]
+fn clearing_the_screen_ends_an_osc_older_than_the_timeout() {
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(6);
+    for opening in OSC_OPENINGS {
+        for batched in [false, true] {
+            // With its `ESC \\` or `BEL` still to come, nothing of the string is kept.
+            let mut g = Grid::new(40, 4);
+            let mut p = vte::Parser::new();
+            g.clipboard_request = Some("keep".into());
+            feed_all(&mut g, &mut p, opening, batched);
+            feed_all(&mut g, &mut p, b"52;c;YWJj", batched);
+            g.osc_start = Some(past);
+            g.clear_screen_and_history();
+            g.clear_screen_and_history();
+            feed_all(&mut g, &mut p, b"$ ", batched);
+            assert_eq!(screen(&g)[0].trim_end(), "$", "{opening:?}");
+            assert_eq!(g.clipboard_request.as_deref(), Some("keep"), "{opening:?}");
+            // The parser is out of the string too.
+            feed_all(&mut g, &mut p, b"\x1b]0;next\x07", batched);
+            assert_eq!(g.title, "next", "{opening:?}");
+        }
+    }
+}
+
+/// A slow program may still be sending a string that has not timed out.
+#[test]
+fn clearing_the_screen_keeps_a_young_osc() {
+    let mut g = Grid::new(40, 4);
+    let mut p = vte::Parser::new();
+    feed_all(&mut g, &mut p, b"\x1b]0;ti", false);
+    g.clear_screen_and_history();
+    feed_all(&mut g, &mut p, b"tle\x07", false);
+    assert_eq!(g.title, "title");
+    assert_eq!(screen(&g)[0], "");
+}
+
 /// A chunk that is cut off takes its transfer with it, or the next image
 /// would be read as the rest of it.
 #[test]

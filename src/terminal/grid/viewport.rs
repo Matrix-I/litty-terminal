@@ -99,6 +99,9 @@ impl Grid {
         // being discarded is ended, so that a program that died in it cannot
         // leave the pane blank; vte is in its ground state for both kinds. An
         // `ESC` held back is kept: vte may be inside the string it ends.
+        // An OSC older than its timeout, which `feed_byte` may not have looked
+        // at yet, is given up too. vte is still in it, and only the reader
+        // thread has the parser: no `osc_start` tells `feed_byte` to cancel it.
         if self.apc_state > 1 {
             if self.apc_discard {
                 self.apc_discard = false;
@@ -111,6 +114,8 @@ impl Grid {
             self.osc_len = None;
             self.osc_start = None;
             self.osc_discard = false;
+        } else if self.osc_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT) {
+            self.osc_start = None;
         }
         self.dcs = None;
         self.dcs_buf.clear();

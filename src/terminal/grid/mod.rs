@@ -48,7 +48,7 @@ use storage::scrollback_lines;
 
 pub use colors::{color_scheme_is_dark, color_scheme_report, set_color_scheme_dark, set_default_colors, set_palette};
 pub(crate) use images::{ImageCompletion, ImageJob};
-use control::{DcsRequest, MAX_IMAGE_STRING, MAX_OSC_BYTES, parse_osc7_path};
+use control::{DcsRequest, MAX_IMAGE_STRING, MAX_OSC_BYTES, STRING_TIMEOUT, parse_osc7_path};
 
 pub use cell::*;
 pub use prompt::*;
@@ -999,6 +999,13 @@ impl Grid {
             self.ground = false;
         }
         if let Some(len) = self.osc_len {
+            // Given up by a clear: `b` is not part of it.
+            if self.osc_start.is_none() {
+                self.cancel_osc(parser);
+                self.osc_len = None;
+                self.osc_discard = false;
+                return self.feed_byte(parser, b);
+            }
             match b {
                 0x07 | 0x18 | 0x1a => {
                     self.osc_len = None;
@@ -1021,12 +1028,10 @@ impl Grid {
                 }
                 _ => {
                     if !self.osc_discard {
-                        let timed_out = len & 0x03ff == 0 && self.osc_start.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(5));
+                        let timed_out = len & 0x03ff == 0 && self.osc_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT);
                         if len >= MAX_OSC_BYTES || timed_out {
-                            // Cancel before dispatch, then consume the rest of
-                            // the string. A partial OSC 52 must never succeed.
-                            self.osc_discard = true;
-                            parser.advance(self, &[0x18]);
+                            // Consume the rest of the string.
+                            self.cancel_osc(parser);
                         } else {
                             self.osc_len = Some(len + 1);
                             let b = self.osc_byte(b);
@@ -1040,7 +1045,7 @@ impl Grid {
 
         if self.apc_state >= 2
             && (self.apc_buf.len() & 0x03ff == 0)
-            && self.apc_start.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(5))
+            && self.apc_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT)
         {
             self.discard_apc();
         }
@@ -1118,6 +1123,14 @@ impl Grid {
                 self.feed_byte(parser, b);
             }
         }
+    }
+
+    /// Take vte out of the OSC it is in, without its dispatch: a partial
+    /// OSC 52 must never succeed. The caller decides whether the rest is
+    /// still discarded.
+    fn cancel_osc(&mut self, parser: &mut vte::Parser) {
+        self.osc_discard = true;
+        parser.advance(self, &[0x18]);
     }
 
     /// Cancel the APC being collected. The state stays, so that what is left of
