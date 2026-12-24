@@ -118,8 +118,14 @@ was not checked.
   colour (`osc4`, `src/terminal/grid/colors.rs`).
   Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
   104, titles, notifications and links. Left: OSC 7 still refuses a path in
-  that many parts, and `ESC`, a C0 control, `]` opens an OSC that `Grid` does
-  not see: the limit of 16 stays there, and `MAX_OSC_BYTES` does not apply.
+  that many parts.
+- [x] **RV-119** (Medium, S, run) — vte could be inside a string that `Grid`
+  did not know about, so `MAX_OSC_BYTES`, the timeout and the discard of a
+  cancelled string did not apply and vte's buffer grew without limit: after
+  `ESC`, a C0 control (or DEL, or an 8-bit byte), `]`; after an APC that
+  interrupted an OSC; `ESC ]` that interrupted an APC
+  (`feed_byte`, `src/terminal/grid/mod.rs`).
+  Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
 
 ## 3. Linux shader drift
 
@@ -632,6 +638,19 @@ Found while fixing RV-67, RV-68 and RV-84:
 - [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
+  Investigated 2026-12-24 (`fix/history-leftovers`), still open: the runs could
+  not be explained. Two ways to lose a report were found and fixed: the window
+  closed before the result came, and a notice under the inspector counted as
+  seen. Ruled out: 5,000 failed deletions in a read-only directory, with the
+  popup open or closed, each gave the error; it is an alert, so no key or frame
+  clears it; a later result does not replace it; the wake-up is sent after the
+  result. Not a lost error, but it looks like one: deleting before the list has
+  loaded does nothing, and an entry the shell could not save gives only the "Not
+  found" notice. Left: quitting does not wait for a pending deletion. Closing
+  the last window on Linux, or with `-e` anywhere, counts as quitting and still
+  loses the report, also a notice that had already come. A notice counts as seen
+  when a single character of it shows beside the inspector (80 columns by 15
+  rows).
 
 Found while doing group 13:
 

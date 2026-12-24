@@ -4318,3 +4318,195 @@ fn an_index_set_twice_in_one_osc_4_takes_the_last_color_everywhere() {
     let row = g.display_row(0);
     assert_eq!((row[3].fg, row[4].fg), (0x2222_2200 | FG_SET, 0x1111_1100 | FG_SET));
 }
+
+/// Ways to open an OSC string. vte stays in its escape state over C0 controls
+/// (executing them), `ESC`, DEL and 8-bit bytes; the others open one while vte
+/// is still inside another sequence.
+const OSC_OPENINGS: &[&[u8]] = &[
+    b"\x1b]",
+    b"\x1b\x00]",
+    b"\x1b\x07]",
+    b"\x1b\r\n]",
+    b"\x1b\x1b]",
+    b"\x1b\x7f]",
+    b"\x1b\x80\xff]",
+    b"\x1b\x00\x1b\x00]",
+    b"\x1b]0;a\x1b\x00]",
+    b"\x1bP1$r\x1b\x00]",
+    b"\x1b_apc\x1b\x00]",
+    b"\x1b_apc\x1b]",
+    b"\x1b\x00_apc\x1b]",
+    b"\x1bXsos\x1b\x00]",
+    b"\x1b[3\x1b\x00]",
+    b"\x1b(\x1b\x00]",
+    b"\xc3\x1b\x00]",
+];
+
+#[test]
+fn a_cancelled_osc_is_dropped_however_it_was_opened() {
+    for opening in OSC_OPENINGS {
+        for cancel in [0x18, 0x1a] {
+            let mut stream = opening.to_vec();
+            stream.extend_from_slice(b"0;cancelled");
+            stream.push(cancel);
+            stream.extend_from_slice(b"Z");
+            feed_cut_everywhere(&stream, |g| {
+                assert_ne!(g.title, "cancelled", "{opening:?}");
+                assert!(g.osc_len.is_none(), "{opening:?}");
+                assert!(screen(g).concat().contains('Z'), "{opening:?}");
+            });
+            // The same string ended instead of cancelled is obeyed.
+            let end = stream.len() - 2;
+            stream[end] = 0x07;
+            feed_cut_everywhere(&stream, |g| assert_eq!(g.title, "cancelled", "{opening:?}"));
+        }
+    }
+}
+
+#[test]
+fn an_oversized_osc_is_dropped_however_it_was_opened() {
+    let filler = vec![b'x'; super::control::MAX_OSC_BYTES];
+    for opening in OSC_OPENINGS {
+        for batched in [false, true] {
+            let mut g = Grid::new(40, 4);
+            let mut p = vte::Parser::new();
+            for chunk in [*opening, b"0;", &filler, b"\x07Z"] {
+                let mut off = 0;
+                while off < chunk.len() {
+                    if batched {
+                        off += g.feed_bytes(&mut p, &chunk[off..]);
+                    } else {
+                        g.feed_byte(&mut p, chunk[off]);
+                        off += 1;
+                    }
+                }
+            }
+            assert!(!g.title.starts_with('x'), "{opening:?}");
+            assert!(screen(&g).concat().contains('Z'), "{opening:?}");
+        }
+    }
+}
+
+/// vte has to be told where a string ends although Grid takes the APC that
+/// follows: it would otherwise collect everything after it.
+#[test]
+fn an_apc_leaves_no_string_or_sequence_open_in_vte() {
+    for before in [&b""[..], b"\x1b]0;t", b"\x1b]0;t\x1b\x00", b"\x1bP1$r", b"\x1b[3", b"\x1b(", b"\x1b\x1b", b"\x1b\x00", b"\x1b_a\x1b"] {
+        let mut stream = before.to_vec();
+        stream.extend_from_slice(b"\x1b_apc\x1b\\Z");
+        feed_cut_everywhere(&stream, |g| {
+            assert!(screen(g).concat().contains('Z'), "after {before:?}: {:?}", screen(g));
+        });
+    }
+}
+
+#[test]
+fn an_apc_is_taken_after_a_control_between_esc_and_underscore() {
+    for opening in [&b"\x1b\x00_"[..], b"\x1b\r\n_", b"\x1b\x7f_", b"\x1b_x\x1b_"] {
+        let mut stream = opening.to_vec();
+        stream.extend_from_slice(b"Ga=q,i=31,s=1,v=1,f=24;AAAA\x1b\\");
+        feed_cut_everywhere(&stream, |g| {
+            assert_eq!(String::from_utf8_lossy(&g.response), "\x1b_Gi=31;OK\x1b\\", "{opening:?}");
+        });
+    }
+}
+
+#[test]
+fn clearing_the_screen_between_esc_and_the_next_byte_ends_the_osc() {
+    let mut g = Grid::new(40, 4);
+    let mut p = vte::Parser::new();
+    for &b in b"\x1b]0;title\x1b" {
+        g.feed_byte(&mut p, b);
+    }
+    g.clear_screen_and_history();
+    for &b in b"\\Z" {
+        g.feed_byte(&mut p, b);
+    }
+    assert_eq!(g.title, "title");
+    assert_eq!(screen(&g)[0], "Z");
+}
+
+/// What a plain vte parser is given to do, byte by byte.
+#[derive(Default)]
+struct PlainVte {
+    dispatched: bool,
+    printed_z: bool,
+    title: String,
+    cancel: bool,
+}
+
+impl vte::Perform for PlainVte {
+    fn print(&mut self, c: char) {
+        self.printed_z |= c == 'Z';
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
+        self.dispatched = true;
+        if !self.cancel && params.len() > 1 && params[0] == b"0" {
+            let joined = params[1..].join(&b';');
+            if let Ok(title) = std::str::from_utf8(&joined)
+                && !title.trim().is_empty()
+            {
+                self.title = title.trim().to_string();
+            }
+        }
+    }
+}
+
+impl PlainVte {
+    fn after(stream: &[u8]) -> (Self, vte::Parser) {
+        let (mut seen, mut parser) = (Self::default(), vte::Parser::new());
+        for &b in stream {
+            seen.cancel = matches!(b, 0x18 | 0x1a);
+            parser.advance(&mut seen, &[b]);
+        }
+        (seen, parser)
+    }
+}
+
+#[test]
+fn random_string_openings_agree_with_a_plain_vte_parser() {
+    const PIECES: [&[u8]; 22] = [
+        b"\x1b", b"\x1b", b"\x1b", b"\x00", b"\r", b"\x07", b"\x18", b"\x1a", b"\x7f", b"\x80", b"\xc3",
+        b"]", b"]0;", b"P", b"_", b"X", b"[", b"(", b"\\", b"1", b";", b"a",
+    ];
+    for seed in 1..=crate::test_rng::rounds(2000) {
+        let mut rng = crate::test_rng::Rng::new(seed);
+        let stream: Vec<u8> = (0..1 + rng.below(30)).flat_map(|_| rng.pick(&PIECES).iter().copied()).collect();
+        let mut g = Grid::new(40, 4);
+        let mut p = vte::Parser::new();
+        for (i, &b) in stream.iter().enumerate() {
+            g.feed_byte(&mut p, b);
+            let prefix = &stream[..=i];
+            // BEL dispatches exactly when the parser is inside an OSC.
+            let (mut seen, mut plain) = PlainVte::after(prefix);
+            seen.dispatched = false;
+            plain.advance(&mut seen, b"\x07");
+            assert_eq!(g.osc_len.is_some(), seen.dispatched, "inside an OSC after {prefix:?}");
+            if g.ground && g.osc_len.is_none() && g.apc_state == 0 {
+                let (mut seen, mut plain) = PlainVte::after(prefix);
+                seen.printed_z = false;
+                plain.advance(&mut seen, b"Z");
+                assert!(seen.printed_z, "not in ground after {prefix:?}");
+            }
+        }
+        // End what is open, so that both have seen the same strings.
+        let mut ended = stream.clone();
+        ended.extend_from_slice(b"\x1b\\");
+        for &b in b"\x1b\\" {
+            g.feed_byte(&mut p, b);
+        }
+        assert_eq!(g.title, PlainVte::after(&ended).0.title, "title after {stream:?}");
+
+        let mut batched = Grid::new(40, 4);
+        let mut batched_parser = vte::Parser::new();
+        let cut = rng.below(ended.len() + 1);
+        for chunk in [&ended[..cut], &ended[cut..]] {
+            let mut off = 0;
+            while off < chunk.len() {
+                off += batched.feed_bytes(&mut batched_parser, &chunk[off..]);
+            }
+        }
+        assert_eq!((screen(&batched), &batched.title, &batched.response), (screen(&g), &g.title, &g.response), "{stream:?} cut at {cut}");
+    }
+}

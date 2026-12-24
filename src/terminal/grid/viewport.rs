@@ -95,7 +95,10 @@ impl Grid {
         // may still reference cluster ids.
         self.gc_clusters();
         self.trim_extras();
-        self.apc_state = 0;
+        // An `ESC` still held back is kept: vte may be inside the string it ends.
+        if self.apc_state > 1 {
+            self.apc_state = 0;
+        }
         self.apc_buf.clear();
         self.apc_buf.shrink_to_fit();
         self.apc_start = None;

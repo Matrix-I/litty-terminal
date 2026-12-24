@@ -672,7 +672,7 @@ pub(super) fn render_active(s: &mut State) {
         s.resize_overlay.panes(),
         s.config_notice.lines(),
     );
-    if frame_drawn && s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).is_some() {
+    if frame_drawn && s.renderer.history_notice_seen(&s.history_search.view(), bands, inspector.as_deref()) {
         s.history_search.mark_notice_drawn();
     }
     if frame_drawn && s.renderer.config_notice_seen(s.config_notice.lines(), bands, &s.history_search.view(), inspector.as_deref()) {
