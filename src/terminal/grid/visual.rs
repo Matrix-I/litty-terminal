@@ -52,6 +52,15 @@ impl Grid {
         })
     }
 
+    /// [`Grid::input_pos`] in the column the text is drawn at, for what has to
+    /// sit next to it on screen (the input method's candidate window).
+    pub fn drawn_input_pos(&self) -> (usize, usize) {
+        match self.cursor_cell_in_view() {
+            Some((col, row)) => (self.cursor_visual_col(row, col), row),
+            None => self.input_pos(),
+        }
+    }
+
     /// The visual column the cursor at logical column `col` of display row
     /// `r` is drawn at. After left-to-right text the cursor stays right after
     /// that text, even when the cell under it starts a right-to-left run

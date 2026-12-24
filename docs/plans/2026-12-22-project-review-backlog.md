@@ -410,8 +410,12 @@ Take these when working nearby.
   key from a real punctuation key.
 - [ ] **RV-58** (S, code) — letter keys of rare scripts that type marks from
   U+2C00 up (some of Pahawh Hmong, Osage, Syriac, Wancho) keep the mark.
-- [ ] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
+- [x] **RV-59** (S, code) — the find box types the letter of an unmapped Alt
   chord (Linux, and macOS with option-as-alt; `src/app/search_ui.rs`).
+  Fixed 2026-12-24 (`fix/ime-input`): as in the history popup, the letter is
+  not typed and the chord's shortcut runs. Left: `Alt+Space` still types a
+  space there (the history popup does not), and a `text:` binding on an Alt
+  chord writes nothing while the box is open.
 
 Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 
@@ -434,15 +438,19 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
   linefeed takes 0.84 ms with 1 virtual placement, 8.5 ms with 1,024. No cost
   without virtual placements. An exact and bounded fix counts the references
   per history row (about 150 lines; push, evict, reflow, recolour, clear).
-- [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
+- [x] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
+  Fixed 2026-12-24 (`fix/ime-input`). Left: not tried with a real input
+  method.
 - [x] **RV-65** (S, code) — the text being composed is not drawn while the
   program hides the cursor (`src/render/renderer/frame.rs`).
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: not tried with a real
   input method; a cursor scrolled out of view still takes no composition.
-- [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
+- [x] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
   opens at the logical column, not the drawn one (`src/app/window.rs`).
+  Fixed 2026-12-24 (`fix/ime-input`). Left: not tried with a real input
+  method; a cursor scrolled out of view keeps its logical column.
 - [x] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
   behind if reading its metadata fails just before the rename
   (`remove_command_from_file_using`, `src/terminal/history.rs`).
