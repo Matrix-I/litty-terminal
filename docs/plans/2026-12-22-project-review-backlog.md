@@ -7,10 +7,10 @@ findings and looked for what they missed.
 
 **Next up:** RV-25 (a `+bench-ram` step is on branch `chore/idle-check` and waits
 for a run on a real screen), then the low items RV-132, RV-133, RV-134, RV-143,
-RV-145 and RV-146. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89
+and RV-146. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89
 is dropped: the maintainer judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#317: the items up to RV-142, except those still open above and RV-44 to
+#318: the items up to RV-142 and RV-145, except those still open above and RV-44 to
 RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
@@ -44,7 +44,7 @@ was not checked.
 | 8 | Privacy: history and AI | Medium | S–M | 25 | 20 |
 | 9 | Performance guards | Medium | S–M | 5 | 4 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 77 | 71 |
+| 11 | Low priority | Low | S–M | 77 | 72 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -1102,14 +1102,19 @@ Found in the fixes and reviews of 2026-12-24:
   benchmark uses it too. Left: cursor, pen and modes are still shared, so a
   colour the PTY has set is reset by the AI text, and new parser state in
   `Grid` has to be added to `feed_local` by hand.
-- [ ] **RV-145** (Low, unknown, run) — three tests failed on arm64 Linux in one
+- [x] **RV-145** (Low, unknown, run) — three tests failed on arm64 Linux in one
   run of all tests in parallel with `--include-ignored`, and passed with
   `--test-threads=1`: `incremental_search_text_matches_a_fresh_snapshot`,
   `shrinking_rows_with_full_scrollback_keeps_history_within_its_limit`
   (`src/terminal/grid/tests.rs`) and
   `find_on_a_snapshot_with_a_dead_prefix_matches_a_fresh_build`
-  (`src/terminal/search.rs`). State shared between tests is a guess. Found
-  while fixing RV-76.
+  (`src/terminal/search.rs`). Found while fixing RV-76.
+  Fixed 2026-12-24 (#318): two ignored benchmarks changed the process-wide
+  scrollback limit under the other tests. The limit is per thread in test
+  builds; the product is unchanged. On macOS only the last two failed before the
+  fix; that the first has the same cause is inferred, and arm64 Linux was not run
+  again. Left: other process-wide settings that tests can change, such as the
+  colour scheme and the running shell; no failure was seen from them.
 - [ ] **RV-146** (Low, unknown, run) — `fish_removes_its_data_dir_entry`
   (`tests/yo_shells.rs`) fails in the arm64 Linux container. One run, not
   investigated. Found while fixing RV-76.
@@ -1192,4 +1197,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Merged, in #283 to #300: RV-120 (#283), -123 (#284), -121, -122 (#286), -99 (#287), -124 (#288), -104 (#289), -87 (#290), -58 (#291), -57 (#292), -105 (#293), -63 (#294), -19 (#295), -36 (#296), -127 (#297), -73 (#298), -75 (#299), -109 (#300) | `cargo test` on macOS for the last commit (on the branch of #300): 1,513 passed, 0 failed, 23 ignored; CI passed on Linux for all with code; macOS runner not waited for; independent reviews of #283, #286, #289 and #290, most without one |
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
 | 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |
-| 2026-12-24 | Merged RV-141 (#316) and RV-76 (#317); RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 and RV-146 | `cargo test` on macOS for #316: 1,546 passed, 0 failed, 24 ignored; CI passed on Linux; two independent reviews of it |
+| 2026-12-24 | Merged RV-141 (#316), RV-76 (#317) and RV-145 (#318); RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 and RV-146 | `cargo test` on macOS for #318: 1,547 passed, 0 failed, 24 ignored; CI passed on Linux for all three; two independent reviews of #316, none of #318 |
