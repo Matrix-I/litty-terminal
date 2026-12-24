@@ -552,8 +552,14 @@ mod tests {
     fn a_removed_or_never_existing_report_gives_the_os_directory() {
         let dir = std::env::temp_dir().join(format!("litty-rv39-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut pane = patient_pane();
+        // `spawn_program` returns before the child has entered its start
+        // directory, so the pane's process moves to a known one and is waited for.
+        let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", "cd /usr; read x"], &[], (80, 24), (8, 16)).unwrap();
+        let mut pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
+        pane.probe_wait = Duration::from_secs(30);
+        wait_for_shell_in(&pane, "/usr");
         let os = pane.os_cwd().expect("directory of the pane's process");
+        assert_eq!(os, "/usr");
         let reported = dir.to_str().unwrap();
         report(&mut pane, reported);
         assert_eq!(pane.cwd().as_deref(), Some(reported));
