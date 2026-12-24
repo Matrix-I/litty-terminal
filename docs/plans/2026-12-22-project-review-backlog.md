@@ -436,9 +436,26 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
 - [ ] **RV-71** (S, run) — eight nested `){256}` closed by `){0}` overflow a
   multiplication in the find prefilter and panic in debug builds
   (`src/terminal/regex_lite/prefilter.rs:280`). Release builds are right.
-- [ ] **RV-72** (S, run) — many REPs with huge counts add up: 64 KiB of
+- [x] **RV-72** (S, run) — many REPs with huge counts add up: 64 KiB of
   `a CSI 65535 b` takes 1.28 s on a 400x100 grid. Write repeats per row
   segment, as printed ASCII runs do (`src/terminal/grid/mod.rs`).
+  Fixed 2026-12-24 (`fix/rep-cost`). Release build, 64 KiB, 400x100: main
+  screen 1.22 s to 0.08 s, scroll region 5.8 s to 0.09 s, insert mode 9.9 s to
+  0.12 s, alternate screen region with an image 5.4 s to 0.09 s. Left: a REP
+  still costs up to a screenful; RV-107, RV-108 and RV-112.
+- [ ] **RV-107** (Low, S, run) — `CSI 65535 I` and `CSI 65535 Z` (tab forward
+  and back) loop once per count: 64 KiB of them take 0.15 to 0.20 s
+  (`tab_forward`, `tab_backward`, `src/terminal/grid/mod.rs`). Capping the
+  count at the columns gives the same result. Found while fixing RV-72.
+- [ ] **RV-108** (Low, S, code) — REP of a character cluster can write another
+  cluster: the scroll it causes may renumber the clusters while the old id is
+  still in use (`repeat_previous`, `gc_clusters`). Found while fixing RV-72.
+- [ ] **RV-112** (Low, S, run) — REP is still slow on made-up image streams:
+  4,095 placements on the main screen and one tall one on the alternate screen
+  take 2.4 s for 64 KiB (`scroll_rows_of_repeats`,
+  `src/terminal/grid/mod.rs`). Move each placement by all steps in one pass
+  over the store; the review tried it: 0.2 s. Also add a `C=1` image to the
+  `MODES` of `repeat_tests.rs`, which misses a region of one row.
 - [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so
