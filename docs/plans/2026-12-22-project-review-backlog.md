@@ -413,9 +413,12 @@ Take these when working nearby.
   but not `%`, so a directory named `a%41` is reported as `aA`.
 - [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
   entry from `XDG_DATA_DIRS` (`src/shell/litty-integration.fish:9`).
-- [ ] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
+- [x] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
   title although nothing is secured (`src/app/actions.rs:165`). Only if the
   user binds it; the guide calls it a macOS action.
+  Fixed 2026-12-24 (`fix/linux-small`): on Linux the action does not apply, so
+  the key goes to the shell, as for the native tab actions. Not tried on a
+  Linux desktop.
 - [ ] **RV-37** (S, code) — small allocations on event paths: redraw list
   (`src/platform/macos/native/app.rs:356`), pane rectangles per mouse event
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
