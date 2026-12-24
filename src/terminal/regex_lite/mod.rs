@@ -20,6 +20,10 @@
 //! Listing all matches is linear in the text while `(text bytes + 1) * NFA
 //! instructions` fits 2^27 bits (about 19 MB of text at 7 instructions, 64 KB
 //! at the 2048 limit); past that, a pattern like `\w*[@#]|a` is quadratic.
+//! A search that fills the backtracker's job stack reads on with the PikeVM
+//! too. That stays linear for ordinary patterns, but a loop with a fixed step
+//! of several chars, over unbroken runs of 100,000 chars or more, can make
+//! several such searches read the same tail.
 
 mod backtrack;
 mod compile;
