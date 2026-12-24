@@ -29,6 +29,12 @@ Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
 See [v0.16.0 validation](../validation/release-0.16.0.md) for coverage and gaps.
 
+`+bench-ram` ends by closing every window and checking the idle app: after 5 s
+to settle, a footprint below 50 MB (macOS; on Linux the RSS is printed, not
+judged) and at most 0.03 s of CPU time over the next 30 s. It runs the raw
+binary without the activation service and notification router, and its result
+is a pass or fail, not the source of the closed-window figures above.
+
 Since v0.16.0 `+bench-ram` opens fixed 100x30 windows with the default config.
 Before, it read the config under `HOME`: the suite figures of v0.15.x come from
 a fresh `HOME`, so from the default 960x600 pt window (76 MB with one window at

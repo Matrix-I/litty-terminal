@@ -3,7 +3,8 @@
 # LITTY TERMINAL - AUTOMATED PRE-RELEASE VERIFICATION & BENCHMARK SUITE
 # ==============================================================================
 # Purpose:
-#   1. Measure RAM at idle, 1 window 3 tabs, 2 windows 3 tabs each.
+#   1. Measure RAM at idle, 1 window 3 tabs, 2 windows 3 tabs each, then
+#      RAM and CPU time with every window closed.
 #   2. Measure interactive latency (PTY command roundtrip, 4KB/64KB/1MB file reads).
 #   3. Stress-test rendering with high-volume logs (5,000 - 20,000 lines), check frame stalls/jitter.
 #   4. Verify critical features (FZF history search, regex find, splits, paste security).
@@ -52,7 +53,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --help|-h)
             echo "Usage: $0 [--ram | --perf | --features | --quick]"
-            echo "  --ram      : Run RAM benchmarks only (1w/1t idle, 1w/3t, 2w/6t, cleanup)"
+            echo "  --ram      : Run RAM benchmarks only (1w/1t idle, 1w/3t, 2w/6t, cleanup, closed idle)"
             echo "  --perf     : Run Latency and Render Stress tests only"
             echo "  --features : Run Regression Feature tests only (FZF, Regex, Splits, Paste)"
             echo "  --quick    : Run quick stress mode (5,000 log lines)"
@@ -106,12 +107,12 @@ if [[ "$MODE" == "all" || "$MODE" == "features" ]]; then
 fi
 
 # ==============================================================================
-# STEP 3: MEASURE RAM PROFILE (IDLE, 1W/3T, 2W/6T, CLEANUP)
+# STEP 3: MEASURE RAM PROFILE (IDLE, 1W/3T, 2W/6T, CLEANUP, CLOSED)
 # ==============================================================================
 RAM_PASSED="SKIP"
 if [[ "$MODE" == "all" || "$MODE" == "ram" ]]; then
     echo ""
-    echo "${BOLD}${YELLOW}▶ [3/5] Measuring Memory Footprint (Idle, 1w/3t, 2w/6t, Cleanup)...${RESET}"
+    echo "${BOLD}${YELLOW}▶ [3/5] Measuring Memory Footprint (Idle, 1w/3t, 2w/6t, Cleanup, Closed)...${RESET}"
     echo "  ${DIM}Starting Litty in RAM Benchmark mode...${RESET}"
     
     rm -f /tmp/litty_ram_bench.json
@@ -195,7 +196,7 @@ FEAT_ICON="[PASS]"
 [[ "$FEAT_PASSED" == "FAIL" ]] && FEAT_ICON="[FAIL]"
 [[ "$FEAT_PASSED" == "SKIP" ]] && FEAT_ICON="[SKIP]"
 
-echo "  1. RAM Profile (Idle, 1w/3t, 2w/6t, Cleanup) : $RAM_ICON"
+echo "  1. RAM Profile (Idle, 1w/3t, 2w/6t, Cleanup, Closed) : $RAM_ICON"
 echo "  2. Interactive Latency & Render Stress (20k)  : $PERF_ICON"
 echo "  3. Critical Features (FZF, Regex, Splits, Sec): $FEAT_ICON"
 echo ""
@@ -216,9 +217,10 @@ cat <<EOF > "$REPORT_FILE"
 - **Git Commit**: $(git rev-parse --short HEAD 2>/dev/null || echo "N/A")
 - **Automated Suite Status**: $([ $TOTAL_FAILURES -eq 0 ] && echo "✅ **ALL EXECUTED CHECKS PASS**" || echo "❌ **REGRESSIONS/FAILURES DETECTED**")
 
-This suite uses the budgets in src/bench.rs. Passing it does not establish
-compliance with AGENTS.md's stricter <50 MB idle RAM requirement, verify idle
-CPU usage, or replace the outstanding Linux manual checks in ROADMAP.md.
+This suite uses the budgets in src/bench.rs. The <50 MB idle RAM and 0% idle
+CPU requirements are checked with every window closed, on the benchmark run of
+the raw binary (the RAM one on macOS only). Passing does not replace the
+outstanding Linux manual checks in ROADMAP.md.
 
 ---
 
@@ -227,6 +229,7 @@ CPU usage, or replace the outstanding Linux manual checks in ROADMAP.md.
 - **1 Window, 3 Tabs**: Measures memory scaling when opening multiple tabs in a single window.
 - **2 Windows, 6 Tabs (3 tabs per window)**: Measures multi-window scalability and multi-GPU swapchains.
 - **Post-cleanup (Tabs closed)**: Checks retained footprint growth (delta $\le$ 10 MB).
+- **All windows closed**: the app idle. Footprint below 50 MB (macOS; Linux RSS is printed, not budgeted) and at most 0.03 s of CPU time over 30 s.
 - **Suite footprint budgets**: 85 MB (1w/1t), 95 MB (1w/3t), 145 MB (2w/6t), with 100x30 windows and the default config.
 - **Status**: **$RAM_PASSED**
 

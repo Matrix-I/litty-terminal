@@ -177,6 +177,14 @@ impl App {
                 }
                 platform::release_free_memory();
             }
+            // The close a user's click asks for, so what stays is what the
+            // app keeps.
+            bench::BenchCommand::CloseAllWindows => {
+                for s in &mut self.windows {
+                    s.requests.close = true;
+                }
+                self.process_window_requests(event_loop);
+            }
             bench::BenchCommand::Exit => {
                 event_loop.exit();
             }

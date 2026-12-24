@@ -344,7 +344,9 @@ impl App {
         self.end_forwarded_drags();
 
         while let Some(pos) = self.windows.iter().position(|s| s.requests.close) {
-            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos")) {
+            // `+bench-ram` measures the app with no window, on Linux too.
+            let stays = cfg!(target_os = "macos") || self.bench_ram_mode;
+            if exits_on_close(self.windows.len(), self.exec_run, stays) {
                 event_loop.exit();
                 return;
             }
