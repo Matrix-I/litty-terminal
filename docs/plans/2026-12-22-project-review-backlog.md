@@ -120,8 +120,7 @@ was not checked.
   index set twice in one sequence leaves the text on screen at the first
   colour (`osc4`, `src/terminal/grid/colors.rs`).
   Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
-  104, titles, notifications and links. Left: OSC 7 still refuses a path in
-  that many parts.
+  104, titles, notifications and links. OSC 7 followed with RV-137.
 - [x] **RV-119** (Medium, S, run) — vte could be inside a string that `Grid`
   did not know about, so `MAX_OSC_BYTES`, the timeout and the discard of a
   cancelled string did not apply and vte's buffer grew without limit: after
@@ -458,8 +457,7 @@ Take these when working nearby.
   but not `%`, so a directory named `a%41` is reported as `aA`.
   Fixed 2026-12-24 (#249): the zsh, bash, fish and elvish scripts encode `%`,
   `;` and space, and the grid joins an OSC 7 that was split at `;`. Left: the
-  elvish script has no test; a path with very many `;` from another program is
-  still refused (RV-137).
+  elvish script has no test.
 - [x] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
   entry from `XDG_DATA_DIRS` (`src/shell/litty-integration.fish:9`).
   Fixed 2026-12-24 (#249): before fish 4.10 the variable is one string, so the
@@ -951,9 +949,11 @@ Found in the fixes and reviews of 2026-12-24:
 - [ ] **RV-136** (Low, S, run) — the Ubuntu CI job installs Mesa from the apt
   mirror inside its 8 minute limit (`.github/workflows/ci.yml`), so a slow
   mirror cancels the job; it happened on #279.
-- [ ] **RV-137** (Low, S, code) — OSC 7 refuses a path with 14 or more `;`
+- [x] **RV-137** (Low, S, code) — OSC 7 refuses a path with 14 or more `;`
   (16 parameters or more, `src/terminal/grid/perform.rs`). The reason is gone
   since RV-118: the grid now gets all parts. Litty's own scripts encode `;`.
+  Fixed 2026-12-24 (`fix/grid-small`). The limit is gone; a report over the
+  OSC size limit (`MAX_OSC_BYTES`) is still dropped whole. Nothing left.
 - [ ] **RV-138** (Low, S-M, code) — a program that dies inside an OSC: the 5 s
   timeout is noticed only at every 1024th byte (`feed_byte`,
   `src/terminal/grid/mod.rs`), so a prompt without escapes stays hidden until

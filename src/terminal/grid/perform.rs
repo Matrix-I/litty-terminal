@@ -451,11 +451,8 @@ impl Perform for Grid {
                 }
             }
             b"7" => {
-                // vte splits the path at every ';'. A path in as many parts as
-                // vte has parameters, or more, is not taken for a directory.
-                if params.len() >= MAX_OSC_PARAMS {
-                    return;
-                }
+                // vte splits the path at every ';'. `osc_byte` keeps what is
+                // past its parameters, so all parts are here.
                 let payload = match &params[1..] {
                     [whole] => Cow::Borrowed(*whole),
                     parts => Cow::Owned(parts.join(&b';')),
