@@ -410,8 +410,10 @@ Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 - [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
-- [ ] **RV-65** (S, code) — the text being composed is not drawn while the
+- [x] **RV-65** (S, code) — the text being composed is not drawn while the
   program hides the cursor (`src/render/renderer/frame.rs`).
+  Fixed 2026-12-24 (`fix/images-under-popups`). Left: not tried with a real
+  input method; a cursor scrolled out of view still takes no composition.
 - [ ] **RV-66** (S, code) — inside a Hebrew or Arabic run the candidate window
   opens at the logical column, not the drawn one (`src/app/window.rs`).
 - [x] **RV-67** (S, code) — a history deletion leaves a temp copy of the file
@@ -470,9 +472,11 @@ Found while fixing RV-67, RV-68 and RV-84:
 - [ ] **RV-90** (S, code) — a failed copy of the new binary, for example on a
   full disk, can leave `<exe>.new` behind until the next update: the clean-up
   guard is created after the copy (`src/update/install.rs:469`).
-- [ ] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
+- [x] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
   given, and each run adds three lines to the `.bash_history` there: on a
   developer's machine, the real one. Give these tests a `HOME` of their own.
+  Fixed 2026-12-24 (`fix/test-home`). Two full runs with a fresh `HOME` left
+  nothing in it. Not checked: the ignored tests, and runs on Linux.
 - [ ] **RV-92** (S, run) — what RV-68 leaves: in bash, `~/.zsh/cache/history` is
   still edited, since only the last directory is checked, and rbash, ksh93 and
   mksh no longer edit their own `$HISTFILE` (`is_own_histfile`,
@@ -503,8 +507,11 @@ Found while doing group 13:
 - [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
   with `…`, so a dialog that contains one cannot open. The progress window
   already sends `...`.
-- [ ] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
+- [x] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
   popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
+  Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the
+  scrollbar, progress bar, split dividers and bell outline, and the `yo`
+  answer, which is terminal text; not drawn on Linux.
 - [ ] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
 - [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
@@ -525,6 +532,11 @@ Found while doing group 13:
   several chars over unbroken runs of 100,000 chars or more can overflow many
   times and read the same tail each time (5 MB of made-up text: 0.33 to 2.1 s).
   No pattern on ordinary text did that in the review.
+- [ ] **RV-106** (S, code) — images in an unfocused split are not faded like
+  its cells: the cell shader fades by `unfocused_dim`
+  (`src/render/shaders/shader.metal:695`), the image shaders only sample
+  (`src/render/shaders/shader.metal:757`,
+  `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
 
 ## 13. Improvements
 

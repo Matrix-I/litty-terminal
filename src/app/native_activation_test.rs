@@ -597,9 +597,6 @@ fn config_box_child(home: PathBuf) -> ! {
     // SAFETY: called from main() before this process starts any other thread.
     unsafe {
         std::env::set_var("HOME", &home);
-        // Would lead the history popup to the user's own history.
-        std::env::remove_var("HISTFILE");
-        std::env::remove_var("ZDOTDIR");
     }
     platform::capture_startup_activation();
     platform::macos::set_notification_startup_for_test(Some(true));
@@ -636,8 +633,15 @@ pub(crate) fn run() {
         panic!("stale private activation registry {}: {e}", private.display());
     }
     std::fs::DirBuilder::new().mode(0o700).create(&private).expect("private activation registry");
+    // The app and the children below read config and history from `HOME`:
+    // the person's own must stay out. It does not exist, so nothing is written.
     // SAFETY: called from main() before this process starts any other thread.
-    unsafe { std::env::set_var("LITTY_ACTIVATION_DIR", &private) };
+    unsafe {
+        std::env::set_var("LITTY_ACTIVATION_DIR", &private);
+        std::env::set_var("HOME", "/nonexistent/litty-test-home");
+        std::env::remove_var("HISTFILE");
+        std::env::remove_var("ZDOTDIR");
+    }
     // Bound hangs in AppKit/driver initialization without sleeps or polling.
     let (done, completion) = mpsc::channel();
     let watchdog = std::thread::spawn(move || {

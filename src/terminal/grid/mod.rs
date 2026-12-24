@@ -306,8 +306,13 @@ impl Grid {
     }
 
     pub fn cursor_pos(&self) -> Option<(usize, usize)> {
+        self.cursor_cell_in_view().filter(|_| self.modes.cursor_visible)
+    }
+
+    /// The cursor's cell while it is in view, also when the program hid it.
+    pub fn cursor_cell_in_view(&self) -> Option<(usize, usize)> {
         let (col, row) = self.cursor_viewport_cell();
-        (self.modes.cursor_visible && row < self.rows).then_some((col, row))
+        (row < self.rows).then_some((col, row))
     }
 
     /// Where typed text goes, as `(col, row)`: the cursor's cell even while it is

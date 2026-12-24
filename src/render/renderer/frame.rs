@@ -8,6 +8,7 @@ use crate::render::backend::{CommandEncoder, RenderPass, RenderPipelines, Surfac
 use crate::terminal::grid::Hyperlink;
 use crate::render::HistoryView;
 use crate::terminal::search::SearchBar;
+use crate::render::image_layer::{Cover, Placed};
 use crate::render::PaneRect;
 
 /// Where the IME preedit goes: an open bar's query caret, else the shell cursor.
@@ -82,6 +83,9 @@ struct FrameLayout {
 /// What the active pane contributes to this frame, read under one short lock.
 struct ActivePane {
     cursor: Option<(usize, usize)>,
+    /// The cursor's cell even while the program hides it, where an IME
+    /// composition goes; `None` when it is scrolled out of view.
+    text_at: Option<(usize, usize)>,
     dirty: bool,
     defaults: (u32, u32),
     cursor_color: u32,
@@ -164,6 +168,7 @@ impl Renderer {
         let active_pane = panes.iter().find(|p| p.is_active).unwrap_or(&panes[0]);
         let active = self.read_active_pane(active_pane, layout.top_rows);
         self.note_active_changes(&active, active_pane.id);
+        self.note_composition_moved(active.text_at.filter(|_| !preedit.is_empty()));
         let effective_visible = active.cursor.is_some() && cursor_blink_on;
 
         // Fast check before acquiring a Metal/Vulkan swapchain drawable
@@ -211,7 +216,7 @@ impl Renderer {
         self.last_cursor = active.cursor;
 
         let overlays = OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice };
-        let cursor = self.collect_overlays(panes, &ctx, active.cursor, &overlays, &mut dirty);
+        let cursor = self.collect_overlays(panes, &ctx, &active, &overlays, &mut dirty);
         // Every grid lock is released: open the fallback fonts glyphs drawn
         // above were waiting for and redraw those glyphs in place.
         if self.atlas.resolve_deferred(&self.queue) {
@@ -264,9 +269,10 @@ impl Renderer {
     /// The active pane's cursor, dirtiness, colors and progress, under one lock.
     fn read_active_pane(&self, pane: &RenderPane, top_rows: usize) -> ActivePane {
         let g = pane.grid.lock();
-        let cur = g
-            .cursor_pos()
+        let text_at = g
+            .cursor_cell_in_view()
             .map(|(cx, cy)| (pane.rect.col + g.cursor_visual_col(cy, cx), pane.rect.row + cy + top_rows));
+        let cur = text_at.filter(|_| g.cursor_pos().is_some());
         let dirty = g.all_dirty || g.viewport_dirty || g.dirty.any();
         let cursor_color = g.cursor_color().map_or(self.config_cursor_color, |c| c | 1);
         let cursor_style = match g.modes.cursor_shape {
@@ -275,7 +281,7 @@ impl Renderer {
             5 | 6 => 1, // Bar
             _ => self.cursor_style,
         };
-        ActivePane { cursor: cur, dirty, defaults: (g.fg_color(), g.bg_color()), cursor_color, progress: g.progress, cursor_style }
+        ActivePane { cursor: cur, text_at, dirty, defaults: (g.fg_color(), g.bg_color()), cursor_color, progress: g.progress, cursor_style }
     }
 
     /// Force a full redraw when progress, default colors or the active pane changed.
@@ -292,6 +298,15 @@ impl Renderer {
         }
         if active_id != self.last_active_pane {
             self.last_active_pane = active_id;
+            self.force_full = true;
+        }
+    }
+
+    /// Force a full redraw when the composition's cell moved, so the old one is
+    /// repainted: a hidden cursor moves without any other sign.
+    fn note_composition_moved(&mut self, at: Option<(usize, usize)>) {
+        if at != self.last_composing_at {
+            self.last_composing_at = at;
             self.force_full = true;
         }
     }
@@ -344,6 +359,7 @@ impl Renderer {
         let active_rect = ctx.active_rect;
         let mut extra_start = n;
         self.placed.clear();
+        self.covers.clear();
         let (cw, ch) = (self.atlas.cell_w, self.atlas.cell_h);
 
         for (pane_index, pane) in panes.iter().enumerate() {
@@ -386,7 +402,7 @@ impl Renderer {
                     None if draw.fit => [x, y, (draw.cols as u32 * cw) as f32, (draw.rows as u32 * ch) as f32],
                     None => [x, y, draw.src[2], draw.src[3]],
                 };
-                self.placed.push(crate::render::image_layer::Placed { draw, rect, clip });
+                self.placed.push(Placed { draw, rect, clip });
             }
 
             let row_ctx = PaneRowCtx {
@@ -422,6 +438,28 @@ impl Renderer {
             g.dirty.clear();
             g.all_dirty = false;
         }
+    }
+
+    /// Keep images off the `w` x `h` cells at `(col, row)` of the instance grid.
+    fn cover(&mut self, (col, row, w, h): (usize, usize, usize, usize), boxed: bool, bands: usize) {
+        if self.placed.is_empty() {
+            return;
+        }
+        let (cw, ch) = self.cell_size();
+        let (x, y) = self.cell_origin_px(row - bands, col, bands);
+        let (mut top, mut bottom) = (y as f32, y as f32 + (h as u32 * ch) as f32);
+        // Cells of a pane scrolled by a fraction of a row move with it, as in
+        // the shader.
+        let pane = self.viewports.as_slice().iter().find(|v| {
+            (v.col..v.col + v.cols).contains(&(col as u32)) && (v.row..v.row + v.rows).contains(&(row as u32))
+        });
+        if let Some(pane) = pane
+            && pane.shift != 0.0 {
+                top = (top + pane.shift).max(pane.top);
+                bottom = (bottom + pane.shift).min(pane.bottom);
+            }
+        let rect = [x as u32, top.round() as u32, w as u32 * cw, (bottom - top).max(0.0).round() as u32];
+        self.covers.push(Cover { rect, boxed });
     }
 
     /// Redraw everything after the atlas evicted glyphs (growing it first), up to three times.
@@ -478,7 +516,7 @@ impl Renderer {
         &mut self,
         panes: &[RenderPane],
         ctx: &FrameCtx,
-        active_cur: Option<(usize, usize)>,
+        active: &ActivePane,
         overlays: &OverlayInputs,
         dirty: &mut DirtyRows,
     ) -> Option<(usize, usize)> {
@@ -487,13 +525,19 @@ impl Renderer {
         let OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice } = *overlays;
         // Drawn first: the interactive overlays below cover them.
         for rect in ui::resize_label::labelled(panes, resize_labels) {
-            ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty);
+            if let Some((x, y, w)) = ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty) {
+                self.cover((x, y, w, ui::resize_label::BOX_ROWS), true, ctx.bands);
+            }
         }
         ui::config_notice::build(&mut self.cells(cols), top_rows, total_rows, config_notice, dirty);
+        if let Some(cells) = ui::config_notice::geometry(config_notice, cols, top_rows, total_rows) {
+            self.cover(cells, true, ctx.bands);
+        }
 
         if let Some((_, link)) = hovered_link
             && total_rows > 0 && cols > 0 {
-                ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
+                let width = ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
+                self.cover((0, total_rows - 1, width, 1), false, ctx.bands);
             }
 
         // A composition replaces the placeholder of the bar it is drawn in and
@@ -508,6 +552,12 @@ impl Renderer {
         } else {
             None
         };
+        if let Some((x, y, w)) = ui::search_box::geometry(cols, top_rows, total_rows).filter(|_| search.is_open) {
+            self.cover((x, y, w, 3), true, ctx.bands);
+        }
+        if let Some((_, (x, y, w, h, _))) = history_popup {
+            self.cover((x, y, w, h), true, ctx.bands);
+        }
 
         let history_caret = history_popup.and_then(|(search, popup)| {
             ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, preedit_cells, dirty)
@@ -515,13 +565,20 @@ impl Renderer {
 
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
         // bar's query caret, else at the shell cursor, which then moves to its end.
-        let anchor = preedit_anchor(active_cur, history_caret, find_caret, cols);
+        let anchor = preedit_anchor(active.text_at, history_caret, find_caret, cols);
         self.ime_bar_anchor = bar_anchor(anchor, top_rows);
         let end = draw_preedit(&mut self.cells(cols), preedit, anchor, total_rows, dirty);
-        let cursor = end.filter(|_| anchor.is_some_and(|a| !a.in_bar)).or(active_cur);
+        let cursor = end.filter(|_| anchor.is_some_and(|a| !a.in_bar)).or(active.cursor);
+        if let Some(a) = anchor.filter(|_| end.is_some()) {
+            let width = preedit_cells.min(a.limit - a.at.0);
+            self.cover((a.at.0, a.at.1, width, 1), false, ctx.bands);
+        }
 
         if let Some(lines) = inspector {
             ui::inspector::build(&mut self.cells(cols), top_rows, total_rows, lines, dirty);
+            if let Some(cells) = ui::inspector::geometry(lines, cols, top_rows, total_rows) {
+                self.cover(cells, true, ctx.bands);
+            }
         }
 
         cursor
@@ -617,7 +674,7 @@ impl Renderer {
         let u = Uniforms { layer: layered as u32, ..u };
         let flip = self.postfx.is_some();
         let target = (self.config.width, self.config.height);
-        self.images.prepare(&self.device, &self.queue, &self.placed, target, flip);
+        self.images.prepare(&self.device, &self.queue, &self.placed, &self.covers, target, flip);
 
         let mut encoder = CommandEncoder::new(&self.queue);
         // With custom shaders the cells go to a texture the shaders read.
