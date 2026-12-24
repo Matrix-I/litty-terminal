@@ -643,8 +643,7 @@ Found while fixing RV-67, RV-68 and RV-84:
   whatever shell runs, and the alert says why. The file a symlink leads to is
   judged as well, also for the default files, and refused when it names only
   another shell, whatever the link is called. Left: a file whose path names no
-  shell counts as the running shell's own; an unreadable `$HISTFILE` under
-  ksh93 or mksh is reported as "Not found" and not as an error.
+  shell counts as the running shell's own. The unreadable `$HISTFILE` is RV-121.
 - [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
@@ -674,6 +673,17 @@ Found while fixing RV-67, RV-68 and RV-84:
   click selected. Left: making the window lower does not scroll to the selection.
   After a reload, a frame counts as having shown the list also when the inspector
   covers the selected row in a short window.
+- [x] **RV-121** (Low, S, run) — a default history file that links to another
+  shell's gave "Another history file still has deleted commands", and "Not found"
+  when it could not be read; so did an unreadable `$HISTFILE` under ksh93 or
+  mksh (`active_shell_history_files`, `src/terminal/history.rs`).
+  Fixed 2026-12-24 (`fix/history-select`): the link has its own notice, and what
+  cannot be read is an error. Such files are still never edited. Left: a custom
+  `$HISTFILE` that links to another shell's keeps the general notice.
+- [x] **RV-122** (Low, S, run) — a deletion removed the blanks around `$HISTFILE`,
+  reading did not. bash, zsh and ksh93 keep them, so the deletion could edit a
+  file the shell does not use (`active_shell_history_files`).
+  Fixed 2026-12-24 (`fix/history-select`): the name is used as it is.
 
 Found while doing group 13:
 
