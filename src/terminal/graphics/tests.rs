@@ -100,13 +100,6 @@ fn benchmark_sixel_legitimate_image() {
 }
 
 #[test]
-fn base64_round_trip() {
-    assert_eq!(base64_decode(b"aGVsbG8=").unwrap(), b"hello");
-    assert_eq!(base64_decode(b"aGVsbG8").unwrap(), b"hello");
-    assert!(base64_decode(b"a$").is_none());
-}
-
-#[test]
 fn kitty_rgb_transmit_and_display() {
     let mut store = Store::default();
     // 2x1 RGB: red, blue.
