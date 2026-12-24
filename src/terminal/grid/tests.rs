@@ -1285,10 +1285,106 @@ fn origin_mode_positions_relative_to_scroll_region() {
     assert_eq!(g.cur.row, 0);
 }
 
+/// `gethostname` of the machine running the tests.
+fn this_host() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    assert_eq!(unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) }, 0);
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..len].to_vec()).expect("an ASCII hostname")
+}
+
+/// RV-29: over SSH the remote shell's `/etc` must not become the directory a
+/// new tab opens in.
+#[test]
+fn osc_7_from_a_remote_host_is_not_a_local_directory() {
+    let mut g = Grid::new(20, 2);
+    feed(&mut g, "\x1b]7;file://build-server.invalid/etc\x07");
+    assert_eq!(g.reported_cwd, None);
+
+    // The last local report goes too: the OS then answers with the directory of
+    // the program in the foreground (ssh), which is where the local shell is.
+    feed(&mut g, "\x1b]7;file:///Users/me\x07");
+    assert_eq!(g.reported_cwd.as_deref(), Some("/Users/me"));
+    g.title_changed = false;
+    feed(&mut g, "\x1b]7;file://build-server.invalid/etc\x07");
+    assert_eq!(g.reported_cwd, None);
+    assert!(g.title_changed);
+
+    // Back in the local shell.
+    feed(&mut g, "\x1b]7;file://localhost/tmp\x07");
+    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"));
+}
+
+#[test]
+fn osc_7_accepts_every_form_of_the_local_host() {
+    let host = this_host();
+    let short = host.split('.').next().expect("a first label");
+    let forms = [
+        String::new(),
+        "localhost".to_string(),
+        "LocalHost".to_string(),
+        host.clone(),
+        host.to_uppercase(),
+        // fish's `prompt_hostname`, and a macOS name that changed with the network.
+        short.to_string(),
+        format!("{short}.lan"),
+        format!("{short}.local"),
+    ];
+    for form in &forms {
+        let mut g = Grid::new(20, 2);
+        feed(&mut g, &format!("\x1b]7;file://{form}/tmp/a%20b\x07"));
+        assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a b"), "host {form:?}");
+    }
+}
+
+#[test]
+fn file_hosts_match_across_the_forms_of_one_name() {
+    use super::control::host_matches;
+    let accepted = [
+        ("", "mac.local"),
+        ("", ""),
+        ("localhost", ""),
+        ("LOCALHOST", "mac.local"),
+        ("Mac.Local", "mac.local"),
+        ("mac", "Mac.local"),
+        ("Mac.local", "mac"),
+        ("mac.lan", "Mac.local"),
+        ("mac", "mac.corp.example.com"),
+        ("mac.corp.example.com", "mac"),
+        ("mac.corp.example.com", "MAC.corp.example.com"),
+    ];
+    for (host, local) in accepted {
+        assert!(host_matches(host, local), "{host:?} on {local:?}");
+    }
+    let refused = [
+        ("build-server", "mac.local"),
+        ("macbook.local", "mac.local"),
+        ("mac.local.evil", "mac.local"),
+        ("mac.a.example", "mac.b.example"),
+        ("mac.local", ""),
+        ("localhost.evil", "mac"),
+    ];
+    for (host, local) in refused {
+        assert!(!host_matches(host, local), "{host:?} on {local:?}");
+    }
+}
+
+/// A report that names no usable path changes nothing, as before.
+#[test]
+fn osc_7_without_a_readable_local_path_keeps_the_last_directory() {
+    let mut g = Grid::new(20, 2);
+    feed(&mut g, "\x1b]7;file:///tmp\x07");
+    for bad in ["file://localhost", "file://build-server", "kitty-shell-cwd://build-server/etc", "file:///%FF"] {
+        feed(&mut g, &format!("\x1b]7;{bad}\x07"));
+        assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"), "{bad}");
+    }
+}
+
 #[test]
 fn osc_7_52_and_133() {
     let mut g = Grid::new(20, 2);
-    feed(&mut g, "\x1b]7;file://host/Users/me/My%20Dir\x07");
+    feed(&mut g, "\x1b]7;file://localhost/Users/me/My%20Dir\x07");
     assert_eq!(g.reported_cwd.as_deref(), Some("/Users/me/My Dir"));
     assert!(g.title_changed);
 
