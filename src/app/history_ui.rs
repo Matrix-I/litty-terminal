@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 /// How long quitting waits for pending history deletions.
 pub(super) const DELETION_EXIT_WAIT: Duration = Duration::from_secs(1);
 
+/// What quitting says of a deletion with no result by then. Never names the
+/// command: it may be a password.
+const UNFINISHED_DELETION: &str = "A history deletion had not finished when Litty quit. The command may still be in your shell history file.";
+
 /// The text `key` types into the query: a character key or Space without
 /// Ctrl, Cmd or Alt.
 pub(super) fn typed_text(key: &crate::input::Key, m: crate::keymap::Mods) -> Option<&str> {
@@ -392,9 +396,10 @@ impl ClosedSearches {
     }
 
     /// The app is ending: take over the searches of the `open` windows, wait
-    /// up to `bound` in total for pending deletions and report. One that has no
-    /// result by then is given up: a hung file system must not block quitting.
-    pub(super) fn report_at_exit<'a>(&mut self, open: impl Iterator<Item = &'a mut HistorySearch>, bound: Duration, alert: impl FnMut(&str, &str)) {
+    /// up to `bound` in total for pending deletions and report. A hung file
+    /// system must not block quitting, so a deletion with no result by then,
+    /// also from a worker that is gone, is reported as unfinished.
+    pub(super) fn report_at_exit<'a>(&mut self, open: impl Iterator<Item = &'a mut HistorySearch>, bound: Duration, mut alert: impl FnMut(&str, &str)) {
         for search in open {
             self.keep(search);
         }
@@ -402,7 +407,11 @@ impl ClosedSearches {
         for search in &mut self.0 {
             search.store.wait_for_deletions(deadline);
         }
-        self.poll_with(alert);
+        self.poll_with(&mut alert);
+        // What is left now only waits for a result, which nobody will read.
+        if !std::mem::take(&mut self.0).is_empty() {
+            alert("History deletion", UNFINISHED_DELETION);
+        }
     }
 
     /// Report what has arrived; call it at every wake-up.
@@ -1014,14 +1023,34 @@ mod tests {
     }
 
     #[test]
-    fn quitting_goes_on_when_a_deletion_never_answers() {
-        let (search, go) = pending_failing_deletion();
+    fn quitting_goes_on_when_a_deletion_never_answers_and_says_so_once() {
+        let (hung, go) = pending_failing_deletion();
+        let (mut with_notice, go_too) = pending_failing_deletion();
+        with_notice.store.return_notice(DeletionNotice::NotFound);
         let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(quit(&mut ClosedSearches::default(), &mut [search], std::time::Duration::ZERO)));
+        std::thread::spawn(move || {
+            let mut closed = ClosedSearches::default();
+            let mut open = [hung, with_notice];
+            let first = quit(&mut closed, &mut open, std::time::Duration::ZERO);
+            done.send((first, quit(&mut closed, &mut open, std::time::Duration::ZERO)))
+        });
         // The limit only turns a hang into a failure.
-        let reports = finished.recv_timeout(PLENTY).expect("quit hangs");
-        assert_eq!(reports, Vec::<String>::new());
-        drop(go);
+        let (first, second) = finished.recv_timeout(PLENTY).expect("quit hangs");
+        assert_eq!(first, [DeletionNotice::NotFound.text(), UNFINISHED_DELETION]);
+        assert_eq!(second, Vec::<String>::new(), "reported twice");
+        drop((go, go_too));
+    }
+
+    #[test]
+    fn quitting_reports_a_deletion_whose_worker_is_gone() {
+        let mut store = HistoryStore::deleting_from(std::sync::Arc::new(|| {}), || panic!("the history worker dies, as this test wants"));
+        store.add_session_command("ls");
+        let mut gone = HistorySearch::with_store(store);
+        gone.is_open = true;
+        gone.refilter();
+        assert_eq!(gone.delete_selected().as_deref(), Some("ls"));
+        let reports = quit(&mut ClosedSearches::default(), &mut [gone], std::time::Duration::ZERO);
+        assert_eq!(reports, [UNFINISHED_DELETION]);
     }
 
     #[test]
