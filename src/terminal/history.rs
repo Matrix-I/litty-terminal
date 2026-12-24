@@ -133,6 +133,13 @@ impl HistoryStore {
         Self { worker: Some(HistoryWorker::start_with(wake, Vec::new, deletion_files).unwrap()), ..Self::default() }
     }
 
+    /// A store that reads and edits `file` on the worker.
+    #[cfg(test)]
+    pub(crate) fn backed_by(wake: Arc<dyn Fn() + Send + Sync>, file: PathBuf) -> Self {
+        let read = file.clone();
+        Self { worker: Some(HistoryWorker::start_with(wake, move || vec![read.clone()], move || vec![file.clone()]).unwrap()), ..Self::default() }
+    }
+
     /// Queue the result of a deletion, as the worker does.
     #[cfg(test)]
     pub(crate) fn report_deletion(&self, outcome: Option<DeletionNotice>) {
@@ -230,8 +237,9 @@ impl HistoryStore {
     }
 
     /// Apply only current snapshots, retaining commands recorded since the request.
-    pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+    /// Returns the list one replaced, for what the consumer keeps by its index.
+    pub fn poll(&mut self) -> Option<VecDeque<String>> {
+        let mut replaced = None;
         while let Some(result) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
             if matches!(result, HistoryResult::Delete(_)) {
                 self.pending_deletions = self.pending_deletions.saturating_sub(1);
@@ -240,9 +248,10 @@ impl HistoryStore {
                 HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
                     if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }
                     let mut seen = HashSet::new();
-                    self.items = self.session_commands.iter().cloned().chain(snapshot.items)
+                    let items = self.session_commands.iter().cloned().chain(snapshot.items)
                         .filter(|c| seen.insert(c.clone())).take(MAX_HISTORY_ITEMS).collect();
-                    changed = true;
+                    let old = std::mem::replace(&mut self.items, items);
+                    replaced.get_or_insert(old);
                 }
                 // A deletion error is more urgent than a reload error of the same poll.
                 HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
@@ -251,7 +260,7 @@ impl HistoryStore {
                 HistoryResult::Reload(_, Ok(_)) => {}
             }
         }
-        changed
+        replaced
     }
 
     /// Items matching `query` under the FZF rules, ordered by `sort`. An empty
@@ -1403,7 +1412,7 @@ mod tests {
         assert_eq!(store.items[0], "UI remains responsive");
         release_tx.send(()).unwrap();
         wake_rx.recv().unwrap();
-        assert!(store.poll());
+        assert!(store.poll().is_some());
         assert_eq!(store.items, ["UI remains responsive", "disk command"]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -1445,7 +1454,7 @@ mod tests {
         first.reload();
         first.add_session_command("new session");
         for _ in 0..4 { wake_rx.recv().unwrap(); }
-        assert!(first.poll());
+        assert!(first.poll().is_some());
         second.poll();
         assert_eq!(first.items, ["new session", "keep"]);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep\n");
@@ -1485,7 +1494,7 @@ mod tests {
         let revision = store.revision;
         store.worker.as_ref().unwrap().reply.send(HistoryResult::Reload(revision, Ok(HistorySnapshot { items: VecDeque::from(["deleted".into()]), read_failed: false }))).unwrap();
         assert_eq!(store.remove(0).as_deref(), Some("deleted"));
-        assert!(!store.poll());
+        assert!(store.poll().is_none());
         assert!(store.items.is_empty());
     }
 
@@ -1515,7 +1524,7 @@ mod tests {
         store.add_session_command("private command");
         store.reload();
         wake_rx.recv().unwrap();
-        assert!(!store.poll());
+        assert!(store.poll().is_none());
         assert_eq!(store.take_error(), Some("Unable to read shell history."));
         store.remove(0).unwrap();
         wake_rx.recv().unwrap();
@@ -1870,7 +1879,7 @@ mod tests {
         store.reload_if_changed();
         store.add_session_command("prompt_command_before_open");
         wake_rx.recv().unwrap();
-        assert!(store.poll());
+        assert!(store.poll().is_some());
         assert_eq!(store.items, ["prompt_command_before_open", "disk command"]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
