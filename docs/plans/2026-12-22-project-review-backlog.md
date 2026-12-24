@@ -774,11 +774,19 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   already `u32` there.
   Fixed 2026-12-24 (`fix/linux-small`): the preedit text is read as `u32`, so
   there is no conversion. Clippy on arm64 Linux was not run.
-- [ ] **RV-76** (unknown, run) — two render tests fail in that container on
+- [x] **RV-76** (unknown, run) — two render tests fail in that container on
   arm64 with software Vulkan: `rounded_corners_fade_a_premultiplied_frame`
   (it passes when run with few others) and
   `narrow_tabs_are_drawn_where_they_can_be_clicked`. CI on x86-64 passes; the
   cause was not investigated.
+  Fixed 2026-12-24 (`fix/arm-render`): a fault in the tests, not in the
+  renderer. They, and `precise_scroll_gpu_pixels` with them, drew with 16x16
+  glyph atlases that were never written; Vulkan leaves those texels undefined,
+  and lavapipe handed back freed memory, so the result depended on what had
+  run before. The atlases are now zeroed (`backend::blank_texture`). CI had
+  not run these tests on lavapipe: its full run is before the driver is
+  installed. Left: none of the three is in CI's lavapipe list; all three
+  passed on arm64, x86-64 was not run.
 
 Found while fixing RV-70:
 
