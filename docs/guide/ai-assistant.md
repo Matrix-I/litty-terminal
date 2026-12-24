@@ -34,7 +34,7 @@ Covered:
 - **Named values** of at least four characters, when the name contains password, passwd, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line. A string in triple quotes can span lines.
 - **Names with a space:** `API key`, `access key` and `secret key`: quoted values, and unquoted ones that look generated, except addresses (`https://...` without a user name, `arn:...`).
 - **Names with a type** in code (`password: str = "..."`, `const TOKEN: &[u8] = b"..."`): quoted values, and unquoted ones that look generated.
-- **Names in bold or italics** in Markdown (`**password:** ...`, `**password**: ...`, ``**`password`** = ...``): values in quotes or backticks, and a single word that holds a digit or stands alone on its line.
+- **Names in bold, italics or backticks** in Markdown (`**password:** ...`, `**password**: ...`, ``**`password`** = ...``, `` `password`: ... ``): values in quotes or backticks, and a single word that holds a digit or stands alone on its line.
 - **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line.
 - **Names below a name:** when a line ends in such a name and `:` or `=` (`Secrets:`), the first word on the next line that has text is replaced if it has four or more characters, and if that word is or starts a name (`**API_TOKEN**: ...`, `setenv("token", ...)`), the value of that name too.
 - **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
@@ -60,9 +60,9 @@ Not covered, among others:
 - reasoning that a provider returns as plain text (`reasoning_content`)
 - quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
 - the value of a name without one of these words, also below a name that has one (`secrets:` and an indented `db: ...`), and the cells of a table
-- a value after a name in backticks only, in HTML tags or in brackets (`` - `API_TOKEN`: ... ``, `<b>API_TOKEN</b>: ...`, `[API_TOKEN]: ...`)
 - a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
-- a value in a fenced code block below its name, and one that follows a bold name without a space (`**password**:...`)
+- a value in a fenced code block below its name, and one that follows a name in bold or backticks without a space (`**password**:...`)
+- names in double backticks, in HTML tags (`<b>password</b>: ...`) or in brackets (`[password]: ...`), and names in backticks with more text before the `:` (`` `password` (string): ... ``)
 - strings in a call or an index (`token = decode("...")`), and unquoted list items after the first
 - the later lines of a quoted value that spans several lines
 - other names with a space, such as `Token value: ...`, and letters only after `API key:`
@@ -73,7 +73,8 @@ Not covered, among others:
 - what follows a literal `\n`, `\r` or `\t` in a value that is more than one plain or quoted word after `=` or `:`
 - values in quotes that are escaped twice (`\\\"...\\\"`)
 - a name and its value in separate blocks of a reply
-- when a long chat is compacted, in the arguments of a tool call: a value on a line below its name (`password:` and the value under it), if that line also holds a secret name with a value of its own (`FAKE token=...`) and an empty line, a carriage return or a line break written as `\u000a` stands between the two; in the same case also `setenv("token", ...)`, `access key: ...` and a second name with its value on the next line
+- when a long chat is compacted, in the arguments of a tool call: on a line that is not indented below a name (`Secrets:`), the value in quotes of another name (`TOKEN="..."`, `**API_TOKEN**: "..."`, `define('DB_PASSWORD', '...')`), and also `setenv("token", ...)`, `access key: ...` and a second name with its value on the next line; and a value below its name (`password:` and the value under it), if its line also holds a secret name with a value of its own (`FAKE token=...`) and an empty line, a carriage return or a line break written as `\u000a` stands between the two
+- when a long chat is compacted, also in replies: below such a name, an index in double quotes (`os.environ["TOKEN"] = "..."`), and a value in escaped quotes after a name in bold or backticks (`**password:** \"...\"`)
 - a list or a block whose line breaks are a literal `\n` inside a string (`"tokens: [\n  'a'"`)
 - after a bold name, and when a long chat is compacted: text joined to the end of an AWS secret access key by anything but `_`, `-`, `:` or `=` (`<secret>,more`, `<secret>.more`, `<secret>@more`), and a joined word that holds the keyword of a secret name (`<secret>_mytoken1`)
 

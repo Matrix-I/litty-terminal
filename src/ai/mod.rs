@@ -1468,6 +1468,42 @@ mod integration_tests {
         }
     }
 
+    #[test]
+    fn compaction_removes_the_value_of_a_name_in_backticks() {
+        for text in [
+            "- `API_TOKEN`: FAKE1234\nls end",
+            "`tokens`:\n`password`: `FAKE one`\nls end",
+            "`password` = 'FAKE one'\nls end",
+            "`password`: FAKEhorse\nls end",
+            "Secrets:\n\n- `API_TOKEN`: FAKE1234\n- `DB_TOKEN`: `FAKE one`\nls end",
+            "## API tokens:\n`API_TOKEN`: FAKE1234\n`DB_TOKEN`: `FAKE one`\nls end",
+            "**Secrets:**\n\n`API_TOKEN` = FAKE1234\n`DB_TOKEN` = 'FAKE one'\nls end",
+            "Secrets:\n\n`API_TOKEN`: `FAKE one`\nls end",
+        ] {
+            let command = || json::obj([("command", text.into())]);
+            let input = json::obj([("type", "tool_use".into()), ("input", command())]);
+            for message in [
+                json::obj([("role", "assistant".into()), ("content", text.into())]),
+                json::obj([("role", "assistant".into()), ("content", Json::Arr(vec![input]))]),
+                tool_call(&command().encode()),
+            ] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains("ls end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// The name below the first one stays readable in the arguments, so that its value goes with
+    /// the next form.
+    #[test]
+    fn compaction_does_not_hide_a_name_below_a_name_in_backticks() {
+        let command = "`tokens`:\n**password**:\n\n`API_TOKEN`=`FAKE`\nls end";
+        let sent = compacted_text(tool_call(&json::obj([("command", command.into())]).encode()));
+        let first = &sent[..sent.find("turn 0").unwrap()];
+        assert!(!first.contains("FAKE") && first.contains("**password**") && first.contains("ls end"), "{first}");
+    }
+
     /// The encoded form loses the AWS secret first, and the decoded text then shows the rest.
     #[test]
     fn compaction_removes_text_joined_to_an_aws_secret_in_tool_arguments() {

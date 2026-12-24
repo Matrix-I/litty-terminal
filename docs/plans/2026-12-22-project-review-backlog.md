@@ -5,13 +5,12 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-144 (branch `fix/backtick-names`), RV-25 (a `+bench-ram` step is on
-branch `chore/idle-check` and waits for a run on a real screen), RV-76 (needs
-the Linux container), then the low items RV-132, RV-133, RV-134, RV-139 and
-RV-143. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89 is
-dropped: the maintainer judged it not worth the effort.
+**Next up:** RV-25 (a `+bench-ram` step is on branch `chore/idle-check` and waits
+for a run on a real screen), then the low items RV-132, RV-133, RV-134, RV-143,
+RV-145 and RV-146. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89
+is dropped: the maintainer judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#315: the items up to RV-142, except those still open above and RV-44 to
+#316: the items up to RV-142, except those still open above and RV-44 to
 RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
@@ -42,10 +41,10 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 2 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
-| 8 | Privacy: history and AI | Medium | S–M | 25 | 19 |
+| 8 | Privacy: history and AI | Medium | S–M | 25 | 20 |
 | 9 | Performance guards | Medium | S–M | 5 | 4 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 75 | 69 |
+| 11 | Low priority | Low | S–M | 77 | 71 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -368,11 +367,9 @@ was not checked.
   `src/ai/redact.rs`). This is ordinary README text.
   Fixed 2026-12-24 (`fix/heading-secret`): the value of a name that goes with the
   value of the name above it is hidden too, also on one line. Left, in the guide:
-  names without a secret word (RV-143), names in backticks (RV-144) and tables.
-  Left in the arguments of a tool call when a chat is compacted, as before, if an
-  empty line, a carriage return or `\u000a` stands below the heading:
-  `setenv("token", x)`, `access key: x`, and a second heading (`Passwords:`) with
-  its value on the next line (see RV-134).
+  names without a secret word (RV-143) and tables. Left when a chat is compacted,
+  as before: several forms below a heading, mostly values in quotes in the
+  arguments of a tool call (see RV-134).
 - [ ] **RV-143** (Low, M, run) — the values of a YAML map below a secret name are
   sent when their own names hold no secret word: `secrets:`, then an indented
   `db: FAKE1234`. The same for a list at the indent of the heading
@@ -383,15 +380,30 @@ was not checked.
   `owner: O'Brien, cfg['token'] = ...`; `a: &'static str = "...", b['token'] =
   "..."`), it was quadratic on repeated quotes, and it hid harmless values
   (`imagePullSecrets:` with `- name: regcred`, `tokenizer:` with `path: ...`).
-- [ ] **RV-144** (Medium, S-M, run) — a name only in backticks is not known, with
+- [x] **RV-144** (Medium, S-M, run) — a name only in backticks is not known, with
   or without a heading: ``- `API_TOKEN`: FAKE1234`` is sent. This is common in
   READMEs. The same for `<b>API_TOKEN</b>: x` and `[API_TOKEN]: x`
   (`src/ai/redact.rs`).
+  Fixed 2026-12-24 (`fix/backtick-names`): a name in backticks counts like a bold
+  one, and a name inside the value of another one keeps its own value hidden.
+  Left, in the guide: names in double backticks, in HTML tags or in brackets,
+  `` `NAME` (string): x ``, and no blank after the `:` or `=`. Hides less than
+  before, found only in generated text (about 1 in 100,000 in live text and
+  replies, 1 in 25,000 in the arguments of a tool call): unbalanced quotes or
+  backticks, and text glued to a code span.
 - [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of
   its own, and an empty line, a carriage return or a line break written as
   `\u000a` stands between the two. Not run on this commit.
+  Below a heading (`Secrets:`) more is sent (run 2026-12-24; d391dc4 does the
+  same). In the arguments of a tool call, when the line below is not indented,
+  with or without an empty line between: `TOKEN="FAKEaa a1"`, `TOKEN: "..."`,
+  `"token": "..."`, `**API_TOKEN**: "..."`, `` `API_TOKEN`: "..." ``,
+  `token := "..."`, `secret key = '...'`, `define('DB_PASSWORD', '...')`,
+  `setenv("token", x)`, `access key: x`, and a second heading (`Passwords:`) with
+  its value on the next line. In replies and input objects too:
+  `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with escaped quotes.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
@@ -1048,10 +1060,16 @@ Found in the fixes and reviews of 2026-12-24:
   the OSC; an APC older than 5 s whose timeout has not been seen still takes
   two clears; a slow program's OSC older than 5 s is dropped by a clear, and
   what is left of it is printed.
-- [ ] **RV-139** (Low, S, code) — Linux: without a UTF-8 locale the
+- [x] **RV-139** (Low, S, code) — Linux: without a UTF-8 locale the
   `notify-send` fallback gets non-ASCII text as it is (`show_notification`,
   `src/platform/process.rs`; only the `zenity` arguments are made ASCII). Left
   by RV-99.
+  Closed 2026-12-24, not a fault, no code change.
+  `notify-send` 0.8.6 under `LC_ALL=C`, `POSIX`, a missing locale or no locale
+  variable exits 0, and a stub notification service on a private bus got `…`,
+  `ệ` and `“”` unchanged, so converting the text would only lose it. In the
+  same image `zenity` refuses `…` under `LC_ALL=C`. Not tried: other libnotify
+  versions, a real notification daemon.
 - [x] **RV-140** (Low, S, code) — the animation timer and the drawing do not
   look at the same rows. A normal placement visible only in the extra row of a
   partial scroll does not advance: `next_image_frame` looks at `rows`,
@@ -1073,6 +1091,17 @@ Found in the fixes and reviews of 2026-12-24:
   benchmark uses it too. Left: cursor, pen and modes are still shared, so a
   colour the PTY has set is reset by the AI text, and new parser state in
   `Grid` has to be added to `feed_local` by hand.
+- [ ] **RV-145** (Low, unknown, run) — three tests failed on arm64 Linux in one
+  run of all tests in parallel with `--include-ignored`, and passed with
+  `--test-threads=1`: `incremental_search_text_matches_a_fresh_snapshot`,
+  `shrinking_rows_with_full_scrollback_keeps_history_within_its_limit`
+  (`src/terminal/grid/tests.rs`) and
+  `find_on_a_snapshot_with_a_dead_prefix_matches_a_fresh_build`
+  (`src/terminal/search.rs`). State shared between tests is a guess. Found
+  while fixing RV-76.
+- [ ] **RV-146** (Low, unknown, run) — `fish_removes_its_data_dir_entry`
+  (`tests/yo_shells.rs`) fails in the arm64 Linux container. One run, not
+  investigated. Found while fixing RV-76.
 
 ## 13. Improvements
 
@@ -1152,3 +1181,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Merged, in #283 to #300: RV-120 (#283), -123 (#284), -121, -122 (#286), -99 (#287), -124 (#288), -104 (#289), -87 (#290), -58 (#291), -57 (#292), -105 (#293), -63 (#294), -19 (#295), -36 (#296), -127 (#297), -73 (#298), -75 (#299), -109 (#300) | `cargo test` on macOS for the last commit (on the branch of #300): 1,513 passed, 0 failed, 23 ignored; CI passed on Linux for all with code; macOS runner not waited for; independent reviews of #283, #286, #289 and #290, most without one |
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
 | 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |
+| 2026-12-24 | Merged RV-141 (#316); RV-76 on `fix/arm-render`, RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 and RV-146 | `cargo test` on macOS for #316: 1,546 passed, 0 failed, 24 ignored; CI passed on Linux; two independent reviews of it |
