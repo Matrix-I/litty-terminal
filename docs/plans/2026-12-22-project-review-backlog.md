@@ -469,9 +469,11 @@ Found while fixing RV-70:
 
 Found while fixing RV-67, RV-68 and RV-84:
 
-- [ ] **RV-90** (S, code) — a failed copy of the new binary, for example on a
+- [x] **RV-90** (S, code) — a failed copy of the new binary, for example on a
   full disk, can leave `<exe>.new` behind until the next update: the clean-up
   guard is created after the copy (`src/update/install.rs:469`).
+  Fixed 2026-12-24 (`fix/update-leftover`): a failed copy, signature or rename
+  removes `<exe>.new`, and a failed download removes `<asset>.part`.
 - [x] **RV-91** (S, run) — `cargo test` starts real shells with the `HOME` it was
   given, and each run adds three lines to the `.bash_history` there: on a
   developer's machine, the real one. Give these tests a `HOME` of their own.
@@ -514,8 +516,9 @@ Found while doing group 13:
   answer, which is terminal text; not drawn on Linux.
 - [ ] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
-- [ ] **RV-102** (S, code) — the comment on `shell-integration` in the config
+- [x] **RV-102** (S, code) — the comment on `shell-integration` in the config
   template leaves out fish, nushell and elvish (`TEMPLATE`, `src/config.rs`).
+  Fixed 2026-12-24 (`fix/update-leftover`): the comment names all of them.
 - [x] **RV-103** (S-M, run) — the 16 MiB budget of #234 bounds only the visited
   bitset, not the job stack
   (`src/terminal/regex_lite/backtrack.rs:107,154,196`): Find with `[^"]*` on
