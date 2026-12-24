@@ -365,8 +365,28 @@ Take these when working nearby.
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
 - [ ] **RV-38** (M, code) — with a full glyph atlas, each new glyph rebuilds
   all rows (`src/render/renderer/frame.rs:172`). Cost not measured.
-- [ ] **RV-39** (S, code) — a blocking `is_dir` on the UI thread
+- [x] **RV-39** (S, code) — a blocking `is_dir` on the UI thread
   (`src/tab.rs:47`) can freeze the app on a dead network mount.
+  Fixed 2026-12-24 (`fix/dead-mount`): the pane directory and hovered paths
+  are checked on a worker thread per pane. Waits on the UI thread: 5 ms in all
+  per title refresh, hover event or inspector frame, only for a question just
+  sent (a hung one is not waited for again); up to 100 ms each time the user
+  asks (new tab, split, window, AI request, link click, also a click where
+  the hover found no link in time). A late answer is used only by a refresh
+  asking the same question within 2 s, never by a user action, and nothing
+  redraws for it. While a directory is unconfirmed, macOS shows no document
+  icon. Not tried
+  on a real dead mount. Still blocks: a new tab in a dead directory, about 2 s
+  (the exec wait); a click on a path (`src/platform/process.rs`); `+reuse`
+  from a dead directory; on macOS, AppKit's `stat` of the window's document
+  path if the mount dies after the probe confirmed it.
+- [ ] **RV-110** (Low, S, run) — what the review of RV-39 left, all on a slow
+  but living mount: a split loses the directory the OS gave when the check
+  after it takes over 100 ms (`resolve_cwd`, `src/tab.rs`: skip the check for
+  `os_cwd`); the macOS document icon can stay away or blink when a check takes
+  over 5 ms (`src/app/window.rs`: ask once per refresh); a click on a link can
+  wait twice (`src/app/window_event.rs`: ask for the directory only for a
+  relative path).
 - [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
 - [ ] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,

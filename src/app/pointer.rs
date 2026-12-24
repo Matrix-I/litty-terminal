@@ -7,6 +7,7 @@ use super::window::refresh_tab_titles;
 use crate::terminal::grid;
 use crate::render::renderer;
 use crate::mouse;
+use crate::probe::Wait;
 use crate::HoveredPaneLink;
 
 use crate::platform::gui::CursorIcon;
@@ -159,6 +160,36 @@ pub(super) fn matches_cached_hover_candidate(
     }
 }
 
+/// The link the pointer is over, asking the file system for at most `wait`.
+pub(super) fn link_under_pointer(s: &mut State, wait: Wait) -> Option<HoveredPaneLink> {
+    let bands = s.bands();
+    let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
+    let (cell_row, cell_col) = s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows)?;
+    let tab = s.tabs.get_mut(s.active)?;
+    let rects = tab.compute_pane_rects(cols, rows);
+    let target = rects.iter().find(|r| {
+        cell_col >= r.col
+            && cell_col < r.col + r.cols
+            && cell_row >= r.row
+            && cell_row < r.row + r.rows
+    })?;
+    let pane = tab.pane_mut(target.id)?;
+    let top = s.renderer.cell_origin_px(target.row, target.col, bands).1;
+    let candidate = {
+        let g = pane.grid.lock();
+        let pane_row = g.viewport_row(s.pointer.mouse_pos.1 - top, s.renderer.cell_size().1 as f64);
+        let lcol = g.logical_col(pane_row, cell_col - target.col);
+        g.find_hyperlink_candidate_at(pane_row, lcol)
+    }?;
+    if let Some(existing) = s.pointer.hovered_link.as_ref().filter(|h| {
+        h.pane_id == target.id && matches_cached_hover_candidate(&h.link, &candidate)
+    }) {
+        return Some(existing.clone());
+    }
+    let link = pane.resolve_link(candidate, wait)?;
+    Some(HoveredPaneLink { pane_id: target.id, link })
+}
+
 pub(super) fn update_hovered_link(s: &mut State) {
     #[cfg(target_os = "macos")]
     let cmd_pressed = s.mods.sup;
@@ -177,53 +208,10 @@ pub(super) fn update_hovered_link(s: &mut State) {
         return;
     }
 
-    let bands = s.bands();
-    let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
-
+    // A late answer shows on the next pointer or modifier event over the same
+    // text.
     let new_link = if cmd_pressed && !s.pointer.selecting {
-        if let Some((cell_row, cell_col)) = s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows) {
-            let rects = s.tabs[s.active].compute_pane_rects(cols, rows);
-            if let Some(target) = rects.iter().find(|r| {
-                cell_col >= r.col
-                    && cell_col < r.col + r.cols
-                    && cell_row >= r.row
-                    && cell_row < r.row + r.rows
-            }) {
-                if let Some(pane) = s.tabs[s.active].pane_mut(target.id) {
-                    let top = s.renderer.cell_origin_px(target.row, target.col, bands).1;
-                    let candidate = {
-                        let g = pane.grid.lock();
-                        let pane_row = g.viewport_row(s.pointer.mouse_pos.1 - top, s.renderer.cell_size().1 as f64);
-                        let lcol = g.logical_col(pane_row, cell_col - target.col);
-                        g.find_hyperlink_candidate_at(pane_row, lcol)
-                    };
-                    match candidate {
-                        Some(cand) => {
-                            if let Some(existing) = s.pointer.hovered_link.as_ref().filter(|h| {
-                                h.pane_id == target.id
-                                    && matches_cached_hover_candidate(&h.link, &cand)
-                            }) {
-                                Some(existing.clone())
-                            } else {
-                                let cwd = pane.cwd();
-                                let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                                cand.resolve(cwd_path).map(|link| HoveredPaneLink {
-                                    pane_id: target.id,
-                                    link,
-                                })
-                            }
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        link_under_pointer(s, Wait::refresh())
     } else {
         None
     };

@@ -17,6 +17,7 @@ mod keymap;
 mod mouse;
 mod paste;
 mod platform;
+mod probe;
 mod render;
 mod scroll;
 #[cfg(test)]

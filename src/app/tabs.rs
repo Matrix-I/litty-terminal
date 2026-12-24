@@ -39,7 +39,7 @@ pub(super) fn open_fresh_tab(
     ) {
         Ok(pane) => {
             let mut tab = Tab::new(tab_id, pane);
-            let title = tab_title(&mut tab);
+            let title = tab_title(&mut tab, std::time::Instant::now() + crate::probe::REFRESH_WAIT);
             s.tabs = vec![tab];
             s.tab_titles = vec![title];
             s.active = 0;
@@ -85,7 +85,7 @@ pub(super) fn duplicate_active_tab(
     ) {
         Ok(pane) => {
             let mut tab = Tab::new(id, pane);
-            let title = tab_title(&mut tab);
+            let title = tab_title(&mut tab, std::time::Instant::now() + crate::probe::REFRESH_WAIT);
             let insert_at = (s.active + 1).min(s.tabs.len());
             s.tabs.insert(insert_at, tab);
             s.tab_titles.insert(insert_at, title);
@@ -222,6 +222,11 @@ pub(super) fn close_tab_at(s: &mut State, idx: usize) {
     platform::release_free_memory();
 }
 
+/// Where a split of pane `id` starts: the foreground program's directory.
+fn split_cwd(tab: &mut Tab, id: u64) -> Option<String> {
+    tab.pane_mut(id).and_then(Pane::os_cwd)
+}
+
 pub(super) fn split_active_pane(
     s: &mut State,
     direction: SplitDirection,
@@ -239,7 +244,7 @@ pub(super) fn split_active_pane(
     let target_id = tab.active_pane_id;
     let new_id = next_id();
 
-    let cwd = tab.pane(target_id).and_then(|p| p.pty.cwd());
+    let cwd = split_cwd(tab, target_id);
 
     tab.layout.split_pane(target_id, new_id, direction);
 
@@ -844,5 +849,32 @@ mod reorder_tests {
         assert_eq!(tabs, [1, 2]);
         assert_eq!(active, 1);
         assert!(!move_tab::<u8>(&mut [], &mut 0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod split_cwd_tests {
+    use super::split_cwd;
+    use crate::tab::{Pane, Tab};
+    use crate::terminal::grid::Grid;
+
+    static HUNG_MOUNT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    fn hung_check(_: &str) -> bool {
+        let _wait = HUNG_MOUNT.lock();
+        false
+    }
+
+    #[test]
+    fn a_split_does_not_wait_for_a_hung_directory() {
+        let mount = HUNG_MOUNT.lock();
+        let grid = std::sync::Arc::new(parking_lot::Mutex::new(Grid::new(80, 24)));
+        grid.lock().reported_cwd = Some("/mnt/dead".into());
+        let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
+        let mut pane = Pane::new(1, grid, pty);
+        pane.dir_check = hung_check;
+        pane.probe_wait = std::time::Duration::ZERO;
+        assert_eq!(split_cwd(&mut Tab::new(2, pane), 1).as_deref(), Some("/mnt/dead"));
+        drop(mount);
     }
 }
