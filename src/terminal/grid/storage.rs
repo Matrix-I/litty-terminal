@@ -142,6 +142,8 @@ impl Grid {
     }
 
     pub(super) fn copy_row(&mut self, src: usize, dst: usize) {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
         let s = self.row_start(src);
         let d = self.row_start(dst);
         let c = self.cols;

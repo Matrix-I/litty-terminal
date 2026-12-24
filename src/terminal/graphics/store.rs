@@ -327,6 +327,8 @@ impl Store {
     /// Scroll alternate-screen placements in region `top_line..=bot_line` up by `n` lines.
     /// Placements scrolled out of the region are pruned, and auto-id images are freed.
     pub fn scroll_alt(&mut self, top_line: usize, bot_line: usize, n: usize) {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
         if n == 0 {
             return;
         }
