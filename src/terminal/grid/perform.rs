@@ -475,9 +475,12 @@ impl Perform for Grid {
             }
             b"52" => {
                 // `52;<targets>;<base64>`. Only setting is supported: reading the
-                // clipboard from the terminal would leak it to any program.
-                if params.len() == 3
-                    && let Some(text) = params.get(2).filter(|d| **d != b"?").and_then(|d| decode_base64(d))
+                // clipboard from the terminal would leak it to any program. A read
+                // gets an empty reply, so that the program does not wait for one.
+                if let [_, target, b"?"] = params {
+                    self.reply_empty_clipboard(target, st);
+                } else if params.len() == 3
+                    && let Some(text) = params.get(2).and_then(|d| decode_base64(d))
                     && let Ok(text) = String::from_utf8(text) {
                         self.clipboard_request = Some(text);
                     }

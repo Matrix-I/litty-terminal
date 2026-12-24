@@ -83,6 +83,69 @@ fn osc52_skips_padding_and_rejects_spaces() {
     }
 }
 
+/// What the grid answers to `request`, with nothing left queued before it.
+fn osc52_reply(request: &str) -> String {
+    let mut g = Grid::new(80, 24);
+    feed(&mut g, request);
+    String::from_utf8(g.response).unwrap()
+}
+
+#[test]
+fn osc52_read_gets_an_empty_reply_with_the_terminator_of_the_request() {
+    for target in ["c", "p", "q", "s", "0", "7", ""] {
+        for st in ["\x07", "\x1b\\"] {
+            assert_eq!(osc52_reply(&format!("\x1b]52;{target};?{st}")), format!("\x1b]52;{target};{st}"));
+        }
+    }
+}
+
+#[test]
+fn osc52_read_echoes_at_most_one_valid_target_character() {
+    let long = "c".repeat(100_000);
+    for (target, echoed) in [
+        ("pc", "p"),
+        ("s0", "s"),
+        (long.as_str(), "c"),
+        ("x", ""),
+        ("8", ""),
+        ("C", ""),
+        ("é", ""),
+        ("$(reboot)|&\r\n", ""),
+        ("\r\nrm -rf ~\r\n", ""),
+        ("!!xp", "p"),
+    ] {
+        assert_eq!(osc52_reply(&format!("\x1b]52;{target};?\x07")), format!("\x1b]52;{echoed};\x07"), "{target:.20?}");
+    }
+}
+
+#[test]
+fn osc52_writes_and_malformed_sequences_get_no_reply() {
+    for body in ["c;YWJj", "c;", "c;YW$j", "c;/w==", "c;??", "c; ?", "c;?;", "c;?;ignored", ";c;?", "c", "?", ""] {
+        for st in ["\x07", "\x1b\\"] {
+            assert_eq!(osc52_reply(&format!("\x1b]52;{body}{st}")), "", "{body:?}");
+        }
+    }
+    for cancel in ['\x18', '\x1a'] {
+        assert_eq!(osc52_reply(&format!("\x1b]52;c;?{cancel}")), "");
+    }
+}
+
+#[test]
+fn osc52_read_leaves_a_pending_write_alone_and_does_not_reveal_it() {
+    let mut g = Grid::new(80, 24);
+    feed(&mut g, "\x1b]52;c;YWJj\x07\x1b]52;c;?\x07");
+    assert_eq!(g.clipboard_request.as_deref(), Some("abc"));
+    assert_eq!(g.response, b"\x1b]52;c;\x07");
+}
+
+#[test]
+fn osc52_read_flood_is_answered_with_fewer_bytes_than_it_sent() {
+    let flood = "\x1b]52;c;?\x07".repeat(1000);
+    let replies = osc52_reply(&flood);
+    assert_eq!(replies, "\x1b]52;c;\x07".repeat(1000));
+    assert!(replies.len() < flood.len());
+}
+
 #[test]
 fn osc_timeout_cancels_clipboard_without_dispatching_a_prefix() {
     let mut g = Grid::new(80, 24);

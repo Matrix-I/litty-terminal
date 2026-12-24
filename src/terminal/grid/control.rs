@@ -51,6 +51,17 @@ impl Grid {
         self.response.extend_from_slice(b"\x1b\\");
     }
 
+    /// OSC 52 read: say that the clipboard is empty, whatever it holds. The
+    /// target comes from the program and goes back to the PTY, where a shell may
+    /// read it as typed text, so only its first valid character is echoed; with
+    /// none, the field stays empty. More than one would not match in Neovim.
+    pub(super) fn reply_empty_clipboard(&mut self, target: &[u8], st: &str) {
+        self.response.extend_from_slice(b"\x1b]52;");
+        self.response.extend(target.iter().find(|b| matches!(b, b'c' | b'p' | b'q' | b's' | b'0'..=b'7')));
+        self.response.push(b';');
+        self.response.extend_from_slice(st.as_bytes());
+    }
+
     /// DECRQSS: report the current SGR, scroll region or cursor style.
     pub(super) fn reply_decrqss(&mut self, request: &[u8]) {
         let body = match request {
