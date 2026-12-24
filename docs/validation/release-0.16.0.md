@@ -1,7 +1,9 @@
 # v0.16.0 Release Validation
 
-Status: in preparation. Not tagged or published yet.
+Status: published as [v0.16.0](https://github.com/Matrix-I/litty-terminal/releases/tag/v0.16.0)
+on 2026-12-24 (01:00:49 UTC).
 Source: `e4382bc` plus v0.16.0 version metadata and documentation only.
+Release commit: `617280d` (`chore(release): prepare v0.16.0`), pushed to `main`.
 
 ## Verification
 
@@ -89,3 +91,36 @@ independent review; the maintainer tried a build of #238.
   screen.
 - Ignored tests were not enabled, except in CI on Linux.
 - Startup and keystroke-to-frame times were not re-measured.
+
+## Final CI and published-release verification
+
+[CI run 51389556399](https://github.com/Matrix-I/litty-terminal/actions/runs/51389556399)
+on `main` at `617280d`: Ubuntu passed. The macOS job was cancelled after 15
+minutes because no hosted runner took it, so the tag was pushed without a
+macOS result from this run (agreed with the maintainer beforehand).
+
+[Release workflow 51393045599](https://github.com/Matrix-I/litty-terminal/actions/runs/51393045599)
+completed at tag `v0.16.0` on its ninth attempt: version check, macOS aarch64
+(1276 + 1 + 17 tests passed on the runner), Linux x86_64, Debian and Fedora
+packages, signing and draft creation. The earlier attempts failed on the
+download of zig from `ziglang.org`, which was very slow, and four of them also
+for want of a macOS runner; no test or build step failed.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.16.0` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.16.0 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.16.0; the downloaded
+  `litty-macos-aarch64` prints `litty 0.16.0`.
+- CI binaries: macOS 2,504,368 bytes; Linux x86_64 4,750,224 bytes, 249,776
+  below the 5,000,000-byte budget. The newest glibc symbol the Linux binary
+  names is 2.34.
+
+After publication: the draft's generated notes were replaced with the prepared
+release notes; the release is the repository's latest, not a prerelease; and
+`+check-update` from installed v0.15.2 offers v0.16.0.
+
+Not checked: `litty +update` from v0.15.2, and installing the `.dmg`, `.deb`
+or `.rpm` from the release.

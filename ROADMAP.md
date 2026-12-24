@@ -10,7 +10,7 @@ optimization candidates are identified separately from reproduced failures.
 | Version | Record |
 | --- | --- |
 | [v0.17.0](./docs/plans/0.17.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
-| [v0.16.0](./docs/plans/0.16.0.md) | Release record (in preparation, 2026-12-23) — MINOR: non-US keyboard fixes and `macos-option-as-alt`, `toggle_fullscreen`, config problems shown in the window, links across rows, safer history deletion and AI redaction, macOS custom shaders |
+| [v0.16.0](./docs/plans/0.16.0.md) | Release record (2026-12-24) — MINOR: non-US keyboard fixes and `macos-option-as-alt`, `toggle_fullscreen`, config problems shown in the window, links across rows, safer history deletion and AI redaction, macOS custom shaders |
 | [v0.15.2](./docs/plans/0.15.2.md) | Release record (2026-12-19) — PATCH: tab boundaries aligned with split dividers, macOS "Last login" line, one-cell split resize with a size overlay |
 | [v0.15.1](./docs/plans/0.15.1.md) | Release record (2026-12-19) — PATCH: fixes from the 2026-12-18 full-codebase review (history search crash, macOS dialog hooks, paste control characters, Kitty file media refused, font work off the grid lock) |
 | [v0.15.0](./docs/plans/0.15.0.md) | Release record (2026-12-13) — `litty -e`, window border and `paste-confirm` keys, full test run fixes |
@@ -73,6 +73,12 @@ project's platform compatibility and verification rules.
   and reset/clear release; no production-code change or app-level performance
   improvement is claimed. See the
   [evidence and limits](./docs/validation/2026-11-16-macos-apc-retention.md).
+
+## Release tooling
+
+- [ ] **Do not depend on `ziglang.org` in the release workflow** (planned for the release after v0.16.0)
+  - `release.yml` downloads zig (57 MB) from `ziglang.org` with a 5-minute limit and starts over at each retry. On 2026-12-23/24 the site served 50–200 KB/s and the Linux job of v0.16.0 failed eight times at that step.
+  - Options: download from the official mirrors first (`ziglang.freetls.fastly.net` and `pkg.hexops.org/zig` gave the same file in 1 s and 7 s, checked against the pinned SHA-256), or drop zig and build in a container with glibc 2.34.
 
 ## Verification debt
 
