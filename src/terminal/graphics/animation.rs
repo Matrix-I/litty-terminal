@@ -2,7 +2,7 @@
 //! clock-driven playback (`a=a`). Frame data stays on the CPU side; the
 //! renderer picks the frame to upload through [`Image::shown`].
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,21 @@ thread_local! {
     pub(super) static COMPOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Pixel bytes of images dropped, in any terminal, since the app last asked.
+static DROPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The same for images dropped on this thread, so that tests running in
+    /// parallel do not see each other's.
+    pub(super) static DROPPED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How much image data was dropped since the last call.
+pub fn take_dropped_bytes() -> usize {
+    DROPPED_BYTES.swap(0, Ordering::Relaxed)
+}
+
 pub fn any_animation() -> bool {
     ANIMATIONS.load(Ordering::Relaxed)
 }
@@ -63,6 +78,17 @@ pub(super) struct Animation {
     /// Plays of the whole cycle, 0 = forever.
     pub(super) plays: u32,
     pub(super) root_gap: i32,
+}
+
+/// Counted here so that no way of dropping an image is missed: delete,
+/// replace, eviction, reset, a closed pane.
+impl Drop for Image {
+    fn drop(&mut self) {
+        let bytes = self.bytes();
+        DROPPED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        DROPPED_HERE.set(DROPPED_HERE.get() + bytes);
+    }
 }
 
 impl Image {
