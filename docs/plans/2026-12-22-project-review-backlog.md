@@ -344,10 +344,11 @@ was not checked.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
   container; entering and leaving with the action on macOS is still a manual
   check.
-- [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
+- [x] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
   the existing `src/platform/activation.rs`, keep the OS primitives.
+  Fixed 2026-12-24 (`fix/activation-shared`). Left: a run of the tests on Linux.
 - [x] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.
@@ -660,6 +661,19 @@ Found while fixing RV-67, RV-68 and RV-84:
   loses the report, also a notice that had already come. A notice counts as seen
   when a single character of it shows beside the inspector (80 columns by 15
   rows).
+- [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
+  changes what is selected: the selection was an index, so Shift+Delete,
+  Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,
+  `src/app/history_ui.rs`). Opening the popup shows the old list and asks for
+  the reload, so it happened when another shell had saved a command since.
+  Fixed 2026-12-24 (`fix/history-select`): the selection follows the entry. After
+  a reload, run, insert, delete and clicks on results wait until a frame has
+  shown the new list; if the entry is gone, the one in its place is selected.
+  Deleting at the end of a scrolled list could also leave the selection above
+  the rows drawn. A double click across a reload runs only the command its first
+  click selected. Left: making the window lower does not scroll to the selection.
+  After a reload, a frame counts as having shown the list also when the inspector
+  covers the selected row in a short window.
 
 Found while doing group 13:
 
@@ -668,7 +682,7 @@ Found while doing group 13:
   thread (`src/terminal/regex_lite/mod.rs:162`, `src/terminal/search.rs:358`).
   Merged 2026-12-23 (#234): 6 s became 3 ms. Texts past a 16 MiB budget (about
   19 MB for this pattern) are still quadratic.
-- [ ] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
+- [x] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
   stays after many images are deleted and the screen is reset. Some runs give
   it back within 20 s. The cause was not investigated.
   Investigated 2026-12-24 (offscreen renderer, 6,000 sixels of 600x360, then
@@ -685,6 +699,19 @@ Found while doing group 13:
   `platform::release_free_memory` once, on a deadline a few seconds after
   images are dropped (about 40 lines), or set the purge delay to 0 (a few
   lines; its cost on the output and frame benchmarks must be measured first).
+  Fixed 2026-12-24 (`fix/image-release`): 3 s after the last image was
+  dropped, once 16 MiB have been, the app calls `release_free_memory` once
+  (`src/app/image_release.rs`). The likely cause above is confirmed in
+  mimalloc 3 (`src/arena.c`): freed pages are purged 1 s later, and only from
+  an allocator call. Offscreen renderer, 6,000 sixels of 600x360: footprint
+  164-183 MB idle before the call, 29-103 MB after it, which takes 0.45-1.4 ms.
+  Left: in part of the runs about 45 MB stay in mimalloc (at 3 s, 5 of 12
+  ended at 92 MB, 7 at 47 MB); a second call, or `mi_collect` on the decoding
+  thread, does not free them, and with `MIMALLOC_PURGE_DELAY=0` none of 10 runs
+  kept them. Guess, not verified: `MADV_FREE_REUSABLE` fails on the larger
+  ranges of a delayed purge, and mimalloc falls back to `MADV_DONTNEED`, which
+  does not lower the footprint. The running app and Linux (`malloc_trim`) were
+  not measured.
 - [x] **RV-97** (S, run) — shrinking the window while the history popup or the
   config box is open leaves stray pixels at its edge until the next resize.
   Seen on Linux X11 only; macOS was not tried.

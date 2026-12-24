@@ -364,7 +364,7 @@ pub(super) fn forget_deferred_restore(window: Id) {
 }
 
 /// Wayland launcher tokens do not apply to AppKit.
-pub fn capture_startup_activation() { super::activation::capture_start_time(); }
+pub fn capture_startup_activation() { crate::platform::activation::capture_start_time(); }
 
 /// Quit as the Dock and logout do. AppKit ends the process inside this call,
 /// provided it runs on the main thread.

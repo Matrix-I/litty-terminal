@@ -350,26 +350,16 @@ impl App {
                             let item_idx = s.history_search.scroll_offset + (r - (y0 + 3));
                             if item_idx < s.history_search.filtered.len() {
                                 let now = std::time::Instant::now();
-                                let is_double = s.history_search.selected == item_idx
-                                    && s.pointer.last_click_time.is_some_and(|t| now.duration_since(t).as_millis() <= 400);
-                                if is_double {
-                                    let cmd_opt = s.history_search.selected_command().map(|c| c.to_string());
-                                    s.history_search.close();
-                                    s.renderer.invalidate();
-                                    if let Some(cmd) = cmd_opt
-                                        && let Some(pane) = s.tabs[s.active].active_pane() {
-                                            let bracketed = pane.grid.lock().modes.bracketed_paste;
-                                            write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, true, bracketed));
-                                        }
-                                    s.window.request_redraw();
-                                    return;
-                                } else {
-                                    s.history_search.selected = item_idx;
-                                    s.pointer.last_click_time = Some(now);
-                                    s.renderer.invalidate();
-                                    s.window.request_redraw();
-                                    return;
-                                }
+                                let quick = s.pointer.last_click_time.is_some_and(|t| now.duration_since(t).as_millis() <= 400);
+                                s.pointer.last_click_time = Some(now);
+                                if let Some(cmd) = s.history_search.click(item_idx, quick)
+                                    && let Some(pane) = s.tabs[s.active].active_pane() {
+                                        let bracketed = pane.grid.lock().modes.bracketed_paste;
+                                        write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, true, bracketed));
+                                    }
+                                s.renderer.invalidate();
+                                s.window.request_redraw();
+                                return;
                             }
                         }
                     } else {

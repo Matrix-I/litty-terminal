@@ -50,7 +50,7 @@ pub fn activate_app() {}
 /// Capture launcher activation and the start time that names this
 /// instance's activation socket, before the app starts worker threads.
 pub fn capture_startup_activation() {
-    super::activation::capture_start_time();
+    crate::platform::activation::capture_start_time();
     super::native::wayland_activation::capture_startup_activation();
 }
 
