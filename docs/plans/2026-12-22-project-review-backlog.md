@@ -216,8 +216,11 @@ was not checked.
   whose CI-built asset is 4,991,912.
   Merged 2026-12-23 (#236): `release.yml` now fails either build job at the
   budget.
-- [ ] **RV-19** (Low, S) — the Linux release job runs no test on the binary it
+- [x] **RV-19** (Low, S) — the Linux release job runs no test on the binary it
   ships. Add at least a `--version` smoke run.
+  Fixed 2026-12-24 (`fix/linux-small`): the build job compares `--version` with
+  the version being released before the upload. The step runs for the first
+  time at the next release tag.
 
 ## 8. Privacy: history and AI
 

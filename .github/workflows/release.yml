@@ -120,6 +120,15 @@ jobs:
             cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34
           mkdir -p out
           cp target/x86_64-unknown-linux-gnu/release/litty out/litty-linux-x86_64
+      # What ships is run once. `--version` returns before any display, font or
+      # Vulkan library is loaded, so a bare runner can run it.
+      - name: Smoke-run the binary
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          got=$(timeout 30 out/litty-linux-x86_64 --version)
+          echo "$got"
+          [ "$got" = "litty $VERSION" ] || { echo "::error::--version printed '$got', expected 'litty $VERSION'"; exit 1; }
       - name: Check the size budget
         run: |
           size=$(($(wc -c < out/litty-linux-x86_64)))
