@@ -1400,6 +1400,24 @@ mod custom_shader_pixels {
             stage.renderer.render_panes(panes, None, None, true, None, search, "", None, resize_labels, &[])
         }
 
+        /// Scrolled down by part of a row from a whole one, the row below the
+        /// pane comes into view although the first row stays the same.
+        #[test]
+        fn scrolling_down_by_part_of_a_row_draws_the_row_below_the_pane() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let text: String = (0..stage.rows * 2).map(|i| format!("line {i}\r\n")).collect();
+            let panes = stage.full_pane(&text);
+            let cell_height = f64::from(stage.renderer.cell_size().1);
+            panes[0].grid.lock().scroll_display(5);
+            stage.redraw(&panes, Shown::default());
+
+            assert!(panes[0].grid.lock().scroll_pixels(-cell_height / 2.0, cell_height));
+            let got = stage.redraw(&panes, Shown::default());
+            let want = stage.draw(&panes, Shown::default());
+            assert!(got == want, "the row below the pane is not the next line");
+        }
+
         /// The find box draws a glyph a full atlas has no room for, while the
         /// rows are not rebuilt: the slot it takes may be one a row shows.
         #[test]

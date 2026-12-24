@@ -33,7 +33,8 @@ impl Grid {
         if offset == self.display_offset && (fraction - self.scroll_fraction).abs() < 1e-10 {
             return false;
         }
-        self.all_dirty |= offset != self.display_offset;
+        // From a whole row, the row below the viewport comes into view too.
+        self.all_dirty |= offset != self.display_offset || self.scroll_fraction == 0.0;
         self.display_offset = offset;
         self.scroll_fraction = fraction;
         self.viewport_dirty = true;
