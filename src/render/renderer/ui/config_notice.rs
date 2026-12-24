@@ -1,10 +1,7 @@
 //! Box listing the config lines Litty skipped, centred in the window until a
 //! key closes it.
 
-use super::super::Instance;
-use super::{Cells, DirtyRows};
-use crate::render::atlas::GlyphStyle;
-use crate::terminal::grid::char_width;
+use super::{cells_of, clusters, fit, Cells, DirtyRows};
 
 const BOX_BG: u32 = 0x1819_2490;
 const BORDER_FG: u32 = 0x585B_7080;
@@ -15,10 +12,6 @@ const HINT_FG: u32 = 0xA6AD_C880;
 const FRAME_COLS: usize = 4;
 /// A narrower box cuts every problem before its reason.
 const MIN_COLS: usize = 20;
-
-fn cells_of(text: &str) -> usize {
-    text.chars().map(|c| char_width(c).max(1)).sum()
-}
 
 /// Top-left cell and size `(x0, y0, w, h)` of the box for `lines` (title
 /// first), or `None` when it is closed or the window cannot hold it.
@@ -49,47 +42,24 @@ pub(in crate::render::renderer) fn text_seen(
     !inspector.is_some_and(|(x, y, iw, ih)| x <= left && right <= x + iw && y <= top && bottom <= y + ih)
 }
 
-/// The start of `text` that fits `room` cells, and whether an ellipsis (whose
-/// cell is reserved) must follow it.
-fn fit(text: &str, room: usize) -> (&str, bool) {
-    if cells_of(text) <= room {
-        return (text, false);
-    }
-    let mut used = 1;
-    let end = text.char_indices().find(|&(_, c)| {
-        used += char_width(c).max(1);
-        used > room
-    });
-    (&text[..end.map_or(text.len(), |(i, _)| i)], true)
-}
-
 /// Draw the box; nothing when it is closed or does not fit.
 pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, total_rows: usize, lines: &[String], dirty: &mut DirtyRows) {
     let cols = cells.cols;
     let Some((x0, y0, w, h)) = geometry(lines, cols, top_rows, total_rows) else { return };
-    let queue = cells.queue;
-    let atlas = &mut *cells.atlas;
-    let instances = &mut *cells.instances;
-    let mut put = |row: usize, col: usize, ch: char, fg: u32| {
-        let width = char_width(ch).max(1);
-        let (left, right) = atlas.glyph_slots(queue, ch as u32, width, GlyphStyle::default());
-        let i = (y0 + row) * cols + x0 + col;
-        instances[i] = Instance { glyph: left as u32, fg, bg: BOX_BG };
-        if width == 2 {
-            instances[i + 1] = Instance { glyph: right as u32, fg, bg: BOX_BG };
-        }
+    let mut put = |row: usize, col: usize, cluster: &str, width: usize, fg: u32| {
+        cells.put((y0 + row) * cols + x0 + col, cluster, width, fg, BOX_BG);
     };
     for row in 0..h {
         let (left, fill, right) = match row {
-            0 => ('╭', '─', '╮'),
-            _ if row == h - 1 => ('╰', '─', '╯'),
-            _ => ('│', ' ', '│'),
+            0 => ("╭", "─", "╮"),
+            _ if row == h - 1 => ("╰", "─", "╯"),
+            _ => ("│", " ", "│"),
         };
-        put(row, 0, left, BORDER_FG);
+        put(row, 0, left, 1, BORDER_FG);
         for col in 1..w - 1 {
-            put(row, col, fill, BORDER_FG);
+            put(row, col, fill, 1, BORDER_FG);
         }
-        put(row, w - 1, right, BORDER_FG);
+        put(row, w - 1, right, 1, BORDER_FG);
     }
     for (i, line) in lines.iter().enumerate() {
         let fg = match i {
@@ -99,12 +69,12 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, tot
         };
         let (shown, cut) = fit(line, w - FRAME_COLS);
         let mut col = FRAME_COLS / 2;
-        for ch in shown.chars() {
-            put(i + 1, col, ch, fg);
-            col += char_width(ch).max(1);
+        for (cluster, width) in clusters(shown) {
+            put(i + 1, col, cluster, width, fg);
+            col += width;
         }
         if cut {
-            put(i + 1, col, '…', fg);
+            put(i + 1, col, "…", 1, fg);
         }
     }
     dirty.mark(y0, y0 + h - 1);

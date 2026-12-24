@@ -856,6 +856,8 @@ mod custom_shader_pixels {
             config: bool,
             link: bool,
             tabs: bool,
+            /// A title bar band above the tab strip.
+            titlebar: bool,
         }
 
         struct Stage {
@@ -864,6 +866,8 @@ mod custom_shader_pixels {
             _window: Arc<dyn RenderWindow>,
             cols: usize,
             rows: usize,
+            /// The window size in pixels.
+            size: (usize, usize),
         }
 
         impl Drop for Stage {
@@ -890,7 +894,7 @@ mod custom_shader_pixels {
                 let renderer = Renderer::new(Arc::clone(&window), font, 14.0, 1.0, 0);
                 watch_layer(view);
                 let (cols, rows) = renderer.grid_size_for_tabs(0);
-                Stage { renderer, view, _window: window, cols, rows }
+                Stage { renderer, view, _window: window, cols, rows, size: (WIDTH, HEIGHT) }
             }
 
             /// One pane filling the window, showing `text`.
@@ -922,7 +926,7 @@ mod custom_shader_pixels {
                 let titles = ["one".to_string(), "two".to_string()];
                 assert!(self.renderer.render_panes(
                     panes,
-                    shown.tabs.then_some(TabBarView::new(&titles, 0)),
+                    shown.tabs.then_some(TabBarView { titlebar: shown.titlebar, ..TabBarView::new(&titles, 0) }),
                     shown.link.then_some((1, &link)),
                     true,
                     shown.history.then_some(history),
@@ -932,7 +936,14 @@ mod custom_shader_pixels {
                     if shown.resize { &[1] } else { &[] },
                     &config,
                 ));
-                read_back(&mut self.renderer, WIDTH, HEIGHT)
+                read_back(&mut self.renderer, self.size.0, self.size.1)
+            }
+
+            /// Resize the window as the app does on `Resized`.
+            fn resize(&mut self, width: usize, height: usize) {
+                self.renderer.resize(width as u32, height as u32);
+                self.size = (width, height);
+                (self.cols, self.rows) = self.renderer.grid_size_for_tabs(0);
             }
 
             /// The cells the one box or label of `shown` covers.
@@ -1075,34 +1086,169 @@ mod custom_shader_pixels {
             assert!(boxed(&got) == boxed(&want), "the image is over the find box");
         }
 
+        /// With a pane scrolled by part of a row the shaders move its cells,
+        /// but not boxes and labels: the image is cut where each one is drawn.
         #[test]
-        fn a_label_scrolled_by_part_of_a_row_covers_an_image_where_it_is_drawn() {
+        fn an_image_is_cut_where_text_over_a_scrolled_pane_is_drawn() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
             let mut stage = Stage::new();
             let (cols, rows) = (stage.cols, stage.rows);
-            let history = "\r\n".repeat(rows * 2);
-            let shown = Shown { resize: true, ..Shown::default() };
-            let mut frames = [image(1, 0, cols, rows, 0), unseen(9, 0, cols, rows, 0)].map(|placed| {
-                let panes = stage.full_pane(&format!("\x1b[?25l{history}{placed}"));
-                {
-                    let mut grid = panes[0].grid.lock();
-                    grid.scroll_display(2);
-                    grid.scroll_fraction = 0.5;
-                }
-                (stage.draw(&panes, shown), panes)
-            });
-            let (col, row, w, _) = stage.covered(&frames[0].1, shown);
             let (cw, ch) = stage.renderer.cell_size();
-            let (x, y) = stage.renderer.cell_origin_px(row, col, 0);
-            let (x, top, width) = (x as usize, y as usize - ch as usize / 2, w * cw as usize);
-            let line = |frame: &[u8], y: usize| frame[(y * WIDTH + x) * 4..][..width * 4].to_vec();
-            let [(got, _), (want, _)] = &mut frames;
-            for y in top..top + ch as usize {
-                assert!(line(got, y) == line(want, y), "the image is over the label at y = {y}");
+            let (cw, ch) = (cw as usize, ch as usize);
+            let history = "\r\n".repeat(rows * 2);
+            let none = Shown::default();
+            let label = stage.covered(&stage.full_pane(""), Shown { resize: true, ..none });
+            // The cursor is on the third row; two rows up in history it is on
+            // the fifth.
+            let composition = (0, 4, 3, 1);
+            let cases = [
+                ("resize label", Shown { resize: true, ..none }, label, 0),
+                ("link preview", Shown { link: true, ..none }, (0, rows - 1, link().url.len(), 1), 0),
+                ("composition", Shown { preedit: "xin", ..none }, composition, ch / 2),
+            ];
+            let mut failed = Vec::new();
+            for (name, shown, (col, row, w, _), shift) in cases {
+                let [got, want, bare] = [
+                    (image(1, 0, cols, rows, 0), shown),
+                    (unseen(9, 0, cols, rows, 0), shown),
+                    (unseen(9, 0, cols, rows, 0), none),
+                ]
+                .map(|(placed, shown)| {
+                    let panes = stage.full_pane(&format!("\x1b[?25l{history}{placed}\x1b[3;1H"));
+                    {
+                        let mut grid = panes[0].grid.lock();
+                        grid.scroll_display(2);
+                        grid.scroll_fraction = 0.5;
+                    }
+                    stage.draw(&panes, shown)
+                });
+                let (x, y) = stage.renderer.cell_origin_px(row, col, 0);
+                let (x, top) = (x as usize, y as usize - shift);
+                let line = |frame: &[u8], y: usize| frame[(y * WIDTH + x) * 4..][..w * cw * 4].to_vec();
+                // The text really is in these rows, and only there.
+                let drawn: Vec<usize> = (top - ch..(top + 2 * ch).min(HEIGHT)).filter(|&y| line(&want, y) != line(&bare, y)).collect();
+                assert!(!drawn.is_empty() && drawn.iter().all(|y| (top..top + ch).contains(y)), "{name} drawn at {drawn:?}, expected from {top}");
+                let under: Vec<usize> = (top..top + ch).filter(|&y| line(&got, y) != line(&want, y)).collect();
+                if !under.is_empty() {
+                    failed.push(format!("{name}: the image is over rows {under:?} of {top}..{}", top + ch));
+                }
+                // The window's padding is below the last row: no image there.
+                let outside = [Some(top - 1), (name != "link preview").then_some(top + ch)];
+                for y in outside.into_iter().flatten() {
+                    if line(&got, y)[..3] != MAGENTA {
+                        failed.push(format!("{name}: the image is cut at y = {y}, outside it"));
+                    }
+                }
             }
-            for y in [top - 1, top + ch as usize] {
-                assert_eq!(line(got, y)[..3], MAGENTA, "the image is cut outside the label at y = {y}");
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// A wide character that does not fit before the end of the row is not
+        /// drawn, so the image is not cut there either.
+        #[test]
+        fn a_composition_cuts_an_image_only_where_it_is_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cols, rows) = (stage.cols, stage.rows);
+            let (cw, ch) = stage.renderer.cell_size();
+            let mut failed = Vec::new();
+            // The composition, its column, and how many columns are drawn.
+            for (preedit, at, drawn) in [("日", cols - 1, 0), ("ab日", cols - 3, 2)] {
+                let shown = Shown { preedit, ..Shown::default() };
+                let [got, want] = [image(1, 0, cols, rows, 0), unseen(9, 0, cols, rows, 0)].map(|placed| {
+                    let panes = stage.full_pane(&format!("\x1b[?25l{placed}\x1b[3;{}H", at + 1));
+                    stage.draw(&panes, shown)
+                });
+                for col in at..cols {
+                    let (x, y) = stage.renderer.cell_origin_px(2, col, 0);
+                    let (x, y) = (x as u32, y as u32);
+                    let mut pixels = (y..y + ch).flat_map(|y| (x..x + cw).map(move |x| (y as usize * WIDTH + x as usize) * 4));
+                    let right = if col < at + drawn {
+                        pixels.all(|i| got[i..i + 4] == want[i..i + 4])
+                    } else {
+                        pixels.all(|i| got[i..i + 3] == MAGENTA)
+                    };
+                    if !right {
+                        failed.push(format!("{preedit} at column {at}: column {col} of {cols}"));
+                    }
+                }
             }
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// A resize with an overlay open leaves nothing of the old size behind:
+        /// every frame equals the first frame of a renderer that starts there.
+        #[test]
+        fn a_resize_with_an_overlay_open_leaves_nothing_behind() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (cw, ch) = stage.renderer.cell_size();
+            let (cw, ch) = (cw as usize, ch as usize);
+            // A few pixels and no cell, remainders at the right and bottom,
+            // fewer columns and rows, the same cell count in another shape,
+            // and growing again.
+            let sizes = [
+                (WIDTH - 3, HEIGHT - 3),
+                (WIDTH - cw / 2, HEIGHT - ch / 2),
+                (WIDTH - cw, HEIGHT - ch),
+                (WIDTH - 3 * cw - 5, HEIGHT - 2 * ch - 7),
+                (WIDTH * 4 / 5, HEIGHT * 5 / 4),
+                (WIDTH / 2 + 1, HEIGHT / 2 + 1),
+                (WIDTH / 3, HEIGHT / 3),
+                (WIDTH, HEIGHT),
+            ];
+            let none = Shown::default();
+            let mut all = vec![("nothing", none), ("link preview", Shown { link: true, ..none }), ("composition", Shown { preedit: "xin", ..none })];
+            all.extend(boxes());
+            all.extend(boxes().map(|(name, shown)| (name, Shown { tabs: true, ..shown })));
+            let text = "\x1b[41mred line of text\x1b[0m\r\n".repeat(40);
+            let pane = |stage: &Stage, shown: Shown| {
+                let (cols, rows) = stage.renderer.grid_size_for_tabs(usize::from(shown.tabs));
+                let mut panes = stage.full_pane(&text);
+                panes[0].grid.lock().resize(cols, rows);
+                (panes[0].rect.cols, panes[0].rect.rows) = (cols, rows);
+                panes
+            };
+            let mut failed = Vec::new();
+            for (name, shown) in all {
+                stage.resize(WIDTH, HEIGHT);
+                let panes = pane(&stage, shown);
+                stage.draw(&panes, shown);
+                for (width, height) in sizes {
+                    stage.resize(width, height);
+                    let panes = pane(&stage, shown);
+                    let got = stage.redraw(&panes, shown);
+                    let mut fresh = Stage::new();
+                    fresh.resize(width, height);
+                    let panes = pane(&fresh, shown);
+                    let want = fresh.redraw(&panes, shown);
+                    let stray = got.chunks(4).zip(want.chunks(4)).filter(|(a, b)| a != b).count();
+                    if stray != 0 {
+                        failed.push(format!("{name}, tabs {}, {width}x{height}: {stray} pixels", shown.tabs));
+                    }
+                }
+            }
+            assert!(failed.is_empty(), "left over from the old size: {failed:#?}");
+        }
+
+        /// Under two bands the history popup of a short window reaches a row
+        /// past the grid; closing it must take that row away too.
+        #[test]
+        fn a_history_popup_closed_under_two_bands_leaves_nothing_behind() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let (_, ch) = stage.renderer.cell_size();
+            // 14 rows of cells and a remainder.
+            stage.resize(WIDTH, 14 * ch as usize + 8 + 5);
+            let (cols, rows) = stage.renderer.grid_size_for_tabs(2);
+            stage.rows = rows;
+            let panes = stage.full_pane("\x1b[?25l");
+            panes[0].grid.lock().resize(cols, rows);
+            let closed = Shown { tabs: true, titlebar: true, ..Shown::default() };
+            let before = stage.draw(&panes, closed);
+            let open = stage.draw(&panes, Shown { history: true, ..closed });
+            assert!(open != before, "no popup drawn");
+            assert!(stage.draw(&panes, closed) == before, "the popup left something behind");
         }
 
         #[test]
