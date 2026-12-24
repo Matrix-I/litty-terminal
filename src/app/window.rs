@@ -1011,6 +1011,7 @@ mod frame_gate_tests {
 #[cfg(test)]
 mod title_tests {
     use super::{needs_directory, represented_change, tab_title, title_with_host, window_title_stale};
+    use crate::probe::Wait;
     use crate::tab::Cwd;
     use std::time::{Duration, Instant};
 
@@ -1085,6 +1086,41 @@ mod title_tests {
         let asked: Duration = tabs.iter().map(|tab| tab.panes[0].cwd_waits_asked()).sum();
         assert!(asked > Duration::ZERO && asked <= Duration::from_millis(200), "{asked:?}");
         drop(mount);
+    }
+
+    /// RV-110: the title and the document icon share one refresh. Asking again
+    /// for the icon, with the deadline spent, replaced a late confirmation.
+    #[test]
+    fn one_refresh_asks_for_the_directory_once() {
+        static DISK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        fn check(_: &str) -> bool {
+            let _wait = DISK.lock();
+            true
+        }
+        let disk = DISK.lock();
+        let grid = std::sync::Arc::new(parking_lot::Mutex::new(crate::terminal::grid::Grid::new(80, 24)));
+        grid.lock().reported_cwd = Some("/mnt/slow".into());
+        let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
+        let mut pane = crate::tab::Pane::new(1, grid, pty);
+        pane.dir_check = check;
+        let mut tab = crate::tab::Tab::new(2, pane);
+        tab_title(&mut tab, Instant::now());
+        drop(disk);
+        let confirmed = Cwd::Confirmed("/mnt/slow".into());
+        let give_up = Instant::now() + Duration::from_secs(30);
+        // Refreshes until one takes the late confirmation.
+        let deadline = loop {
+            let deadline = Instant::now();
+            tab_title(&mut tab, deadline);
+            if tab.panes[0].cached_cwd() == &confirmed {
+                break deadline;
+            }
+            assert!(Instant::now() < give_up, "the late answer never came");
+            std::thread::yield_now();
+        };
+        let disk = DISK.lock();
+        assert_eq!(tab.panes[0].cwd_state(Wait::Refresh(deadline)), &confirmed);
+        drop(disk);
     }
 
     #[test]

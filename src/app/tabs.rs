@@ -859,8 +859,10 @@ mod split_cwd_tests {
     use crate::terminal::grid::Grid;
 
     static HUNG_MOUNT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    static CHECK_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn hung_check(_: &str) -> bool {
+        CHECK_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
         let _wait = HUNG_MOUNT.lock();
         false
     }
@@ -869,11 +871,19 @@ mod split_cwd_tests {
     fn a_split_does_not_wait_for_a_hung_directory() {
         let mount = HUNG_MOUNT.lock();
         let grid = std::sync::Arc::new(parking_lot::Mutex::new(Grid::new(80, 24)));
-        grid.lock().reported_cwd = Some("/mnt/dead".into());
+        grid.lock().reported_cwd = Some("/mnt/dead/before".into());
         let pty = crate::terminal::pty::Pty::spawn_program("/bin/cat", &["cat"], &[], (80, 24), (8, 16)).unwrap();
-        let mut pane = Pane::new(1, grid, pty);
+        let mut pane = Pane::new(1, grid.clone(), pty);
         pane.dir_check = hung_check;
         pane.probe_wait = std::time::Duration::ZERO;
+        // An earlier question holds the worker in the hung check, so the
+        // split's own is never sent and only the report is left.
+        pane.cwd();
+        while !CHECK_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Differs from the last path, so only the report can give it.
+        grid.lock().reported_cwd = Some("/mnt/dead".into());
         assert_eq!(split_cwd(&mut Tab::new(2, pane), 1).as_deref(), Some("/mnt/dead"));
         drop(mount);
     }

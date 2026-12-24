@@ -389,14 +389,13 @@ impl App {
 
                 if cmd_pressed
                     // No hovered link may only mean that the lookup was slow.
-                    && let Some((pane_id, url, is_path)) = s.pointer.hovered_link.clone()
-                        .or_else(|| link_under_pointer(s, Wait::Action(UI_WAIT)))
-                        .map(|l| (l.pane_id, l.link.url, l.link.is_path)) {
+                    && let Some(hovered) = s.pointer.hovered_link.clone()
+                        .or_else(|| link_under_pointer(s, Wait::Action(UI_WAIT))) {
                         let cwd = s.tabs.get_mut(s.active)
-                            .and_then(|t| t.pane_mut(pane_id))
-                            .and_then(|p| p.cwd());
+                            .and_then(|t| t.pane_mut(hovered.pane_id))
+                            .and_then(|p| p.link_cwd(&hovered.link));
                         let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                        open_target(&url, is_path, cwd_path);
+                        open_target(&hovered.link.url, hovered.link.is_path, cwd_path);
                         return;
                     }
 
