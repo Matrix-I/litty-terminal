@@ -459,10 +459,12 @@ Found while doing group 13:
 - [ ] **RV-97** (S, run) — shrinking the window while the history popup or the
   config box is open leaves stray pixels at its edge until the next resize.
   Seen on Linux X11 only; macOS was not tried.
-- [ ] **RV-98** (S, run) — checking for updates while an install runs replaces
+- [x] **RV-98** (S, run) — checking for updates while an install runs replaces
   the install's progress window and then closes it; the install goes on
   (`src/app/actions.rs:77`, `src/app/user_event.rs:129`). Seen on Linux; macOS
   shares the code.
+  Fixed 2026-12-24 (`fix/update-progress`). Not yet seen in a running app on
+  either platform.
 - [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
   with `…`, so a dialog that contains one cannot open. The progress window
   already sends `...`.
