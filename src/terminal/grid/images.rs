@@ -190,10 +190,16 @@ impl Grid {
         self.graphics.prune_dead_auto_ids();
     }
 
+    /// Rows in view: a partial scroll shows part of one more. The frame timer
+    /// and the drawing must agree on them.
+    fn rows_in_view(&self) -> usize {
+        self.rows + usize::from(self.scroll_fraction > 0.0)
+    }
+
     /// When an animated image on this terminal next changes frame.
     pub fn next_image_frame(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         let top = if self.alt_active { self.lines_pushed } else { self.lines_pushed - self.display_offset };
-        let placed = self.graphics.next_frame_at(now, top, self.rows, self.alt_active);
+        let placed = self.graphics.next_frame_at(now, top, self.rows_in_view(), self.alt_active);
         placed.into_iter().chain(self.next_placeholder_frame(now)).min()
     }
 
@@ -208,7 +214,7 @@ impl Grid {
         // looked up once.
         let mut last = None;
         let mut next: Option<std::time::Instant> = None;
-        for r in 0..self.rows + usize::from(self.scroll_fraction > 0.0) {
+        for r in 0..self.rows_in_view() {
             for cell in self.display_row(r) {
                 #[cfg(test)]
                 crate::test_cost::charge(1);
@@ -232,10 +238,10 @@ impl Grid {
     pub fn visible_images(&self, out: &mut Vec<crate::terminal::graphics::ImageDraw>) {
         if !self.graphics.placements.is_empty() {
             let top = if self.alt_active { self.lines_pushed } else { self.lines_pushed - self.display_offset };
-            self.graphics.visible(top, self.rows + usize::from(self.scroll_fraction > 0.0), self.alt_active, std::time::Instant::now(), out);
+            self.graphics.visible(top, self.rows_in_view(), self.alt_active, std::time::Instant::now(), out);
         }
         if !self.graphics.virtuals.is_empty() {
-            for r in 0..self.rows + usize::from(self.scroll_fraction > 0.0) {
+            for r in 0..self.rows_in_view() {
                 self.placeholder_images(r, out);
             }
         }

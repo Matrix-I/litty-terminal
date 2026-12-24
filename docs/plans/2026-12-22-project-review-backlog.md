@@ -972,12 +972,17 @@ Found in the fixes and reviews of 2026-12-24:
   `notify-send` fallback gets non-ASCII text as it is (`show_notification`,
   `src/platform/process.rs`; only the `zenity` arguments are made ASCII). Left
   by RV-99.
-- [ ] **RV-140** (Low, S, code) — the animation timer and the drawing do not
+- [x] **RV-140** (Low, S, code) — the animation timer and the drawing do not
   look at the same rows. A normal placement visible only in the extra row of a
   partial scroll does not advance: `next_image_frame` looks at `rows`,
   `visible_images` at one more (`src/terminal/grid/images.rs`). The other way
   round, a placeholder cell in the empty margin of its box keeps the timer
   while in view.
+  Fixed 2026-12-24 (`fix/grid-small`): the timer counts the extra row too.
+  Left: the placeholder in the margin still keeps the timer. Telling that it
+  draws nothing needs its image row and column, which follow from the cells
+  to its left (`placeholder_images`), so the timer, asked on every event loop
+  pass, would have to walk those runs as the drawing does.
 
 ## 13. Improvements
 
