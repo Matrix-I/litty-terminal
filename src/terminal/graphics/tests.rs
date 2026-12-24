@@ -1299,3 +1299,22 @@ fn storing_a_decoded_image_keeps_the_buffer_of_the_job() {
         assert!(stored, "{stream:?}: the pixels were copied");
     }
 }
+
+#[test]
+fn every_way_of_dropping_an_image_counts_its_bytes() {
+    let dropped = || DROPPED_HERE.replace(0);
+    dropped();
+    let mut store = Store::default();
+    store.insert(1, 2, 2, vec![0; 16]);
+    store.insert(2, 1, 1, vec![0; 4]);
+    assert_eq!(dropped(), 0, "stored images are not dropped");
+    store.insert(1, 1, 1, vec![0; 4]);
+    assert_eq!(dropped(), 16, "replaced");
+    store.remove_image(2, true);
+    assert_eq!(dropped(), 4, "deleted");
+    store.clear();
+    assert_eq!(dropped(), 4, "reset");
+    store.insert(3, 1, 1, vec![0; 4]);
+    drop(store);
+    assert_eq!(dropped(), 4, "pane closed");
+}

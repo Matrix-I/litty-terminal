@@ -13,6 +13,7 @@ mod csd;
 mod gui_bench;
 mod history_ui;
 mod ime;
+mod image_release;
 mod inspector;
 mod keyboard;
 mod pointer;
@@ -78,6 +79,8 @@ struct App {
     gui_bench_result: Option<Result<String, String>>,
     /// Config problems the box showed last, in any window.
     shown_config_problems: config_notice::ShownProblems,
+    /// Pending release of the heap that dropped images left behind.
+    image_release: image_release::ImageRelease,
 }
 
 impl App {
@@ -610,6 +613,12 @@ impl EventHandler<AppEvent> for App {
                 s.window.request_redraw();
             }
         }
+        // Seen before the early return below, so that images dropped while output
+        // keeps the loop polling put the release off.
+        self.image_release.dropped(crate::terminal::graphics::take_dropped_bytes(), now);
+        if self.image_release.take_due(now) {
+            platform::release_free_memory();
+        }
         self.show_config_problems();
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
@@ -676,6 +685,9 @@ impl EventHandler<AppEvent> for App {
                 deadline = Some(deadline.map_or(blink, |d| d.min(blink)));
             }
         }
+        if let Some(release) = self.image_release.deadline() {
+            deadline = Some(deadline.map_or(release, |d| d.min(release)));
+        }
         event_loop.set_flow(deadline.map_or(Flow::Wait, Flow::WaitUntil));
     }
 }
@@ -735,6 +747,7 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
         gui_bench,
         gui_bench_result: None,
         shown_config_problems: Default::default(),
+        image_release: Default::default(),
     });
 }
 
@@ -785,6 +798,7 @@ mod wake_up_tests {
             startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
             scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
             shown_config_problems: Default::default(),
+            image_release: Default::default(),
         };
         (app, rx)
     }
