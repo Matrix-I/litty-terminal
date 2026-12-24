@@ -433,9 +433,11 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   freezes the app for 15 s (`src/terminal/regex_lite/`).
   Merged 2026-12-23 (#213): too large repeated classes are refused. What is
   left is RV-82 and RV-83.
-- [ ] **RV-71** (S, run) — eight nested `){256}` closed by `){0}` overflow a
+- [x] **RV-71** (S, run) — eight nested `){256}` closed by `){0}` overflow a
   multiplication in the find prefilter and panic in debug builds
   (`src/terminal/regex_lite/prefilter.rs:280`). Release builds are right.
+  Fixed: the prefilter widths saturate, and a `{0}` still brings them to 0.
+  Nothing left.
 - [ ] **RV-72** (S, run) — many REPs with huge counts add up: 64 KiB of
   `a CSI 65535 b` takes 1.28 s on a 400x100 grid. Write repeats per row
   segment, as printed ASCII runs do (`src/terminal/grid/mod.rs`).
@@ -461,11 +463,20 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
 
 Found while fixing RV-70:
 
-- [ ] **RV-82** (S, run) — a large class is slow on text that is not ASCII:
+- [x] **RV-82** (S, run) — a large class is slow on text that is not ASCII:
   16,384 members take 3.1 s on 1.4 MB (`src/terminal/regex_lite/`).
-- [ ] **RV-83** (S, run) — a pasted find pattern has no length limit: a 16 MiB
+  Fixed: class ranges are sorted and merged at compile time and searched by
+  bisection (5.5 s to 7 ms on 1.4 MB of `é`). Nothing left.
+- [x] **RV-83** (S, run) — a pasted find pattern has no length limit: a 16 MiB
   line costs 118 ms at each refresh, and the compile time is not counted in
   the find pacing (`last_cost`).
+  Fixed: patterns over 65,536 chars are refused, and compile time counts in
+  the pacing. What is left is RV-111.
+- [ ] **RV-111** (Low, S, run) — a plain substring search is quadratic on made-up
+  text: 65,536 times `a` on runs one char shorter takes 0.57 s on 1 MiB, and
+  1.15 s case-insensitive, as an all-lowercase query is; 1,024 times `a` takes
+  14 ms case-sensitive (`src/terminal/regex_lite/simd.rs`). Found while fixing
+  RV-83, whose limit bounds it.
 
 Found while fixing RV-67, RV-68 and RV-84:
 

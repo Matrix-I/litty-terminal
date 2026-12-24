@@ -32,7 +32,7 @@ pub(super) enum ClassItem {
 }
 
 impl ClassItem {
-    fn matches(self, c: char) -> bool {
+    pub(super) fn matches(self, c: char) -> bool {
         match self {
             ClassItem::Range(lo, hi) => (lo..=hi).contains(&c),
             ClassItem::Digit => c.is_ascii_digit(),
@@ -52,13 +52,6 @@ impl ClassItem {
             _ => false,
         }
     }
-}
-
-/// Whether a bracket or escape class matches `c`.
-pub(super) fn class_matches(items: &[ClassItem], negated: bool, ci: bool, c: char) -> bool {
-    let hit = |x: char| items.iter().any(|item| item.matches(x));
-    let found = hit(c) || (ci && [lower(c), upper(c)].into_iter().any(|v| v != c && hit(v)));
-    found != negated
 }
 
 /// `\w`: alphanumerics, `_`, combining marks (decomposed accents such as
@@ -82,14 +75,14 @@ pub(super) fn fold(c: char) -> char {
     lower(upper(c))
 }
 
-fn lower(c: char) -> char {
+pub(super) fn lower(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
     }
     single(c.to_lowercase()).filter(|l| !l.is_ascii()).unwrap_or(c)
 }
 
-fn upper(c: char) -> char {
+pub(super) fn upper(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_uppercase();
     }

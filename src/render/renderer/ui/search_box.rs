@@ -13,6 +13,11 @@ pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_
     (w >= 24 && total_rows >= top_rows + 4).then(|| (cols - w - 1, top_rows, w))
 }
 
+/// What the counter reads when the query cannot be searched.
+fn error_text(search: &SearchBar) -> Option<&'static str> {
+    search.invalid.then(|| if search.is_too_long() { "too long" } else { "invalid regex" })
+}
+
 /// Draws the box; returns its query caret `(col, row)` in frame cells and the
 /// exclusive column limit for an IME preedit there (the counter's column).
 pub(in crate::render::renderer) fn build(
@@ -75,8 +80,8 @@ pub(in crate::render::renderer) fn build(
 
     // Right side of the input row: match counter and the `.*` regex badge.
     let mut counter = Label::new();
-    let (status, status_fg) = if search.invalid {
-        ("invalid regex", ERROR_FG)
+    let (status, status_fg) = if let Some(error) = error_text(search) {
+        (error, ERROR_FG)
     } else if search.query.is_empty() {
         ("", COUNT_FG)
     } else if search.total == 0 {
@@ -124,7 +129,26 @@ pub(in crate::render::renderer) fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::geometry;
+    use super::{error_text, geometry};
+    use crate::terminal::search::SearchBar;
+
+    #[test]
+    fn an_overlong_query_reads_too_long_in_both_modes() {
+        for regex in [true, false] {
+            let mut bar = SearchBar::new();
+            bar.regex = regex;
+            bar.append_str(&"a".repeat(65_537));
+            assert!(bar.compile().is_none());
+            assert_eq!(error_text(&bar), Some("too long"), "regex {regex}");
+            bar.clear_query();
+            assert!(bar.compile().is_none());
+            assert_eq!(error_text(&bar), None, "regex {regex}");
+        }
+        let mut bar = SearchBar::new();
+        bar.append_str("(");
+        assert!(bar.compile().is_none());
+        assert_eq!(error_text(&bar), Some("invalid regex"));
+    }
 
     #[test]
     fn geometry_needs_room_for_the_box() {

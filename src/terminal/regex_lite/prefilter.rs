@@ -248,7 +248,7 @@ fn inner_literal(ast: &Ast) -> Option<(Vec<u8>, bool, usize)> {
         if !run.is_empty() && best.as_ref().is_none_or(|(b, _, _)| run.len() > b.len()) {
             best = Some((run, ci, offset));
         }
-        offset += ascii_width(node)?;
+        offset = offset.saturating_add(ascii_width(node)?);
     }
     best
 }
@@ -271,13 +271,15 @@ fn literal_run(nodes: &[Ast]) -> (Vec<u8>, bool) {
 }
 
 /// Byte width of a node that always consumes the same number of ASCII bytes.
+/// Saturates: nothing bounds nested repeats below a `{0}`, which brings the
+/// width back to 0, and any other huge width exceeds `MAX_INSTS` first.
 fn ascii_width(ast: &Ast) -> Option<usize> {
     match ast {
         Ast::Assert(_) | Ast::Empty => Some(0),
         Ast::Char { c, .. } if c.is_ascii() => Some(1),
         Ast::Class { items, negated, ci } => Class::new(items.clone(), *negated, *ci).is_ascii_only().then_some(1),
-        Ast::Concat(nodes) => nodes.iter().map(ascii_width).sum(),
-        Ast::Rep { sub, min, max: Some(max), .. } if min == max => Some(ascii_width(sub)? * min),
+        Ast::Concat(nodes) => nodes.iter().try_fold(0usize, |sum, node| Some(sum.saturating_add(ascii_width(node)?))),
+        Ast::Rep { sub, min, max: Some(max), .. } if min == max => Some(ascii_width(sub)?.saturating_mul(*min)),
         _ => None,
     }
 }
