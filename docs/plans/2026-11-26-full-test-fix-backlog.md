@@ -1148,9 +1148,10 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   events and redraws still pending after an alert's nested loop, so they
   may wait for the next input event. Fix: treat them like leftover user
   events. Found in the 2026-12-22 review.
-- [ ] **Follow-up** (S4, L, macOS) — on a failed or aborted alert,
+- [x] **Follow-up** (S4, L, macOS) — on a failed or aborted alert,
   `alert_choice` (`src/platform/macos/dialog.rs`) returns the first button,
   which is Update Now in the update dialog; Linux falls back to Cancel.
+  Fixed 2026-12-24 (`fix/alert-fallback`).
 - [ ] **Follow-up** (S4, L, macOS) — characters composed with Option (such as
   `@` or `|` on a German layout) cannot be typed into the history bar, and
   its `Alt+S` and find's `Alt+R` never match, since Option composes another

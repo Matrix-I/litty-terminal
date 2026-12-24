@@ -38,11 +38,14 @@ pub fn confirm_if_available(title: &str, text: &str, button: &str) -> Option<boo
 }
 
 /// Present a modal alert with arbitrary button labels. Returns the index of
-/// the selected button (0 = first button, 1 = second, ...).
+/// the selected button (0 = first button, 1 = second, ...). The last button is
+/// the cancelling one: an alert that fails or is aborted resolves to it, as on
+/// Linux, so that it never triggers a side effect.
 pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
     unsafe {
-        let Some(cls) = class(c"NSAlert") else { return 0 };
-        let Some(alert) = send_id(cls, c"alloc").and_then(|a| send_id(a, c"init")) else { return 0 };
+        // -1 is no button's answer: `choice_index` reads it as a failure.
+        let Some(cls) = class(c"NSAlert") else { return choice_index(-1, buttons.len()) };
+        let Some(alert) = send_id(cls, c"alloc").and_then(|a| send_id(a, c"init")) else { return choice_index(-1, buttons.len()) };
         for (selector, value) in [(c"setMessageText:", title), (c"setInformativeText:", text)] {
             if let Some(s) = ns_string(value) {
                 msg_send!(alert, selector, s => Id);
@@ -56,12 +59,19 @@ pub fn alert_choice(title: &str, text: &str, buttons: &[&str]) -> usize {
         activate_app();
         let answer = msg_send!(alert, c"runModal"; -> isize);
         msg_send!(alert, c"release");
-        if answer >= 1000 {
-            (answer - 1000) as usize
-        } else {
-            0
-        }
+        choice_index(answer, buttons.len())
     }
+}
+
+/// The button index for a `runModal` answer. A click answers 1000
+/// (`NSAlertFirstButtonReturn`) plus the button's index; stop, abort and cancel
+/// answer 0 or less and give the last button.
+fn choice_index(answer: isize, buttons: usize) -> usize {
+    answer
+        .checked_sub(1000)
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| index < buttons)
+        .unwrap_or(buttons.saturating_sub(1))
 }
 
 /// Present an informational modal alert with an "OK" button.
@@ -234,5 +244,32 @@ pub fn close_progress_dialog() {
             msg_send!(win, c"close");
             msg_send!(win, c"release");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choice_index;
+
+    #[test]
+    fn a_click_gives_the_clicked_button() {
+        // NSAlertFirstButtonReturn is 1000, each further button one more.
+        assert_eq!([1000, 1001, 1002].map(|answer| choice_index(answer, 3)), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_failed_or_aborted_alert_gives_the_last_button() {
+        // NSModalResponseCancel, Stop, Abort, Continue, and an error.
+        for answer in [0, -1000, -1001, -1002, -1, isize::MIN] {
+            assert_eq!(choice_index(answer, 3), 2, "answer {answer}");
+        }
+    }
+
+    #[test]
+    fn an_answer_past_the_buttons_gives_the_last_one() {
+        for answer in [999, 1003, isize::MAX] {
+            assert_eq!(choice_index(answer, 3), 2, "answer {answer}");
+        }
+        assert_eq!(choice_index(-1001, 0), 0);
     }
 }
