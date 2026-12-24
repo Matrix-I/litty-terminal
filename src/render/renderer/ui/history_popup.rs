@@ -1,11 +1,12 @@
 //! History search popup (`Ctrl+R`): query, fzf-style matches, preview, key hints.
 
 use super::super::Instance;
-use super::{Cells, DirtyRows, Label, prefix, preview_lines, shows_placeholder};
+use super::{clusters, fit, preview_lines, shows_placeholder, Cells, DirtyRows, Label};
 use std::fmt::Write;
 use crate::render::HistoryView;
-use crate::render::atlas::GlyphStyle;
-use crate::terminal::grid::char_width;
+
+/// Warm gold for matched characters.
+const MATCH_FG: u32 = 0xF9E2_AF80;
 
 /// Position and size of the popup `(x0, y0, width, height, visible_rows)` in a
 /// `cols × total_rows` window.
@@ -70,7 +71,6 @@ pub(in crate::render::renderer) fn build(
     const SEL_ARROW_FG: u32 = 0x00BF_E380;   // Cyan selection arrow ➜
     const SEL_TEXT_FG: u32 = 0xFFFF_FF80;     // Bright white text for selected item
     const TEXT_FG: u32 = 0xBAC2_DE80;        // Soft text for unselected item
-    const MATCH_FG: u32 = 0xF9E2_AF80;       // Warm gold for matched characters
     const NOTICE_FG: u32 = 0xFAB3_8780;      // Peach notice on the separator
     const PREVIEW_TITLE_FG: u32 = 0x89DC_EB80;
     const PREVIEW_TEXT_FG: u32 = 0xCDD6_F480;
@@ -171,13 +171,8 @@ pub(in crate::render::renderer) fn build(
             cells.instances[r1 + col] = Instance { glyph: slot, fg: DIM_FG, bg: POPUP_BG };
             col += 1;
         }
-        for ch in search.query[start..].chars() {
-            let width = char_width(ch).max(1);
-            let (left, right) = cells.atlas.glyph_slots(queue, ch as u32, width, GlyphStyle::default());
-            cells.instances[r1 + col] = Instance { glyph: left as u32, fg: QUERY_FG, bg: POPUP_BG };
-            if width == 2 {
-                cells.instances[r1 + col + 1] = Instance { glyph: right as u32, fg: QUERY_FG, bg: POPUP_BG };
-            }
+        for (cluster, width) in clusters(&search.query[start..]) {
+            cells.put(r1 + col, cluster, width, QUERY_FG, POPUP_BG);
             col += width;
         }
     }
@@ -233,12 +228,12 @@ pub(in crate::render::renderer) fn build(
 
             if let Some(cmd) = search.items.get(m.item_index) {
                 let avail_w = popup_w.saturating_sub(6);
-                let display = prefix(cmd, avail_w);
-                let display_len = display.chars().count();
-                let is_truncated = display.len() < cmd.len();
-
-                for (ci, ch) in display.chars().enumerate() {
-                    let is_match = m.match_indices.contains(&ci);
+                let (display, is_truncated) = fit(cmd, avail_w);
+                // `match_indices` counts characters, `col` columns.
+                let (mut ci, mut col) = (0, r_start + x0 + 4);
+                for (cluster, width) in clusters(display) {
+                    let next = ci + cluster.chars().count();
+                    let is_match = m.match_indices.iter().any(|i| (ci..next).contains(i));
                     let fg = if is_match {
                         MATCH_FG
                     } else if is_selected {
@@ -246,11 +241,11 @@ pub(in crate::render::renderer) fn build(
                     } else {
                         TEXT_FG
                     };
-                    let slot = cells.atlas.slot(queue, ch as u32) as u32;
-                    cells.instances[r_start + x0 + 4 + ci] = Instance { glyph: slot, fg, bg: row_bg };
+                    cells.put(col, cluster, width, fg, row_bg);
+                    (ci, col) = (next, col + width);
                 }
                 if is_truncated && avail_w > 0 {
-                    cells.instances[r_start + x0 + 4 + display_len - 1] = Instance {
+                    cells.instances[col] = Instance {
                         glyph: s_ellipsis,
                         fg: DIM_FG,
                         bg: row_bg,
@@ -301,9 +296,10 @@ pub(in crate::render::renderer) fn build(
             cells.instances[r_start + x0] = Instance { glyph: s_v, fg: BORDER_FG, bg: POPUP_BG };
             cells.instances[r_start + x0 + popup_w - 1] = Instance { glyph: s_v, fg: BORDER_FG, bg: POPUP_BG };
             if let Some(pline) = lines.next() {
-                for (ci, ch) in pline.chars().take(avail_w).enumerate() {
-                    let slot = cells.atlas.slot(queue, ch as u32) as u32;
-                    cells.instances[r_start + x0 + 3 + ci] = Instance { glyph: slot, fg: PREVIEW_TEXT_FG, bg: POPUP_BG };
+                let mut col = r_start + x0 + 3;
+                for (cluster, width) in clusters(pline) {
+                    cells.put(col, cluster, width, PREVIEW_TEXT_FG, POPUP_BG);
+                    col += width;
                 }
             }
         }
@@ -402,5 +398,40 @@ mod tests {
         let long = "a".repeat(w + 10);
         assert_eq!(query_caret(g, &long, 6), Some((x0 + 4 + (w - 6 - 6), y0 + 1)));
         assert_eq!(query_caret(g, "ls", 6), Some((x0 + 6, y0 + 1)));
+    }
+
+    /// `match_indices` counts characters, while a cell holds a cluster that is
+    /// one or two columns wide.
+    #[test]
+    fn matched_characters_are_highlighted_in_their_cells() {
+        use super::super::super::Instance;
+        use super::super::Cells;
+        use crate::render::atlas::{load_font, Atlas};
+        use crate::terminal::history::{MatchResult, SortMode};
+
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, queue) = crate::render::backend::shared_device_and_queue();
+        if !device.has_gpu() {
+            eprintln!("no GPU; skipping");
+            return;
+        }
+        let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
+        let popup = geometry(100, 40).unwrap();
+        let (x0, y0, ..) = popup;
+        let items = std::collections::VecDeque::from(["e\u{301}日x".to_string()]);
+        // The character matched, and the columns of the cell that holds it.
+        for (index, lit) in [(0, vec![x0 + 4]), (1, vec![x0 + 4]), (2, vec![x0 + 5, x0 + 6]), (3, vec![x0 + 7])] {
+            let filtered = [MatchResult { item_index: 0, score: 0, match_indices: vec![index] }];
+            let view = crate::render::HistoryView {
+                is_open: true, query: "", selected: 0, scroll_offset: 0,
+                sort_mode: SortMode::Relevance, items: &items, filtered: &filtered, notice: None,
+            };
+            let mut instances = vec![Instance::default(); 100 * 40];
+            let mut cells = Cells { atlas: &mut atlas, queue: &queue, instances: &mut instances, cols: 100 };
+            super::build(&mut cells, popup, 40, &view, 0, &mut super::DirtyRows::NONE.clone());
+            let row = &instances[(y0 + 3) * 100..][..100];
+            let gold: Vec<usize> = (0..100).filter(|&col| row[col].fg == super::MATCH_FG).collect();
+            assert_eq!(gold, lit, "match at character {index}");
+        }
     }
 }

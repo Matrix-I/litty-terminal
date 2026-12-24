@@ -556,9 +556,12 @@ Found while doing group 13:
 - [ ] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
   stays after many images are deleted and the screen is reset. Some runs give
   it back within 20 s. The cause was not investigated.
-- [ ] **RV-97** (S, run) — shrinking the window while the history popup or the
+- [x] **RV-97** (S, run) — shrinking the window while the history popup or the
   config box is open leaves stray pixels at its edge until the next resize.
   Seen on Linux X11 only; macOS was not tried.
+  Fixed 2026-12-24 (`fix/popup-redraw`): stale box cells in the unused extra
+  rows were drawn below the grid; reproduced and fixed offscreen on macOS. Not
+  seen in a running app, and not re-checked on X11.
 - [x] **RV-98** (S, run) — checking for updates while an install runs replaces
   the install's progress window and then closes it; the install goes on
   (`src/app/actions.rs:77`, `src/app/user_event.rs:129`). Seen on Linux; macOS
@@ -573,8 +576,14 @@ Found while doing group 13:
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the
   scrollbar, progress bar, split dividers and bell outline, and the `yo`
   answer, which is terminal text; not drawn on Linux.
-- [ ] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
+  Follow-up (`fix/popup-redraw`): over a pane scrolled by part of a row the
+  image was cut half a row off boxes and labels, which do not scroll.
+- [x] **RV-101** (S, run) — the config box shows a decomposed accent (`e` and
   U+0301) in two cells (`src/render/renderer/ui/config_notice.rs`).
+  Fixed 2026-12-24 (`fix/popup-redraw`) in every overlay and the tab titles,
+  which now also give wide characters two columns. Left: the app's own text
+  does not join emoji sequences (ZWJ, VS16, flags, skin tones) or reorder
+  right-to-left text.
 - [x] **RV-102** (S, code) — the comment on `shell-integration` in the config
   template leaves out fish, nushell and elvish (`TEMPLATE`, `src/config.rs`).
   Fixed 2026-12-24 (`fix/update-leftover`): the comment names all of them.
@@ -599,6 +608,18 @@ Found while doing group 13:
   (`src/render/shaders/shader.metal:695`), the image shaders only sample
   (`src/render/shaders/shader.metal:757`,
   `src/render/shaders/image.wgsl:37`). Found while fixing RV-100.
+- [ ] **RV-113** (S, run) — `row - ctx.bands` in `Renderer::cover`
+  (`src/render/renderer/frame.rs`) underflows when the history popup starts at
+  row 1 under two bands with an image visible: debug builds panic, release
+  builds probably cut at the wrong place. Two bands exist only with the Linux
+  title bar (`src/app/window.rs:74`, `:86`). Checked by reading only: Linux
+  places images too. Placement in `collect_pane_instances` has no platform
+  gate, and the Vulkan backend draws them (`draw_image_quad` in
+  `src/render/backend/linux_gpu/pass.rs`, `src/render/shaders/image.wgsl`).
+- [ ] **RV-114** (S, code) — glyphs evicted from a full atlas while the
+  overlays are drawn are repaired only in the next frame, and nothing asks for
+  one (`take_evicted`, `src/render/renderer/frame.rs:211-219`), so rows that
+  did not change could show wrong glyphs until then. Not reproduced.
 
 ## 13. Improvements
 

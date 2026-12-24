@@ -361,6 +361,13 @@ impl Renderer {
         self.placed.clear();
         self.covers.clear();
         let (cw, ch) = (self.atlas.cell_w, self.atlas.cell_h);
+        if full {
+            // The extra rows are only rebuilt while a pane is scrolled by part
+            // of a row, and the buffer keeps its contents when resized. A box
+            // cell left there (or drawn past the last row) has the preview bit,
+            // which the shaders draw as a window cell, below the grid.
+            self.instances.as_mut_slice()[n..scrollbar_start].fill(Default::default());
+        }
 
         for (pane_index, pane) in panes.iter().enumerate() {
             let pane_link = hovered_link.filter(|(id, _)| *id == pane.id).map(|(_, l)| l);
@@ -441,19 +448,24 @@ impl Renderer {
     }
 
     /// Keep images off the `w` x `h` cells at `(col, row)` of the instance grid.
-    fn cover(&mut self, (col, row, w, h): (usize, usize, usize, usize), boxed: bool, bands: usize) {
+    /// Call it after the cells are drawn: their `bg` says whether they scroll.
+    fn cover(&mut self, (col, row, w, h): (usize, usize, usize, usize), boxed: bool, ctx: &FrameCtx) {
+        // The bit the shaders read as "not a cell of a pane".
+        const BG_NO_PANE: u32 = 16;
         if self.placed.is_empty() {
             return;
         }
         let (cw, ch) = self.cell_size();
-        let (x, y) = self.cell_origin_px(row - bands, col, bands);
+        let (x, y) = self.cell_origin_px(row - ctx.bands, col, ctx.bands);
         let (mut top, mut bottom) = (y as f32, y as f32 + (h as u32 * ch) as f32);
         // Cells of a pane scrolled by a fraction of a row move with it, as in
-        // the shader.
+        // the shader. Boxes and labels stay where they are.
+        let first = self.instances.as_slice().get(row * ctx.layout.cols + col);
         let pane = self.viewports.as_slice().iter().find(|v| {
             (v.col..v.col + v.cols).contains(&(col as u32)) && (v.row..v.row + v.rows).contains(&(row as u32))
         });
         if let Some(pane) = pane
+            && first.is_some_and(|i| i.bg & BG_NO_PANE == 0)
             && pane.shift != 0.0 {
                 top = (top + pane.shift).max(pane.top);
                 bottom = (bottom + pane.shift).min(pane.bottom);
@@ -526,18 +538,18 @@ impl Renderer {
         // Drawn first: the interactive overlays below cover them.
         for rect in ui::resize_label::labelled(panes, resize_labels) {
             if let Some((x, y, w)) = ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty) {
-                self.cover((x, y, w, ui::resize_label::BOX_ROWS), true, ctx.bands);
+                self.cover((x, y, w, ui::resize_label::BOX_ROWS), true, ctx);
             }
         }
         ui::config_notice::build(&mut self.cells(cols), top_rows, total_rows, config_notice, dirty);
         if let Some(cells) = ui::config_notice::geometry(config_notice, cols, top_rows, total_rows) {
-            self.cover(cells, true, ctx.bands);
+            self.cover(cells, true, ctx);
         }
 
         if let Some((_, link)) = hovered_link
             && total_rows > 0 && cols > 0 {
                 let width = ui::link_preview::build(&mut self.cells(cols), total_rows, link, dirty);
-                self.cover((0, total_rows - 1, width, 1), false, ctx.bands);
+                self.cover((0, total_rows - 1, width, 1), false, ctx);
             }
 
         // A composition replaces the placeholder of the bar it is drawn in and
@@ -553,15 +565,14 @@ impl Renderer {
             None
         };
         if let Some((x, y, w)) = ui::search_box::geometry(cols, top_rows, total_rows).filter(|_| search.is_open) {
-            self.cover((x, y, w, 3), true, ctx.bands);
+            self.cover((x, y, w, 3), true, ctx);
         }
-        if let Some((_, (x, y, w, h, _))) = history_popup {
-            self.cover((x, y, w, h), true, ctx.bands);
-        }
-
         let history_caret = history_popup.and_then(|(search, popup)| {
             ui::history_popup::build(&mut self.cells(cols), popup, total_rows, &search, preedit_cells, dirty)
         });
+        if let Some((_, (x, y, w, h, _))) = history_popup {
+            self.cover((x, y, w, h), true, ctx);
+        }
 
         // IME composition (e.g. Telex / Pinyin preedit): underlined text at an open
         // bar's query caret, else at the shell cursor, which then moves to its end.
@@ -570,14 +581,16 @@ impl Renderer {
         let end = draw_preedit(&mut self.cells(cols), preedit, anchor, total_rows, dirty);
         let cursor = end.filter(|_| anchor.is_some_and(|a| !a.in_bar)).or(active.cursor);
         if let Some(a) = anchor.filter(|_| end.is_some()) {
-            let width = preedit_cells.min(a.limit - a.at.0);
-            self.cover((a.at.0, a.at.1, width, 1), false, ctx.bands);
+            let width = ui::preedit::drawn_cells(preedit, a.at.0, a.limit);
+            if width > 0 {
+                self.cover((a.at.0, a.at.1, width, 1), false, ctx);
+            }
         }
 
         if let Some(lines) = inspector {
             ui::inspector::build(&mut self.cells(cols), top_rows, total_rows, lines, dirty);
             if let Some(cells) = ui::inspector::geometry(lines, cols, top_rows, total_rows) {
-                self.cover(cells, true, ctx.bands);
+                self.cover(cells, true, ctx);
             }
         }
 

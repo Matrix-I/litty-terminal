@@ -1,10 +1,7 @@
 //! Find box (`Cmd+F` / `Ctrl+Shift+F`) in the top-right corner, below the tab bar.
 
-use super::super::Instance;
-use super::{shows_placeholder, Cells, DirtyRows, Label};
+use super::{clusters, shows_placeholder, Cells, DirtyRows, Label};
 use std::fmt::Write;
-use crate::render::atlas::GlyphStyle;
-use crate::terminal::grid::char_width;
 use crate::terminal::search::SearchBar;
 
 /// Find box in the top-right corner, below the tab bar: `(x0, y0, width)`, 3 rows tall.
@@ -42,18 +39,10 @@ pub(in crate::render::renderer) fn build(
     const ERROR_FG: u32 = 0xF38B_A880;
     const MODE_ON_FG: u32 = 0xCBA6_F780;
 
-    let queue = cells.queue;
-    let atlas = &mut *cells.atlas;
-    let instances = &mut *cells.instances;
-    // Draws `ch` at a box-relative cell (both halves of a wide glyph).
+    let at = |row: usize, col: usize| (y0 + row) * cols + x0 + col;
+    // Draws the single-column `ch` at a box-relative cell.
     let mut put = |row: usize, col: usize, ch: char, fg: u32| {
-        let width = char_width(ch).max(1);
-        let (left, right) = atlas.glyph_slots(queue, ch as u32, width, GlyphStyle::default());
-        let i = (y0 + row) * cols + x0 + col;
-        instances[i] = Instance { glyph: left as u32, fg, bg: BOX_BG };
-        if width == 2 {
-            instances[i + 1] = Instance { glyph: right as u32, fg, bg: BOX_BG };
-        }
+        cells.put(at(row, col), ch.encode_utf8(&mut [0; 4]), 1, fg, BOX_BG);
     };
 
     // Frame: ╭─ Find ───╮ / │ … │ / ╰─ ^R regex ─╯
@@ -116,12 +105,12 @@ pub(in crate::render::renderer) fn build(
             put(1, col, '…', DIM_FG);
             col += 1;
         }
-        for ch in query[start..].chars() {
-            put(1, col, ch, QUERY_FG);
-            col += char_width(ch).max(1);
+        for (cluster, width) in clusters(&query[start..]) {
+            cells.put(at(1, col), cluster, width, QUERY_FG, BOX_BG);
+            col += width;
         }
     }
-    put(1, 4 + caret, '▌', CURSOR_FG);
+    cells.put(at(1, 4 + caret), "▌", 1, CURSOR_FG, BOX_BG);
 
     dirty.mark(y0, y0 + 2);
     Some(((x0 + 4 + caret, y0 + 1), x0 + status_x))

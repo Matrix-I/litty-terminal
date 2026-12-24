@@ -1,7 +1,7 @@
 //! URL of the hovered link on the window's last row, blended with the default background.
 
 use super::super::Instance;
-use super::{Cells, DirtyRows, prefix};
+use super::{clusters, head, Cells, DirtyRows};
 use crate::terminal::grid::Hyperlink;
 
 /// Draws `link`'s URL; returns how many columns its text takes.
@@ -9,9 +9,8 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, total_rows: usize, l
     let cols = cells.cols;
     let max_chars = cols.saturating_sub(2).min(120);
     let url = link.url.as_str();
-    let count = url.chars().count();
-    let truncated = count > max_chars;
-    let head = if truncated { prefix(url, max_chars.saturating_sub(3)) } else { url };
+    let truncated = head(url, max_chars).len() < url.len();
+    let shown = if truncated { head(url, max_chars.saturating_sub(3)) } else { url };
     let preview_row = total_rows - 1;
     let row_start = preview_row * cols;
     // Naturally blend with terminal background without any background box or borders:
@@ -20,16 +19,11 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, total_rows: usize, l
     const PREVIEW_FG: u32 = 0xF2F2_F780;
     let tail = if truncated { "..." } else { "" };
     let mut end_col = 0;
-    for (col, ch) in head.chars().chain(tail.chars()).enumerate() {
-        if col < cols && row_start + col < cells.instances.len() {
-            let slot = cells.atlas.slot(cells.queue, ch as u32);
-            cells.instances[row_start + col] = Instance {
-                glyph: slot as u32,
-                fg: PREVIEW_FG,
-                bg: PREVIEW_BG,
-            };
+    for (cluster, width) in clusters(shown).chain(clusters(tail)) {
+        if end_col + width <= cols && row_start + end_col + width <= cells.instances.len() {
+            cells.put(row_start + end_col, cluster, width, PREVIEW_FG, PREVIEW_BG);
         }
-        end_col = col + 1;
+        end_col += width;
     }
     for col in end_col..cols {
         if row_start + col < cells.instances.len() {

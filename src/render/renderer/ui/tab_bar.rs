@@ -1,7 +1,7 @@
 //! Tab strip on the top row: close button, centered title, shortcut badge.
 
 use super::super::Instance;
-use super::Cells;
+use super::{cells_of, clusters, fit, Cells};
 
 /// Tabs beyond this count are never shifted: the shader holds one shift per tab.
 pub const MAX_SHIFTED_TABS: usize = 16;
@@ -67,13 +67,14 @@ fn build_title(cells: &mut Cells, title: &str) {
     }
     // The title is centered on the window; the buttons' columns on each side stay free.
     let avail = cols.saturating_sub(2 * CONTROL_COLS);
-    let count = title.chars().count();
-    let shown = count.min(avail);
-    let start = (cols - shown) / 2;
-    for (k, ch) in title.chars().take(shown).enumerate() {
-        let ch = if count > avail && k + 1 == shown { '…' } else { ch };
-        let slot = cells.atlas.slot(cells.queue, ch as u32);
-        cells.instances[start + k] = Instance { glyph: slot as u32, fg: TITLE_FG, bg: 0 };
+    if avail == 0 {
+        return;
+    }
+    let (shown, cut) = fit(title, avail);
+    let mut col = (cols - cells_of(shown) - usize::from(cut)) / 2;
+    for (cluster, width) in clusters(shown).chain(clusters(if cut { "…" } else { "" })) {
+        cells.put(col, cluster, width, TITLE_FG, 0);
+        col += width;
     }
 }
 
@@ -152,18 +153,12 @@ fn draw_tab(cells: &mut Cells, view: TabBarView, base: usize, cols: usize, n: us
     if avail == 0 {
         return;
     }
-    let label = tab_label(title);
-    let count = label.chars().count();
-    let truncated = count > avail;
-    let shown = count.min(avail);
-    let start_col = c0 + left_reserve + (avail.saturating_sub(shown)) / 2;
-    for (k, ch) in label.chars().take(shown).enumerate() {
-        let ch = if truncated && k + 1 == shown { '…' } else { ch };
-        let x = start_col + k;
-        if x < c1.saturating_sub(badge_reserve) && x < cells.cols {
-            let slot = cells.atlas.slot(cells.queue, ch as u32);
-            cells.instances[base + x] = Instance { glyph: slot as u32, fg, bg: BAR_BG };
-        }
+    let (shown, cut) = fit(tab_label(title), avail);
+    let used = cells_of(shown) + usize::from(cut);
+    let mut x = c0 + left_reserve + avail.saturating_sub(used) / 2;
+    for (cluster, width) in clusters(shown).chain(clusters(if cut { "…" } else { "" })) {
+        cells.put(base + x, cluster, width, fg, BAR_BG);
+        x += width;
     }
 }
 
