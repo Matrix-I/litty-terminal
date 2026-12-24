@@ -6,6 +6,18 @@
 //! verifying only the lanes that hit. Case-insensitive search folds ASCII
 //! letters with `| 0x20`, which is exact for letters: `b | 0x20 == b'a'` only
 //! for `b'a'` and `b'A'`.
+//!
+//! Verifying a candidate costs up to the needle's length, so text made of near
+//! misses would cost text times needle. For a long needle, once the failed
+//! candidates outweigh the text read, the rest of the text goes to
+//! Knuth-Morris-Pratt, which reads each byte once: the work stays linear in
+//! text plus needle.
+
+use std::sync::OnceLock;
+
+/// Needle bytes that failed candidates may compare for each text byte read,
+/// before the search leaves the vector scan.
+const MAX_WASTE_PER_BYTE: usize = 8;
 
 /// Two probe bytes of a needle: offsets and `(hay | mask) == byte` tests.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +68,8 @@ pub(super) struct LiteralFinder {
     probe: Option<Probe>,
     /// One-byte needles scan as a byte set (both cases when `ci`).
     single: Option<ByteSet>,
+    /// KMP table, built at the first search that needs it.
+    borders: OnceLock<Box<[u32]>>,
 }
 
 impl LiteralFinder {
@@ -70,7 +84,7 @@ impl LiteralFinder {
             }
             ByteSet::new(bits)
         });
-        LiteralFinder { needle, ci, probe, single }
+        LiteralFinder { needle, ci, probe, single, borders: OnceLock::new() }
     }
 
     pub(super) fn needle(&self) -> &[u8] {
@@ -85,7 +99,7 @@ impl LiteralFinder {
         }
         match &self.probe {
             None => Some(0),
-            Some(probe) => find_with(hay, &self.needle, self.ci, probe),
+            Some(probe) => find_with(hay, &self.needle, self.ci, probe, &self.borders),
         }
     }
 }
@@ -95,7 +109,7 @@ pub fn find_literal_cs(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    find_with(hay, needle, false, &Probe::new(needle, false))
+    find_with(hay, needle, false, &Probe::new(needle, false), &OnceLock::new())
 }
 
 /// `true` when `hay` starts with `needle` (`needle` lowercased when `ci`).
@@ -106,33 +120,112 @@ pub(super) fn starts_with(hay: &[u8], needle: &[u8], ci: bool) -> bool {
 
 #[inline(always)]
 fn verify(window: &[u8], needle: &[u8], ci: bool) -> bool {
+    #[cfg(test)]
+    crate::test_cost::charge(needle.len());
     if ci { window.eq_ignore_ascii_case(needle) } else { window == needle }
 }
 
+/// Set in a scan result when too much was spent on failed candidates: the rest
+/// of the value is where the search goes on, as no match starts before it. No
+/// offset into a slice has this bit.
+const GIVE_UP: usize = 1 << (usize::BITS - 1);
+
+/// Longest needle whose failed candidates are not counted: verifying one costs
+/// at most this much per text byte, which is linear already, and counting
+/// would slow the vector loop of everyday searches.
+const UNCOUNTED_NEEDLE: usize = 32;
+
+/// Test the candidate at `pos`: `Some` ends the scan, with a match or, when
+/// `COUNT` and the failed ones have cost too much, with `GIVE_UP`.
+#[inline(always)]
+fn check_candidate<const COUNT: bool>(hay: &[u8], needle: &[u8], ci: bool, pos: usize, wasted: &mut usize) -> Option<usize> {
+    if verify(&hay[pos..pos + needle.len()], needle, ci) {
+        return Some(pos);
+    }
+    if COUNT { count_failure(needle.len(), pos, wasted) } else { None }
+}
+
+/// Out of line, so the loop around a failed candidate stays small.
+#[inline(never)]
+fn count_failure(len: usize, pos: usize, wasted: &mut usize) -> Option<usize> {
+    *wasted += len;
+    (*wasted > MAX_WASTE_PER_BYTE * (pos + len)).then_some(GIVE_UP | (pos + 1))
+}
+
 #[inline]
-fn find_with(hay: &[u8], needle: &[u8], ci: bool, probe: &Probe) -> Option<usize> {
+fn find_with(hay: &[u8], needle: &[u8], ci: bool, probe: &Probe, borders: &OnceLock<Box<[u32]>>) -> Option<usize> {
     if hay.len() < needle.len() {
         return None;
     }
     let limit = hay.len() - needle.len() + 1;
+    let end = if needle.len() > UNCOUNTED_NEEDLE { scan::<true>(hay, needle, ci, probe, limit)? } else { scan::<false>(hay, needle, ci, probe, limit)? };
+    if end & GIVE_UP == 0 {
+        return Some(end);
+    }
+    let from = end & !GIVE_UP;
+    let borders = borders.get_or_init(|| border_table(needle));
+    find_kmp(&hay[from..], needle, ci, borders).map(|pos| from + pos)
+}
+
+/// The first position below `limit` that `check_candidate` ends the search at.
+#[inline]
+fn scan<const COUNT: bool>(hay: &[u8], needle: &[u8], ci: bool, probe: &Probe, limit: usize) -> Option<usize> {
+    let mut wasted = 0;
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is mandatory on aarch64.
-    let start = unsafe { scan_neon(hay, needle, ci, probe, limit) };
+    let start = unsafe { scan_neon::<COUNT>(hay, needle, ci, probe, limit, &mut wasted) };
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is mandatory on x86_64.
-    let start = unsafe { scan_sse2(hay, needle, ci, probe, limit) };
+    let start = unsafe { scan_sse2::<COUNT>(hay, needle, ci, probe, limit, &mut wasted) };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start: Result<usize, usize> = Ok(0);
     match start {
-        Err(found) => Some(found),
-        Ok(from) => (from..limit).find(|&pos| probe.hits(hay, pos) && verify(&hay[pos..pos + needle.len()], needle, ci)),
+        Err(end) => Some(end),
+        Ok(from) => (from..limit).filter(|&pos| probe.hits(hay, pos)).find_map(|pos| check_candidate::<COUNT>(hay, needle, ci, pos, &mut wasted)),
     }
 }
 
-/// Vector part of the scan: `Err(match)` or `Ok(first position left for the scalar tail)`.
+/// For each prefix of `needle`, the length of its longest proper prefix that
+/// is also its suffix: where a match can go on after a mismatch.
+fn border_table(needle: &[u8]) -> Box<[u32]> {
+    #[cfg(test)]
+    crate::test_cost::charge(needle.len());
+    let mut borders = vec![0u32; needle.len()].into_boxed_slice();
+    let mut len = 0;
+    for i in 1..needle.len() {
+        while len > 0 && needle[i] != needle[len] {
+            len = borders[len - 1] as usize;
+        }
+        len += usize::from(needle[i] == needle[len]);
+        // A needle is at most `MAX_PATTERN_CHARS` chars.
+        borders[i] = len as u32;
+    }
+    borders
+}
+
+/// Knuth-Morris-Pratt search for a non-empty `needle` (lowercased when `ci`).
+fn find_kmp(hay: &[u8], needle: &[u8], ci: bool, borders: &[u32]) -> Option<usize> {
+    let mut matched = 0;
+    for (i, &byte) in hay.iter().enumerate() {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        let byte = if ci { byte.to_ascii_lowercase() } else { byte };
+        while matched > 0 && byte != needle[matched] {
+            matched = borders[matched - 1] as usize;
+        }
+        matched += usize::from(byte == needle[matched]);
+        if matched == needle.len() {
+            return Some(i + 1 - matched);
+        }
+    }
+    None
+}
+
+/// Vector part of the scan: `Err(what check_candidate ended it with)` or
+/// `Ok(first position left for the scalar tail)`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn scan_neon(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize) -> Result<usize, usize> {
+unsafe fn scan_neon<const COUNT: bool>(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize, wasted: &mut usize) -> Result<usize, usize> {
     use std::arch::aarch64::*;
     let ptr = hay.as_ptr();
     let (v1, k1, v2, k2) = (vdupq_n_u8(p.b1), vdupq_n_u8(p.m1), vdupq_n_u8(p.b2), vdupq_n_u8(p.m2));
@@ -144,13 +237,13 @@ unsafe fn scan_neon(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize
         let b = vceqq_u8(vorrq_u8(vld1q_u8(ptr.add(i + p.i2)), k2), v2);
         vandq_u8(a, b)
     };
-    let check = |eq: uint8x16_t, i: usize| -> Option<usize> {
+    let mut check = |eq: uint8x16_t, i: usize| -> Option<usize> {
         // Narrow each 0x00/0xFF lane to a nibble of a 64-bit mask.
         let mut mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
         while mask != 0 {
             let lane = (mask.trailing_zeros() / 4) as usize;
-            if verify(&hay[i + lane..i + lane + needle.len()], needle, ci) {
-                return Some(i + lane);
+            if let Some(end) = check_candidate::<COUNT>(hay, needle, ci, i + lane, wasted) {
+                return Some(end);
             }
             mask &= !(0xF << (lane * 4));
         }
@@ -177,7 +270,7 @@ unsafe fn scan_neon(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn scan_sse2(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize) -> Result<usize, usize> {
+unsafe fn scan_sse2<const COUNT: bool>(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize, wasted: &mut usize) -> Result<usize, usize> {
     use std::arch::x86_64::*;
     let ptr = hay.as_ptr();
     let splat = |b: u8| _mm_set1_epi8(b as i8);
@@ -191,9 +284,8 @@ unsafe fn scan_sse2(hay: &[u8], needle: &[u8], ci: bool, p: &Probe, limit: usize
             _mm_movemask_epi8(_mm_and_si128(a, b)) as u32
         };
         while mask != 0 {
-            let pos = i + mask.trailing_zeros() as usize;
-            if verify(&hay[pos..pos + needle.len()], needle, ci) {
-                return Err(pos);
+            if let Some(end) = check_candidate::<COUNT>(hay, needle, ci, i + mask.trailing_zeros() as usize, wasted) {
+                return Err(end);
             }
             mask &= mask - 1;
         }

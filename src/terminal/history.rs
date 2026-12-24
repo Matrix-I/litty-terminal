@@ -1683,11 +1683,10 @@ mod tests {
     #[test]
     fn parse_zsh_history_format() {
         let content = b": 1729835400:0;echo first\n: 1729835405:0;git commit -m \\\n  \"multiline commit\"\n: 1729835410:0;ls -la\n";
-        let temp = std::env::temp_dir().join("litty_test_zsh_hist");
-        std::fs::write(&temp, content).expect("write temp hist");
+        let temp = temp_history(".zsh_history", content);
         let mut out = Vec::new();
         parse_history_file(&temp, &mut out);
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_dir_all(temp.parent().unwrap());
 
         assert_eq!(out.len(), 3);
         assert_eq!(out[0], "ls -la");
@@ -1698,11 +1697,10 @@ mod tests {
     #[test]
     fn parse_bash_history_format() {
         let content = b"#1729835400\ncargo check\n#1729835405\ngit status\n";
-        let temp = std::env::temp_dir().join("litty_test_bash_hist");
-        std::fs::write(&temp, content).expect("write temp hist");
+        let temp = temp_history(".bash_history", content);
         let mut out = Vec::new();
         parse_history_file(&temp, &mut out);
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_dir_all(temp.parent().unwrap());
 
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], "git status");
