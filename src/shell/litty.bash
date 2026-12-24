@@ -47,7 +47,11 @@ _litty_prompt_command() {
   _litty_yo_redraw=
   printf '\e]133;D;%s\a' "$ret"
   local _litty_pwd="${PWD//[[:cntrl:]]/}"
-  printf '\e]7;file://%s%s\a' "${HOSTNAME//[[:cntrl:]]/}" "${_litty_pwd// /%20}"
+  # `%` goes first so the later escapes are not encoded again; `;` would split
+  # the sequence. The title below keeps the plain path.
+  local _litty_url="${_litty_pwd//\%/%25}"
+  _litty_url="${_litty_url// /%20}"
+  printf '\e]7;file://%s%s\a' "${HOSTNAME//[[:cntrl:]]/}" "${_litty_url//\;/%3B}"
   _litty_has title && printf '\e]2;%s\a' "${_litty_pwd/#$HOME/\~}"
   _litty_has cursor && printf '\e[5 q'
   # Prompt start / end marks, re-added whenever something rebuilds PS1.
