@@ -188,7 +188,9 @@ fn find_box_command(key: &Key, m: keymap::Mods) -> Option<FindCmd<'_>> {
                 _ => return None,
             }
         }
-        Key::Character(ch) if !m.sup && !m.ctrl => FindCmd::Append(ch),
+        // An Alt chord the box has no key for is a shortcut's, as in the history
+        // bar. Option that composed the character has already been spent.
+        Key::Character(ch) if bare => FindCmd::Append(ch),
         Key::Character(_) => return None,
         _ => return None,
     })
@@ -349,6 +351,13 @@ mod tests {
         assert_eq!(find_box_command(&named(NamedKey::Enter), NONE), Some(FindCmd::Step { up: true }));
         assert_eq!(find_box_command(&named(NamedKey::Escape), NONE), Some(FindCmd::Close));
         assert_eq!(find_box_command(&named(NamedKey::Enter), SHIFT), Some(FindCmd::Step { up: false }));
+    }
+
+    #[test]
+    fn find_box_does_not_type_the_letter_of_an_unmapped_alt_chord() {
+        for c in ["x", "X", "1", "."] {
+            assert_eq!(find_box_command(&ch(c), ALT), None, "Alt+{c}");
+        }
     }
 
     #[test]

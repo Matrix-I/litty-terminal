@@ -177,7 +177,8 @@ pub struct NSRange {
     pub length: usize,
 }
 
-pub const NS_NOT_FOUND: usize = usize::MAX;
+// `NSNotFound` is `NSIntegerMax`, also where it travels as an `NSUInteger`.
+pub const NS_NOT_FOUND: usize = isize::MAX as usize;
 
 type EventCallback = Box<dyn Fn(WindowId, WindowEvent) + Send + Sync>;
 
@@ -602,6 +603,25 @@ mod tests {
             msg_send!(this, c"insertText:replacementRange:", ns_string("chào").unwrap() => Id, NONE => NSRange);
             msg_send!(this, c"setMarkedText:selectedRange:replacementRange:", ns_string("").unwrap() => Id, NONE => NSRange, NONE => NSRange);
         }
+    }
+
+    /// `NSNotFound` is `NSIntegerMax` (NSObjCRuntime.h), not `NSUIntegerMax`.
+    #[test]
+    fn a_view_with_no_marked_text_answers_ns_not_found() {
+        ensure_litty_view_class();
+        let not_found = isize::MAX as usize;
+        autoreleasepool(|| {
+            // SAFETY: the class pair is registered once, by this test only; the instance is never initialized as an NSView, only receives messages that read no NSView state, and is never released. The return types match the methods' type encodings.
+            unsafe {
+                let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), c"LittyViewWithoutText".as_ptr(), 0);
+                objc_registerClassPair(cls);
+                let view = msg_send!(cls, c"alloc"; -> Id);
+                assert_eq!(msg_send!(view, c"markedRange"; -> NSRange).location, not_found, "markedRange");
+                assert_eq!(msg_send!(view, c"selectedRange"; -> NSRange).location, not_found, "selectedRange");
+                let index = msg_send!(view, c"characterIndexForPoint:", NSPoint { x: 0.0, y: 0.0 } => NSPoint; -> usize);
+                assert_eq!(index, not_found, "characterIndexForPoint:");
+            }
+        });
     }
 
     unsafe extern "C" fn own_input_context(this: Id, _cmd: Id) -> Id {
