@@ -457,8 +457,8 @@ impl HeldKeys {
     /// Replace the set with a `KeymapNotify` bit vector: bit `k % 8` of byte
     /// `k / 8` is keycode `k`.
     pub fn set_all(&self, vector: &[u8; 32]) {
-        for (word, bytes) in self.0.iter().zip(vector.chunks_exact(8)) {
-            word.store(bytes.iter().rev().fold(0, |bits, &byte| bits << 8 | u64::from(byte)), Ordering::Relaxed);
+        for (word, bytes) in self.0.iter().zip(vector.as_chunks::<8>().0) {
+            word.store(u64::from_le_bytes(*bytes), Ordering::Relaxed);
         }
     }
 
