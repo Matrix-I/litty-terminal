@@ -95,7 +95,9 @@ pub enum PlatformEvent {
     Reopen,
     /// The system appearance changed.
     SystemAppearance { dark: bool },
-    Menu(MenuCommand),
+    /// A menu item was chosen; `key_repeat` when its key equivalent did so
+    /// because the key is being held.
+    Menu(MenuCommand, bool),
 }
 
 /// Where platform callbacks (any thread) deliver [`PlatformEvent`]s.
@@ -137,10 +139,10 @@ mod tests {
         let log = seen.clone();
         slot.set(Arc::new(move |e| log.lock().unwrap().push(e)));
         slot.emit(PlatformEvent::SystemAppearance { dark: true });
-        slot.emit(PlatformEvent::Menu(MenuCommand::Quit));
+        slot.emit(PlatformEvent::Menu(MenuCommand::Quit, false));
         assert_eq!(
             *seen.lock().unwrap(),
-            [PlatformEvent::SystemAppearance { dark: true }, PlatformEvent::Menu(MenuCommand::Quit)]
+            [PlatformEvent::SystemAppearance { dark: true }, PlatformEvent::Menu(MenuCommand::Quit, false)]
         );
     }
 

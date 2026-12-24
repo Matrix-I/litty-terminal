@@ -197,6 +197,7 @@ fn build_window(
         config_mtime,
         config_problems: Some(problems),
         consumed_keys: Vec::new(),
+        held_shortcut: Default::default(),
         locks: 0,
         cursor_blink_epoch: std::time::Instant::now(),
         focused: true,

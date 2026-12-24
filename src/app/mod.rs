@@ -514,8 +514,9 @@ impl EventHandler<AppEvent> for App {
                 }
             }
             AppEvent::ChildExit { pane, exec_code } => self.on_child_exit(event_loop, pane, exec_code),
-            AppEvent::Menu(action) if self.windows.is_empty() => self.run_windowless_action(event_loop, action),
-            AppEvent::Menu(action) => {
+            AppEvent::Menu(action, true) if !action.repeats_while_held() => {}
+            AppEvent::Menu(action, _) if self.windows.is_empty() => self.run_windowless_action(event_loop, action),
+            AppEvent::Menu(action, _) => {
                 // The focused window, else the first one.
                 let target = self.windows.iter().position(|s| s.focused).unwrap_or(0);
                 let waker = self.waker.clone();
