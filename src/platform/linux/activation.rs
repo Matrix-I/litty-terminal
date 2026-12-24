@@ -1,7 +1,7 @@
 //! Linux primitives of the activation sockets in `platform::activation`.
 use super::native::wayland_activation;
 use crate::platform::activation::uid;
-use std::{io, os::{fd::AsRawFd, unix::net::UnixStream}, path::{Path, PathBuf}};
+use std::{io, os::{fd::{AsRawFd, FromRawFd}, unix::net::UnixStream}, path::{Path, PathBuf}};
 
 pub(crate) use super::activation_wire::{decode, encode};
 #[cfg(test)]
@@ -35,6 +35,17 @@ pub(crate) fn root_in(runtime: Option<std::ffi::OsString>) -> PathBuf {
         Some(dir) => Path::new(&dir).join("litty-a1"),
         None => PathBuf::from(format!("/tmp/litty-a1-{}", uid())),
     }
+}
+/// An unconnected socket, close-on-exec from the moment it exists: a process
+/// started meanwhile on another thread must not inherit it.
+pub(crate) fn stream_socket() -> io::Result<UnixStream> {
+    // SAFETY: no pointers; returns a newly owned descriptor on success.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is fresh, and nothing else owns it.
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 /// The user at the other end of a connected socket.
 pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {

@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::{
             fs::{DirBuilderExt, FileTypeExt, MetadataExt},
             net::{UnixListener, UnixStream},
@@ -411,15 +411,8 @@ fn connect(path: &Path) -> io::Result<DeadlineStream> {
         *dst = *src as _;
     }
     let deadline = Instant::now() + TIMEOUT;
-    // SAFETY: no pointers; returns a newly owned descriptor on success.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let stream = os::stream_socket()?;
+    let fd = stream.as_raw_fd();
     stream.set_nonblocking(true)?;
     let rc = unsafe {
         libc::connect(
@@ -954,6 +947,13 @@ mod tests {
                 panic!("fixture {} not empty or missing: {e}", self.0.display());
             }
         }
+    }
+    #[test]
+    fn a_new_socket_is_close_on_exec() {
+        let stream = os::stream_socket().unwrap();
+        // SAFETY: reads the flags of a descriptor `stream` owns.
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "descriptor flags {flags}");
     }
     #[test]
     fn timed_out_request_keeps_admission_until_app_consumes_it() {
