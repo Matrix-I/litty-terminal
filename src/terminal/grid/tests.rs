@@ -3781,6 +3781,27 @@ fn rep_keeps_its_cluster_when_its_scroll_collects_clusters() {
     }
 }
 
+/// A pictograph typed at the shell prompt is interned before the wrap that
+/// makes room for it: a scroll in that wrap may collect the clusters.
+#[test]
+fn typed_pictograph_keeps_its_cluster_when_its_wrap_collects_clusters() {
+    for (rows, scrollback) in [(1, 0), (2, 5)] {
+        // A pending wrap, and the last column, too narrow for two.
+        for before in ["\x1b[1Gabcd", "\x1b[4G"] {
+            let mut g = Grid::new(4, rows);
+            g.scrollback = scrollback;
+            // Dead ids below the pictograph's, enough for evictions to count.
+            g.seed_dead_clusters_for_bench(4096);
+            feed(&mut g, &format!("\x1b]133;B\x07\x1b[{rows};1H{before}"));
+            // Due for collection at the next scroll into history.
+            g.clusters.evictions = 256;
+            feed(&mut g, "🌡");
+            assert!(g.cluster_count() < 4096, "nothing was collected");
+            assert_eq!(rep_row(&mut g, rows - 1), "🌡..", "{rows} rows, after {before:?}");
+        }
+    }
+}
+
 #[test]
 fn rep_does_nothing_without_a_character_to_repeat() {
     let cases = [

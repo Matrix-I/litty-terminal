@@ -497,13 +497,14 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   `MODES` of `repeat_tests.rs`, which misses a region of one row.
   Fixed 2026-12-24 (`fix/tab-stop-cost`). Left: a placement being clipped
   still takes one step per row, as clipping rounds at each.
-- [ ] **RV-116** (Low, S, run) — ordinary printing has the fault of RV-108 too: a
+- [x] **RV-116** (Low, S, run) — ordinary printing has the fault of RV-108 too: a
   wide pictograph typed at the shell prompt gets a cluster id, and if the wrap
   before it scrolls and the clusters are collected, the id is freed before its
   cell is written (`char_cell`, `src/terminal/grid/perform.rs`; `put_char`).
   The cell then shows nothing, or a later cluster. Hold the id as REP does.
   Also: no test sees that `scroll_alt_by_rows` clips row by row; an image two
   pixel rows tall over three rows (`v=2,r=3,C=1`) in `repeat_tests.rs` would.
+  Fixed 2026-12-24 (`fix/print-cluster`); nothing left.
 - [ ] **RV-73** (S, code) — on Linux, Litty's own title band stays visible in
   full screen (`src/app/csd.rs`).
 - [x] **RV-74** (S, code) — holding the full screen key repeats the action, so

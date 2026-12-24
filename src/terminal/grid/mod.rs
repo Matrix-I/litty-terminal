@@ -532,12 +532,17 @@ impl Grid {
 
     /// A double-width cell for `c`, a pictograph that is narrow by default
     /// (🏳, 🌡, 👁): zsh counts every codepoint in U+1F300..U+1F6FF as two
-    /// columns. None if the cluster table is full.
+    /// columns. None if the cluster table is full. Makes the wrap the cell
+    /// needs: its scroll may collect the clusters, and no cell holds this one
+    /// yet.
     fn wide_pictograph(&mut self, c: char) -> Option<u32> {
         let mut buf = [0u8; 4];
         let text: &str = c.encode_utf8(&mut buf);
         let id = self.intern_cluster(text)?;
-        Some(CLUSTER_FLAG | CLUSTER_WIDE | id)
+        self.clusters.held = CLUSTER_FLAG | CLUSTER_WIDE | id;
+        // `put_char` then finds nothing left to wrap.
+        self.wrap_for(2);
+        Some(std::mem::take(&mut self.clusters.held))
     }
 
     /// The cell value and width `c` is printed with, or None when it joins
