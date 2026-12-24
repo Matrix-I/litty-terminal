@@ -8,7 +8,7 @@ use std::io;
 const MAGIC: &[u8; 4] = b"LTA2";
 
 /// `request` as a frame, with `token` ahead of it when there is one.
-pub(super) fn encode(request: &ActivationRequest, token: Option<&str>) -> io::Result<Vec<u8>> {
+pub(crate) fn encode(request: &ActivationRequest, token: Option<&str>) -> io::Result<Vec<u8>> {
     let inner = request.encode()?;
     let Some(token) = token else { return Ok(inner) };
     if !valid_token(token) {
@@ -24,7 +24,7 @@ pub(super) fn encode(request: &ActivationRequest, token: Option<&str>) -> io::Re
 }
 
 /// The request in an `LTA1` or `LTA2` frame, and the `LTA2` token.
-pub(super) fn decode(bytes: &[u8]) -> io::Result<(ActivationRequest, Option<String>)> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<(ActivationRequest, Option<String>)> {
     let Some(rest) = bytes.strip_prefix(MAGIC) else {
         return Ok((ActivationRequest::decode(bytes)?, None));
     };

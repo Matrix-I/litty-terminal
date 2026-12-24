@@ -328,10 +328,11 @@ was not checked.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
   container; entering and leaving with the action on macOS is still a manual
   check.
-- [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
+- [x] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
   the existing `src/platform/activation.rs`, keep the OS primitives.
+  Fixed 2026-12-24 (`fix/activation-shared`). Left: a run of the tests on Linux.
 - [x] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.

@@ -2,7 +2,7 @@
 //! namesake in `platform::macos`; most are explicit no-ops because the feature
 //! is macOS-only (Dock, native tabs, menu bar, Secure Keyboard Entry).
 
-mod activation;
+pub(crate) mod activation;
 mod activation_wire;
 mod app;
 mod dialog;
@@ -14,7 +14,7 @@ mod tabs;
 mod window;
 pub(crate) mod native;
 
-pub use self::{activation::*, app::*, dialog::*, input::*, menu::*, native_clipboard::*, notifications::*, tabs::*, window::*};
+pub use self::{app::*, dialog::*, input::*, menu::*, native_clipboard::*, notifications::*, tabs::*, window::*};
 
 mod filesystem;
 pub use filesystem::exchange_directories;
