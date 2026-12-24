@@ -4053,3 +4053,123 @@ fn osc8_link_continues_on_the_adjacent_row() {
     assert_eq!(link_at(&g, 1, 1), Some(("https://e.test/a".to_string(), vec![(1, 0, 2)])));
     assert_eq!(link_at(&g, 2, 1), Some(("https://e.test/b".to_string(), vec![(2, 0, 4)])));
 }
+
+/// Bytes of one read, and the size the terminal is given before it.
+type Chunk = (Vec<u8>, Option<(usize, usize)>);
+
+/// `feed_byte` applies each color change to the cells at once, so it says what
+/// `feed_bytes`, which may collect them, has to end up with.
+fn assert_recolors_like_bytewise(cols: usize, rows: usize, chunks: &[Chunk]) {
+    let (mut fast, mut slow) = (Grid::new(cols, rows), Grid::new(cols, rows));
+    let (mut fast_parser, mut slow_parser) = (vte::Parser::new(), vte::Parser::new());
+    for (i, (chunk, resize)) in chunks.iter().enumerate() {
+        if let Some((cols, rows)) = *resize {
+            fast.resize(cols, rows);
+            slow.resize(cols, rows);
+        }
+        let mut off = 0;
+        while off < chunk.len() {
+            off += fast.feed_bytes(&mut fast_parser, &chunk[off..]);
+        }
+        for &b in chunk {
+            slow.feed_byte(&mut slow_parser, b);
+        }
+        let at = || format!("chunk {i}: {:?}", String::from_utf8_lossy(chunk));
+        assert!(fast.cells == slow.cells, "cells differ after {}", at());
+        assert!(fast.alt == slow.alt, "alternate screen differs after {}", at());
+        assert_eq!(fast.palette_override, slow.palette_override, "{}", at());
+        assert_eq!(fast.response, slow.response, "{}", at());
+        assert_eq!(fast.cursor_pos(), slow.cursor_pos(), "{}", at());
+    }
+}
+
+#[test]
+fn a_run_of_color_changes_composes_like_one_change_at_a_time() {
+    // Palette, and true-color cells with the RGB of a palette entry or of a
+    // color an entry is about to take.
+    let text = "\x1b[31ma\x1b[32mb\x1b[38;2;17;17;17mc\x1b[48;2;34;34;34md\x1b[0;38;5;200me\x1b[41mf\x1b[0m";
+    for colors in [
+        // a to b, then b to c.
+        "\x1b]4;1;#111111\x07\x1b]4;1;#222222\x07",
+        // Two entries swapped through a third color.
+        "\x1b]4;1;#111111\x07\x1b]4;2;#222222\x07\x1b]4;1;#333333\x07\x1b]4;2;#111111\x1b\\\x1b]4;1;#222222\x1b\\",
+        // Changed and changed back, then reset.
+        "\x1b]4;1;#111111\x07\x1b]4;1;#f38ba8\x07\x1b]4;1;#222222\x07\x1b]104;1\x07\x1b]4;200;#111111\x07\x1b]104\x07",
+        "\x1b]4;1;#111111;2;#222222\x07\x1b]4;1;?\x07\x1b]4;1;#222222;2;#111111\x07\x1b]104;2;1\x1b\\",
+        // Not complete sequences, or cancelled ones.
+        "\x1b]4;1;#111111\x07\x1b]4;1;#222222\x18\x1b]4;1;#333333\x1bc\x1b]4;1;#444444",
+    ] {
+        let stream = format!("{text}{colors}{text}").into_bytes();
+        for cut in 0..=stream.len() {
+            let chunks = [(stream[..cut].to_vec(), None), (stream[cut..].to_vec(), None)];
+            assert_recolors_like_bytewise(20, 4, &chunks);
+        }
+    }
+}
+
+#[test]
+fn random_color_changes_between_grid_work_match_one_change_at_a_time() {
+    const COLORS: [&str; 6] = ["#111111", "#222222", "#333333", "#f38ba8", "#a6e3a1", "#000000"];
+    const INDEXES: [u8; 5] = [0, 1, 2, 9, 200];
+    for seed in 1..=crate::test_rng::rounds(300) {
+        let mut rng = crate::test_rng::Rng::new(seed);
+        let mut chunks = Vec::new();
+        let mut stream = Vec::new();
+        for _ in 0..200 {
+            let (index, color) = (*rng.pick(&INDEXES), *rng.pick(&COLORS));
+            let other = *rng.pick(&COLORS);
+            let n = 1 + rng.below(4);
+            let piece = match rng.below(20) {
+                0..=4 => format!("\x1b]4;{index};{color}\x07"),
+                5 => format!("\x1b]4;{index};{color};{};{other}\x1b\\", rng.pick(&INDEXES)),
+                6 => format!("\x1b]104;{index}\x07"),
+                7 => rng.pick(&["\x1b]104\x07", "\x1b]4;1;?\x07", "\x1b]11;#111111\x07"]).to_string(),
+                8 => format!("\x1b[38;5;{index}m"),
+                9 => format!("\x1b[48;5;{index}m"),
+                10 => rng.pick(&["\x1b[31m", "\x1b[42m", "\x1b[0m", "\x1b[7m", "\x1b[38;2;17;17;17m", "\x1b[48;2;34;34;34m"]).to_string(),
+                11 => "text ".repeat(n),
+                12 => "\r\n".repeat(n),
+                13 => format!("\x1b[{n}b"),
+                14 => format!("\x1b[{n}{}", rng.pick(&["S", "T", "L", "M", "@", "P", "X"])),
+                15 => rng.pick(&["\x1b[J", "\x1b[K", "\x1b[2J", "\x1b[3J", "\x1b[H"]).to_string(),
+                16 => rng.pick(&["\x1b[?1049h", "\x1b[?1049l"]).to_string(),
+                17 => format!("\x1b[{n};{}r", n + 2),
+                18 => "\u{754c}e\u{301}".repeat(n),
+                _ => format!("\x1b[{n};{n}H"),
+            };
+            stream.extend_from_slice(piece.as_bytes());
+            if rng.below(12) == 0 {
+                // Cut anywhere, inside a sequence too.
+                let cut = stream.len() - rng.below(stream.len().min(12) + 1);
+                let resize = (rng.below(4) == 0).then(|| (2 + rng.below(20), 2 + rng.below(6)));
+                chunks.push((stream.drain(..cut).collect(), resize));
+            }
+        }
+        chunks.push((stream, None));
+        assert_recolors_like_bytewise(12, 4, &chunks);
+    }
+}
+
+#[test]
+fn color_changes_in_a_row_scan_the_cells_once() {
+    let changes = |n: usize| {
+        let mut g = Grid::new(20, 4);
+        let mut p = vte::Parser::new();
+        feed(&mut g, &"\x1b[31mline\r\n".repeat(500));
+        let mut bytes = String::new();
+        for i in 0..n {
+            bytes.push_str(&format!("\x1b]4;1;#{i:02x}1234\x07\x1b]104;1\x1b\\"));
+        }
+        crate::test_cost::measure(|| {
+            let mut off = 0;
+            while off < bytes.len() {
+                off += g.feed_bytes(&mut p, &bytes.as_bytes()[off..]);
+            }
+        })
+        .1
+    };
+    let one = changes(1);
+    assert!(one > 0, "the scan is not counted");
+    let many = changes(256);
+    assert!(many <= one, "256 changes cost {many} cells, one costs {one}");
+}
