@@ -415,18 +415,25 @@ Take these when working nearby.
 
 Found while fixing RV-03, RV-04, RV-05, RV-17 and RV-20:
 
-- [ ] **RV-60** (S, run) — a sixel without a size hint is refused when its
+- [x] **RV-60** (S, run) — a sixel without a size hint is refused when its
   padded canvas passes the pixel cap, although the image is under it
   (5000x2052, 3000x4098). With a hint it is accepted
   (`src/terminal/graphics/sixel.rs`).
+  Fixed 2026-12-24 (`fix/image-store`). Left: nothing.
 - [ ] **RV-61** (unknown, run) — 60,000 sixels drawn over each other at one
   position peak at about 1.46 GB, then drop to about 270 MB when idle. Same
   before and after RV-04; the cause was not investigated.
-- [ ] **RV-62** (S, code) — storing a decoded image copies it once under the
+- [x] **RV-62** (S, code) — storing a decoded image copies it once under the
   grid lock (`Store::insert`), about 0.65 ms for 4096x4096. Build the `Arc` in
   the image job.
+  Fixed 2026-12-24 (`fix/image-store`). Left: the lock time was not measured
+  again.
 - [ ] **RV-63** (S, code) — `prune_dead_virtuals`
   (`src/terminal/grid/images.rs`) scans the whole history.
+  Measured 2026-12-24 with 4,166 history rows full of placeholders: one
+  linefeed takes 0.84 ms with 1 virtual placement, 8.5 ms with 1,024. No cost
+  without virtual placements. An exact and bounded fix counts the references
+  per history row (about 150 lines; push, evict, reflow, recolour, clear).
 - [ ] **RV-64** (S, code) — `NS_NOT_FOUND` in
   `src/platform/macos/native/view.rs` is `usize::MAX`; AppKit's value is
   `NSIntegerMax`.
