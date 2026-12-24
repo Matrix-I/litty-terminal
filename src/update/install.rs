@@ -232,12 +232,10 @@ fn download_and_verify_with(
     let path = release_dir.join(&asset.name);
     // Only a verified file ever carries the final name, so the reuse check above can trust it.
     let partial = release_dir.join(format!("{}.part", asset.name));
-    download(&asset.download_url, &partial)?;
-    if let Err(e) = verify_checksum(&sums, &asset.name, &partial) {
-        let _ = fs::remove_file(&partial);
-        return Err(e);
-    }
-    fs::rename(&partial, &path).map_err(|e| format!("cannot store verified download: {e}"))?;
+    download(&asset.download_url, &partial)
+        .and_then(|()| verify_checksum(&sums, &asset.name, &partial))
+        .and_then(|()| fs::rename(&partial, &path).map_err(|e| format!("cannot store verified download: {e}")))
+        .map_err(|e| discard_temporary(&partial, e))?;
     Ok((path, asset.name.clone()))
 }
 
@@ -448,7 +446,6 @@ pub(super) fn prefetch_release(release: &ReleaseInfo) -> Result<(), String> {
 /// Apply verified update to the current binary or macOS app bundle.
 pub fn apply_update(downloaded_file: &Path, asset_name: &str) -> Result<(), String> {
     let current_exe = std::env::current_exe().map_err(|e| format!("cannot determine current executable: {e}"))?;
-    let exe_str = current_exe.to_string_lossy();
 
     if let Some(blocker) = self_update_blocker()? {
         return Err(blocker.to_string());
@@ -465,33 +462,50 @@ pub fn apply_update(downloaded_file: &Path, asset_name: &str) -> Result<(), Stri
 
     // Standalone binary replacement
     check_binary_arch(downloaded_file)?;
-    let temp_dest = current_exe.with_extension("new");
-    stage_binary(downloaded_file, &temp_dest).map_err(|e| format!("cannot copy binary: {e}"))?;
+    replace_binary(downloaded_file, &current_exe, sign_binary)
+}
 
-    struct FileCleanup<'a>(&'a Path, bool);
-    impl Drop for FileCleanup<'_> {
-        fn drop(&mut self) {
-            if self.1 {
-                let _ = fs::remove_file(self.0);
-            }
+/// `<exe>.new`, beside `exe` so the rename stays on one volume. The suffix is
+/// appended: replacing an extension could name another file, or `exe` itself.
+fn staging_path(exe: &Path) -> PathBuf {
+    let mut path = exe.as_os_str().to_owned();
+    path.push(".new");
+    path.into()
+}
+
+/// Stages a copy of `downloaded_file` beside `exe`, signs it and renames it
+/// over `exe`. A failure removes the staged copy and leaves `exe` as it was.
+fn replace_binary(downloaded_file: &Path, exe: &Path, sign: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let staged = staging_path(exe);
+    stage_binary(downloaded_file, &staged).map_err(|e| format!("cannot copy binary: {e}"))?;
+    sign(&staged)
+        .and_then(|()| fs::rename(&staged, exe).map_err(|e| format!("failed to replace binary {}: {e}", exe.display())))
+        .map_err(|e| discard_temporary(&staged, e))
+}
+
+/// Removes a temporary file this update created, after `error` stopped it.
+/// Returns `error`, followed by why the file is still there if it is.
+fn discard_temporary(path: &Path, error: String) -> String {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            format!("{error} (also cannot remove {}: {e})", path.display())
         }
+        _ => error,
     }
-    let mut file_guard = FileCleanup(&temp_dest, true);
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let sign_status = Command::new(resolve_system_bin("codesign"))
-            .args(["--force", "--deep", "--sign", "-"])
-            .arg(&temp_dest)
-            .status()
-            .map_err(|e| format!("failed to execute codesign on {temp_dest:?}: {e}"))?;
-        if !sign_status.success() {
-            return Err(format!("codesign failed on {temp_dest:?} ({sign_status})"));
-        }
-    }
+#[cfg(target_os = "macos")]
+fn sign_binary(path: &Path) -> Result<(), String> {
+    let status = Command::new(resolve_system_bin("codesign"))
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(path)
+        .status()
+        .map_err(|e| format!("failed to execute codesign on {path:?}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("codesign failed on {path:?} ({status})")) }
+}
 
-    fs::rename(&temp_dest, &current_exe).map_err(|e| format!("failed to replace binary {exe_str}: {e}"))?;
-    file_guard.1 = false;
+#[cfg(not(target_os = "macos"))]
+fn sign_binary(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -579,7 +593,12 @@ fn run_bundle_helper(cmd: &mut Command) -> Result<(), String> {
 /// Copies `src` to a fresh executable file at `dest`. A stale or planted entry
 /// at `dest` is unlinked (never followed) and the new file is created with
 /// `O_EXCL | O_NOFOLLOW`, so the copy cannot write through a symlink (CWE-59).
+/// A failed copy removes the file again.
 pub(crate) fn stage_binary(src: &Path, dest: &Path) -> std::io::Result<()> {
+    stage_with(src, dest, |input, output| std::io::copy(input, output).map(drop))
+}
+
+fn stage_with(src: &Path, dest: &Path, copy: impl FnOnce(&mut fs::File, &mut fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     match fs::remove_file(dest) {
         Ok(()) => {}
@@ -593,8 +612,8 @@ pub(crate) fn stage_binary(src: &Path, dest: &Path) -> std::io::Result<()> {
         .mode(0o755)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dest)?;
-    std::io::copy(&mut input, &mut output)?;
-    Ok(())
+    // Only from here on is the file ours to remove.
+    copy(&mut input, &mut output).map_err(|e| std::io::Error::new(e.kind(), discard_temporary(dest, e.to_string())))
 }
 
 #[cfg(test)]
@@ -886,6 +905,105 @@ mod tests {
                 fs::remove_dir_all(dir).unwrap();
             }
         }
+    }
+
+    fn copy_fails_part_way(_: &mut fs::File, output: &mut fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(output, b"HALF")?;
+        Err(std::io::ErrorKind::StorageFull.into())
+    }
+
+    #[test]
+    fn a_copy_that_fails_part_way_leaves_no_staged_file() {
+        let dir = temp_dir("stage-partial");
+        let (src, dest) = (dir.join("downloaded"), dir.join("litty.new"));
+        fs::write(&src, b"NEW").unwrap();
+        let error = stage_with(&src, &dest, copy_fails_part_way).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!dest.exists(), "the partial copy was left behind");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An installed binary and a downloaded one in a directory of their own.
+    fn installation(name: &str, exe: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = temp_dir(name);
+        let (downloaded, exe) = (dir.join("downloaded"), dir.join(exe));
+        fs::write(&downloaded, b"NEW").unwrap();
+        fs::write(&exe, b"OLD").unwrap();
+        (dir, downloaded, exe)
+    }
+
+    #[test]
+    fn a_failed_signature_leaves_no_staged_file() {
+        let (dir, downloaded, exe) = installation("replace-sign", "litty");
+        let error = replace_binary(&downloaded, &exe, |_| Err("codesign failed".into())).unwrap_err();
+        assert_eq!(error, "codesign failed");
+        assert_eq!(fs::read(&exe).unwrap(), b"OLD");
+        assert!(!staging_path(&exe).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_staged_file() {
+        let (dir, downloaded, exe) = installation("replace-rename", "litty");
+        // A file cannot be renamed over a directory.
+        fs::remove_file(&exe).unwrap();
+        fs::create_dir(&exe).unwrap();
+        let error = replace_binary(&downloaded, &exe, |_| Ok(())).unwrap_err();
+        assert!(error.starts_with("failed to replace binary "), "{error}");
+        assert!(!staging_path(&exe).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_clean_up_is_reported_after_the_cause() {
+        let (dir, downloaded, exe) = installation("replace-clean-up", "litty");
+        let error = replace_binary(&downloaded, &exe, |staged| {
+            // `remove_file` fails on a directory, for root as well.
+            fs::remove_file(staged).unwrap();
+            fs::create_dir(staged).unwrap();
+            Err("codesign failed".into())
+        })
+        .unwrap_err();
+        let expected = format!("codesign failed (also cannot remove {}: ", staging_path(&exe).display());
+        assert!(error.starts_with(&expected), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staging_leaves_the_binary_and_its_neighbours_alone() {
+        for name in ["litty.new", "litty.bin"] {
+            let (dir, downloaded, exe) = installation("replace-neighbour", name);
+            if name == "litty.bin" {
+                fs::write(dir.join("litty.new"), b"NOT OURS").unwrap();
+            }
+            replace_binary(&downloaded, &exe, |_| {
+                assert_eq!(fs::read(&exe).unwrap(), b"OLD");
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), b"NEW");
+            assert!(!staging_path(&exe).exists());
+            if name == "litty.bin" {
+                assert_eq!(fs::read(dir.join("litty.new")).unwrap(), b"NOT OURS");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_download_that_fails_part_way_leaves_no_partial_file() {
+        let dir = temp_dir("download-partial");
+        let release = release("v9.9.9", &["litty-test", SUMS_NAME, "SHA256SUMS.txt.minisig"]);
+        let sums = format!("# litty-release: v9.9.9\n{}  litty-test\n", sha256_digest(b"binary"));
+        let error = download_and_verify_with(&dir, &release, &["litty-test".into()], || {}, |_, path| {
+            let partial = path.extension().is_some_and(|e| e == "part");
+            fs::write(path, if partial { "bin" } else { sums.as_str() }).map_err(|e| e.to_string())?;
+            if partial { Err("download failed".into()) } else { Ok(()) }
+        }, |_, _| Ok(()))
+        .unwrap_err();
+        assert_eq!(error, "download failed");
+        assert!(!dir.join("v9.9.9/litty-test.part").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

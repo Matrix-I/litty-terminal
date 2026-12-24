@@ -1153,7 +1153,8 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 # Shell integration
 # ---------------------------------------------------------------------------
 
-# Automatically inject shell integration: detect, none, zsh or bash.
+# Automatically inject shell integration: detect, none, zsh, bash, fish,
+# nushell or elvish (elvish also needs `use litty` in rc.elv).
 # shell-integration = detect
 
 # Comma-separated features; prefix with `no-` to disable one.
@@ -1811,6 +1812,16 @@ shell-integration-features = no-cursor,sudo
         let (c, errs) = Config::parse(TEMPLATE);
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn template_names_every_shell_integration() {
+        let comment = TEMPLATE.split("# Automatically inject shell integration:").nth(1).unwrap();
+        let comment = comment.split("# shell-integration =").next().unwrap();
+        for shell in ["detect", "none", "zsh", "bash", "fish", "nushell", "elvish"] {
+            assert!(comment.contains(shell), "{shell} is missing: {comment}");
+            assert!(Config::parse(&format!("shell-integration = {shell}")).1.is_empty(), "{shell}");
+        }
     }
 
     #[test]
