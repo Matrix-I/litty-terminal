@@ -4667,3 +4667,85 @@ fn random_string_openings_agree_with_a_plain_vte_parser() {
         assert_eq!((screen(&batched), &batched.title, &batched.response), (screen(&g), &g.title, &g.response), "{stream:?} cut at {cut}");
     }
 }
+
+/// One line holding a single placeholder cell of image `id`.
+fn placeholder_line(id: u32) -> String {
+    format!("\x1b[38;2;0;0;{id}m\u{10EEEE}\x1b[0m\r\n")
+}
+
+const PH_ROWS: usize = 4;
+
+/// A 10x4 grid keeping `history` rows, with a virtual placement of each image.
+fn placeholder_grid(history: usize, ids: &[u32]) -> Grid {
+    let mut g = Grid::new(10, PH_ROWS);
+    g.scrollback = history;
+    for &id in ids {
+        g.graphics.insert(id, 8, 16, vec![0; 8 * 16 * 4]);
+        g.place_virtual(id, 1, 1, 0, 0);
+    }
+    g
+}
+
+fn virtual_ids(g: &Grid) -> Vec<u32> {
+    g.graphics.virtuals.iter().map(|v| v.image_id).collect()
+}
+
+#[test]
+fn linefeeds_over_a_history_of_placeholders_do_not_rescan_it_each_time() {
+    const HISTORY: usize = 200;
+    for placements in [1, 1024] {
+        let mut g = placeholder_grid(HISTORY, &[1]);
+        for pid in 1..placements {
+            g.place_virtual(1, 1, 1, 0, pid);
+        }
+        let line = placeholder_line(1);
+        feed(&mut g, &line.repeat(HISTORY + PH_ROWS));
+        for n in [HISTORY, 4 * HISTORY] {
+            let output = line.repeat(n);
+            let ((), cost) = crate::test_cost::measure(|| feed(&mut g, &output));
+            // A scan per history's worth of rows: a few cells per linefeed.
+            let bound = 2 * (n + HISTORY) * g.cols;
+            assert!(cost <= bound as u64, "{n} linefeeds, {placements} placements: {cost} cells scanned, bound {bound}");
+        }
+        assert_eq!(g.graphics.virtuals.len(), placements as usize, "referenced placements are kept");
+    }
+}
+
+#[test]
+fn a_placement_outliving_a_recent_scan_is_released_within_one_history() {
+    const HISTORY: usize = 20;
+    let mut g = placeholder_grid(HISTORY, &[1, 2, 3]);
+    feed(&mut g, &placeholder_line(1));
+    feed(&mut g, &placeholder_line(2));
+    // Fill the history until the row of image 1 is the next to leave it.
+    feed(&mut g, &"\r\n".repeat(HISTORY + PH_ROWS - 3));
+    assert_eq!(virtual_ids(&g), [1, 2, 3]);
+    // Image 3 stays on the newest rows.
+    feed(&mut g, &placeholder_line(3));
+    assert_eq!(virtual_ids(&g), [2, 3], "released with its row");
+    // The row of image 2 leaves right after that scan.
+    feed(&mut g, "\r\n");
+    feed(&mut g, &"\r\n".repeat(HISTORY - PH_ROWS));
+    feed(&mut g, &placeholder_line(3));
+    feed(&mut g, &"\r\n".repeat(PH_ROWS));
+    assert_eq!(virtual_ids(&g), [3], "released at most a history later, the referenced one kept");
+}
+
+#[test]
+fn reflow_and_clear_history_release_placements_at_once_after_a_scan() {
+    const HISTORY: usize = 20;
+    let resize: fn(&mut Grid) = |g| g.resize(8, 4);
+    let clear: fn(&mut Grid) = Grid::clear_history;
+    for (name, release) in [("reflow", resize), ("clear", clear)] {
+        let mut g = placeholder_grid(HISTORY, &[1, 2, 3]);
+        feed(&mut g, &placeholder_line(1));
+        feed(&mut g, &placeholder_line(2));
+        feed(&mut g, &"\r\n".repeat(HISTORY + PH_ROWS - 3));
+        feed(&mut g, &placeholder_line(3));
+        // Image 2 has no cell left, but a scan has just run.
+        feed(&mut g, "\r\n");
+        assert_eq!(virtual_ids(&g), [2, 3], "{name}: not scanned again yet");
+        release(&mut g);
+        assert_eq!(virtual_ids(&g), [3], "{name}");
+    }
+}
