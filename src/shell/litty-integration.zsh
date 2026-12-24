@@ -20,7 +20,11 @@ _litty_precmd() {
     unset _litty_yo_erase
   fi
   local _litty_pwd="${PWD//[[:cntrl:]]/}"
-  builtin print -rn -- $'\e]7;file://'"${HOST//[[:cntrl:]]/}${_litty_pwd// /%20}"$'\a'
+  # `%` goes first so the later escapes are not encoded again; `;` would split
+  # the sequence. A bare `%` after `//` would anchor the pattern at the end.
+  _litty_pwd="${_litty_pwd//\%/%25}"
+  _litty_pwd="${_litty_pwd// /%20}"
+  builtin print -rn -- $'\e]7;file://'"${HOST//[[:cntrl:]]/}${_litty_pwd//\;/%3B}"$'\a'
   if _litty_has title; then
     local _litty_title="${(%):-%~}"
     builtin print -rn -- $'\e]2;'"${_litty_title//[[:cntrl:]]/}"$'\a'

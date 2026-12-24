@@ -12,7 +12,7 @@ const BOX_BG: u32 = 0x1819_2490;
 const TEXT_FG: u32 = 0xF2F2_F780;
 /// One space of padding on each side of the text.
 const PAD_COLS: usize = 2;
-const BOX_ROWS: usize = 1;
+pub(in crate::render::renderer) const BOX_ROWS: usize = 1;
 
 /// "<cols> × <rows>" of the pane's grid, formatted without allocating.
 pub(in crate::render::renderer) fn text(rect: &PaneRect) -> Label {
@@ -39,15 +39,16 @@ pub(in crate::render::renderer) fn labelled<'a>(panes: &'a [RenderPane], ids: &'
     panes.iter().filter(move |p| ids.contains(&p.id)).map(|p| &p.rect)
 }
 
-/// Draw `rect`'s size label centred in it; nothing when it does not fit.
-pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, total_rows: usize, rect: &PaneRect, dirty: &mut DirtyRows) {
+/// Draw `rect`'s size label centred in it and return its cells
+/// `(x0, y0, width)`; `None`, drawing nothing, when it does not fit.
+pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, total_rows: usize, rect: &PaneRect, dirty: &mut DirtyRows) -> Option<(usize, usize, usize)> {
     let label = text(rect);
     let text = label.as_str();
     let text_cols: usize = text.chars().map(|c| char_width(c).max(1)).sum();
     let cols = cells.cols;
-    let Some((x0, y0, w)) = geometry(rect, top_rows, text_cols) else { return };
+    let (x0, y0, w) = geometry(rect, top_rows, text_cols)?;
     if x0 + w > cols || y0 + BOX_ROWS > total_rows {
-        return;
+        return None;
     }
     let queue = cells.queue;
     let atlas = &mut *cells.atlas;
@@ -73,6 +74,7 @@ pub(in crate::render::renderer) fn build(cells: &mut Cells, top_rows: usize, tot
         col += char_width(ch).max(1);
     }
     dirty.mark(y0, y0 + BOX_ROWS - 1);
+    Some((x0, y0, w))
 }
 
 #[cfg(test)]

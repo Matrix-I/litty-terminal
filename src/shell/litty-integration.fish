@@ -7,9 +7,16 @@ set -g __litty_loaded 1
 
 # Do not leak Litty's data dir to programs started from this shell.
 if set -q LITTY_SHELL_INTEGRATION_XDG_DIR
-    set -l idx (contains -i -- $LITTY_SHELL_INTEGRATION_XDG_DIR $XDG_DATA_DIRS)
-    and set -e XDG_DATA_DIRS[$idx]
-    test (count $XDG_DATA_DIRS) -eq 0; and set -e XDG_DATA_DIRS
+    # Before fish 4.10 this is one `:`-separated string, not a list; quoting
+    # joins the list of later versions back into that form.
+    set -l dirs (string split : -- "$XDG_DATA_DIRS")
+    set -l idx (contains -i -- $LITTY_SHELL_INTEGRATION_XDG_DIR $dirs)
+    and set -e dirs[$idx]
+    if test -n "$dirs"
+        set -gx XDG_DATA_DIRS (string join : -- $dirs)
+    else
+        set -e XDG_DATA_DIRS
+    end
     set -e LITTY_SHELL_INTEGRATION_XDG_DIR
 end
 
@@ -25,7 +32,12 @@ function __litty_prompt_start --on-event fish_prompt
         set -e __litty_running
     end
     set -l _litty_pwd (string replace -ra '[[:cntrl:]]' '' -- $PWD)
-    printf '\e]7;file://%s%s\a' (string replace -ra '[[:cntrl:]]' '' -- (prompt_hostname)) (string replace -a ' ' '%20' -- $_litty_pwd)
+    # `%` goes first so the later escapes are not encoded again; `;` would
+    # split the sequence.
+    set _litty_pwd (string replace -a '%' '%25' -- $_litty_pwd)
+    set _litty_pwd (string replace -a ' ' '%20' -- $_litty_pwd)
+    set _litty_pwd (string replace -a ';' '%3B' -- $_litty_pwd)
+    printf '\e]7;file://%s%s\a' (string replace -ra '[[:cntrl:]]' '' -- (prompt_hostname)) $_litty_pwd
     __litty_has cursor; and printf '\e[5 q'
     printf '\e]133;A\a'
 end
