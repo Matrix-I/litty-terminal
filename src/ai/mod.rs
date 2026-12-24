@@ -505,9 +505,11 @@ type Redact = fn(&str) -> (std::borrow::Cow<'_, str>, usize);
 /// With `decode_arguments`, the texts in the `arguments` of a tool call, which are
 /// JSON in a string, are cleaned as well. Only one level: a provider can nest them.
 ///
-/// `redact` does the cleaning. The last rule comes after all others in the arguments
-/// too, which are redacted in two forms: see [`redact::redact_first`].
-fn redact_texts(encoded: &str, decode_arguments: bool, redact: Redact) -> String {
+/// The last of `passes` does the cleaning. The arguments, which are redacted in two
+/// forms, get each of them in turn, so their order matters: what a pass removes must not
+/// be the start of what a later one looks for. See [`redact::redact_first`].
+fn redact_texts(encoded: &str, decode_arguments: bool, passes: &[Redact]) -> String {
+    let redact = passes[passes.len() - 1];
     let mut out = String::with_capacity(encoded.len());
     let mut previous = ["", ""];
     let mut in_arguments = false;
@@ -523,8 +525,8 @@ fn redact_texts(encoded: &str, decode_arguments: bool, redact: Redact) -> String
         let escaped = text.replace('\n', r"\u000a").replace('\r', r"\u000d").replace('\t', r"\u0009");
         if let Ok(Json::Str(mut decoded)) = Json::parse(&format!("\"{escaped}\"")) {
             if in_arguments {
-                for redact in [redact::redact_first, redact::redact] {
-                    let texts = with_real_line_breaks(&redact_texts(&decoded, false, redact));
+                for redact in passes {
+                    let texts = with_real_line_breaks(&redact_texts(&decoded, false, &[*redact]));
                     decoded = redact(&texts).0.into_owned();
                 }
             }
@@ -584,7 +586,11 @@ fn compact(
     // The whole first: a private key can span texts, and the name and the value of
     // a member are separate ones.
     let text = hide_private_keys(&with_real_line_breaks(&text));
-    let text = with_real_line_breaks(&redact_texts(&redact_whole(&text), true, redact::redact));
+    let mut text = redact_whole(&text);
+    // Rule 8 only once the others are done with every form.
+    for passes in [&[redact::redact_first, redact::redact_most][..], &[redact::redact_rest]] {
+        text = with_real_line_breaks(&redact_texts(&text, true, passes));
+    }
     let messages = [provider::message("user", &text)];
     let mut request = provider::build(
         c,
@@ -1216,6 +1222,22 @@ mod integration_tests {
             let first = &sent[..sent.find("turn 0").unwrap()];
             assert!(!first.contains("FAKE"), "{first}");
             assert!(first.contains("ls end"), "{first}");
+        }
+    }
+
+    /// The encoded form must not get the last rules of `redact`: they take a piece there, and
+    /// the decoded text then lacks the name of the secret behind it.
+    #[test]
+    fn compaction_leaves_the_last_rules_to_the_decoded_text() {
+        for command in [
+            "**token:** \npassword: str = FAKE_VALUE_0123",
+            "API key: 'define('token', \"\\FAKE_VALUE_0123{",
+            "\" cfg['token'] = FAKE_VALUE_0123token = \\\"FAKE_VALUE_0123",
+        ] {
+            let arguments = json::obj([("command", command.into())]).encode();
+            let sent = compacted_text(tool_call(&arguments));
+            let first = &sent[..sent.find("turn 0").unwrap()];
+            assert!(!first.contains("FAKE"), "{command}: {first}");
         }
     }
 
