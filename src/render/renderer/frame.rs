@@ -587,7 +587,7 @@ impl Renderer {
         // takes room from its query: the history bar when it is open, else the
         // find box (see `preedit_anchor`).
         let preedit_cells = ui::preedit::display_cells(preedit);
-        let history_popup = history_search.and_then(|h| Some((h, self.history_popup_geometry(&h)?)));
+        let history_popup = history_search.and_then(|h| Some((h, self.history_popup_geometry(&h, ctx.bands)?)));
 
         let find_caret = if search.is_open {
             let preedit_cells = if history_popup.is_none() { preedit_cells } else { 0 };

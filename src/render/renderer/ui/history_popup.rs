@@ -9,8 +9,8 @@ use crate::render::HistoryView;
 const MATCH_FG: u32 = 0xF9E2_AF80;
 
 /// Position and size of the popup `(x0, y0, width, height, visible_rows)` in a
-/// `cols × total_rows` window.
-pub(in crate::render::renderer) fn geometry(cols: usize, total_rows: usize) -> Option<(usize, usize, usize, usize, usize)> {
+/// grid of `cols × total_rows`, of which the first `top_rows` are bands.
+pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_rows: usize) -> Option<(usize, usize, usize, usize, usize)> {
     if cols < 30 || total_rows < 6 {
         return None;
     }
@@ -20,12 +20,15 @@ pub(in crate::render::renderer) fn geometry(cols: usize, total_rows: usize) -> O
     } else {
         13.min(total_rows.saturating_sub(2))
     };
-    if popup_w < 20 || popup_h < 5 {
-        return None;
-    }
     let x0 = (cols.saturating_sub(popup_w)) / 2;
     let y0 = (total_rows.saturating_sub(popup_h)) / 3;
     let y0 = if y0 == 0 && total_rows > popup_h + 1 { 1 } else { y0 };
+    // A band row shows the title bar or the tab strip, not popup cells.
+    let y0 = y0.max(top_rows);
+    let popup_h = popup_h.min(total_rows.saturating_sub(y0));
+    if popup_w < 20 || popup_h < 5 {
+        return None;
+    }
     let visible_rows = if popup_h >= 13 {
         popup_h.saturating_sub(7)
     } else {
@@ -374,15 +377,18 @@ mod tests {
 
     #[test]
     fn geometry_centers_and_sizes_popup() {
-        assert_eq!(geometry(100, 40), Some((7, 8, 85, 16, 9)));
-        assert_eq!(geometry(60, 12), Some((4, 1, 51, 10, 6)), "short window: no preview, nudged off row 0");
-        assert_eq!(geometry(29, 40), None, "needs 30 columns");
-        assert_eq!(geometry(100, 5), None, "needs 6 rows");
+        assert_eq!(geometry(100, 0, 40), Some((7, 8, 85, 16, 9)));
+        assert_eq!(geometry(60, 0, 12), Some((4, 1, 51, 10, 6)), "short window: no preview, nudged off row 0");
+        assert_eq!(geometry(29, 0, 40), None, "needs 30 columns");
+        assert_eq!(geometry(100, 0, 5), None, "needs 6 rows");
+        assert_eq!(geometry(60, 2, 12), Some((4, 2, 51, 10, 6)), "below the title bar and the tab strip");
+        assert_eq!(geometry(60, 2, 7), Some((4, 2, 51, 5, 1)), "cut to the rows below the bands");
+        assert_eq!(geometry(60, 2, 6), None, "no 5 rows below the bands");
     }
 
     #[test]
     fn query_caret_follows_the_query_and_stops_at_the_border() {
-        let g = geometry(100, 40).unwrap();
+        let g = geometry(100, 0, 40).unwrap();
         let (x0, y0, w, _, _) = g;
         assert_eq!(query_caret(g, "", 0), Some((x0 + 4, y0 + 1)));
         assert_eq!(query_caret(g, "ls", 0), Some((x0 + 6, y0 + 1)));
@@ -393,7 +399,7 @@ mod tests {
 
     #[test]
     fn query_caret_shows_the_tail_and_yields_to_the_preedit() {
-        let g = geometry(100, 40).unwrap();
+        let g = geometry(100, 0, 40).unwrap();
         let (x0, y0, w, _, _) = g;
         let long = "a".repeat(w + 10);
         assert_eq!(query_caret(g, &long, 6), Some((x0 + 4 + (w - 6 - 6), y0 + 1)));
@@ -416,7 +422,7 @@ mod tests {
             return;
         }
         let mut atlas = Atlas::new(&device, &queue, load_font(&[]), 16.0);
-        let popup = geometry(100, 40).unwrap();
+        let popup = geometry(100, 0, 40).unwrap();
         let (x0, y0, ..) = popup;
         let items = std::collections::VecDeque::from(["e\u{301}日x".to_string()]);
         // The character matched, and the columns of the cell that holds it.

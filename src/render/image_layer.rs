@@ -1,8 +1,9 @@
 //! GPU side of inline images: one texture per image (uploaded once, dropped
-//! when unused for a while) and one textured quad per visible placement,
-//! drawn in the cell render pass below or above the cells by z.
+//! with the image, or when unused for a while) and one textured quad per visible
+//! placement, drawn in the cell render pass below or above the cells by z.
 
 use std::collections::HashMap;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use crate::render::backend::{self, Device, HostBuffer, ObjPtr, Queue, RenderPass, Texture, TextureFormat};
@@ -63,6 +64,16 @@ struct TextureEntry {
     texture: Texture,
     last_frame: u64,
     last_seen: Instant,
+    /// Dead once the store has dropped the image (a key never gets new pixels),
+    /// so that the texture can go with it. Images replaced faster than the
+    /// retention time would otherwise pile up in GPU memory.
+    image: Weak<[u8]>,
+}
+
+impl TextureEntry {
+    fn image_alive(&self) -> bool {
+        self.image.strong_count() > 0
+    }
 }
 
 pub struct ImageLayer {
@@ -104,6 +115,8 @@ impl ImageLayer {
         self.batch.clear();
         self.quad_data.clear();
         let now = Instant::now();
+        // Before the uploads, so old and new textures do not add up.
+        self.textures.retain(|_, entry| entry.image_alive());
         if placed.is_empty() {
             self.textures.retain(|_, entry| {
                 self.frame.saturating_sub(entry.last_frame) < KEEP_FRAMES
@@ -116,7 +129,7 @@ impl ImageLayer {
             let d = &p.draw;
             if !self.textures.contains_key(&d.key) {
                 let texture = self.upload(device, queue, d);
-                self.textures.insert(d.key, TextureEntry { texture, last_frame: self.frame, last_seen: now });
+                self.textures.insert(d.key, TextureEntry { texture, last_frame: self.frame, last_seen: now, image: std::sync::Arc::downgrade(&d.rgba) });
             }
             if let Some(entry) = self.textures.get_mut(&d.key) {
                 entry.last_frame = self.frame;
@@ -135,7 +148,7 @@ impl ImageLayer {
     /// Prune any textures not rendered recently, freeing GPU VRAM on idle terminals.
     /// Returns the deadline for the next texture eviction, if any unplaced textures remain.
     pub fn prune_idle(&mut self, now: Instant) -> Option<Instant> {
-        self.textures.retain(|_, entry| now.saturating_duration_since(entry.last_seen) < KEEP_DURATION);
+        self.textures.retain(|_, entry| entry.image_alive() && now.saturating_duration_since(entry.last_seen) < KEEP_DURATION);
         self.textures.values().map(|entry| entry.last_seen + KEEP_DURATION).min()
     }
 
@@ -360,11 +373,12 @@ mod tests {
         let (device, queue) = backend::shared_device_and_queue();
         let mut layer = ImageLayer::new(&device, TextureFormat::Bgra8Unorm);
 
+        let data: std::sync::Arc<[u8]> = vec![255; 16].into();
         let draw = ImageDraw {
             key: 42,
             width: 2,
             height: 2,
-            rgba: vec![255; 16].into(),
+            rgba: data.clone(),
             src: [0.0, 0.0, 2.0, 2.0],
             row: 0,
             col: 0,
@@ -396,5 +410,51 @@ mod tests {
         let next_future = layer.prune_idle(future);
         assert_eq!(layer.textures.len(), 0, "idle texture must be evicted past KEEP_DURATION");
         assert!(next_future.is_none());
+    }
+
+    /// An image of its own, as the store hands one out: `data` is the store's
+    /// reference to the pixels, `placed` borrows it for the frame.
+    fn stored(key: u64) -> (std::sync::Arc<[u8]>, Placed) {
+        let data: std::sync::Arc<[u8]> = vec![255; 16].into();
+        let draw = ImageDraw {
+            key, width: 2, height: 2, rgba: data.clone(),
+            src: [0.0, 0.0, 2.0, 2.0], row: 0, col: 0, cols: 1, rows: 1,
+            fit: false, z: 0, px: None,
+        };
+        (data, Placed { draw, rect: [0.0, 0.0, 10.0, 10.0], clip: [0, 0, 100, 100], fade: [0.0; 4] })
+    }
+
+    #[test]
+    fn textures_of_images_the_store_dropped_are_freed_at_once() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, queue) = backend::shared_device_and_queue();
+        let mut layer = ImageLayer::new(&device, TextureFormat::Bgra8Unorm);
+
+        // Images replacing each other, one per frame, as when sixels are drawn
+        // over each other and the store evicts the oldest.
+        for key in 1..=8 {
+            let (_data, placed) = stored(key);
+            layer.prepare(&device, &queue, &[placed], &[], (100, 100), false);
+            assert_eq!(layer.textures.len(), 1, "only the image still alive has a texture");
+        }
+
+        // Scrolled out of view but still stored: kept, so it is not uploaded again.
+        let (data, placed) = stored(9);
+        layer.prepare(&device, &queue, &[placed], &[], (100, 100), false);
+        layer.prepare(&device, &queue, &[], &[], (100, 100), false);
+        assert_eq!(layer.textures.len(), 1);
+        assert!(layer.prune_idle(Instant::now()).is_some());
+
+        // Deleted while nothing is drawn (an occluded window).
+        drop(data);
+        assert_eq!(layer.prune_idle(Instant::now()), None);
+        assert!(layer.textures.is_empty());
+
+        // Deleted before a frame without images (a reset).
+        let (data, placed) = stored(10);
+        layer.prepare(&device, &queue, &[placed], &[], (100, 100), false);
+        drop(data);
+        layer.prepare(&device, &queue, &[], &[], (100, 100), false);
+        assert!(layer.textures.is_empty());
     }
 }
