@@ -725,6 +725,17 @@ fn ranges_with_window(re: &Regex, text: &str, width: usize) -> Vec<std::ops::Ran
     matches.map(|m| m.range()).collect()
 }
 
+/// `find_iter` with a job stack of at most `max_jobs`.
+fn ranges_with_max_jobs(re: &Regex, text: &str, max_jobs: usize) -> Vec<std::ops::Range<usize>> {
+    let mut matches = re.find_iter(text);
+    if let Engine::Nfa(prog) = &re.engine {
+        let mut scratch = Scratch::new(prog);
+        scratch.backtracker.max_jobs = max_jobs;
+        matches.scratch = Some(scratch);
+    }
+    matches.map(|m| m.range()).collect()
+}
+
 #[test]
 fn keeping_visited_states_between_searches_changes_no_match() {
     let mut r = Rng::new(0x95_F1AD);
@@ -743,6 +754,10 @@ fn keeping_visited_states_between_searches_changes_no_match() {
         // Narrow enough to slide, then to overflow.
         for width in [12, 2] {
             assert_eq!(ranges_with_window(&re, &text, width), want, "{pattern:?} on {text:?}, window of {width}");
+        }
+        // Few enough jobs to overflow, with the states of a whole-text window kept.
+        for max_jobs in [1, 3] {
+            assert_eq!(ranges_with_max_jobs(&re, &text, max_jobs), want, "{pattern:?} on {text:?}, {max_jobs} jobs");
         }
         matched += want.len();
     }
@@ -785,4 +800,113 @@ fn the_work_of_the_pikevm_fallback_is_linear_in_the_text() {
     };
     let (once, twice) = (cost(1_200), cost(2_400));
     assert!(twice <= 3 * once, "{once} then {twice}");
+}
+
+/// The matches of `find_iter` and the bytes its job stack reached.
+fn matches_and_job_bytes(pattern: &str, text: &str) -> (Vec<std::ops::Range<usize>>, usize) {
+    let re = Regex::new(pattern).unwrap();
+    let mut matches = re.find_iter(text);
+    let found = matches.by_ref().map(|m| m.range()).collect();
+    let bytes = matches.scratch.as_ref().map_or(0, |s| s.backtracker.job_bytes());
+    (found, bytes)
+}
+
+/// RV-103: a greedy loop over one char keeps one job for all its exits, not
+/// one per char of the text.
+#[test]
+fn a_loop_over_one_char_needs_a_few_jobs_whatever_the_text() {
+    const PATTERNS: [&str; 7] = [r#"[^"]*"#, ".*", "(?s).*", "a*|é*", "é*", r"\w*[@#]|.+", "(?i)A*"];
+    for pattern in PATTERNS {
+        for unit in ["a", "é"] {
+            let (found, bytes) = matches_and_job_bytes(pattern, &unit.repeat(100_000));
+            assert!(!found.is_empty(), "{pattern:?} on {unit:?}");
+            assert!(bytes <= 4096, "{pattern:?} on {unit:?}: {bytes} bytes of jobs");
+        }
+    }
+}
+
+/// RV-103: at the budget, a longer loop body drops the jobs that the next char
+/// rejects and those under a straight way to a match, and so goes on.
+#[test]
+fn a_full_job_stack_drops_the_jobs_that_cannot_run() {
+    const PATTERNS: [&str; 5] = [r#"(?:[^"]|x)*"#, "(a|é)*", "(?:ab)*|.", r"(a|b)*[@#]|.+", r"(?:\w+\s)*[@#]|.+"];
+    for pattern in PATTERNS {
+        let prog = nfa(pattern);
+        for unit in ["ab", "é ", "word "] {
+            let text = unit.repeat(1_000);
+            let mut scratch = Scratch::new(&prog);
+            scratch.backtracker.max_jobs = 64;
+            scratch.backtracker.prepare(&prog, text.len());
+            let found = scratch.backtracker.run(&prog, &text, 0).ok().flatten();
+            assert!(found.is_some(), "{pattern:?} on {unit:?} ran out of jobs");
+            assert!(scratch.backtracker.job_bytes() <= 4096, "{pattern:?} on {unit:?}");
+        }
+    }
+}
+
+/// The first search runs out of jobs. What it visited has to stay, or each
+/// later one would read as far again before the PikeVM takes over.
+#[test]
+fn a_search_that_ran_out_of_jobs_keeps_what_it_visited() {
+    const CHARS: usize = 1_200_000;
+    let pattern = r"(?:ab)*a[@#]|a";
+    let prog = nfa(pattern);
+    let text = "ab".repeat(CHARS / 2);
+    let mut scratch = Scratch::new(&prog);
+    scratch.backtracker.prepare(&prog, text.len());
+    assert!(scratch.backtracker.run(&prog, &text, 0).is_err(), "the job stack no longer overflows");
+    let re = Regex::new(pattern).unwrap();
+    let insts = prog.insts.len() as u64;
+    let (found, cost) = crate::test_cost::measure(|| re.find_iter(&text).take(50).count());
+    assert_eq!(found, 50);
+    assert!(cost <= 8 * insts * (CHARS as u64 + 1), "{cost} steps for {insts} instructions");
+}
+
+/// Where the exit may go on, the stack has a budget, past which the PikeVM
+/// takes over.
+#[test]
+fn the_job_stack_stays_within_its_budget() {
+    const CHARS: usize = 1_200_000;
+    let text = "ab".repeat(CHARS / 2);
+    for pattern in ["(?:ab)*(?:a!)?", "(a|b)*(?:a!)?", "(?:a*b)*(?:a!)?"] {
+        let (found, bytes) = matches_and_job_bytes(pattern, &text);
+        assert_eq!(found, std::slice::from_ref(&(0..CHARS)), "{pattern:?}");
+        assert!(bytes <= 16 << 20, "{pattern:?}: {bytes} bytes of jobs");
+    }
+}
+
+/// The steps of listing every match with a job stack of 64, on `units` copies
+/// of `unit`.
+fn listing_cost_with_a_small_job_stack(pattern: &str, unit: &str, units: usize) -> u64 {
+    let prog = nfa(pattern);
+    let re = Regex::new(pattern).unwrap();
+    let text = unit.repeat(units);
+    let mut scratch = Scratch::new(&prog);
+    scratch.backtracker.max_jobs = 64;
+    let mut matches = re.find_iter(&text);
+    matches.scratch = Some(scratch);
+    let (found, cost) = crate::test_cost::measure(|| matches.count());
+    assert!(found >= units, "{pattern:?}: {found} matches");
+    cost
+}
+
+/// RV-103: the PikeVM reads far past the match it returns when the job stack
+/// overflows, so what it saw there has to stay, or each later overflow reads
+/// the same text again.
+#[test]
+fn listing_all_matches_stays_linear_when_the_job_stack_overflows() {
+    const CASES: [(&str, &str); 5] = [
+        (r"(?:ab)*a[@#]|a", "ab"),
+        (r"(?:a?a?a?a?)*[@#]|a", "a"),
+        (r"(?:\w?\s?)*:|\w+", "some words here\n"),
+        (r"(\w+\s+)*\w+:|\w+", "some words here\n"),
+        // Each search starts in another phase of the loop.
+        (r"(?:aaa)*[@#]|a", "a"),
+    ];
+    for (pattern, unit) in CASES {
+        let cost = |chars: usize| listing_cost_with_a_small_job_stack(pattern, unit, chars / unit.len());
+        let (once, twice) = (cost(2_000), cost(4_000));
+        // About 2 when linear, 4 when the overflows read the rest of the text.
+        assert!(once > 0 && twice <= 3 * once, "{pattern:?}: {once} then {twice}");
+    }
 }

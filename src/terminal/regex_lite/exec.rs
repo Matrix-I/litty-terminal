@@ -186,7 +186,10 @@ impl Prog {
     }
 
     pub(super) fn find_pike(&self, text: &str, pos: usize, scratch: &mut Scratch) -> Option<(usize, usize)> {
-        let Scratch { current, next, stack, .. } = scratch;
+        let Scratch { current, next, stack, backtracker } = scratch;
+        // What the pass sees stays for the later searches of a whole-text
+        // window: see the module docs of `backtrack`.
+        let mut marks = backtracker.covers_text().then_some(backtracker);
         current.dense.clear();
         let mut matched = None;
         let mut pos = pos;
@@ -204,7 +207,7 @@ impl Prog {
                     pos = candidate;
                 }
                 if candidate == pos {
-                    self.add_thread(current, stack, self.start, text, pos, pos);
+                    self.add_thread(current, stack, marks.as_deref_mut(), self.start, text, pos, pos);
                 }
             }
             if current.dense.is_empty() {
@@ -224,7 +227,7 @@ impl Prog {
                 if let Some((c, len)) = decoded
                     && let Some(target) = self.step(inst, c)
                 {
-                    self.add_thread(next, stack, target, text, pos + len, current.starts[pc]);
+                    self.add_thread(next, stack, marks.as_deref_mut(), target, text, pos + len, current.starts[pc]);
                 }
             }
             std::mem::swap(current, next);
@@ -237,8 +240,9 @@ impl Prog {
     }
 
     /// Add `pc` and its epsilon closure at `idx` to `list`, after every
-    /// thread already there (lower priority).
-    fn add_thread(&self, list: &mut Threads, stack: &mut Vec<usize>, pc: usize, text: &str, idx: usize, start: usize) {
+    /// thread already there (lower priority). `Split` states go to `marks`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_thread(&self, list: &mut Threads, stack: &mut Vec<usize>, mut marks: Option<&mut Backtracker>, pc: usize, text: &str, idx: usize, start: usize) {
         stack.push(pc);
         while let Some(pc) = stack.pop() {
             #[cfg(test)]
@@ -249,7 +253,12 @@ impl Prog {
             list.insert(pc, start);
             match self.insts[pc] {
                 Inst::Jump { target } => stack.push(target),
-                Inst::Split { first, second } => stack.extend([second, first]),
+                Inst::Split { first, second } => {
+                    if let Some(marks) = &mut marks {
+                        marks.mark(self.insts.len(), pc, idx);
+                    }
+                    stack.extend([second, first]);
+                }
                 Inst::Assert { kind, next } if eval_assert(kind, text, idx) => stack.push(next),
                 _ => {}
             }
