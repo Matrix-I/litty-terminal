@@ -86,6 +86,17 @@ impl Session {
         self.master.as_mut().expect("open PTY master").write_all(data).expect("write to pty");
     }
 
+    /// Signal the foreground job as `Pty::resignal_winch` does.
+    fn resignal_winch(&self) {
+        let master = self.master.as_ref().expect("open PTY master").as_raw_fd();
+        // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
+        let pgrp = unsafe { libc::tcgetpgrp(master) };
+        assert!(pgrp > 0, "tcgetpgrp: {}", Error::last_os_error());
+        // SAFETY: plain signal send to the shell this test started.
+        let sent = unsafe { libc::kill(-pgrp, libc::SIGWINCH) };
+        assert_eq!(sent, 0, "SIGWINCH: {}", Error::last_os_error());
+    }
+
     /// Wait for an observable boundary rather than assuming a shell finishes
     /// within a fixed scheduling window. Cursor queries can span PTY reads.
     fn read_until(&mut self, description: &str, complete: impl Fn(&[u8]) -> bool) -> Vec<u8> {
@@ -335,7 +346,8 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
 
     let mut session = Session::spawn(&binary, &args, &home, &extra_env);
     let initial = session.read_until("integration startup and prompt", |data| {
-        (has(data, b"778;init\x07") || has(data, b"778;init;direct\x07")) && has(data, b"133;B")
+        (has(data, b"778;init\x07") || has(data, b"778;init;direct\x07") || has(data, b"778;init;direct;winch\x07"))
+            && has(data, b"133;B")
     });
     assert!(has(&initial, b"778;init"), "{shell}: {}", text(&initial));
     Some((session, initial))
@@ -393,10 +405,16 @@ fn run(shell: &str) {
         assert!(!has(&plain, message.as_bytes()), "{shell}: {}", text(&output));
     }
 
-    // The private repaint chord must emit prompt-ready, not insert literal escape text.
-    session.write(b"\x1b[24;8~");
+    // Ask for a new prompt the way Litty does once the AI has answered: the
+    // private chord, or SIGWINCH for a shell that asks for it. Either must
+    // emit prompt-ready and run nothing.
+    if has(&initial, b"778;init;direct;winch") {
+        session.resignal_winch();
+    } else {
+        session.write(b"\x1b[24;8~");
+    }
     let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
-    assert!(has(&repaint, b"133;B"), "{shell}: {}", text(&repaint));
+    assert!(!has(&repaint, b"133;C"), "{shell}: {}", text(&repaint));
 
     // Prefill alone cannot execute. An explicit Enter executes after edits.
     if has(&initial, b"?2004h") {

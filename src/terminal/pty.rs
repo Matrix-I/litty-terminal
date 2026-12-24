@@ -1494,6 +1494,7 @@ impl Pty {
 
     /// Send SIGWINCH to the foreground job again, as `TIOCSWINSZ` does on a size
     /// change, so a program that missed the last one re-reads the size.
+    /// Also asks a shell that declares it (nushell) for a new prompt.
     pub fn resignal_winch(&self) {
         // SAFETY: `tcgetpgrp` only reads the terminal's foreground group.
         let pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };

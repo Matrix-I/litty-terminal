@@ -244,6 +244,16 @@ fn ai_bridge_requires_user_arming_and_bounds_payloads() {
 }
 
 #[test]
+fn ai_init_says_how_the_shell_repaints_its_prompt() {
+    let mut g = Grid::new(20, 6);
+    feed(&mut g, "\x1b]778;init;direct;winch\x07");
+    assert!(g.ai.available && g.ai.direct && g.ai.repaint_on_winch);
+    // A shell started in the same pane later answers for itself.
+    feed(&mut g, "\x1b]778;init;direct\x07");
+    assert!(g.ai.direct && !g.ai.repaint_on_winch);
+}
+
+#[test]
 fn precise_scroll_moves_each_pixel_and_only_rebuilds_at_row_boundaries() {
     let mut g = Grid::new(8, 3);
     feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf");

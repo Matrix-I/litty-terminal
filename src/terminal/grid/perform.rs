@@ -488,7 +488,7 @@ impl Perform for Grid {
             b"8" => {
                 self.osc8(params);
             }
-            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());}
+            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());}
             b"778" if params[1] == b"yo" => {
                 if self.ai.armed && !self.alt_active {
                     self.ai.armed = false;
