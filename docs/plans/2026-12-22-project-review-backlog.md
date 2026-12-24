@@ -118,8 +118,14 @@ was not checked.
   colour (`osc4`, `src/terminal/grid/colors.rs`).
   Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
   104, titles, notifications and links. Left: OSC 7 still refuses a path in
-  that many parts, and `ESC`, a C0 control, `]` opens an OSC that `Grid` does
-  not see: the limit of 16 stays there, and `MAX_OSC_BYTES` does not apply.
+  that many parts.
+- [x] **RV-119** (Medium, S, run) — vte could be inside a string that `Grid`
+  did not know about, so `MAX_OSC_BYTES`, the timeout and the discard of a
+  cancelled string did not apply and vte's buffer grew without limit: after
+  `ESC`, a C0 control (or DEL, or an 8-bit byte), `]`; after an APC that
+  interrupted an OSC; `ESC ]` that interrupted an APC
+  (`feed_byte`, `src/terminal/grid/mod.rs`).
+  Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
 
 ## 3. Linux shader drift
 
@@ -328,10 +334,11 @@ was not checked.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
   container; entering and leaving with the action on macOS is still a manual
   check.
-- [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
+- [x] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
   the existing `src/platform/activation.rs`, keep the OS primitives.
+  Fixed 2026-12-24 (`fix/activation-shared`). Left: a run of the tests on Linux.
 - [x] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.
@@ -644,6 +651,19 @@ Found while fixing RV-67, RV-68 and RV-84:
   loses the report, also a notice that had already come. A notice counts as seen
   when a single character of it shows beside the inspector (80 columns by 15
   rows).
+- [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
+  changes what is selected: the selection was an index, so Shift+Delete,
+  Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,
+  `src/app/history_ui.rs`). Opening the popup shows the old list and asks for
+  the reload, so it happened when another shell had saved a command since.
+  Fixed 2026-12-24 (`fix/history-select`): the selection follows the entry. After
+  a reload, run, insert, delete and clicks on results wait until a frame has
+  shown the new list; if the entry is gone, the one in its place is selected.
+  Deleting at the end of a scrolled list could also leave the selection above
+  the rows drawn. A double click across a reload runs only the command its first
+  click selected. Left: making the window lower does not scroll to the selection.
+  After a reload, a frame counts as having shown the list also when the inspector
+  covers the selected row in a short window.
 
 Found while doing group 13:
 

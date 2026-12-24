@@ -111,9 +111,7 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
     let hs = &mut s.history_search;
     match history_bar_command(key, m) {
         HistoryCmd::Accept { run } => {
-            let cmd = hs.selected_command().map(str::to_string);
-            hs.close();
-            if let (Some(cmd), Some(tab)) = (cmd, s.tabs.get(s.active))
+            if let (Some(cmd), Some(tab)) = (hs.accept(), s.tabs.get(s.active))
                 && let Some(pane) = tab.active_pane() {
                     let bracketed = pane.grid.lock().modes.bracketed_paste;
                     write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, run, bracketed));
@@ -433,7 +431,7 @@ mod tests {
         let mut hs = HistorySearch::with_store(store);
         hs.is_open = true;
         hs.append_str("cmd");
-        hs.poll();
+        hs.poll(5);
         assert!(hs.view().notice.is_some());
         hs
     }

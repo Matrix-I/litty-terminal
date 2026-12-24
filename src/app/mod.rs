@@ -511,7 +511,8 @@ impl EventHandler<AppEvent> for App {
                 self.waker.rearm();
                 self.closed_searches.poll();
                 for s in &mut self.windows {
-                    s.history_search.poll();
+                    let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).map_or(10, |g| g.4);
+                    s.history_search.poll(visible_rows);
                     handle_terminal_requests(s, self.activation.as_ref().map(|server| server.origin()));
                     handle_ai_requests(s, &self.waker);
                     // An occluded window draws again once it is shown (`Occluded(false)`);
