@@ -118,8 +118,14 @@ was not checked.
   colour (`osc4`, `src/terminal/grid/colors.rs`).
   Fixed 2026-12-24 (`fix/osc4-many`). This also keeps what was cut off OSC
   104, titles, notifications and links. Left: OSC 7 still refuses a path in
-  that many parts, and `ESC`, a C0 control, `]` opens an OSC that `Grid` does
-  not see: the limit of 16 stays there, and `MAX_OSC_BYTES` does not apply.
+  that many parts.
+- [x] **RV-119** (Medium, S, run) — vte could be inside a string that `Grid`
+  did not know about, so `MAX_OSC_BYTES`, the timeout and the discard of a
+  cancelled string did not apply and vte's buffer grew without limit: after
+  `ESC`, a C0 control (or DEL, or an 8-bit byte), `]`; after an APC that
+  interrupted an OSC; `ESC ]` that interrupted an APC
+  (`feed_byte`, `src/terminal/grid/mod.rs`).
+  Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
 
 ## 3. Linux shader drift
 
@@ -328,10 +334,11 @@ was not checked.
   Merged 2026-12-23 (#211), F11 on Linux. Checked under Openbox and sway in a
   container; entering and leaving with the action on macOS is still a manual
   check.
-- [ ] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
+- [x] **RV-28** (Medium, M, code) — `src/platform/{macos,linux}/activation.rs`
   are near copies of security-sensitive code (1,001 identical lines out of
   1,057 and 1,184); a fix can reach one and miss the other. Move the body into
   the existing `src/platform/activation.rs`, keep the OS primitives.
+  Fixed 2026-12-24 (`fix/activation-shared`). Left: a run of the tests on Linux.
 - [x] **RV-29** (Low, S, code) — the OSC 7 host is ignored
   (`src/terminal/grid/control.rs:144`): after `cd /etc` over SSH, a new tab
   opens in the local `/etc`. Accept only an empty or local host.

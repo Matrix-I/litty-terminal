@@ -1056,9 +1056,19 @@ impl Grid {
                 self.osc_start = Some(std::time::Instant::now());
             }
             (1, b'_') => {
+                // vte does not see the APC, so must not wait in what it ends.
+                self.end_vte_sequence(parser);
                 self.apc_state = 2;
                 self.apc_buf.clear();
                 self.apc_start = Some(std::time::Instant::now());
+            }
+            // vte stays in its escape state over DEL and 8-bit bytes, and over
+            // C0 controls, which it executes: `]` or `_` may still follow, so
+            // keep waiting for it.
+            (1, 0x7f..) => {}
+            (1, 0x00..=0x17 | 0x19 | 0x1c..=0x1f) => {
+                self.end_vte_sequence(parser);
+                parser.advance(self, &[b]);
             }
             (1, _) => {
                 self.apc_state = 0;
@@ -1092,15 +1102,21 @@ impl Grid {
             }
             // Any other ESC sequence ends the string unfinished.
             (_, _) => {
-                self.apc_state = 0;
+                self.apc_state = 1;
                 self.apc_buf.clear();
                 self.apc_buf.shrink_to_fit();
                 self.apc_start = None;
-                parser.advance(self, &[0x1b]);
-                self.ground = false;
                 self.feed_byte(parser, b);
             }
         }
+    }
+
+    /// Give vte the `ESC` that `feed_byte` holds back and cancel its escape
+    /// sequence at once. This ends any string or sequence it is still in and
+    /// leaves it in the ground state.
+    fn end_vte_sequence(&mut self, parser: &mut vte::Parser) {
+        parser.advance(self, b"\x1b\x18");
+        self.ground = false;
     }
 
     fn linefeed(&mut self) {
