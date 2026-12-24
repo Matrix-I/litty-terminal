@@ -1,8 +1,8 @@
 # Features
 
-- **Native GPU Rendering:** Powered by `wgpu` targeting native **Metal** on macOS and **Vulkan** on Linux. Renders the entire terminal grid in a **single instanced draw call** using a custom WGSL shader.
+- **Native GPU Rendering:** Calls **Metal** on macOS and **Vulkan** on Linux directly. Renders the entire terminal grid in a **single instanced draw call** (two when an image lies under the text) with custom shaders.
 - **Zero-Allocation Ring Buffer:** Character cells are packed into just **12 bytes** (`codepoint`, packed `fg`, packed `bg`). Scrolling and heavy logging stream directly through an in-place circular ring buffer without runtime heap thrashing.
-- **True 0.0% Idle CPU:** Pure event-driven execution using `ControlFlow::Wait`. Litty sleeps completely when inactive, never running unnecessary polling loops.
+- **True 0.0% Idle CPU:** Pure event-driven execution. Litty sleeps completely when inactive, never running unnecessary polling loops.
 - **Ghostty-Compatible Configuration:** Reads `~/.litty/config` with full Ghostty syntax and keybinding compatibility. Supports live config reloading (`Cmd+,` / `Ctrl+,` and `Cmd+Shift+,` / `Ctrl+Shift+,`) and auto-reloads on window focus.
 - **Native macOS Lifecycle:** Closing the last tab or window keeps Litty running in the background (Dock) at 0% CPU (a Litty started with `-e` exits with its last window instead). Clicking the Dock icon or running `open -a Litty` immediately restores a fresh tab. Press `Cmd+Q` (or `Ctrl+Shift+Q` on Linux) to quit; with `confirm-close-surface` (default) Litty asks first while a program is still running. A native menu bar exposes the main actions, including **Secure Keyboard Entry**.
 - **Multiple Windows:** `Cmd+N` / `Ctrl+Shift+N` opens another window in the current directory; each window has its own tabs and splits.

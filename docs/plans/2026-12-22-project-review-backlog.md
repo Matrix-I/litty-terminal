@@ -36,7 +36,7 @@ was not checked.
 | 1 | Keyboard on non-US layouts | High | S–M | 2 | 2 |
 | 2 | Bounded image and colour work | Medium | M | 4 | 3 |
 | 3 | Linux shader drift | Medium | S–M | 2 | 1 |
-| 4 | Docs match reality | Medium | S | 6 | 2 |
+| 4 | Docs match reality | Medium | S | 6 | 6 |
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 1 |
@@ -124,15 +124,19 @@ was not checked.
 
 ## 4. Docs match reality
 
-- [ ] **RV-09** (Medium, S) — `README.md:36` says the features run stably on
+- [x] **RV-09** (Medium, S) — `README.md:36` says the features run stably on
   Linux; `ROADMAP.md:61` says Linux is not yet stable.
-- [ ] **RV-10** (Medium, S) — `README.md:12` claims about 4 ms latency and
+  Fixed 2026-12-24 (`docs/match-reality`).
+- [x] **RV-10** (Medium, S) — `README.md:12` claims about 4 ms latency and
   120 Hz; `performance.md` records 6.6–7.1 ms p50 under load (3.1–3.6 ms
   idle) and ISSUE-003 records 60 fps scrolling. `README.md:20` says 58 / 20 MB;
   the last measurement is 76 / 30 MB.
-- [ ] **RV-11** (Low, S) — `docs/development/architecture.md:21`,
+  Fixed 2026-12-24 (`docs/match-reality`). Left: ISSUE-003, 120 Hz scrolling
+  is not measured.
+- [x] **RV-11** (Low, S) — `docs/development/architecture.md:21`,
   `docs/guide/features.md:3` and `src/main.rs:1` still describe `wgpu` and
   `winit`, both removed. The architecture page also omits the layers.
+  Fixed 2026-12-24 (`docs/match-reality`).
 - [x] **RV-12** (Medium, S) — `docs/guide/configuration.md:56,121` documents
   `confirm-close-surface = running | never`; the parser rejects both
   (`src/config.rs:542`). Accept them as aliases or fix the page.
@@ -142,11 +146,13 @@ was not checked.
   System Glass but has no default, so `bell-features = audio` alone is silent;
   `bell-features = system` does nothing on Linux and the page does not say so.
   Merged 2026-12-23 (#232), with RV-50.
-- [ ] **RV-14** (Low, S) — undocumented: `+list-themes` and `+bench-*` in the
+- [x] **RV-14** (Low, S) — undocumented: `+list-themes` and `+bench-*` in the
   CLI guide; four Ghostty keys accepted and ignored (`src/config.rs:638`;
   documented since #232);
   Ctrl+Cmd+F for macOS full screen; Linux shortcuts that shadow shell keys
   (Ctrl+Shift+-, and Alt+1..9 / Ctrl+6 with two or more tabs).
+  Fixed 2026-12-24 (`docs/match-reality`); Ctrl+Cmd+F was already in
+  `shortcuts.md`.
 
 ## 5. Terminal protocol gaps
 

@@ -60,6 +60,27 @@ Litty provides complete shortcut parity across macOS and Linux, adhering strictl
   <kbd>B</kbd> / <kbd>F</kbd> / <kbd>D</kbd> reach the shell as Alt (with
   `left` or `right`, only from that Option key).
 
+## Linux shortcuts that take shell keys
+
+These Linux defaults use keys that shells and editors also use:
+
+- <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>-</kbd> zooms out, so it does not
+  reach the shell as <kbd>Ctrl</kbd> + <kbd>_</kbd> (undo).
+  <kbd>Ctrl</kbd> + <kbd>/</kbd> still sends the same byte.
+- With two or more tabs, <kbd>Alt</kbd> + <kbd>1</kbd> .. <kbd>9</kbd> (the
+  shell's digit argument) and <kbd>Ctrl</kbd> + <kbd>1</kbd> .. <kbd>9</kbd>
+  select tabs. That includes <kbd>Ctrl</kbd> + <kbd>6</kbd>, which otherwise
+  sends <kbd>Ctrl</kbd> + <kbd>^</kbd> (vim's alternate file). With one tab
+  these keys reach the program.
+
+To give a key back, unbind it in `~/.litty/config`, for example:
+
+```
+keybind = ctrl+shift+-=unbind
+keybind = alt+1=unbind
+keybind = ctrl+6=unbind
+```
+
 ## Linux desktop clashes (GNOME, Ubuntu)
 
 The desktop handles some shortcuts before Litty sees them. On Ubuntu 26.04
