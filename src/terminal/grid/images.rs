@@ -193,7 +193,39 @@ impl Grid {
     /// When an animated image on this terminal next changes frame.
     pub fn next_image_frame(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         let top = if self.alt_active { self.lines_pushed } else { self.lines_pushed - self.display_offset };
-        self.graphics.next_frame_at(now, top, self.rows, self.alt_active)
+        let placed = self.graphics.next_frame_at(now, top, self.rows, self.alt_active);
+        placed.into_iter().chain(self.next_placeholder_frame(now)).min()
+    }
+
+    /// The same for the images that the placeholder cells in view show. It is
+    /// asked on every event loop pass, so it only reads the cells if some
+    /// virtual placement is of a playing animation.
+    fn next_placeholder_frame(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if !self.graphics.virtuals.iter().any(|v| self.graphics.next_frame_of(v.image_id, now).is_some()) {
+            return None;
+        }
+        // What `placeholder_ids` reads, so that neighbours of one image are
+        // looked up once.
+        let mut last = None;
+        let mut next: Option<std::time::Instant> = None;
+        for r in 0..self.rows + usize::from(self.scroll_fraction > 0.0) {
+            for cell in self.display_row(r) {
+                #[cfg(test)]
+                crate::test_cost::charge(1);
+                if cell.codepoint & PH_FLAG == 0 {
+                    continue;
+                }
+                let msb = if (cell.codepoint >> 27) & 3 == 3 { (cell.codepoint >> 18) & 0xFF } else { 0 };
+                let key = (cell.fg, msb, cell.extra());
+                if last.replace(key) == Some(key) {
+                    continue;
+                }
+                if let Some(at) = self.placeholder_ids(cell).and_then(|(id, _)| self.graphics.next_frame_of(id, now)) {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+            }
+        }
+        next
     }
 
     /// Images to draw on the visible screen (see [`crate::terminal::graphics::ImageDraw`]).
