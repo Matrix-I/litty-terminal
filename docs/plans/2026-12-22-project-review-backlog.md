@@ -5,12 +5,15 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** nothing released for fixing. RV-89 is dropped: the maintainer
+**Next up:** RV-125 and RV-126 are in review. Then RV-141, RV-25 (a `+bench-ram` step
+is on branch `chore/idle-check` and waits for a run on a real screen), RV-16
+(needs decision D3), RV-08 (needs a new dev-dependency), RV-76 (needs the
+Linux container), then the new low items, RV-128 to RV-140. RV-38, RV-40,
+RV-42 and RV-93 only when working nearby. RV-89 is dropped: the maintainer
 judged it not worth the effort.
-**State:** the maintainer releases items for fixing one by one. Merged so far:
-RV-01 to RV-05, RV-12, RV-13, RV-15, RV-17, RV-18, RV-20, RV-21, RV-27, RV-30,
-RV-50 to RV-54, RV-67 to RV-70, RV-77 to RV-80, RV-84, RV-94 and
-RV-95. RV-24 is closed: a re-run showed it was machine load.
+**State:** the maintainer releases items for fixing one by one. Merged up to
+#300: the items up to RV-127, except those still open above and RV-44 to
+RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
 
@@ -34,16 +37,16 @@ was not checked.
 | # | Group | Worst | Effort | Items | Done |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Keyboard on non-US layouts | High | S–M | 2 | 2 |
-| 2 | Bounded image and colour work | Medium | M | 4 | 3 |
-| 3 | Linux shader drift | Medium | S–M | 2 | 1 |
+| 2 | Bounded image and colour work | Medium | M | 7 | 7 |
+| 3 | Linux shader drift | Medium | S–M | 3 | 1 |
 | 4 | Docs match reality | Medium | S | 6 | 6 |
 | 5 | Terminal protocol gaps | Medium | S | 2 | 1 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
-| 7 | Release gates | Medium | S | 2 | 1 |
-| 8 | Privacy: history and AI | Medium | S–M | 15 | 12 |
-| 9 | Performance guards | Medium | S–M | 5 | 3 |
-| 10 | Structure and small features | Medium | S–M | 5 | 4 |
-| 11 | Low priority | Low | S–M | 50 | 7 |
+| 7 | Release gates | Medium | S | 2 | 2 |
+| 8 | Privacy: history and AI | Medium | S–M | 21 | 14 |
+| 9 | Performance guards | Medium | S–M | 5 | 4 |
+| 10 | Structure and small features | Medium | S–M | 5 | 5 |
+| 11 | Low priority | Low | S–M | 74 | 62 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -148,6 +151,9 @@ was not checked.
   no build or CI step parses the WGSL or compares the outputs.
   Fix: `naga` (`wgsl-in`) as a dev-dependency and a test that validates each
   WGSL file and compares it with the checked-in SPIR-V. Do it with RV-07.
+- [ ] **RV-135** (Low, S, code) — `shader.wgsl` and `image.wgsl` do not say how
+  their `.spv` files are generated; only `premultiply.wgsl` does (tool,
+  version, options). Found after RV-07 and RV-08.
 
 ## 4. Docs match reality
 
@@ -311,6 +317,45 @@ was not checked.
   in `src/ai/mod.rs`). Run with zsh 5.9: 21 of 25 key lines in a 24-row pane.
   bash and fish were not tried. The guide names it as not covered.
   Dropped 2026-12-23 by the maintainer: not worth the effort.
+- [ ] **RV-130** (Low, S, code) — fish can have two history files (under
+  `$HOME` and `$XDG_DATA_HOME`). When a read error hides whose one of them is,
+  a deletion edits the other and then says "Unable to save", although the
+  entry left that file (`delete_command` returns `unknown` after the edits;
+  `history_files_of`, `src/terminal/history.rs`).
+- [ ] **RV-131** (Low, S-M, code) — ksh93 entries in the history popup start
+  with NUL bytes and a record of several lines is split: the file is read line
+  by line (`parse_history_file_dedup`, `split_line_entries`,
+  `src/terminal/history.rs`). The "still elsewhere" check of a deletion splits
+  the same way, so it can miss the command. Such files stay uneditable
+  (RV-92).
+- [ ] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
+  These are sent: `API key: str = "..."` (spaced name with a type),
+  `password!: string = '...'` (TypeScript), `password: str = (b"...")` and
+  `= *b"..."`, and the value in `password=[REDACTED:secret]"..."`, which was
+  sent before RV-104 too (`src/ai/redact.rs`). No test tells `redact_first`
+  from the next step in `redact_texts` (`src/ai/mod.rs`).
+- [ ] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
+  outside compaction, found in the reviews of RV-125 and RV-126: a list with a
+  comment before its first string (`tokens: [ # list`); a YAML block indented
+  with a tab; a block whose name is not first on its line (`-p 'token: |`);
+  lists and blocks written with a literal `\n` in a string (`printf`,
+  `curl -d`); text that a comma joins behind an AWS secret; a block inside a
+  quoted value (`SECRET_YAML="password: |`); a list of words without quotes and
+  a bash array, each over several lines; a YAML sequence below its name; a value
+  after a shell line continuation (`--token=\`). A made-up case:
+  after an AWS key id, text between two `[REDACTED:...]` markers in one word
+  is kept (`src/ai/redact.rs`).
+- [ ] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
+  the name below it for its value, and the real value is sent, in live text too:
+  `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
+  `[REDACTED:secret] FAKE1234`. The same for `setenv("token", FAKE12345)` and
+  `token: str = FAKE1234` below such a line (rule 5 in `redact_assignments`,
+  `src/ai/redact.rs`). This is ordinary README text.
+- [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
+  compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
+  of a tool call is sent when its line also holds a secret name with a value of
+  its own, and an empty line, a carriage return or a line break written as
+  `\u000a` stands between the two. Not run on this commit.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
@@ -409,19 +454,30 @@ Take these when working nearby.
 - [x] **RV-33** (S, code) — a config reload does not clamp `font-size` to 6–72
   as a new window does (`src/app/window.rs:549`).
   Fixed 2026-12-24 (`fix/config-reload`). Nothing left.
-- [ ] **RV-34** (S, code) — the OSC 7 emitters in `src/shell/` encode spaces
+- [x] **RV-34** (S, code) — the OSC 7 emitters in `src/shell/` encode spaces
   but not `%`, so a directory named `a%41` is reported as `aA`.
-- [ ] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
+  Fixed 2026-12-24 (#249): the zsh, bash, fish and elvish scripts encode `%`,
+  `;` and space, and the grid joins an OSC 7 that was split at `;`. Left: the
+  elvish script has no test; a path with very many `;` from another program is
+  still refused (RV-137).
+- [x] **RV-35** (S, unconfirmed) — the fish script may not remove Litty's
   entry from `XDG_DATA_DIRS` (`src/shell/litty-integration.fish:9`).
+  Fixed 2026-12-24 (#249): before fish 4.10 the variable is one string, so the
+  entry was not found; the script now splits and joins it. Nothing left.
 - [x] **RV-36** (S, code) — Linux `toggle_secure_input` shows a lock in the
   title although nothing is secured (`src/app/actions.rs:165`). Only if the
   user binds it; the guide calls it a macOS action.
   Fixed 2026-12-24 (`fix/linux-small`): on Linux the action does not apply, so
   the key goes to the shell, as for the native tab actions. Not tried on a
   Linux desktop.
-- [ ] **RV-37** (S, code) — small allocations on event paths: redraw list
+- [x] **RV-37** (S, code) — small allocations on event paths: redraw list
   (`src/platform/macos/native/app.rs:356`), pane rectangles per mouse event
   (`src/app/pointer.rs:50`). No test counts allocations in `render_panes`.
+  Fixed 2026-12-24 (#268): the redraw list and the pane rectangles in
+  `pointer.rs` reuse their buffers; `render_panes` has an allocation test
+  (macOS) and was already clean. Left: the pointer functions have no test
+  (`State` needs a window), and `window_event.rs`, `tabs.rs` and `window.rs`
+  still build the rectangle list on some events.
 - [ ] **RV-38** (M, code) — with a full glyph atlas, each new glyph rebuilds
   all rows (`src/render/renderer/frame.rs:172`).
   Measured 2026-12-24 (release, Apple M6, one pane of ASCII, a frame adding
@@ -476,19 +532,35 @@ Take these when working nearby.
   dead mount.
 - [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
-- [ ] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,
+- [x] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,
   `src/terminal/graphics/kitty.rs:336`).
+  Fixed 2026-12-24 (#266): one decoder in `src/terminal/base64.rs`; OSC
+  payloads keep their 1 MiB cap and reject spaces before it. Nothing left.
 - [ ] **RV-42** (M) — benchmark code sits in the production event loop
   (`src/app/mod.rs`), and there is no library target, so
   `tests/native_activation.rs` recompiles every module.
-- [ ] **RV-43** (S) — three tests assert wall-clock limits and may flake under
+- [x] **RV-43** (S) — three tests assert wall-clock limits and may flake under
   load: `src/terminal/pty.rs:2111`, `src/platform/clipboard.rs:399`,
   `src/ai/http.rs:242`. None was seen failing.
-- [ ] **RV-55** (S, code) — a program with Kitty flag 1 but not 4 gets
+  Fixed 2026-12-24 (#267): each test now uses a peer that never reads, closes
+  or answers, with a 60 s give-up. Left: other tests still have shorter limits
+  (1 s in `protocol_reply_retries_stalled_queue...`, 450 ms production
+  deadline in the clipboard helper test, 3 s in the clipboard write test).
+- [x] **RV-55** (S, code) — a program with Kitty flag 1 but not 4 gets
   `CSI 1089;5u` for Ctrl+C on a Russian layout and cannot tell which key it
   was.
-- [ ] **RV-56** (S, code) — Alt-only chords on a non-Latin layout send `ESC` and
+  Closed 2026-12-24, not a fault: the Kitty protocol says "the codepoint used
+  is always the lower-case (or more technically, un-shifted) version of the
+  key" and gives the base layout key only under flag `0b100`; kitty's
+  `kitty/key_encoding.c` sends the layout's key with disambiguation on
+  (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>).
+- [x] **RV-56** (S, code) — Alt-only chords on a non-Latin layout send `ESC` and
   the layout's letter (`Alt+С`).
+  Closed 2026-12-24, not a fault: Ghostty (`legacyAltPrefix`,
+  `src/input/key_encode.zig`) and Alacritty (`src/input/keyboard.rs`) send
+  `ESC` and the layout's text, as xterm does ("the character itself preceded
+  by ESC", `metaSendsEscape` in its manual). Only kitty sends the Latin letter
+  of the base layout.
 - [x] **RV-57** (M, code) — a key that types ASCII punctuation on a non-Latin
   layout is not mapped to its Latin letter (Greek `Q` types `;`, Hebrew `Q`
   types `/`) in Linux chords, nor in Cmd chords and Shift levels (macOS Arabic
@@ -864,6 +936,41 @@ Found while doing group 13:
   window rows), so a window that short under one or two bands shows none. Not run on Linux; mouse clicks in the popup not
   tried in the app.
 
+Found in the fixes and reviews of 2026-12-24:
+
+- [ ] **RV-128** (Low, S, code) — history popup, what RV-120 leaves: a frame
+  counts as having shown a reloaded list also when the inspector covers the
+  selected row (`src/app/window.rs`), and making the window lower does not
+  scroll to the selection (only a reload and the keys do,
+  `src/app/history_ui.rs`).
+- [ ] **RV-129** (Low, S, code) — after a double click in the history popup has
+  run a command, a third click within 450 ms counts as a double or triple click
+  in the pane, when it is on the row of the last click there. Set
+  `last_click_time` to `None` when `click` returns a command
+  (`src/app/window_event.rs`).
+- [ ] **RV-136** (Low, S, run) — the Ubuntu CI job installs Mesa from the apt
+  mirror inside its 8 minute limit (`.github/workflows/ci.yml`), so a slow
+  mirror cancels the job; it happened on #279.
+- [ ] **RV-137** (Low, S, code) — OSC 7 refuses a path with 14 or more `;`
+  (16 parameters or more, `src/terminal/grid/perform.rs`). The reason is gone
+  since RV-118: the grid now gets all parts. Litty's own scripts encode `;`.
+- [ ] **RV-138** (Low, S-M, code) — a program that dies inside an OSC: the 5 s
+  timeout is noticed only at every 1024th byte (`feed_byte`,
+  `src/terminal/grid/mod.rs`), so a prompt without escapes stays hidden until
+  then, and Cmd+K does not help (`clear_screen_and_history`, `viewport.rs`,
+  ends only a string already being discarded). A clear could also end an OSC
+  that is older than 5 s.
+- [ ] **RV-139** (Low, S, code) — Linux: without a UTF-8 locale the
+  `notify-send` fallback gets non-ASCII text as it is (`show_notification`,
+  `src/platform/process.rs`; only the `zenity` arguments are made ASCII). Left
+  by RV-99.
+- [ ] **RV-140** (Low, S, code) — the animation timer and the drawing do not
+  look at the same rows. A normal placement visible only in the extra row of a
+  partial scroll does not advance: `next_image_frame` looks at `rows`,
+  `visible_images` at one more (`src/terminal/grid/images.rs`). The other way
+  round, a placeholder cell in the empty margin of its box keeps the timer
+  while in view.
+
 ## 13. Improvements
 
 Not defects: changes that stop the same kinds of problem from coming back, or
@@ -936,3 +1043,8 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-23 | Merged RV-95 (#234) with a QA run, without an independent review; dropped RV-89 | `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored; CI passed on Linux (macOS still pending) |
 | 2026-12-23 | Independent review of #234; added RV-103 | 6.3M random pattern/text cases, old against new: 0 differences; no release blocker |
 | 2026-12-23 | Merged RV-18 (#236) | Linux binary 5,069,440 to 4,736,080 bytes, measured locally, not on a CI build; `cargo test` on macOS: 1,263 passed, 0 failed, 21 ignored |
+| 2026-12-23 | Merged #237 (benchmark repeatability) and #238 (links across rows); no item of this list | Test results not recorded here |
+| 2026-12-24 | Merged, in #239 to #262: RV-09, -10, -11, -14 (#241), -29 (#243), -81, -85, -86, -88 (#242), -26 (#244), -98 (#245), -22 (#246), -103 (#247), -32, -33 (#248), -34, -35 (#249), -65, -100 (#250), -91 (#251), -74 (#252), -90, -102 (#253), -39 (#254), -72 (#255), -71, -82, -83 (#256), -97, -101 (#258), -107, -108, -112 (#259), -113 (#260), -60, -62 (#261), -59, -64, -66 (#262) | CI passed on Linux for all with code; independent reviews of #242, #247, #254, #255, #256, #258 and #259, most without one |
+| 2026-12-24 | Merged, in #263 to #282: RV-110 (#263), -106 (#264), -116 (#265), -41 (#266), -43 (#267), -37 (#268), -111 (#270), -06 (#271), -114 (#272), -31 (#273), -61 (#274), -117 (#275), -115 (#276), -118 (#277), -92 (#278), -119 (#280), -28 (#281), -96 (#282); RV-93 investigated (#279), still open | CI passed on Linux for all with code; macOS runner not waited for in the later ones; independent reviews of #263, #273, #278, #279 and #280, most without one |
+| 2026-12-24 | Merged, in #283 to #300: RV-120 (#283), -123 (#284), -121, -122 (#286), -99 (#287), -124 (#288), -104 (#289), -87 (#290), -58 (#291), -57 (#292), -105 (#293), -63 (#294), -19 (#295), -36 (#296), -127 (#297), -73 (#298), -75 (#299), -109 (#300) | `cargo test` on macOS for the last commit (on the branch of #300): 1,513 passed, 0 failed, 23 ignored; CI passed on Linux for all with code; macOS runner not waited for; independent reviews of #283, #286, #289 and #290, most without one |
+| 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
