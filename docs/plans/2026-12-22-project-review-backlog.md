@@ -546,11 +546,17 @@ Found while fixing RV-70:
   the find pacing (`last_cost`).
   Fixed: patterns over 65,536 chars are refused, and compile time counts in
   the pacing. What is left is RV-111.
-- [ ] **RV-111** (Low, S, run) — a plain substring search is quadratic on made-up
+- [x] **RV-111** (Low, S, run) — a plain substring search is quadratic on made-up
   text: 65,536 times `a` on runs one char shorter takes 0.57 s on 1 MiB, and
   1.15 s case-insensitive, as an all-lowercase query is; 1,024 times `a` takes
   14 ms case-sensitive (`src/terminal/regex_lite/simd.rs`). Found while fixing
   RV-83, whose limit bounds it.
+  Fixed 2026-12-24 (`fix/search-cost`): for needles over 32 bytes, once failed
+  candidates outweigh the text read, Knuth-Morris-Pratt reads the rest. Release
+  build, 65,536 times `a` on 1 MiB: 0.59 s and 1.13 s to 1.2 and 1.4 ms. Left:
+  needles up to 32 bytes still verify every candidate (at most 32 bytes per
+  text byte). Case-insensitive non-ASCII and regex patterns use the NFA, linear
+  in text times instructions (at most 2,048), not text plus needle.
 
 Found while fixing RV-67, RV-68 and RV-84:
 
