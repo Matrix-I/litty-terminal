@@ -74,6 +74,16 @@ fn osc52_preserves_supported_payload_and_rejects_oversize_atomically() {
 }
 
 #[test]
+fn osc52_skips_padding_and_rejects_spaces() {
+    let mut g = Grid::new(80, 24);
+    for (payload, want) in [("YWJj", Some("abc")), ("=YW=I", Some("ab")), ("YWJ j", None), ("YWJj ", None), ("YW$j", None)] {
+        g.clipboard_request = None;
+        feed(&mut g, &format!("\x1b]52;c;{payload}\x07"));
+        assert_eq!(g.clipboard_request.as_deref(), want, "{payload:?}");
+    }
+}
+
+#[test]
 fn osc_timeout_cancels_clipboard_without_dispatching_a_prefix() {
     let mut g = Grid::new(80, 24);
     let mut parser = vte::Parser::new();
