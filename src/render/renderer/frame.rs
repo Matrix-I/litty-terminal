@@ -216,7 +216,18 @@ impl Renderer {
         self.last_cursor = active.cursor;
 
         let overlays = OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice };
-        let cursor = self.collect_overlays(panes, &ctx, &active, &overlays, &mut dirty);
+        let mut cursor = self.collect_overlays(panes, &ctx, &active, &overlays, &mut dirty);
+        // An overlay can evict a glyph a row shows, and no later frame is sure
+        // to come: rebuild now and draw the overlays again over the rows.
+        // Bounded, and no frame is asked for: content that never fits settles.
+        for _ in 0..2 {
+            if !self.atlas.take_evicted() {
+                break;
+            }
+            self.rebuild_after_eviction(panes, &ctx, &mut dirty);
+            self.covers.clear();
+            cursor = self.collect_overlays(panes, &ctx, &active, &overlays, &mut dirty);
+        }
         // Every grid lock is released: open the fallback fonts glyphs drawn
         // above were waiting for and redraw those glyphs in place.
         if self.atlas.resolve_deferred(&self.queue) {

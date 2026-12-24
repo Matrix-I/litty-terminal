@@ -1407,6 +1407,69 @@ mod custom_shader_pixels {
             assert!(stage.draw(&panes, closed) == before, "the popup left something behind");
         }
 
+        /// Draws `panes` as the app would now; `false` if nothing was drawn.
+        fn render(stage: &mut Stage, panes: &[RenderPane], search: &SearchBar, resize_labels: &[u64]) -> bool {
+            stage.renderer.render_panes(panes, None, None, true, None, search, "", None, resize_labels, &[])
+        }
+
+        /// The find box draws a glyph a full atlas has no room for, while the
+        /// rows are not rebuilt: the slot it takes may be one a row shows.
+        #[test]
+        fn a_glyph_an_overlay_evicts_is_redrawn_in_the_same_frame() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let panes = stage.full_pane(&format!("\x1b[?25l\x1b[{};1HÀÉÎÕÜ", stage.rows));
+            let mut search = SearchBar::new();
+            search.is_open = true;
+            assert!(render(&mut stage, &panes, &search, &[]));
+            // Fill the atlas, leaving the row's glyphs the least recently used.
+            let renderer = &mut stage.renderer;
+            renderer.atlas.begin_frame();
+            for c in 33..127 {
+                renderer.atlas.slot(&renderer.queue, c);
+            }
+            let mut fillers = [(false, false), (true, false), (false, true), (true, true)].into_iter().flat_map(|(bold, italic)| {
+                (0x2500..0x25A0).chain(0x2800..0x2900).chain(0x100..0x250).chain(0x400..0x460)
+                    .map(move |cp| (cp, crate::render::atlas::GlyphStyle { bold, italic }))
+            });
+            while !renderer.atlas.is_full() {
+                let (cp, style) = fillers.next().expect("enough glyphs to fill the atlas");
+                renderer.atlas.glyph_slots(&renderer.queue, cp, 1, style);
+            }
+            assert!(!renderer.atlas.take_evicted(), "filled without evicting");
+
+            search.query = "Øß".to_string();
+            assert!(render(&mut stage, &panes, &search, &[]));
+            let got = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+            stage.renderer.invalidate();
+            assert!(render(&mut stage, &panes, &search, &[]));
+            let want = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+            assert!(got == want, "a row shows another glyph until the next full frame");
+        }
+
+        /// A screen with more glyphs than the atlas can ever hold shows wrong
+        /// ones, but must not ask for frame after frame to repair them.
+        #[test]
+        fn glyphs_that_never_fit_the_atlas_leave_the_window_idle() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            // Cells so large that the largest atlas holds fewer than 100.
+            stage.renderer.set_font_px(600.0, 1.0);
+            let (cw, ch) = stage.renderer.cell_size();
+            stage.resize(10 * cw as usize + 16, 6 * ch as usize + 8);
+            let atlas = &stage.renderer.atlas;
+            let slots = (atlas.slots_per_row * (atlas.size / atlas.cell_h)) as usize;
+            let text: String = (33u8..127).map(char::from).cycle().take(stage.cols * stage.rows).collect();
+            assert!(slots < text.len().min(94), "{slots} slots");
+            let panes = stage.full_pane(&format!("\x1b[?25l{text}\x1b[H"));
+            let search = SearchBar::new();
+
+            assert!(render(&mut stage, &panes, &search, &[1]));
+            assert!(!stage.renderer.take_glyph_redraw(), "a frame was asked for");
+            assert!(!render(&mut stage, &panes, &search, &[1]), "an unchanged window drew again");
+            assert!(stage.renderer.atlas.take_evicted(), "the size label still evicts after the repair");
+        }
+
         #[test]
         fn images_of_both_signs_are_cut_by_the_same_box() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
