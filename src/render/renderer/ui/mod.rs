@@ -60,8 +60,15 @@ pub(in crate::render::renderer) fn query_layout(query: &str, room: usize) -> (us
     if query.is_empty() {
         return (0, false, 0);
     }
-    let total: usize = query.chars().map(|c| char_width(c).max(1)).sum();
-    let budget = if total > room { room.saturating_sub(1) } else { room };
+    // Stops once past the room: a frame must not cost the length of a paste.
+    let mut total = 0;
+    let overflows = query.chars().any(|c| {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        total += char_width(c).max(1);
+        total > room
+    });
+    let budget = if overflows { room.saturating_sub(1) } else { room };
     let (mut start, mut shown) = (query.len(), 0);
     for (offset, ch) in query.char_indices().rev() {
         let width = char_width(ch).max(1);
@@ -124,6 +131,16 @@ mod tests {
         assert_eq!(query_layout(&long, 10), (21, true, 10));
         assert_eq!(query_layout("日本", 20), (0, false, 4));
         assert_eq!(query_layout("", 20), (0, false, 0));
+    }
+
+    /// Every frame lays the query out, and a paste can make it megabytes long.
+    #[test]
+    fn query_layout_walks_only_the_tail_of_a_long_query() {
+        let long = "a".repeat(1 << 20);
+        let (layout, cost) = crate::test_cost::measure(|| query_layout(&long, 30));
+        assert_eq!(layout, ((1 << 20) - 29, true, 30));
+        // The lower bound fails a walk that is not counted.
+        assert!((30..=64).contains(&cost), "{cost} chars counted for 30 cells");
     }
 
     #[test]

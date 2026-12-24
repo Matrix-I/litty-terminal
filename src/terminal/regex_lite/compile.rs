@@ -3,14 +3,14 @@
 
 use super::prefilter::{required_literal, Prefilter};
 use super::simd::LiteralFinder;
-use super::syntax::{fold, class_matches, Ast, AssertKind, ClassItem};
+use super::syntax::{fold, lower, upper, Ast, AssertKind, ClassItem};
 
 /// Maximum compiled NFA instructions to bound memory against pathological patterns.
 const MAX_INSTS: usize = 2048;
 
 /// Most class members compiling may copy, repeats expanded. Every emitted copy
-/// clones its class and scans the members for each ASCII char, so without a
-/// bound a long class under a repeat stalls the main thread for seconds.
+/// clones and sorts its class, so without a bound a long class under a repeat
+/// stalls the main thread.
 /// `MAX_INSTS` does not help: it counts instructions, not their size.
 const MAX_CLASS_ITEMS: usize = 16_384;
 
@@ -33,24 +33,46 @@ pub(super) enum Inst {
     Match,
 }
 
-/// A character class with its ASCII members precomputed as a bitmap.
+/// A character class with its ASCII members precomputed as a bitmap. Other
+/// chars are looked up in sorted ranges, so a large class costs no more than a
+/// binary search.
 #[derive(Clone, Debug)]
 pub(super) struct Class {
     ascii: [u64; 2],
-    items: Vec<ClassItem>,
+    /// The listed chars and ranges, sorted by start and merged.
+    ranges: Vec<(char, char)>,
+    /// The escapes (`\w`, `\S`, ...), each once.
+    escapes: Vec<ClassItem>,
     negated: bool,
     ci: bool,
 }
 
 impl Class {
     pub(super) fn new(items: Vec<ClassItem>, negated: bool, ci: bool) -> Self {
-        let mut ascii = [0u64; 2];
-        for b in 0..128u8 {
-            if class_matches(&items, negated, ci, b as char) {
-                ascii[(b >> 6) as usize] |= 1 << (b & 63);
+        let (mut ranges, mut escapes) = (Vec::new(), Vec::new());
+        for item in items {
+            match item {
+                ClassItem::Range(lo, hi) => ranges.push((lo, hi)),
+                escape if !escapes.contains(&escape) => escapes.push(escape),
+                _ => {}
             }
         }
-        Class { ascii, items, negated, ci }
+        ranges.sort_unstable();
+        // `next` starts no earlier than `kept`, which absorbs it if they touch.
+        ranges.dedup_by(|next, kept| {
+            let touches = u32::from(next.0) <= u32::from(kept.1) + 1;
+            if touches {
+                kept.1 = kept.1.max(next.1);
+            }
+            touches
+        });
+        let mut class = Class { ascii: [0; 2], ranges, escapes, negated, ci };
+        for b in 0..128u8 {
+            if class.matches_slow(b as char) {
+                class.ascii[(b >> 6) as usize] |= 1 << (b & 63);
+            }
+        }
+        class
     }
 
     #[inline(always)]
@@ -60,13 +82,30 @@ impl Class {
 
     #[inline]
     pub(super) fn matches(&self, c: char) -> bool {
-        if c.is_ascii() { self.matches_ascii(c as u8) } else { class_matches(&self.items, self.negated, self.ci, c) }
+        if c.is_ascii() { self.matches_ascii(c as u8) } else { self.matches_slow(c) }
+    }
+
+    /// `matches` without the bitmap.
+    fn matches_slow(&self, c: char) -> bool {
+        let found = self.lists(c) || (self.ci && [lower(c), upper(c)].into_iter().any(|v| v != c && self.lists(v)));
+        found != self.negated
+    }
+
+    /// Whether a member of the class is `c` itself, case and negation aside.
+    fn lists(&self, c: char) -> bool {
+        // Only the last range starting at or before `c` can hold it.
+        let after = self.ranges.partition_point(|&(lo, _)| {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
+            lo <= c
+        });
+        after.checked_sub(1).is_some_and(|i| c <= self.ranges[i].1) || self.escapes.iter().any(|escape| escape.matches(c))
     }
 
     /// `true` when no non-ASCII char can match (case folding never maps
     /// non-ASCII onto ASCII, so `ci` does not matter).
     pub(super) fn is_ascii_only(&self) -> bool {
-        !self.negated && self.items.iter().all(|item| item.is_ascii_only())
+        !self.negated && self.ranges.iter().all(|&(_, hi)| hi.is_ascii()) && self.escapes.iter().all(|escape| escape.is_ascii_only())
     }
 }
 
