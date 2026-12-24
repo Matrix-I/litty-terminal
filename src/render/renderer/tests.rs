@@ -1009,6 +1009,57 @@ mod custom_shader_pixels {
             format!("\x1b[1;{}H\x1b_Ga=T,f=32,s=2,v=2,i={id},c={cols},r={rows},z={z},C=1,q=2;{data}\x1b\\", col + 1)
         }
 
+        /// Two splits side by side, each with an opaque image and a transparent
+        /// one on the top row, and cells of the image's color below.
+        fn splits(stage: &Stage) -> [RenderPane; 2] {
+            let half = stage.cols / 2;
+            [1, 2].map(|id| {
+                let (col, cols) = if id == 1 { (0, half) } else { (half, stage.cols - half) };
+                let mut grid = Grid::new(cols, stage.rows);
+                feed(&mut grid, "\x1b[?25l\x1b[3;1H\x1b[48;2;255;0;255m    ");
+                feed(&mut grid, &image(id, 0, 3, 2, 0));
+                feed(&mut grid, &unseen(id + 2, 5, 3, 2, 0));
+                let rect = PaneRect { id: u64::from(id), col, row: 0, cols, rows: stage.rows, has_border_right: id == 1, has_border_bottom: false };
+                RenderPane { id: rect.id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 1 }
+            })
+        }
+
+        #[test]
+        fn an_image_in_an_unfocused_split_fades_like_its_cells() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let mut panes = splits(&stage);
+            // The default fill (the background) and a configured one.
+            for (name, fill) in [("background", None), ("green", Some(0x00ff_0000))] {
+                stage.renderer.set_contrast(0.5, fill, 1.0);
+                for (step, focused) in [0, 1, 0].into_iter().enumerate() {
+                    for (i, pane) in panes.iter_mut().enumerate() {
+                        pane.is_active = i == focused;
+                    }
+                    // A new setting is drawn after `invalidate`, as in the app;
+                    // a focus change redraws without it.
+                    let frame = if step == 0 {
+                        stage.draw(&panes, Shown::default())
+                    } else {
+                        stage.redraw(&panes, Shown::default())
+                    };
+                    for (i, pane) in panes.iter().enumerate() {
+                        let at = |col, row| stage.middle(&frame, pane.rect.col + col, row);
+                        let what = format!("{name} fill, pane {i}, pane {focused} focused");
+                        assert_eq!(at(1, 0), at(1, 2), "{what}: image and cell differ");
+                        assert_eq!(at(1, 0) == MAGENTA, i == focused, "{what}: {:?}", at(1, 0));
+                        assert_eq!(at(6, 0), at(6, 4), "{what}: the transparent image shows");
+                    }
+                }
+            }
+            // Fading turned off.
+            stage.renderer.set_contrast(1.0, Some(0x00ff_0000), 1.0);
+            let frame = stage.draw(&panes, Shown::default());
+            for pane in &panes {
+                assert_eq!(stage.middle(&frame, pane.rect.col + 1, 0), MAGENTA);
+            }
+        }
+
         /// Every box and label of the app, one at a time.
         fn boxes() -> [(&'static str, Shown<'static>); 5] {
             let none = Shown::default();

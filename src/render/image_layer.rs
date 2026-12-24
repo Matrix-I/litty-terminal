@@ -20,6 +20,8 @@ struct Quad {
     rect: [f32; 4],
     /// u0, v0, u1, v1.
     uv: [f32; 4],
+    /// The color to fade toward and, in `a`, how far.
+    fade: [f32; 4],
 }
 
 #[repr(C)]
@@ -35,6 +37,8 @@ pub struct Placed {
     pub draw: ImageDraw,
     pub rect: [f32; 4],
     pub clip: [u32; 4],
+    /// As `Quad::fade`; all zero in the focused pane.
+    pub fade: [f32; 4],
 }
 
 /// A box or text of the app, drawn in the cells, that images must not hide.
@@ -188,7 +192,7 @@ fn push_quad(p: &Placed, covers: &[Cover], screen: (u32, u32), quads: &mut Vec<Q
     let (w, h) = (d.width as f32, d.height as f32);
     let [sx, sy, sw, sh] = d.src;
     let quad = quads.len() as u32;
-    quads.push(Quad { rect: p.rect, uv: [sx / w, sy / h, (sx + sw) / w, (sy + sh) / h] });
+    quads.push(Quad { rect: p.rect, uv: [sx / w, sy / h, (sx + sw) / w, (sy + sh) / h], fade: p.fade });
     // Clip to the pane and the target.
     let [cx, cy, cw, ch] = p.clip;
     let (x, y) = (cx.min(screen.0), cy.min(screen.1));
@@ -251,7 +255,7 @@ mod tests {
                 src: [0.0, 0.0, 10.0, 10.0], row: 0, col: 0, cols: 1, rows: 1,
                 fit: false, z: 0, px: None,
             },
-            rect: [0.0, 0.0, 10.0, 10.0], clip: [90, 95, 30, 30],
+            rect: [0.0, 0.0, 10.0, 10.0], clip: [90, 95, 30, 30], fade: [0.0; 4],
         };
         let mut quads = Vec::new();
         let mut batch = Vec::new();
@@ -281,7 +285,7 @@ mod tests {
                 src: [0.0, 0.0, 1.0, 1.0], row: 0, col: 0, cols: 1, rows: 1,
                 fit: false, z, px: None,
             },
-            rect: [10.0, 10.0, 40.0, 40.0], clip: [0, 0, 100, 100],
+            rect: [10.0, 10.0, 40.0, 40.0], clip: [0, 0, 100, 100], fade: [0.0; 4],
         };
         let (mut quads, mut batch) = (Vec::new(), Vec::new());
         push_quad(&placed, covers, (100, 100), &mut quads, &mut batch);
@@ -315,7 +319,7 @@ mod tests {
                 src: [0.0, 0.0, 1.0, 1.0], row: 0, col: 0, cols: 1, rows: 1,
                 fit: false, z: 0, px: None,
             },
-            rect: [0.0, 0.0, 90.0, 90.0], clip: [0, 0, 100, 100],
+            rect: [0.0, 0.0, 90.0, 90.0], clip: [0, 0, 100, 100], fade: [0.0; 4],
         };
         let covers = [Cover { rect: [10, 10, 10, 10], boxed: true }, Cover { rect: [40, 40, 10, 10], boxed: true }];
         let (mut quads, mut batch) = (Vec::new(), Vec::new());
@@ -374,6 +378,7 @@ mod tests {
             draw,
             rect: [0.0, 0.0, 10.0, 10.0],
             clip: [0, 0, 100, 100],
+            fade: [0.0; 4],
         };
 
         // Prepare once: texture uploaded

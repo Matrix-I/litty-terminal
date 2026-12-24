@@ -401,6 +401,7 @@ impl Renderer {
             g.visible_images(&mut self.image_draws);
             let (px0, py0) = self.cell_origin_px(pane.rect.row, pane.rect.col, ctx.bands);
             let clip = [px0 as u32, py0 as u32, pane.rect.cols as u32 * cw, pane.rect.rows as u32 * ch];
+            let fade = if pane.is_active { [0.0; 4] } else { self.unfocused_fade(defaults.1) };
             for draw in self.image_draws.drain(..) {
                 let x = px0 as f32 + (draw.col as u32 * cw) as f32;
                 let y = py0 as f32 + (draw.row as f32 - g.scroll_fraction as f32) * ch as f32;
@@ -409,7 +410,7 @@ impl Renderer {
                     None if draw.fit => [x, y, (draw.cols as u32 * cw) as f32, (draw.rows as u32 * ch) as f32],
                     None => [x, y, draw.src[2], draw.src[3]],
                 };
-                self.placed.push(Placed { draw, rect, clip });
+                self.placed.push(Placed { draw, rect, clip, fade });
             }
 
             let row_ctx = PaneRowCtx {
@@ -445,6 +446,14 @@ impl Renderer {
             g.dirty.clear();
             g.all_dirty = false;
         }
+    }
+
+    /// The fade of an unfocused split's images, as the cell shader fades its
+    /// cells: toward `unfocused-split-fill` or the background.
+    fn unfocused_fade(&self, default_bg: u32) -> [f32; 4] {
+        let fill = if self.unfocused_fill & 1 != 0 { self.unfocused_fill } else { default_bg };
+        let [r, g, b, _] = fill.to_be_bytes().map(|c| f32::from(c) / 255.0);
+        [r, g, b, self.unfocused_dim]
     }
 
     /// Keep images off the `w` x `h` cells at `(col, row)` of the instance grid.

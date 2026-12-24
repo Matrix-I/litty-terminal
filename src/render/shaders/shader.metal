@@ -729,11 +729,13 @@ struct ImageUniforms {
 struct ImageQuad {
     float4 rect;
     float4 uv;
+    float4 fade;    // rgb = unfocused split's fill, a = how far to fade
 };
 
 struct ImageVsOut {
     float4 pos [[position]];
     float2 uv;
+    float4 fade [[flat]];
 };
 
 vertex ImageVsOut vs_image(
@@ -751,6 +753,7 @@ vertex ImageVsOut vs_image(
         out.pos.y = -out.pos.y;
     }
     out.uv = mix(q.uv.xy, q.uv.zw, corner);
+    out.fade = q.fade;
     return out;
 }
 
@@ -759,5 +762,7 @@ fragment float4 fs_image(
     texture2d<float> tex [[texture(0)]],
     sampler samp [[sampler(0)]]
 ) {
-    return tex.sample(samp, v.uv);
+    float4 c = tex.sample(samp, v.uv);
+    // Alpha stays, so transparent pixels stay invisible.
+    return float4(mix(c.rgb, v.fade.rgb, v.fade.a), c.a);
 }
