@@ -1,7 +1,10 @@
-//! What `zenity` is handed. Only the Linux
+//! What `zenity` is handed, and what is said without it. Only the Linux
 //! backend uses this; it sits outside `linux/` so its tests run on macOS too.
 
 use std::ffi::CStr;
+
+/// How many alerts `first_report` remembers.
+const MAX_REPORTED: usize = 32;
 
 /// `args` as zenity can take them under the locale `locale`, where `""` is the
 /// one the environment names. Without a UTF-8 locale zenity refuses to start
@@ -33,6 +36,22 @@ fn is_utf8(locale: &CStr) -> bool {
         libc::freelocale(new);
         utf8
     }
+}
+
+/// True the first time this title and body are seen among the last
+/// `MAX_REPORTED` alerts in `seen`, which records them: a repeating alert is
+/// shown once, a different message under the same title is not lost.
+pub(crate) fn first_report(seen: &std::sync::Mutex<Vec<(String, String)>>, title: &str, body: &str) -> bool {
+    // A poisoned lock only means another thread panicked mid-push; the list is still usable.
+    let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.iter().any(|(t, b)| t == title && b == body) {
+        return false;
+    }
+    if seen.len() == MAX_REPORTED {
+        seen.remove(0);
+    }
+    seen.push((title.to_string(), body.to_string()));
+    true
 }
 
 #[cfg(test)]
@@ -74,5 +93,25 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn a_different_message_under_the_same_title_is_reported() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let title = "History operation failed";
+        assert!(first_report(&seen, title, "History is busy."));
+        assert!(!first_report(&seen, title, "History is busy."));
+        assert!(first_report(&seen, title, "The history worker is unavailable."));
+        assert!(first_report(&seen, "Update Check Failed", "History is busy."));
+    }
+
+    #[test]
+    fn the_reported_alerts_are_bounded() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        for i in 0..1000 {
+            assert!(first_report(&seen, "Update Failed", &i.to_string()));
+        }
+        assert_eq!(seen.lock().unwrap().len(), MAX_REPORTED);
+        assert!(!first_report(&seen, "Update Failed", "999"), "the newest are kept");
     }
 }

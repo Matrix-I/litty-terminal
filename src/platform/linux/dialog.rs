@@ -76,14 +76,14 @@ struct NoDialog {
     title: String,
     /// The alert text plus why no dialog appeared.
     body: String,
-    /// Notify on every failure, not only the first one per title.
+    /// Notify on every failure, not only the first one per message.
     always: bool,
     /// Why the dialog tool could not be started, if it could not.
     error: Option<String>,
 }
 
-/// Titles whose no-dialog notification was already shown by `alert`.
-static NOTIFIED_TITLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Titles and bodies whose no-dialog notification was already shown by `alert`.
+static NOTIFIED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// The message plus why it arrives as a notification instead of a dialog.
 fn no_dialog_notice(text: &str) -> String {
@@ -104,24 +104,12 @@ fn escape_for_stderr(s: &str) -> String {
     out
 }
 
-/// True the first time `title` is seen, which records it. Keyed by title so
-/// one failing alert cannot silence a different one.
-fn first_for_title(seen: &std::sync::Mutex<Vec<String>>, title: &str) -> bool {
-    // A poisoned lock only means another thread panicked mid-push; the list is still usable.
-    let mut seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.iter().any(|t| t == title) {
-        return false;
-    }
-    seen.push(title.to_string());
-    true
-}
-
 /// Writes the alert to stderr every time and shows it as a desktop
 /// notification as `report_no_dialog_with` decides.
 fn report_no_dialog(report: NoDialog) {
     eprintln!("{}", stderr_report(&report));
     report_no_dialog_with(
-        &NOTIFIED_TITLES,
+        &NOTIFIED,
         &report.title,
         &report.body,
         report.always,
@@ -138,13 +126,13 @@ fn stderr_report(report: &NoDialog) -> String {
     line
 }
 
-/// Calls `show` when `always` or the first time `title` is seen in `seen`,
-/// so a repeating alert cannot flood the desktop while a different title is
-/// still reported.
+/// Calls `show` when `always` or the first time `title` with `body` is seen in
+/// `seen`, so a repeating alert cannot flood the desktop while a different
+/// message is still reported.
 fn report_no_dialog_with(
-    seen: &std::sync::Mutex<Vec<String>>, title: &str, body: &str, always: bool, show: impl FnOnce(&str, &str),
+    seen: &std::sync::Mutex<Vec<(String, String)>>, title: &str, body: &str, always: bool, show: impl FnOnce(&str, &str),
 ) {
-    if always || first_for_title(seen, title) {
+    if always || crate::platform::zenity::first_report(seen, title, body) {
         show(title, body);
     }
 }
@@ -242,13 +230,13 @@ fn info_args(title: &str, text: &str) -> Vec<String> {
 
 /// Shows an informational dialog. When it cannot be shown, the title and
 /// text go to stderr every time and to a desktop notification the first time
-/// each title fails.
+/// each message fails.
 pub fn alert(title: &str, text: &str) {
     alert_with(zenity_bin(), title, text, report_no_dialog);
 }
 
 /// `alert` with the dialog tool and the no-dialog report injected. Its
-/// report notifies once per title: an informational alert may repeat.
+/// report notifies once per message: an informational alert may repeat.
 fn alert_with(bin: &str, title: &str, text: &str, notify: impl FnOnce(NoDialog)) {
     let error = match dialog_command(bin, info_args(title, text)).output() {
         Ok(out) if dialog_was_shown(out.status, &String::from_utf8_lossy(&out.stderr)) => return,
@@ -373,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_that_does_not_always_notify_shows_once_per_title() {
+    fn a_report_that_does_not_always_notify_shows_once_per_message() {
         let seen = std::sync::Mutex::new(Vec::new());
         let shown = std::cell::RefCell::new(Vec::new());
         for title in ["History", "History", "Update Check Failed"] {
@@ -402,15 +390,6 @@ mod tests {
     #[test]
     fn control_characters_are_escaped_for_stderr_but_newlines_kept() {
         assert_eq!(escape_for_stderr("a\x1b]0;p\x07\nb"), "a\\u{1b}]0;p\\u{7}\nb");
-    }
-
-    #[test]
-    fn each_title_is_notified_once_independently() {
-        let seen = std::sync::Mutex::new(Vec::new());
-        assert!(first_for_title(&seen, "History"));
-        assert!(!first_for_title(&seen, "History"));
-        // A history failure must not silence the update notice.
-        assert!(first_for_title(&seen, "Update Check Failed"));
     }
 
     #[test]
