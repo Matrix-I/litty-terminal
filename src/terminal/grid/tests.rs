@@ -1891,6 +1891,19 @@ fn shrinking_rows_with_full_scrollback_keeps_history_within_its_limit() {
     assert_eq!(g.history, limit);
 }
 
+/// Tests run in parallel and some change the limit, so it is per thread in a
+/// test build: a change on one thread must not reach a grid on another.
+#[test]
+fn a_scrollback_limit_set_on_another_thread_leaves_this_threads_grids_alone() {
+    std::thread::spawn(|| set_scrollback_limit(Some(1_000_000))).join().unwrap();
+    let limit = lines_for_bytes(SCROLLBACK_BYTES_DEFAULT, WIDE_COLS);
+    let mut g = Grid::new(WIDE_COLS, 50);
+    feed(&mut g, &"x\r\n".repeat(limit + 100));
+    // Undoes the other thread's change for the rest of the run if the limit is shared again.
+    set_scrollback_limit(None);
+    assert_eq!(g.history, limit);
+}
+
 #[test]
 fn dsr_reply() {
     let mut g = Grid::new(10, 5);

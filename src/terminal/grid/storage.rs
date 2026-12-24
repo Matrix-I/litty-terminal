@@ -14,15 +14,31 @@ pub(super) const MAX_SCROLLBACK: usize = 1_000_000;
 
 /// `scrollback-limit` in bytes (Ghostty semantics). Read when a terminal is
 /// created or resized.
-pub(super) static SCROLLBACK_BYTES: AtomicUsize = AtomicUsize::new(SCROLLBACK_BYTES_DEFAULT);
+#[cfg(not(test))]
+static SCROLLBACK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(SCROLLBACK_BYTES_DEFAULT);
+
+// Per thread in a test build: tests run in parallel, and one that changes the
+// limit must not change it under the others.
+#[cfg(test)]
+thread_local! {
+    static SCROLLBACK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(SCROLLBACK_BYTES_DEFAULT) };
+}
 
 pub fn set_scrollback_limit(bytes: Option<usize>) {
-    SCROLLBACK_BYTES.store(bytes.unwrap_or(SCROLLBACK_BYTES_DEFAULT), Ordering::Relaxed);
+    let bytes = bytes.unwrap_or(SCROLLBACK_BYTES_DEFAULT);
+    #[cfg(not(test))]
+    SCROLLBACK_BYTES.store(bytes, Ordering::Relaxed);
+    #[cfg(test)]
+    SCROLLBACK_BYTES.set(bytes);
 }
 
 /// Scrollback lines for a terminal `cols` wide.
 pub(super) fn scrollback_lines(cols: usize) -> usize {
-    lines_for_bytes(SCROLLBACK_BYTES.load(Ordering::Relaxed), cols)
+    #[cfg(not(test))]
+    let bytes = SCROLLBACK_BYTES.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let bytes = SCROLLBACK_BYTES.get();
+    lines_for_bytes(bytes, cols)
 }
 
 pub(super) fn lines_for_bytes(bytes: usize, cols: usize) -> usize {

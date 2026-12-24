@@ -923,8 +923,7 @@ mod tests {
     }
 
     /// Newline-capable one-char patterns: the full scan against `find`'s char
-    /// chunks, on the same snapshot. The scrollback limit is process-global, so
-    /// run it alone by name.
+    /// chunks, on the same snapshot.
     #[test]
     #[ignore = "measurement: run alone with --release --ignored --nocapture"]
     fn benchmark_find_newline_capable_patterns() {
