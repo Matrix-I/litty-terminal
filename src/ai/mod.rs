@@ -1486,6 +1486,13 @@ mod integration_tests {
             "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  **API key:** `FAKE5horse`\nls end",
             "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  \"API key\": `FAKE5horse`\nls end",
             "Secrets:\n  **API key**: `export TOKEN=FAKE`\n  **password**: `FAKE5horse`\nls end",
+            // A value that looks like a name.
+            "Secrets:\n**API_TOKEN**: `FAKE8xTokenQ9==`\n ls end",
+            "Secrets:\n\n**API key**: `FAKE8xTokenQ9==`\n ls end",
+            "Secrets:\n**API_TOKEN**: `FAKE-token-1=`\n ls end",
+            "Secrets:\n**API_TOKEN**: `FAKE-token-1:`\n ls end",
+            "Secrets:\n\n**API_TOKEN:** `FAKE one FAKEmysecret=`\n ls end",
+            "**password**: `FAKE8xTokenQ9==`\n`tokens`: `FAKE6x`\n ls end",
         ] {
             let command = || json::obj([("command", text.into())]);
             let input = json::obj([("type", "tool_use".into()), ("input", command())]);
@@ -1494,6 +1501,28 @@ mod integration_tests {
                 json::obj([("role", "assistant".into()), ("content", Json::Arr(vec![input]))]),
                 tool_call(&command().encode()),
                 tool_call(&command().encode().replace(r"\u000a", r"\n")),
+            ] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains("ls end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// Arguments are redacted before they are stored. As they came, these are a known limit.
+    #[test]
+    fn compaction_removes_a_value_that_looks_like_a_name() {
+        for text in [
+            "Secrets:\naccess key: `FAKEmysecret123=`\n ls end",
+            "Secrets:\ntoken: str = `FAKE8xTokenQ9=`\n ls end",
+            "Secrets:\nsetenv(\"token\", `FAKE8xTokenQ9=`)\n ls end",
+        ] {
+            let command = |text: &str| json::obj([("command", text.into())]);
+            let input = json::obj([("type", "tool_use".into()), ("input", command(text))]);
+            for message in [
+                json::obj([("role", "assistant".into()), ("content", text.into())]),
+                json::obj([("role", "assistant".into()), ("content", Json::Arr(vec![input]))]),
+                tool_call(&command(&redact::redact(text).0).encode()),
             ] {
                 let sent = compacted_text(message);
                 let first = &sent[..sent.find("turn 0").unwrap()];

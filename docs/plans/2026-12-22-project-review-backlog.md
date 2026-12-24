@@ -390,16 +390,24 @@ was not checked.
   arguments of a tool call lost a value they had hidden before:
   ``  `API_TOKEN`: `export TOKEN=x` `` below `Secrets:`, and a line
   ``  access key: `y` `` under it. The first value was read up to the backtick
-  that opens the second one, and `readable_from` did not see that. The same
-  fault with a bold first name is older; it is fixed too.
+  that opens the second one. Such a value is now replaced together with the
+  code span behind it (`next_code_end`), since that backtick can also be the
+  real end: `` `mytoken==` ``. The same fault with a bold first name is older;
+  it is fixed too.
   Left, in the guide: names in double backticks, in HTML tags or in brackets,
   other characters around the name inside the backticks, `` `NAME` (string): x ``,
-  no blank after the `:` or `=`, values in double backticks, and a value that
-  looks like the next name (`` `API_TOKEN`: mysecret123= ``). Hides less than
-  before, found only in generated text (about 1 in 100,000 in live text and
-  replies, 1 in 25,000 in the arguments of a tool call): unbalanced quotes or
-  backticks, text glued to a code span, and a code span that ends in a name
-  and its colon (``**token**: `x password: ` ``, only in the arguments).
+  `` "`NAME`": x ``, no blank after the `:` or `=`, values in double backticks,
+  and a value that looks like the next name (`` `API_TOKEN`: mysecret123= ``).
+  Hides less than before:
+  - text with unbalanced quotes or backticks, or glued to a code span
+  - a second value that was hidden only by accident, since the wrong name or
+    quote matched: ``- `password`: `my token: x` or cfg[token] = `y` ``, and
+    ``  `API_TOKEN:` `token: x` [access key] = 'y' `` below `Secrets:`
+  - `` `password:` `` and `"API_TOKEN:" x` on the next line, when a chat is
+    compacted; before, x was sent in the live turn already
+  - only in the arguments of a tool call that were not redacted before, which
+    the app does not store: below a heading, a code span that ends in a name or
+    in a value like `mytoken=`, and a name in backticks on the next line
 - [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of

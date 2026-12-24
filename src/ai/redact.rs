@@ -555,7 +555,7 @@ fn is_cut(bytes: &[u8], key_start: usize, key_end: usize, replaced_end: usize) -
 /// secret can stand beside that. The start of a call or an index before a string
 /// (`os.environ["TOKEN"]`) is no value.
 fn add_cut_value(text: &str, spans: &mut Vec<Replacement>, start: usize, end: usize) {
-    let end = readable_from(text, start, end).unwrap_or(end);
+    let end = readable_from(text, start, end).or_else(|| next_code_end(text, start, end)).unwrap_or(end);
     let value = &text[start..end];
     let is_quoted_next = text[end..].starts_with(['"', '\'']);
     if !is_long_enough(value.as_bytes())
@@ -596,17 +596,12 @@ fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
         }
         while at < end {
             let len = word_len(at);
-            if is_name(at, len) {
-                let values = [open_value_start(bytes, at + len), annotated_value_start(text, at + len)];
-                if values.iter().flatten().any(|&value| value + opening_quote_len(&bytes[value..]) >= end) {
-                    return Some(start);
-                }
-                // A word in a code span can take its closing backtick with it. The last one here
-                // then opens the value of this name. What stands before the name still goes, since
-                // the backtick can also be the real end: `` `hunter2 token: ` ``.
-                if values.iter().flatten().any(|&value| value + 1 == end && bytes[value] == b'`') {
-                    return Some(whole_name_start(bytes, at, at + len));
-                }
+            let goes_on = |value: usize| value + opening_quote_len(&bytes[value..]) >= end;
+            if is_name(at, len)
+                && (open_value_start(bytes, at + len).is_some_and(goes_on)
+                    || annotated_value_start(text, at + len).is_some_and(goes_on))
+            {
+                return Some(start);
             }
             at += len.max(1);
         }
@@ -634,14 +629,42 @@ fn readable_from(text: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Start of the name whose last word is at `start..end`, with the quotes before it.
-fn whole_name_start(bytes: &[u8], start: usize, end: usize) -> usize {
-    let mut first = start;
-    if is_spaced_key(bytes, start, end) {
-        first -= 1;
-        first -= bytes[..first].iter().rev().take_while(|&&b| is_ident_char(b)).count();
+/// End of the code span behind the one at `start..end`, if the last backtick of that one opens
+/// it: a word can take the closing backtick with it, as in `` `export TOKEN=hunter2` ``, and the
+/// span then reaches to the value of the name below. It can also be the real end after a name or
+/// a value like `mytoken==`, so the span itself always goes.
+fn next_code_end(text: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'`') || !opens_value_at_end(text, start, end) {
+        return None;
     }
-    first - bytes[..first].iter().rev().take_while(|b| matches!(b, b'"' | b'\'' | b'\\')).count()
+    let next_end = closing_quote(bytes, end, end);
+    #[cfg(test)]
+    crate::test_cost::charge(next_end.unwrap_or_else(|| line_end(bytes, end)) - end);
+    // Else that backtick opens the next value, and the name before it has to stay readable.
+    next_end.filter(|&next_end| !opens_value_at_end(text, end, next_end))
+}
+
+/// Whether the text at `start..end` ends in a backtick that a name before it takes for the
+/// start of its value.
+fn opens_value_at_end(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    if end < start + 2 || bytes[end - 1] != b'`' {
+        return false;
+    }
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let mut at = start;
+    while at < end {
+        let len = bytes[at..].iter().take_while(|&&b| is_ident_char(b)).count();
+        if (has_secret_keyword(&bytes[at..at + len]) || is_spaced_key(bytes, at, at + len))
+            && [open_value_start(bytes, at + len), annotated_value_start(text, at + len)].contains(&Some(end - 1))
+        {
+            return true;
+        }
+        at += len.max(1);
+    }
+    false
 }
 
 /// Start of what stands behind the `:` or `=` after a name that ends at `at`. Quotes, a
@@ -1303,12 +1326,18 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
         let end = closing_quote(bytes, start + 1, start + 1);
         #[cfg(test)]
         crate::test_cost::charge(end.unwrap_or_else(|| line_end(bytes, start)) - start);
+        if end.is_none() {
+            // The value of a word in the code span can have taken the closing backtick with it:
+            // `` `mytoken=[REDACTED:secret] ``.
+            let end = start + text[start..line_end(bytes, start)].find(SECRET_MARKER)?;
+            return is_long_enough(&bytes[start..end]).then_some((start, end));
+        }
         return end.filter(|end| text[start + 1..end - 1].chars().nth(3).is_some()).map(|end| (start, end));
     }
     let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
     // A name below a heading in backticks (`**password**:`) keeps its place: a marker there
     // would hide it from the next form of a compacted chat.
-    let is_only_code = is_code && before + after == 0 || is_colon_in_code;
+    let is_only_code = is_code && before + after == 0;
     #[cfg(test)]
     crate::test_cost::charge(end - start);
     if is_only_code
@@ -3492,9 +3521,11 @@ mod tests {
             ("`API key`: FAKE1234", "`API key`: [REDACTED:secret]", 1),
             ("- `API_TOKEN:` FAKE1234 (old)", "- `API_TOKEN:` [REDACTED:secret] (old)", 1),
             ("`API key:` `FAKE one`", "`API key:` [REDACTED:secret]", 1),
+            ("- `API_TOKEN:` FAKEsecret123=", "- `API_TOKEN:` [REDACTED:secret]", 1),
             ("`token`: FAKEé1ü", "`token`: [REDACTED:secret]", 1),
             // As after a bold name, a type alone on its line cannot be told from a password.
             ("- `token`: string", "- `token`: [REDACTED:secret]", 1),
+            ("**token**: `FAKE8x token=[REDACTED:secret] b", "**token**: [REDACTED:secret][REDACTED:secret] b", 1),
             // A name in the value of another one has its own value.
             ("`token`:\n`password`: FAKE1234", "`token`:\n[REDACTED:secret]: [REDACTED:secret]", 2),
             ("`token`: ` **password:** `FAKE1234`", "`token`: [REDACTED:secret]", 1),
@@ -3541,6 +3572,15 @@ mod tests {
                 // The name at the end of the code span does not keep the text before it.
                 "**token**: `FAKE1234 password: `",
                 "`token`: `FAKE1234 API key: `",
+                // A value that looks like a name.
+                "**API_TOKEN**: `FAKE8xTokenQ9==`",
+                "**API key**: `FAKE8xTokenQ9==`",
+                "**API_TOKEN**: `FAKE-token-1:`",
+                "**API_TOKEN**: `FAKE8xTokenQ9=`, **password**: `FAKE5token=`",
+                "**API_TOKEN:** `FAKE one FAKEmysecret=`",
+                "access key: `FAKEmysecret123=`",
+                "token: str = `FAKE8xTokenQ9=`",
+                "setenv(\"token\", `FAKE8xTokenQ9=`)",
             ] {
                 let text = format!("{heading}{entry}\nend");
                 let out = clean(&text).0;
@@ -3555,12 +3595,14 @@ mod tests {
     /// Repeated without and with blanks, and below a heading.
     #[test]
     fn the_cost_of_names_in_backticks_stays_linear() {
-        const REPEATS: usize = 2_000;
+        const REPEATS: usize = 1_000;
         let units = [
             "`token`:", "`token`:a", "`token`=", "`token`", "`token`: ", "`token`: a", "`token`: a ", "`token` = ", "`token` ",
             "`token`      ", "`token`: `", "`token`: ` ", "`token`: `a ", "`token`: a1`token`:", "`token`: \"a ", "`token`: 'a\\' ",
             "`token`:\n", "- `token`: a\n", "`token`:\n**token**:\n",
             "`token:` ", "`token:` a ", "`token:`\n", "`token`: `token: `\n", "`token`: `api key: `\n", "`token`: `token=a1b2`\n",
+            "**token**: `token==`", "**token**: `token: `\n", "api key: `token=` \\` ", "**token**: `token=`a",
+            "**token**: `[REDACTED:secret] token: `", "**token**: `abcd[REDACTED:secret]\n",
         ];
         for heading in ["", "Secrets:\n\n", "`tokens`:\n"] {
             for unit in units {

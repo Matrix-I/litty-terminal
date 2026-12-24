@@ -62,10 +62,10 @@ Not covered, among others:
 - the value of a name without one of these words, also below a name that has one (`secrets:` and an indented `db: ...`), and the cells of a table
 - a string after a space inside an unquoted value: in `{secrets: {db: "..."}}` only `{db:` is replaced
 - a value in a fenced code block below its name, and one that follows a name in bold or backticks without a space (`**password**:...`)
-- names in double backticks, in HTML tags (`<b>password</b>: ...`) or in brackets (`[password]: ...`), and names in backticks with more text before the `:` (`` `password` (string): ... ``)
+- names in double backticks, in HTML tags (`<b>password</b>: ...`) or in brackets (`[password]: ...`), and names in backticks with more text or a quote before the `:` (`` `password` (string): ... ``, `` "`password`": ... ``)
 - names in backticks with other characters behind them inside the backticks (`` `${API_TOKEN}`: ... ``, `` `API_TOKEN=`: ... ``, `` `token[0]`: ... ``), or with `:=`, `=>`, a dash or a word instead of the `:`
 - after a name in bold or backticks, a value in double backticks, and one of several words in bold (``**`...`**``)
-- after a name in backticks only, a value that holds one of the words above and ends in `=` or `:` (`` `API_TOKEN`: mysecret123= ``), since it looks like the next name
+- after a name in backticks with the `:` behind them, a value without quotes that holds one of the words above and ends in `=` or `:` (`` `API_TOKEN`: mysecret123= ``), since it looks like the next name
 - strings in a call or an index (`token = decode("...")`), and unquoted list items after the first
 - the later lines of a quoted value that spans several lines
 - other names with a space, such as `Token value: ...`, and letters only after `API key:`
@@ -81,7 +81,7 @@ Not covered, among others:
 - a list or a block whose line breaks are a literal `\n` inside a string (`"tokens: [\n  'a'"`)
 - after a bold name, and when a long chat is compacted: text joined to the end of an AWS secret access key by anything but `_`, `-`, `:` or `=` (`<secret>,more`, `<secret>.more`, `<secret>@more`), and a joined word that holds the keyword of a secret name (`<secret>_mytoken1`)
 
-More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, in a list of parameters the type alone on its line (`` - `token`: string ``), and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
+More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, after a name in bold or backticks a type or another single word alone on its line, and anything in backticks (`` - `token`: string ``, `` - `secret`: `string` (required) ``), and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
 Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 
