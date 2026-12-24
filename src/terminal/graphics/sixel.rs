@@ -136,11 +136,9 @@ pub(super) struct SixelCanvas {
     /// Pixels as palette color + 1 (0 = never drawn), `stride` to a row. `u16`
     /// holds all 257 values at half the memory of `u32`.
     px: Vec<u16>,
-    /// Allocated row length: at least `w`, more when growing near the cap.
+    /// Allocated row length and row count, at most [`MAX_PIXELS`] together.
     stride: usize,
-    /// Size counted against [`MAX_PIXELS`].
-    w: usize,
-    h: usize,
+    rows: usize,
     /// Size of the image drawn so far.
     max_w: usize,
     max_h: usize,
@@ -151,8 +149,7 @@ impl SixelCanvas {
         Self {
             px: vec![0; w * h],
             stride: w,
-            w,
-            h,
+            rows: h,
             max_w: w,
             max_h: h,
         }
@@ -172,28 +169,24 @@ impl SixelCanvas {
         if need_w > side || need_h > side {
             return None;
         }
-        if need_w > self.w || need_h > self.h {
-            let mut nw = need_w.max(self.w).max(64).next_power_of_two().min(side).max(need_w);
-            let mut nh = need_h.max(self.h).max(64).next_power_of_two().min(side).max(need_h);
-            let (mut alloc_w, mut alloc_h) = (nw, nh);
-            if nw * nh > MAX_PIXELS {
-                // Geometric growth would overshoot the cap: count the exact size instead.
-                (nw, nh) = (need_w.max(self.w), need_h.max(self.h));
-                if nw * nh > MAX_PIXELS {
-                    return None;
-                }
-                // Allocate past it, splitting the room left under the cap between
-                // both sides: each reallocation at least halves that room, so few
-                // are needed. As `nw * nh` fits the cap, `MAX_PIXELS / nh >= nw`;
-                // so `alloc_w` is between those two, and `alloc_h >= nh`.
-                alloc_w = nw.midpoint((MAX_PIXELS / nh).min(side));
+        // The cap is on the image, not on the padded allocation.
+        let (w, h) = (need_w.max(self.max_w), need_h.max(self.max_h));
+        if w * h > MAX_PIXELS {
+            return None;
+        }
+        if need_w > self.stride || need_h > self.rows {
+            let mut alloc_w = need_w.max(self.stride).max(64).next_power_of_two().min(side);
+            let mut alloc_h = need_h.max(self.rows).max(64).next_power_of_two().min(side);
+            if alloc_w * alloc_h > MAX_PIXELS {
+                // Geometric growth would overshoot the cap. Allocate past the
+                // image, splitting the room left under the cap between both
+                // sides: each reallocation at least halves that room, so few
+                // are needed. As `w * h` fits the cap, `MAX_PIXELS / h >= w`;
+                // so `alloc_w` is between those two, and `alloc_h >= h`.
+                alloc_w = w.midpoint((MAX_PIXELS / h).min(side));
                 alloc_h = (MAX_PIXELS / alloc_w).min(side);
             }
-            if nw > self.stride || nh * self.stride > self.px.len() {
-                self.reallocate(alloc_w, alloc_h);
-            }
-            self.w = nw;
-            self.h = nh;
+            self.reallocate(alloc_w, alloc_h);
         }
         self.max_w = self.max_w.max(need_w);
         self.max_h = self.max_h.max(need_h);
@@ -210,6 +203,7 @@ impl SixelCanvas {
         GROWTHS.set(GROWTHS.get() + 1);
         #[cfg(test)]
         crate::test_cost::charge(stride * rows);
+        debug_assert!(stride * rows <= MAX_PIXELS);
         let mut grown = vec![0u16; stride * rows];
         for y in 0..self.max_h {
             grown[y * stride..y * stride + self.max_w]
@@ -217,6 +211,7 @@ impl SixelCanvas {
         }
         self.px = grown;
         self.stride = stride;
+        self.rows = rows;
     }
 }
 

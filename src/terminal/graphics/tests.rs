@@ -1258,3 +1258,51 @@ fn next_scroll_frees_an_image_orphaned_by_a_placement_cap() {
     store.prune(0);
     assert!(store.image(virtual_only).is_none(), "virtual cap");
 }
+
+#[test]
+fn sixel_without_a_size_hint_is_capped_by_its_own_size() {
+    // Under `MAX_PIXELS`, but over it once padded to powers of two. Each size
+    // grows width first, then height first. On the canvas itself: decoding
+    // would convert over 10 million pixels to RGBA.
+    for (w, h) in [(5000, 2052), (3000, 4098), (4098, 3000), (8192, 2046)] {
+        for width_first in [true, false] {
+            let bands = h / 6;
+            let across = (0..w).map(|x| (x, 0));
+            let down = (0..bands).map(|band| (0, band));
+            let puts: Vec<(usize, usize)> = if width_first {
+                across.chain(down).collect()
+            } else {
+                down.chain(across.map(|(x, _)| (x, bands - 1))).collect()
+            };
+            let mut canvas = SixelCanvas::default();
+            for &(x, band) in &puts {
+                assert!(canvas.put(x, band, 0b1, 1).is_some(), "{w}x{h}: {x},{band} refused");
+            }
+            assert!(puts.iter().all(|&(x, band)| canvas.at(x, band * 6) == 2), "{w}x{h}: pixels lost");
+        }
+    }
+}
+
+#[test]
+fn storing_a_decoded_image_keeps_the_buffer_of_the_job() {
+    // `complete_image` runs under the grid lock: it must not copy the pixels.
+    use crate::terminal::grid::ImageCompletion;
+    let mut grid = crate::terminal::grid::Grid::new(80, 24);
+    grid.defer_images = true;
+    let mut parser = vte::Parser::new();
+    for stream in ["\x1bPq~\x1b\\", "\x1b_Ga=t,i=7,f=32,s=1,v=1;/wAA/w==\x1b\\"] {
+        let mut offset = 0;
+        while offset < stream.len() && grid.image_job.is_none() {
+            offset += grid.feed_bytes(&mut parser, &stream.as_bytes()[offset..]);
+        }
+        let done = grid.image_job.take().expect("an image job").decode();
+        let decoded = match &done {
+            ImageCompletion::Sixel(Some((_, _, rgba))) => rgba.as_ptr(),
+            ImageCompletion::Kitty(_, Ok(KittyPixels::Image(_, _, rgba))) => rgba.as_ptr(),
+            _ => panic!("{stream:?}: no image"),
+        };
+        grid.complete_image(done);
+        let stored = grid.graphics.images.values().any(|img| img.rgba.as_ptr() == decoded);
+        assert!(stored, "{stream:?}: the pixels were copied");
+    }
+}
