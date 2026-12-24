@@ -21,9 +21,11 @@ use linux as imp;
 
 // The cross-platform API, listed by name (never `imp::*`): a function missing
 // on one platform fails that platform's build instead of silently vanishing.
-pub(crate) use imp::{
+pub(crate) use activation::{
     ActivationServer, start_activation, reuse_window,
     NotificationRouter, start_notification_router, notify_pane,
+};
+pub(crate) use imp::{
     startup_is_notification,
 
     capture_startup_activation, activate_app, add_tabbed_window, alert, alert_choice, apply_window_config, beep, caps_lock,
