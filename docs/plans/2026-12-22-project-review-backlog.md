@@ -1028,6 +1028,16 @@ Found in the fixes and reviews of 2026-12-24:
   draws nothing needs its image row and column, which follow from the cells
   to its left (`placeholder_images`), so the timer, asked on every event loop
   pass, would have to walk those runs as the drawing does.
+- [x] **RV-142** (Low, S, run) — text of the AI bridge goes through a vte parser
+  of its own (`ai_display`, `src/app/ai_bridge.rs`), but `Grid` keeps string
+  state for the PTY's parser. With a read of the PTY cut inside a sequence, a
+  held-back `ESC` or an APC was lost, an OSC lost its size limit, timeout and
+  discard, and the rest of a CSI or DCS was printed.
+  Fixed 2026-12-24 (`fix/second-parser`): `Grid::feed_local` sets that state
+  aside while it shows such text and puts it back after; the scroll FPS
+  benchmark uses it too. Left: cursor, pen and modes are still shared, so a
+  colour the PTY has set is reset by the AI text, and new parser state in
+  `Grid` has to be added to `feed_local` by hand.
 
 ## 13. Improvements
 

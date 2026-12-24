@@ -4936,3 +4936,128 @@ fn the_frame_timer_looks_at_the_visible_cells_at_most_once_and_only_when_needed(
     feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,i=7,q=2;/wAA\x1b\\\x1b_Ga=p,U=1,i=7,c=1,r=1,q=2\x1b\\");
     assert_eq!(looked_at(&g), 0, "still image");
 }
+
+/// Feed `stream` cut at every byte with `local` shown in between, and hand the
+/// grid to `check` with the cut.
+fn feed_with_local_text(stream: &[u8], local: &str, mut check: impl FnMut(&Grid, usize)) {
+    for batched in [false, true] {
+        for cut in 0..=stream.len() {
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, &stream[..cut], batched);
+            g.feed_local(local);
+            assert!(screen(&g).concat().contains("Thinking..."), "{local:?} at {cut} of {stream:?}");
+            feed_all(&mut g, &mut p, &stream[cut..], batched);
+            check(&g, cut);
+        }
+    }
+}
+
+/// Text of the AI bridge; what the PTY's parser waits for may not eat its start.
+const LOCAL_TEXTS: [&str; 3] = ["\r\x1b[2KThinking...", "\x1b[2K\rThinking...", "Thinking..."];
+
+#[test]
+fn local_text_leaves_the_sequence_the_pty_is_in_alone() {
+    type Seen = fn(&Grid) -> String;
+    let title: Seen = |g| g.title.clone();
+    let reply: Seen = |g| String::from_utf8_lossy(&g.response).into_owned();
+    let pen: Seen = |g| format!("{:?}", g.cur.pen.fg);
+    let cases: [(&str, &[u8], Seen); 8] = [
+        ("OSC, BEL", b"\x1b]2;title\x07", title),
+        ("OSC, ST", b"\x1b]2;title\x1b\\", title),
+        ("OSC, many fields", b"\x1b]2;a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r\x07", title),
+        ("cancelled OSC", b"\x1b]2;title\x18", title),
+        ("APC", b"\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\", reply),
+        ("DCS", b"\x1bP$qm\x1b\\", reply),
+        ("DCS with a long body", b"\x1bP+q544e;544e;544e\x1b\\", reply),
+        ("CSI", b"\x1b[38;5;196m", pen),
+    ];
+    for (name, sequence, seen) in cases {
+        let mut alone = Grid::new(40, 4);
+        feed_all(&mut alone, &mut vte::Parser::new(), sequence, false);
+        let stream = [sequence, b"\r\nend"].concat();
+        for local in LOCAL_TEXTS {
+            feed_with_local_text(&stream, local, |g, cut| {
+                assert_eq!(seen(g), seen(&alone), "{name} cut at {cut}, {local:?}");
+                if cut <= sequence.len() {
+                    assert_eq!(screen(g).join("|").trim_end_matches('|'), "Thinking...|end", "{name} cut at {cut}, {local:?}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn local_text_inside_a_character_does_not_lose_it() {
+    // Whole, and broken off by ASCII: one replacement character, then the text.
+    for (stream, rest) in [("─".as_bytes(), "─"), (b"\xe2\x94ABCD", "\u{fffd}ABCD")] {
+        for local in LOCAL_TEXTS {
+            feed_with_local_text(stream, local, |g, cut| {
+                if (1..3).contains(&cut) && cut < stream.len() {
+                    assert_eq!(line(g, 0).trim_end(), format!("Thinking...{rest}"), "cut at {cut}, {local:?}");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn unfinished_local_text_does_not_reach_into_the_pty_stream() {
+    for tail in ["\x1b", "\x1b[3", "\x1b]2;local", "\x1b_Gi=1", "\x1bP$q"] {
+        for batched in [false, true] {
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, b"a", batched);
+            g.feed_local(&format!("b{tail}"));
+            feed_all(&mut g, &mut p, b"]cdef", batched);
+            assert_eq!(line(&g, 0).trim_end(), "ab]cdef", "{tail:?}");
+            assert!(g.title.is_empty() && g.response.is_empty(), "{tail:?}");
+        }
+    }
+}
+
+#[test]
+fn the_limits_of_a_string_hold_after_local_text() {
+    let past = || Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+    let filler = vec![b'A'; MAX_OSC_BYTES];
+    for local in LOCAL_TEXTS {
+        for batched in [false, true] {
+            // Size limit of an OSC.
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, b"\x1b]52;c;", batched);
+            g.feed_local(local);
+            feed_all(&mut g, &mut p, &filler, batched);
+            // The discard of its rest outlives local text too.
+            g.feed_local(local);
+            feed_all(&mut g, &mut p, b"QUJD\x07Z", batched);
+            assert_eq!(g.clipboard_request, None, "OSC limit, {local:?}");
+            assert!(screen(&g).concat().ends_with("Thinking...Z"), "OSC limit, {local:?}: {:?}", screen(&g));
+
+            // Timeout of an OSC and of an APC.
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, b"\x1b]2;", batched);
+            g.osc_start = past();
+            g.feed_local(local);
+            feed_all(&mut g, &mut p, &filler[..2048], batched);
+            feed_all(&mut g, &mut p, b"\x07Z", batched);
+            assert_eq!(g.title, "", "OSC timeout, {local:?}");
+            assert_eq!(screen(&g).concat(), "Thinking...Z", "OSC timeout, {local:?}");
+
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, b"\x1b_Ga=q,i=1,s=1,v=1,f=24;", batched);
+            g.apc_start = past();
+            g.feed_local(local);
+            feed_all(&mut g, &mut p, &filler[..2048], batched);
+            feed_all(&mut g, &mut p, b"\x1b\\Z", batched);
+            assert!(g.response.is_empty(), "APC timeout, {local:?}");
+            assert_eq!(screen(&g).concat(), "Thinking...Z", "APC timeout, {local:?}");
+
+            // Size limit of a DCS.
+            let (mut g, mut p) = (Grid::new(40, 4), vte::Parser::new());
+            feed_all(&mut g, &mut p, b"\x1bP+q", batched);
+            g.feed_local(local);
+            feed_all(&mut g, &mut p, &filler[..2048], batched);
+            feed_all(&mut g, &mut p, b"\x1b\\Z", batched);
+            assert!(g.response.is_empty(), "DCS limit, {local:?}");
+            assert_eq!(screen(&g).concat(), "Thinking...Z", "DCS limit, {local:?}");
+        }
+    }
+}

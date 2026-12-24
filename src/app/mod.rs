@@ -428,10 +428,8 @@ impl EventHandler<AppEvent> for App {
             platform::activate_app();
             let pane = s.tabs[s.active].active_pane().unwrap();
             let mut g = pane.grid.lock();
-            let mut parser = vte::Parser::new();
             for line in 0..5000 {
-                let text = format!("{line:05}  Scroll rendering benchmark: alpha beta gamma 0123456789\r\n");
-                for b in text.bytes() { g.feed_byte(&mut parser, b); }
+                g.feed_local(&format!("{line:05}  Scroll rendering benchmark: alpha beta gamma 0123456789\r\n"));
             }
             g.scroll_display(2000);
             drop(g);
