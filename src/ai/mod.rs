@@ -1405,6 +1405,61 @@ mod integration_tests {
         }
     }
 
+    /// The encoded form must not take the line break behind a name, `|` or `[` for the value.
+    #[test]
+    fn compaction_removes_values_on_the_lines_below_in_tool_arguments() {
+        for command in [
+            "token: |\n  string;\n  FAKE1234\nls end",
+            "a: b\n- db_password: >-\n    FAKE one\n\n    FAKE two\nls end",
+            "secret: |2-\r\n  string;\r\n  FAKE1234\r\nls end",
+            "tokens: [\n  \"FAKE one\",\n  \"FAKE two\"\n]\nls end",
+            "tokens = [\n\n'FAKE one',\n'FAKE two']\nls end",
+            "tokens = [\n\"FAKE one\",\n\"FAKE two\"]\nls end",
+            "tokens: [\r\n  \"FAKE one\",\r\n  \"FAKE two\"\r\n]\r\nls end",
+            // Nothing but the line break stands behind the name.
+            "password:\n  FAKE1234\nls end",
+            "password:\n\n  FAKE1234\nls end",
+            "password:\r\n  FAKE1234\r\nls end",
+            "token =\r\n  \"FAKE one\"\r\nls end",
+            "password:\n  FAKE1234 # my token\nls end",
+            // The name below keeps its own value hidden.
+            "password:\r\n  token: str = FAKE1234\r\nls end",
+            "password:\r\n  x,API key: FAKE1234\r\nls end",
+            "password:\r\n  define('token',FAKE1234\r\nls end",
+            "password:\r\n  **token**: FAKE1234\r\nls end",
+            "password:\r\n  FAKE1234 user=bob\r\nls end",
+            "password:\n\n  **`API_TOKEN`**: FAKE1234\nls end",
+            "password:\n\n  \\n**token** = FAKE1234\nls end",
+            "password:\n\n  'cfg['token'] = FAKE1234\nls end",
+            // Behind a quote or on the first line, but not in the value of another name.
+            "echo \"tokens: [\n\t'FAKE one']\"\nls end",
+            "{\"tokens\": [\n  \"FAKE one\"]}\nls end",
+            "x='\npassword: |\n  FAKE1234\n'\nls end",
+            "export TOKEN=\"FAKE1\"\npassword: |\n  FAKE1234\nls end",
+            // In the value of another name, which ends with its line in the decoded text.
+            "export SECRET_YAML=\"password: |\n  FAKE1234\n\"\nls end",
+            "kubectl create secret generic x --from-literal=token=\"password: >-\n  FAKE1234\n\"\nls end",
+            "docker run -e DB_SECRET=\"password: |\n  FAKE horse\n\" img\nls end",
+            "token := \"password: |\n  FAKE1234\n\"\nls end",
+            "{\"token\": \"password: |\n  FAKE1234\n\"}\nls end",
+            "export SECRET_YAML='password: |\n  FAKE1234\n'\nls end",
+            "export SECRET_YAML=\"secret:\n  password: |\n    FAKE1234\n\"\nls end",
+            "export SECRET_YAML=\"secret:\r\n  tokens: [\r\n    FAKE1234,\r\n    x]\"\r\nls end",
+            "SECRET_YAML=\"tokens: [\n  FAKE1234,\n  x]\"\nls end",
+            "SECRET_YAML=\"tokens: [\r\n  'FAKE1234']\"\r\nls end",
+            "SECRET_YAML=\"password:\r\n  FAKE1234\r\n\"\r\nls end",
+            "SECRET_YAML=\"a\tpassword: |\n  FAKE1234\n\"\nls end",
+        ] {
+            let encoded = json::obj([("command", command.into())]).encode();
+            // A provider can write a line break in both ways.
+            for arguments in [encoded.replace(r"\u000a", r"\n").replace(r"\u000d", r"\r"), encoded] {
+                let sent = compacted_text(tool_call(&arguments));
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains("ls end"), "{command}: {first}");
+            }
+        }
+    }
+
     #[test]
     fn compaction_does_not_grow_nested_tool_arguments() {
         // `\u005c` keeps the reply small: each level adds one escape per backslash,
