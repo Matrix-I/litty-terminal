@@ -284,6 +284,91 @@ fn simd_scanners_agree_with_naive_search() {
     }
 }
 
+/// Text and needle letters of the random literal test: few, so partial matches
+/// pile up, with both cases and a two-byte char.
+const LITERAL_ALPHABET: &[&str] = &["a", "a", "a", "A", "b", "é", "É"];
+
+fn letters(rng: &mut Rng, count: usize) -> String {
+    (0..count).map(|_| *rng.pick(LITERAL_ALPHABET)).collect()
+}
+
+/// Every non-overlapping match, left to right, trying each position in turn.
+fn naive_matches(hay: &[u8], needle: &[u8], ci: bool) -> Vec<usize> {
+    let (mut pos, mut found) = (0, Vec::new());
+    while pos + needle.len() <= hay.len() {
+        let window = &hay[pos..pos + needle.len()];
+        if if ci { window.eq_ignore_ascii_case(needle) } else { window == needle } {
+            found.push(pos);
+            pos += needle.len();
+        } else {
+            pos += 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn literal_search_agrees_with_naive_search_on_overlapping_text() {
+    let mut rng = Rng::new(0x5EA2C4);
+    for _ in 0..rounds(3000) {
+        // A needle that repeats a short period, or one letter and then a
+        // tail, in a text made of its near misses: that is what sends the
+        // search to its linear fallback. Most are long enough to be counted.
+        let mut needle = if rng.below(2) == 0 {
+            let period_len = 1 + rng.below(4);
+            letters(&mut rng, period_len).repeat(8 + rng.below(40))
+        } else {
+            letters(&mut rng, 1).repeat(8 + rng.below(80))
+        };
+        let tail_len = rng.below(3);
+        needle.push_str(&letters(&mut rng, tail_len));
+        let first = &needle[..needle.chars().next().map_or(0, char::len_utf8)];
+        let mut hay = String::new();
+        for _ in 0..rng.below(16) {
+            let mut cut = rng.below(needle.len() + 1);
+            while !needle.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            match rng.below(5) {
+                0 => hay.push_str(&needle),
+                1 => hay.push_str(&needle[..cut]),
+                2 => hay.push_str(&needle[..cut].to_ascii_uppercase()),
+                // Shifts the next needle against the run before it.
+                3 => hay.push_str(&first.repeat(1 + rng.below(3))),
+                _ => {
+                    let count = rng.below(20);
+                    hay.push_str(&letters(&mut rng, count));
+                }
+            }
+        }
+        for ci in [false, true] {
+            // Only ASCII needles fold in the literal engine.
+            let needle = if ci { needle.replace(['é', 'É'], "B") } else { needle.clone() };
+            let expected = naive_matches(hay.as_bytes(), needle.as_bytes(), ci);
+            let re = Regex::with_options(&needle, ci, false).unwrap();
+            let found: Vec<usize> = re.find_iter(&hay).map(|m| m.start()).collect();
+            assert_eq!(found, expected, "ci={ci} needle={needle:?} hay={hay:?}");
+        }
+    }
+}
+
+#[test]
+fn literal_search_work_is_linear_on_near_misses() {
+    // Every position passes the two probe bytes and fails only at the last
+    // one, so verifying each in turn costs text times needle.
+    for ci in [false, true] {
+        for (needle_len, text_len) in [(1_000, 100_000), (4_000, 400_000)] {
+            let needle = "a".repeat(needle_len);
+            let text = format!("{}b", "a".repeat(needle_len - 1)).repeat(text_len / needle_len);
+            let re = Regex::with_options(&needle, ci, false).unwrap();
+            let (found, work) = crate::test_cost::measure(|| re.find_iter(&text).count());
+            assert_eq!(found, 0);
+            let bound = 16 * (text_len + needle_len) as u64;
+            assert!(work <= bound, "ci={ci} needle={needle_len}: {work} units, over {bound}");
+        }
+    }
+}
+
 #[test]
 fn unanchored_scan_is_linear_on_failing_patterns() {
     // A per-start-position retry is quadratic here (~5e9 steps); a single pass is not.

@@ -383,13 +383,23 @@ Take these when working nearby.
   (the exec wait); a click on a path (`src/platform/process.rs`); `+reuse`
   from a dead directory; on macOS, AppKit's `stat` of the window's document
   path if the mount dies after the probe confirmed it.
-- [ ] **RV-110** (Low, S, run) — what the review of RV-39 left, all on a slow
+- [x] **RV-110** (Low, S, run) — what the review of RV-39 left, all on a slow
   but living mount: a split loses the directory the OS gave when the check
   after it takes over 100 ms (`resolve_cwd`, `src/tab.rs`: skip the check for
   `os_cwd`); the macOS document icon can stay away or blink when a check takes
   over 5 ms (`src/app/window.rs`: ask once per refresh); a click on a link can
   wait twice (`src/app/window_event.rs`: ask for the directory only for a
   relative path).
+  Fixed 2026-12-24 (`fix/slow-mount-rest`). What is left is RV-117.
+- [ ] **RV-117** (Low, S, run) — what the review of RV-110 left on a slow
+  mount: with the inspector open the document icon still never comes, because
+  the inspector's question takes the late answer (`src/app/inspector.rs:14`:
+  read `cached_cwd`; a hover over a relative path does the same); a split still
+  waits 100 ms for a check that cannot change its result, and a second split
+  or one right after a refresh gets no OS directory (`os_cwd`, `src/tab.rs`:
+  do not check); a new tab without an OSC 7 report loses it to a slow check. A
+  split from a program in a dead directory can now hold the UI for about 2 s,
+  as a new tab there does. No test covers the call in `window_event.rs`.
 - [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
 - [ ] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,
@@ -539,11 +549,17 @@ Found while fixing RV-70:
   the find pacing (`last_cost`).
   Fixed: patterns over 65,536 chars are refused, and compile time counts in
   the pacing. What is left is RV-111.
-- [ ] **RV-111** (Low, S, run) — a plain substring search is quadratic on made-up
+- [x] **RV-111** (Low, S, run) — a plain substring search is quadratic on made-up
   text: 65,536 times `a` on runs one char shorter takes 0.57 s on 1 MiB, and
   1.15 s case-insensitive, as an all-lowercase query is; 1,024 times `a` takes
   14 ms case-sensitive (`src/terminal/regex_lite/simd.rs`). Found while fixing
   RV-83, whose limit bounds it.
+  Fixed 2026-12-24 (`fix/search-cost`): for needles over 32 bytes, once failed
+  candidates outweigh the text read, Knuth-Morris-Pratt reads the rest. Release
+  build, 65,536 times `a` on 1 MiB: 0.59 s and 1.13 s to 1.2 and 1.4 ms. Left:
+  needles up to 32 bytes still verify every candidate (at most 32 bytes per
+  text byte). Case-insensitive non-ASCII and regex patterns use the NFA, linear
+  in text times instructions (at most 2,048), not text plus needle.
 
 Found while fixing RV-67, RV-68 and RV-84:
 
