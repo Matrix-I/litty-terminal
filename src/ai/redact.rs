@@ -455,6 +455,7 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
             if is_marker || has_secret_keyword(&bytes[key_start..key_end]) {
                 let first_unread = read_end.max(if is_marker { marker_resume } else { resume });
                 let resume = if is_marker { &mut marker_resume } else { &mut resume };
+                let replaced_end = spans.last().map_or(0, |&(_, end, _)| end);
                 let mut replace = |start: usize, end: usize, name: Option<NameSpan>| {
                     let last_copy = spans.last().map_or(0, |&(_, end, _)| end);
                     // Rule 6 does not see a key id that goes with the value.
@@ -483,6 +484,7 @@ fn redact_assignments(text: &str) -> Option<(String, usize)> {
                     let (plain_end, full_end) = unquoted_name_value_ends(text, start);
                     if let Some(end) = full_end
                         && !is_replaced(&text[start..end])
+                        && !opens_lines_below(bytes, (key_start, key_end), replaced_end, start, end)
                     {
                         replace(start, end, name);
                     }
@@ -1290,16 +1292,92 @@ fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
 /// are separated by `\n`, `\u000a` or, encoded twice, `\\n`. A tab counts too. As this
 /// can also be a real backslash, the readings of the regex do not stop here.
 fn is_line_break(bytes: &[u8], at: usize) -> bool {
+    line_break_len(bytes, at).is_some()
+}
+
+fn line_break_len(bytes: &[u8], at: usize) -> Option<usize> {
     const CODES: [&[u8]; 6] = [b"n", b"r", b"t", b"u000a", b"u000d", b"u0009"];
-    match bytes[at] {
-        b'\n' => true,
+    match bytes.get(at)? {
+        b'\n' => Some(1),
         // Only at the first backslash, so that a long run of them is read once.
         b'\\' if at == 0 || bytes[at - 1] != b'\\' => {
             let run = bytes[at..].iter().take_while(|&&b| b == b'\\').count();
-            CODES.iter().any(|code| bytes[at + run..].starts_with(code))
+            CODES.iter().find(|code| bytes[at + run..].starts_with(code)).map(|code| run + code.len())
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// Whether `bytes[start..end]`, the value of `name`, is only the start of a YAML block or of
+/// a list, or nothing, before encoded line breaks: `|\\n`, `[\\n`, `\\u000a`. In the encoded
+/// form of a chat the real value stands on the lines below. A marker here would hide from
+/// the decoded text, which is redacted next, that there is one. The backslashes of a quote
+/// can follow.
+fn opens_lines_below(bytes: &[u8], name: NameSpan, replaced_end: usize, start: usize, end: usize) -> bool {
+    // Of a line break in the arguments of a tool call. One with fewer or more backslashes was
+    // typed, and stays as it is in the decoded text.
+    const DEPTH: usize = 2;
+    let value = &bytes[start..end];
+    let opener_len = match value {
+        [b'[', ..] => 1,
+        [b'|' | b'>', options @ ..] => {
+            1 + options.iter().take_while(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit()).count()
+        }
+        _ => 0,
+    };
+    let is_typed = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'\\').count() != DEPTH;
+    let Some(first_break) = new_line_len(value, opener_len) else { return false };
+    let mut at = opener_len + first_break;
+    while let Some(len) = line_break_len(value, at) {
+        at += len;
+    }
+    #[cfg(test)]
+    crate::test_cost::charge(at);
+    // Up to a line break that was not typed.
+    let line_below = || {
+        let is_end = |&at: &usize| bytes[at] == b'\n' || new_line_len(bytes, at).is_some() && !is_typed(at);
+        &bytes[end..(end..bytes.len()).find(is_end).unwrap_or(bytes.len())]
+    };
+    !is_typed(start + opener_len)
+        && value[at..].iter().all(|&b| b == b'\\')
+        && (opener_len > 0 || !names_a_value(line_below()))
+        && is_first_value(bytes, name, replaced_end)
+}
+
+/// Whether the name at `key_start..key_end` cannot be in the value of another one, which
+/// ends with the line in the decoded text and would leave the lines below:
+/// `TOKEN="password: |\\n`. No secret name with a value stands before it on its line, and
+/// no replacement, which ends at `replaced_end`, has joined that line to the one above.
+fn is_first_value(bytes: &[u8], (key_start, key_end): NameSpan, replaced_end: usize) -> bool {
+    // The last letter of the line break can be read as the first one of the name.
+    let line_start = |at: usize| new_line_len(bytes, at).map(|len| at + len).filter(|&end| end <= key_end);
+    let start = (0..key_start).rev().find_map(line_start).unwrap_or(0);
+    (start == 0 || replaced_end < start) && !names_a_value(&bytes[start.min(key_start)..key_start])
+}
+
+/// [`line_break_len`] without tabs.
+fn new_line_len(bytes: &[u8], at: usize) -> Option<usize> {
+    line_break_len(bytes, at).filter(|len| !matches!(bytes[at + len - 1], b't' | b'9'))
+}
+
+/// Whether a secret name with a value stands on `line`. A name above it would take that name
+/// for its value, and the value of it would be left.
+fn names_a_value(line: &[u8]) -> bool {
+    #[cfg(test)]
+    crate::test_cost::charge(line.len());
+    let mut at = 0;
+    while at < line.len() {
+        let len = line[at..].iter().take_while(|&&b| is_ident_char(b)).count();
+        let word = &line[at..at + len];
+        let is_name = has_secret_keyword(word) || word.eq_ignore_ascii_case(b"key");
+        at += len.max(1);
+        // Quotes, a bracket and the marks of Markdown can stand before the separator.
+        let after = || line[at..].iter().find(|b| !matches!(b, b' ' | b'"' | b'\'' | b'\\' | b']' | b'*' | b'`'));
+        if is_name && matches!(after(), Some(b':' | b'=' | b',')) {
+            return true;
+        }
+    }
+    false
 }
 
 fn line_end(bytes: &[u8], start: usize) -> usize {
@@ -3271,6 +3349,10 @@ mod tests {
         ] {
             assert!(!clean(text).0.contains("correcthorse"), "{text} -> {}", clean(text).0);
         }
+        // Without a line break it opens no block.
+        check(&[("password=>2345", "password=[REDACTED:secret]", 1)]);
+        // Nor with one that was typed, since the text is not redacted in another form.
+        check(&[(r#"token: \r\n = "FAKE1 x""#, "token: [REDACTED:secret] = [REDACTED:secret]", 2)]);
         // A block of YAML is text, whatever it looks like.
         for block in ["|\n  string;", ">\n  Option<String>"] {
             assert_eq!(clean(&format!("token: {block}")).1, 1, "{block}");
@@ -3411,12 +3493,19 @@ mod tests {
             "token: [a; ",
             "API key: abcd1234token:",
             "cfg['token'] = abcd1234,token:",
+            r"token:\\n\\n",
+            r"token:\\r\\n  a token",
+            r"a token: |\\u000a",
+            r"token: |\\t ",
+            r"a 'token' [ token: [\\n",
             "AKIAIOSFODNN7EXAMPLE a=",
             "token=AKIAIOSFODNN7EXAMPLE,password: a:",
             "API key: \"AKIAIOSFODNN7EXAMPLE\" token: ",
             "a = AKIAIOSFODNN7EXAMPLE",
             "token=\"AKIAIOSFODNN7EXAMPLE a\" ",
             r"AKIAIOSFODNN7EXAMPLE%3A\",
+            r"token: |\n",
+            r"token: [\n\n",
         ];
         for unit in unit_costs {
             let cost = |repeats: usize| {

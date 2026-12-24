@@ -377,6 +377,22 @@ was not checked.
   fenced code block below its name, and one joined to a bold name
   (`**password**:...`). The test covers the merge in `redact_whole`; for the one
   in `redact_texts` a random search of 500,000 commands found no difference.
+- [x] **RV-125** (Low, S, run) — a YAML block in the arguments of a tool call is
+  sent when a chat is compacted: `token: |` and the value on the lines below. The
+  pass over the encoded text takes `|` and the encoded line break for the value,
+  so the decoded text no longer shows a block. The same for `>` and for a list
+  that starts with `[` at the end of a line, and for a value below `name:` after
+  an empty line, with CRLF or with `\u000a`. Older than RV-104.
+  Fixed 2026-12-24 (`fix/redact-compact`): that pass leaves such a start to the
+  decoded text, but not behind a secret name with a value on the same line
+  (`TOKEN="password: |`), whose value ends with that line, nor when the line
+  break above was replaced too. Left, in the guide: a value below `name:` in
+  those three cases when its line also holds such a name. Hides less than before,
+  found only in generated text: a string in triple quotes, or a line break typed
+  as `\n`, near a second name in a block or below a name; a line below a name that
+  starts with `=` or has a tab before its `:`; a second name joined to the value
+  before it; and a name on a line below an AWS key id with joined text that opens
+  the quoted value of another name (`TOKEN="AKIA...:x`, `password: |`).
 
 ## 9. Performance guards
 
