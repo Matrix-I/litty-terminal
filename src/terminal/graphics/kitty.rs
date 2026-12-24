@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::animation::{BaseFrame, ComposedFrame};
 use super::store::Store;
 use super::{MAX_PIXELS, MAX_SIDE, STORE_LIMIT};
+use crate::terminal::base64;
 
 /// The `key=value` control data of a Kitty graphics command.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -326,7 +327,7 @@ pub(crate) fn decode_kitty(c: &KittyCommand, payload: &[u8]) -> Result<(u32, u32
             return Err("EINVAL:bad image size".into());
         }
     }
-    let data = base64_decode(payload).ok_or("EINVAL:bad base64")?;
+    let data = base64::decode(payload).ok_or("EINVAL:bad base64")?;
     decode_kitty_pixels(c, data)
 }
 
@@ -376,28 +377,4 @@ pub(super) fn compose_pixel(dst: &mut [u8], src: &[u8], replace: bool) {
         }
     }
     dst[3] = out_a as u8;
-}
-
-/// Standard base64 (padding optional, whitespace ignored).
-pub(super) fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0);
-    for &b in s {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }

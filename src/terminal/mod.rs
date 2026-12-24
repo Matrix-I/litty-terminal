@@ -4,6 +4,7 @@
 //! Layer rule (enforced by the `layering_tests` module): nothing in here uses a
 //! crate module outside `terminal`.
 
+pub(crate) mod base64;
 pub(crate) mod bidi;
 pub(crate) mod graphics;
 pub(crate) mod grid;
