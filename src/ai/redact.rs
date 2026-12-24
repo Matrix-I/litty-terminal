@@ -785,8 +785,10 @@ fn replaced_name_start(text: &str, start: usize, end: usize) -> Option<usize> {
         #[cfg(test)]
         crate::test_cost::charge(len + 1);
         if has_secret_keyword(&bytes[at..at + len])
-            && separated_value_start(bytes, at + len).is_some_and(|(value, _)| {
-                marker_len(&text[value..]).is_some() && !text[value..].starts_with(CODE_MARKER)
+            && separated_value_start(bytes, at + len).is_some_and(|(value, is_loose)| {
+                // With `:=` or `=>` after a blank, all of the word can be the secret.
+                let is_apart = at == start && is_loose && bytes[at + len].is_ascii_whitespace();
+                !is_apart && marker_len(&text[value..]).is_some() && !text[value..].starts_with(CODE_MARKER)
             })
         {
             return Some(at);
@@ -808,25 +810,67 @@ fn other_value(text: &str, key_start: usize, start: usize) -> Option<(usize, usi
             long_value(text, key_start, start, true).map(|(first, end, _)| (first, end))
         }
         _ => {
+            if let Some(end) = joined_secret_end(text, start) {
+                return Some((start, end));
+            }
             let bare = &text[start..parse_assignment_value(text, start)?];
             let len = bare.find("[REDACTED:").unwrap_or(bare.len());
             let end = start + len;
-            // What rule 6 took is a part of the word, and made it look generated. The prefix
-            // of a string that is gone is shorter.
-            let is_joined = len > 3
-                && bare[len..].starts_with(SECRET_MARKER)
-                && !bare[..len].contains(['(', '[', '{', '$'])
-                && !(start..end).any(|at| is_line_break(bytes, at))
-                && replaced_name_start(text, start, end).is_none();
-            if is_joined {
-                return Some((start, end));
-            }
             let value_end = generated_value_end(&text[..end], start)?;
             // Code in a secret is a part of it.
             let code = if value_end == end && text[end..].starts_with(CODE_MARKER) { marker_len(&text[end..]) } else { None };
             Some((start, value_end + code.unwrap_or(0)))
         }
     }
+}
+
+/// End of the bare value at `start` if more text is joined to a secret that another rule
+/// removed from it: `hunter2:<secret>`, `<secret>_hunter2`. That text is a part of the
+/// secret, but alone it would look like a word of prose or code.
+fn joined_secret_end(text: &str, start: usize) -> Option<usize> {
+    const BRACKETS: [char; 4] = ['(', '[', '{', '$'];
+    let is_joined = |c: char| c.is_ascii_alphanumeric();
+    let bytes = text.as_bytes();
+    let word_end = parse_assignment_value(text, start)?;
+    #[cfg(test)]
+    crate::test_cost::charge(word_end - start);
+    let secret = start + text[start..word_end].find(SECRET_MARKER)?;
+    let before = &text[start..secret];
+    // The marker is an argument, stands on another line or is the value of a name.
+    if before.contains(BRACKETS)
+        || (start..secret).any(|at| is_line_break(bytes, at))
+        || replaced_name_start(text, start, secret).is_some()
+    {
+        return None;
+    }
+    let secret_end = secret + SECRET_MARKER.len();
+    // Not after a comma or a bracket: the marker can also be a string in a list or a call.
+    if matches!(bytes.get(secret_end), Some(b'_' | b'-' | b':' | b'=')) {
+        let line_end = (secret_end..word_end).find(|&at| is_line_break(bytes, at)).unwrap_or(word_end);
+        // A name that starts here still has to show its value.
+        let after_end = secret_name_start(bytes, secret_end, line_end).unwrap_or(line_end);
+        let after = text[secret_end..after_end].trim_end_matches(['\\', ',', ';', ')', ']', '}']);
+        if after.contains(is_joined) && !after.contains(BRACKETS) {
+            return Some(secret_end + after.len());
+        }
+    }
+    // The prefix of a string that was removed stands right before it: `Rb"..."`, `r#"..."`.
+    let is_prefix = before.len() <= 3 && before.ends_with(|c| is_joined(c) || c == '#');
+    (!is_prefix).then_some(secret_end)
+}
+
+/// Start of the first word in `bytes[start..end]` that holds the keyword of a secret name,
+/// or of the last one if it starts a name with a space (`API key`).
+fn secret_name_start(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let is_keyword = |at: &usize| {
+        let rest = &bytes[*at..end];
+        SECRET_KEYWORDS.iter().any(|word| rest.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word)))
+    };
+    let is_spaced = bytes.len() >= end + 4 && is_spaced_key(bytes, end + 1, end + 4);
+    let keyword = (start..end).find(is_keyword).or(is_spaced.then_some(end))?;
+    Some((start..keyword).rev().find(|&at| !is_word_byte(bytes[at])).map_or(start, |at| at + 1))
 }
 
 /// Whether `value`, which looks like a path, starts with an AWS secret access key and
@@ -1057,8 +1101,12 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize) -> Option
     #[cfg(test)]
     crate::test_cost::charge(after - start);
     let is_alone = after == bytes.len() || bytes[after] == b'\r' || is_line_break(bytes, after);
-    (has_digit || is_alone).then_some((start, end))
+    if has_digit || is_alone { Some((start, end)) } else { joined_secret_end(text, start).map(|end| (start, end)) }
 }
+
+const SECRET_KEYWORDS: [&[u8]; 10] = [
+    b"password", b"passwd", b"secret", b"token", b"apikey", b"api_key", b"api-key", b"accesskey", b"access_key", b"access-key",
+];
 
 fn has_secret_keyword(ident: &[u8]) -> bool {
     let mut lower = [0u8; 128];
@@ -1067,7 +1115,7 @@ fn has_secret_keyword(ident: &[u8]) -> bool {
         *dst = src.to_ascii_lowercase();
     }
     let s = &lower[..len];
-    for kw in [b"password".as_slice(), b"passwd", b"secret", b"token", b"apikey", b"api_key", b"api-key", b"accesskey", b"access_key", b"access-key"] {
+    for kw in SECRET_KEYWORDS {
         if find_literal_cs(s, kw).is_some() {
             return true;
         }
@@ -1401,7 +1449,11 @@ fn long_value(text: &str, key_start: usize, start: usize, is_loose: bool) -> Opt
         }));
     }
     let end = match opening_quote_len(&bytes[start..]) {
-        0 if is_loose => generated_value_end(text, start)?,
+        0 if is_loose => match joined_secret_end(text, start) {
+            // A name in it can have a longer value, so names are still looked for there.
+            Some(end) => return Some((start, end, start)),
+            None => generated_value_end(text, start)?,
+        },
         0 => return bare_value_end(text, start).map(|(end, read_end)| (start, end, read_end)),
         quote => quoted_string_end(text, start, quote == 2)?,
     };
@@ -3208,6 +3260,7 @@ mod tests {
             "aws_token=KEY;secret= hunter2=SECRET40",
             r#"API key: "x KEY", token: """hunter2: SECRET40 hunter2""""#,
             r#"API key: "x KEY", token: """SECRET40 hunter2""""#,
+            r#"API key: "KEY x", token: """SECRET40 hunter2""""#,
             // Rule 7 sees only what is in front of the marker.
             "$config['password'] = hunter:SECRET40 id=KEY",
             "API key: hunter:SECRET40 aws_access_key_id=KEY",
@@ -3227,6 +3280,48 @@ mod tests {
             ("API key: password=FAKE", "API key: password=[REDACTED:secret]", 1),
             ("cfg['token'] = load(token=FAKE", "cfg['token'] = load(token=[REDACTED:secret]", 1),
         ]);
+    }
+
+    /// Another form of the text was redacted first, as in a compaction.
+    #[test]
+    fn text_joined_to_a_removed_secret_is_replaced_with_it() {
+        for (text, expected) in [
+            (r#"{"password": correcthorse,<R>, "id": 1}"#, r#"{"password": <R>, "id": 1}"#),
+            (r#"{"id": 1, "secret": <R>_hunter2x}"#, r#"{"id": 1, "secret": <R>}"#),
+            ("**password:** correcthorse:<R> id=1", "**password:** <R> id=1"),
+            ("token := correcthorse:<R> x", "token := <R> x"),
+            ("cfg['token'] = ab:<R> x", "cfg['token'] = <R> x"),
+            ("cfg['token'] = correcthorse<R> x", "cfg['token'] = <R> x"),
+            ("cfg['token'] = <R>-correcthorse, x", "cfg['token'] = <R>, x"),
+            ("cfg['token'] = ab=<R>:correcthorse x", "cfg['token'] = <R> x"),
+            // Up to a name, which keeps its own value hidden.
+            ("cfg['token'] = <R>-hunter2-token: x", "cfg['token'] = <R>token: x"),
+            ("cfg['token'] = <R>-hunter2-api-key: x", "cfg['token'] = <R>api-key: x"),
+            ("cfg['token'] = <R>-hunter2-API key: FAKE2345", "cfg['token'] = <R>API key: <R>"),
+            // A name with `:=` or `=>` behind the word is a part of it.
+            ("**password:** hunter2_token := swordfish<R>", "**password:** <R> := <R>"),
+            ("password: str = hunter2_token => swordfish,<R>", "password: str = <R> => <R>"),
+            (r#""secret":token=hunter2<R>}'swordfish'"#, r#""secret":<R>"#),
+            ("password: str = <R>=correcthorse x", "password: str = <R> x"),
+            // No part of the secret.
+            ("cfg['token'] = decode(<R>) x", "cfg['token'] = decode(<R>) x"),
+            ("cfg['token'] = $prefix:<R> x", "cfg['token'] = $prefix:<R> x"),
+            ("cfg['token'] = <R>.trim() x", "cfg['token'] = <R>.trim() x"),
+            ("cfg['token'] = <R>:f(x) y", "cfg['token'] = <R>:f(x) y"),
+            ("setenv('token',<R>,true) x", "setenv('token',<R>,true) x"),
+            (r"cfg['token'] = load\ncurl:<R> x", r"cfg['token'] = load\ncurl:<R> x"),
+            (r"cfg['token'] = <R>:\ncurl x", r"cfg['token'] = <R>:\ncurl x"),
+            ("cfg['token'] = Rb<R> x", "cfg['token'] = Rb<R> x"),
+            ("cfg['token'] = &<R> x", "cfg['token'] = &<R> x"),
+            ("cfg['token'] = é:<R> x", "cfg['token'] = <R> x"),
+            ("cfg['token'] = r#<R># x", "cfg['token'] = r#<R># x"),
+            // A name behind it keeps its own value hidden.
+            ("cfg['token'] = <R>:API key: FAKE2345", "cfg['token'] = <R>:API key: <R>"),
+            ("cfg['token'] = <R>:token: str = FAKE2345", "cfg['token'] = <R>:token: str = <R>"),
+        ] {
+            let with_marker = |text: &str| text.replace("<R>", SECRET_MARKER);
+            assert_eq!(clean(&with_marker(text)).0, with_marker(expected), "{text}");
+        }
     }
 
     #[test]
@@ -3394,6 +3489,7 @@ mod tests {
             ("**Password:** Xtoken_count=12345 (old)", "**Password:** [REDACTED:secret] (old)", 1),
             ("password: str = FAKE0123token_count:12345", "password: str = [REDACTED:secret]", 1),
             ("API key: FAKE0123token_count:12345 x", "API key: [REDACTED:secret] x", 1),
+            (r"API key: FAKE0123\ntoken_count:12345 x", r"API key: [REDACTED:secret]\ntoken_count:12345 x", 1),
         ]);
     }
 
@@ -3506,6 +3602,8 @@ mod tests {
             r"AKIAIOSFODNN7EXAMPLE%3A\",
             r"token: |\n",
             r"token: [\n\n",
+            "cfg['token'] = a:[REDACTED:secret]_a,token:",
+            "cfg['token'] = a:[REDACTED:secret]_a ",
         ];
         for unit in unit_costs {
             let cost = |repeats: usize| {
@@ -3515,6 +3613,15 @@ mod tests {
             };
             let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
             assert!(once > 0 && twice <= 2 * once + 200, "{unit:?}: {once}, then {twice}");
+        }
+        // One start, and a long run behind it.
+        for unit in ["-", "-a", "-a.", "_a", ":a", "=a,"] {
+            let cost = |repeats: usize| {
+                let text = format!("cfg['token'] = {SECRET_MARKER}{}", unit.repeat(repeats));
+                crate::test_cost::measure(|| redact(&text).1).1
+            };
+            let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+            assert!(once > REPEATS as u64 && twice <= 2 * once + 200, "{unit:?}: {once}, then {twice}");
         }
     }
 }

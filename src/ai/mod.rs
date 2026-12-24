@@ -1460,6 +1460,22 @@ mod integration_tests {
         }
     }
 
+    /// The encoded form loses the AWS secret first, and the decoded text then shows the rest.
+    #[test]
+    fn compaction_removes_text_joined_to_an_aws_secret_in_tool_arguments() {
+        for command in [
+            r#"{"password": FAKEhorse,SECRET40, "id": "KEY"} ls end"#,
+            r#"{"id": "KEY", "secret": SECRET40_FAKE2x} ls end"#,
+            "**password:** FAKEhorse:SECRET40 id=KEY ls end",
+        ] {
+            let secret = "/fakeSecret0".repeat(4);
+            let command = command.replace("KEY", "AKIAIOSFODNN7EXAMPLE").replace("SECRET40", &secret[..40]);
+            let sent = compacted_text(tool_call(&json::obj([("command", command.as_str().into())]).encode()));
+            let first = &sent[..sent.find("turn 0").unwrap()];
+            assert!(!first.contains("FAKE") && !first.contains("fakeSecret") && first.contains("ls end"), "{first}");
+        }
+    }
+
     #[test]
     fn compaction_does_not_grow_nested_tool_arguments() {
         // `\u005c` keeps the reply small: each level adds one escape per backslash,

@@ -72,6 +72,7 @@ Not covered, among others:
 - a name and its value in separate blocks of a reply
 - when a long chat is compacted, in the arguments of a tool call: a value on a line below its name (`password:` and the value under it), if that line also holds a secret name with a value of its own (`FAKE token=...`) and an empty line, a carriage return or a line break written as `\u000a` stands between the two
 - a list or a block whose line breaks are a literal `\n` inside a string (`"tokens: [\n  'a'"`)
+- after a bold name, and when a long chat is compacted: text joined to the end of an AWS secret access key by anything but `_`, `-`, `:` or `=` (`<secret>,more`, `<secret>.more`, `<secret>@more`), and a joined word that holds the keyword of a secret name (`<secret>_mytoken1`)
 
 More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
