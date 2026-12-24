@@ -126,6 +126,16 @@ was not checked.
   interrupted an OSC; `ESC ]` that interrupted an APC
   (`feed_byte`, `src/terminal/grid/mod.rs`).
   Fixed 2026-12-24 (`fix/osc-escape`); nothing left.
+- [x] **RV-123** (Low, S, code) — an APC cancelled by clearing the screen, by
+  the 5 s timeout or by the 64 MiB limit is forgotten, so what is left of it
+  is printed as text (`feed_byte`, `src/terminal/grid/mod.rs`;
+  `clear_screen_and_history`, `viewport.rs`).
+  Fixed 2026-12-24 (`fix/apc-tail`). The rest is dropped up to `ESC`, CAN or
+  SUB, as for an OSC, and so is the chunked transfer. Clearing the screen
+  again ends the discard, of an APC or an OSC. Left: after a stall, output
+  before the first `ESC` or clear is dropped; an OSC is only discarded once
+  the timeout or limit has been seen, at every 1024th byte; clearing between
+  two chunks keeps the transfer.
 
 ## 3. Linux shader drift
 
@@ -633,8 +643,7 @@ Found while fixing RV-67, RV-68 and RV-84:
   whatever shell runs, and the alert says why. The file a symlink leads to is
   judged as well, also for the default files, and refused when it names only
   another shell, whatever the link is called. Left: a file whose path names no
-  shell counts as the running shell's own; an unreadable `$HISTFILE` under
-  ksh93 or mksh is reported as "Not found" and not as an error.
+  shell counts as the running shell's own. The unreadable `$HISTFILE` is RV-121.
 - [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
@@ -651,6 +660,30 @@ Found while fixing RV-67, RV-68 and RV-84:
   loses the report, also a notice that had already come. A notice counts as seen
   when a single character of it shows beside the inspector (80 columns by 15
   rows).
+- [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
+  changes what is selected: the selection was an index, so Shift+Delete,
+  Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,
+  `src/app/history_ui.rs`). Opening the popup shows the old list and asks for
+  the reload, so it happened when another shell had saved a command since.
+  Fixed 2026-12-24 (`fix/history-select`): the selection follows the entry. After
+  a reload, run, insert, delete and clicks on results wait until a frame has
+  shown the new list; if the entry is gone, the one in its place is selected.
+  Deleting at the end of a scrolled list could also leave the selection above
+  the rows drawn. A double click across a reload runs only the command its first
+  click selected. Left: making the window lower does not scroll to the selection.
+  After a reload, a frame counts as having shown the list also when the inspector
+  covers the selected row in a short window.
+- [x] **RV-121** (Low, S, run) — a default history file that links to another
+  shell's gave "Another history file still has deleted commands", and "Not found"
+  when it could not be read; so did an unreadable `$HISTFILE` under ksh93 or
+  mksh (`active_shell_history_files`, `src/terminal/history.rs`).
+  Fixed 2026-12-24 (`fix/history-select`): the link has its own notice, and what
+  cannot be read is an error. Such files are still never edited. Left: a custom
+  `$HISTFILE` that links to another shell's keeps the general notice.
+- [x] **RV-122** (Low, S, run) — a deletion removed the blanks around `$HISTFILE`,
+  reading did not. bash, zsh and ksh93 keep them, so the deletion could edit a
+  file the shell does not use (`active_shell_history_files`).
+  Fixed 2026-12-24 (`fix/history-select`): the name is used as it is.
 
 Found while doing group 13:
 
@@ -659,7 +692,7 @@ Found while doing group 13:
   thread (`src/terminal/regex_lite/mod.rs:162`, `src/terminal/search.rs:358`).
   Merged 2026-12-23 (#234): 6 s became 3 ms. Texts past a 16 MiB budget (about
   19 MB for this pattern) are still quadratic.
-- [ ] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
+- [x] **RV-96** (unknown, macOS, run) — about 215 MB of GPU memory sometimes
   stays after many images are deleted and the screen is reset. Some runs give
   it back within 20 s. The cause was not investigated.
   Investigated 2026-12-24 (offscreen renderer, 6,000 sixels of 600x360, then
@@ -676,6 +709,19 @@ Found while doing group 13:
   `platform::release_free_memory` once, on a deadline a few seconds after
   images are dropped (about 40 lines), or set the purge delay to 0 (a few
   lines; its cost on the output and frame benchmarks must be measured first).
+  Fixed 2026-12-24 (`fix/image-release`): 3 s after the last image was
+  dropped, once 16 MiB have been, the app calls `release_free_memory` once
+  (`src/app/image_release.rs`). The likely cause above is confirmed in
+  mimalloc 3 (`src/arena.c`): freed pages are purged 1 s later, and only from
+  an allocator call. Offscreen renderer, 6,000 sixels of 600x360: footprint
+  164-183 MB idle before the call, 29-103 MB after it, which takes 0.45-1.4 ms.
+  Left: in part of the runs about 45 MB stay in mimalloc (at 3 s, 5 of 12
+  ended at 92 MB, 7 at 47 MB); a second call, or `mi_collect` on the decoding
+  thread, does not free them, and with `MIMALLOC_PURGE_DELAY=0` none of 10 runs
+  kept them. Guess, not verified: `MADV_FREE_REUSABLE` fails on the larger
+  ranges of a delayed purge, and mimalloc falls back to `MADV_DONTNEED`, which
+  does not lower the footprint. The running app and Linux (`malloc_trim`) were
+  not measured.
 - [x] **RV-97** (S, run) — shrinking the window while the history popup or the
   config box is open leaves stray pixels at its edge until the next resize.
   Seen on Linux X11 only; macOS was not tried.
@@ -688,9 +734,13 @@ Found while doing group 13:
   shares the code.
   Fixed 2026-12-24 (`fix/update-progress`). Not yet seen in a running app on
   either platform.
-- [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
+- [x] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
   with `…`, so a dialog that contains one cannot open. The progress window
   already sends `...`.
+  Fixed 2026-12-24 (`fix/zenity-ellipsis`): without a UTF-8 locale every zenity
+  argument is made ASCII (`…` as `...`, any other such character as `?`). Not
+  run against a real zenity. Left: the `notify-send` fallback gets the text as
+  it is.
 - [x] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
   popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the

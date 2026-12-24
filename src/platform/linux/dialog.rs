@@ -44,8 +44,7 @@ fn close_progress_in(slot: &std::sync::Mutex<Option<std::process::Child>>) {
 }
 
 /// `--progress` has no `--no-markup`: its text is always read as Pango
-/// markup, after C-style escapes. Without a UTF-8 locale zenity refuses to
-/// start when an argument is not ASCII, so the ellipsis is spelled out.
+/// markup, after C-style escapes. The ellipsis is spelled out in every locale.
 fn progress_args(title: &str, text: &str) -> Vec<String> {
     let title = &title.replace('…', "...");
     let text = text.replace('…', "...").replace('\\', r"\\").replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -157,12 +156,13 @@ fn run_choice(bin: &str, title: &str, text: &str, buttons: &[&str]) -> Option<us
     run_command(dialog_command(bin, zenity_args(title, text, buttons)), buttons)
 }
 
-/// A dialog command with stdout piped and every inherited `ZENITY_*` and
-/// `DIALOG_*` variable removed: zenity reads these for its exit codes, so an
-/// inherited `DIALOG_CANCEL=255` made a Cancel read as "no dialog".
+/// A dialog command, its arguments fit for the user's locale, with stdout piped
+/// and every inherited `ZENITY_*` and `DIALOG_*` variable removed: zenity reads
+/// these for its exit codes, so an inherited `DIALOG_CANCEL=255` made a Cancel
+/// read as "no dialog".
 fn dialog_command(bin: &str, args: Vec<String>) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
-    cmd.args(args);
+    cmd.args(crate::platform::zenity::args_for_locale(args, c""));
     cmd.stdout(std::process::Stdio::piped());
     for (key, _) in std::env::vars_os() {
         let bytes = key.as_encoded_bytes();
@@ -538,6 +538,26 @@ mod tests {
             .unwrap();
         assert!(status.success(), "child failed: {status}");
         assert!(marker.exists(), "the dialog script must have run");
+    }
+
+    /// Child of `every_dialog_command_fits_the_locale`: runs with `LC_ALL=C`.
+    #[test]
+    #[ignore = "run in a child process by every_dialog_command_fits_the_locale"]
+    fn dialog_locale_child() {
+        assert_eq!(std::env::var("LC_ALL").as_deref(), Ok("C"), "the variable must be inherited");
+        let cmd = dialog_command("zenity", vec!["a\u{2026}".into()]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["a..."]);
+    }
+
+    #[test]
+    fn every_dialog_command_fits_the_locale() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::linux::dialog::tests::dialog_locale_child", "--ignored", "--test-threads=1"])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
     }
 
     #[test]

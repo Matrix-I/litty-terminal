@@ -2434,7 +2434,7 @@ fn unclosed_apc_stream_cleans_up_on_reset_and_clear() {
     assert!(g.apc_start.is_some());
 
     g.clear_screen_and_history();
-    assert_eq!(g.apc_state, 0);
+    assert_eq!((g.apc_state, g.apc_discard), (2, true));
     assert!(g.apc_buf.is_empty());
     assert!(g.apc_start.is_none());
 
@@ -4424,6 +4424,163 @@ fn clearing_the_screen_between_esc_and_the_next_byte_ends_the_osc() {
     }
     assert_eq!(g.title, "title");
     assert_eq!(screen(&g)[0], "Z");
+}
+
+fn feed_all(g: &mut Grid, p: &mut vte::Parser, bytes: &[u8], batched: bool) {
+    let mut off = 0;
+    while off < bytes.len() {
+        if batched {
+            off += g.feed_bytes(p, &bytes[off..]);
+        } else {
+            g.feed_byte(p, bytes[off]);
+            off += 1;
+        }
+    }
+}
+
+#[test]
+fn an_apc_cut_off_by_clearing_the_screen_is_swallowed() {
+    // Transmit, display and query: a dispatch would leave all three.
+    let apc = b"\x1b_Ga=T,i=7,s=1,v=1,f=24;AAAA\x1b\\";
+    for at in 2..apc.len() {
+        for batched in [false, true] {
+            let mut g = Grid::new(40, 4);
+            let mut p = vte::Parser::new();
+            feed_all(&mut g, &mut p, &apc[..at], batched);
+            g.clear_screen_and_history();
+            feed_all(&mut g, &mut p, &apc[at..], batched);
+            assert!(g.apc_buf.is_empty(), "cleared at {at}");
+            feed_all(&mut g, &mut p, b"Z", batched);
+            assert_eq!(screen(&g)[0], "Z", "cleared at {at}");
+            assert!(g.graphics.image(7).is_none() && g.response.is_empty(), "cleared at {at}");
+        }
+    }
+}
+
+/// The next byte after `apc_start` passes finds the APC timed out.
+fn stall_apc(g: &mut Grid) {
+    g.apc_start = Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+}
+
+#[test]
+fn a_timed_out_apc_is_swallowed_to_its_end() {
+    // Stalled before the first byte, after 1 KiB, and with its `ESC` held back.
+    let long = [b"Ga=q,i=31,s=1,v=1,f=24;".as_slice(), &[b'A'; 2048]].concat();
+    for (sent, rest) in [
+        (&b""[..], [&long[..], b"\x1b\\"].concat()),
+        (&long[..1024], [&long[1024..], b"\x1b\\"].concat()),
+        (b"\x1b", b"\\".to_vec()),
+    ] {
+        for end in [&rest[..], b"AAAA\x18", b"AAAA\x1a"] {
+            if sent == b"\x1b" && end != &rest[..] {
+                continue;
+            }
+            let stream = [end, b"Z"].concat();
+            for cut in 0..=stream.len().min(40) {
+                for batched in [false, true] {
+                    let mut g = Grid::new(40, 4);
+                    let mut p = vte::Parser::new();
+                    feed_all(&mut g, &mut p, b"\x1b_", batched);
+                    feed_all(&mut g, &mut p, sent, batched);
+                    stall_apc(&mut g);
+                    feed_all(&mut g, &mut p, &stream[..cut], batched);
+                    feed_all(&mut g, &mut p, &stream[cut..], batched);
+                    assert_eq!(screen(&g)[0], "Z", "{} sent, cut {cut}", sent.len());
+                    assert!(g.response.is_empty() && g.apc_buf.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_apc_over_the_limit_is_swallowed_to_its_end() {
+    for batched in [false, true] {
+        let mut g = Grid::new(40, 4);
+        let mut p = vte::Parser::new();
+        feed_all(&mut g, &mut p, b"\x1b_", batched);
+        g.apc_buf = vec![b'A'; super::control::MAX_IMAGE_STRING];
+        feed_all(&mut g, &mut p, b"AAAA", batched);
+        assert_eq!(g.apc_buf.capacity(), 0, "the buffer is released");
+        feed_all(&mut g, &mut p, b"AAAA\x1b\\Z", batched);
+        assert_eq!(screen(&g)[0], "Z");
+    }
+}
+
+/// A program that died in the middle of an image must not take the shell's
+/// output with it: as for an OSC, any `ESC` ends what is being discarded.
+#[test]
+fn a_prompt_after_a_stalled_apc_shows_from_its_first_escape() {
+    for prompt in [&b"\x1b[?2004h$ "[..], b"\x1b]0;title\x07$ ", b"\x1b[1m$\x1b[0m "] {
+        for batched in [false, true] {
+            let mut g = Grid::new(40, 4);
+            let mut p = vte::Parser::new();
+            feed_all(&mut g, &mut p, b"\x1b_", batched);
+            stall_apc(&mut g);
+            feed_all(&mut g, &mut p, prompt, batched);
+            assert_eq!(screen(&g)[0].trim_end(), "$", "{prompt:?}");
+        }
+    }
+}
+
+/// A program that died in a string, in front of a shell that prints no `ESC`.
+#[test]
+fn clearing_the_screen_ends_a_string_already_being_discarded() {
+    for batched in [false, true] {
+        // A live APC: the first clear discards it, the second lets output through.
+        let mut g = Grid::new(40, 4);
+        let mut p = vte::Parser::new();
+        feed_all(&mut g, &mut p, b"\x1b_Ga=T;AAAA", batched);
+        g.clear_screen_and_history();
+        feed_all(&mut g, &mut p, b"$ ", batched);
+        assert_eq!(screen(&g)[0], "", "still discarded");
+        g.clear_screen_and_history();
+        feed_all(&mut g, &mut p, b"$ ", batched);
+        assert_eq!(screen(&g)[0].trim_end(), "$");
+
+        // After a timeout the first clear is enough.
+        for opening in [&b"\x1b_"[..], b"\x1b]"] {
+            let mut g = Grid::new(40, 4);
+            let mut p = vte::Parser::new();
+            feed_all(&mut g, &mut p, opening, batched);
+            let past = Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
+            if g.osc_len.is_some() {
+                g.osc_start = past;
+            } else {
+                g.apc_start = past;
+            }
+            feed_all(&mut g, &mut p, b"$ ", batched);
+            assert_eq!(screen(&g)[0], "", "{opening:?}");
+            g.clear_screen_and_history();
+            feed_all(&mut g, &mut p, b"$ ", batched);
+            assert_eq!(screen(&g)[0].trim_end(), "$", "{opening:?}");
+        }
+
+        // An `ESC` held back inside the discarded APC still counts.
+        let mut g = Grid::new(40, 4);
+        let mut p = vte::Parser::new();
+        feed_all(&mut g, &mut p, b"\x1b_x\x1b", batched);
+        g.clear_screen_and_history();
+        g.clear_screen_and_history();
+        feed_all(&mut g, &mut p, b"[1mZ", batched);
+        assert_eq!(screen(&g)[0], "Z");
+    }
+}
+
+/// A chunk that is cut off takes its transfer with it, or the next image
+/// would be read as the rest of it.
+#[test]
+fn an_apc_cut_off_ends_its_chunked_transfer() {
+    for chunk in [&b"\x1b_Ga=T,i=7,s=1,v=1,f=24,m=1;AA"[..], b"\x1b_Gm=0;AA"] {
+        let mut g = Grid::new(40, 4);
+        feed(&mut g, "\x1b_Ga=T,i=7,s=1,v=1,f=24,m=1;AA\x1b\\");
+        let mut p = vte::Parser::new();
+        feed_all(&mut g, &mut p, chunk, false);
+        g.clear_screen_and_history();
+        feed_all(&mut g, &mut p, b"\x1b\\\x1b_Ga=q,i=31,s=1,v=1,f=24;AAAA\x1b\\", false);
+        assert_eq!(String::from_utf8_lossy(&g.response), "\x1b_Gi=31;OK\x1b\\", "{chunk:?}");
+        assert!(g.graphics.image(7).is_none());
+    }
 }
 
 /// What a plain vte parser is given to do, byte by byte.

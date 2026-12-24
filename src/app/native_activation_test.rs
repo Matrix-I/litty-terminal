@@ -288,6 +288,20 @@ impl ConfigBox {
         self.release(ctx);
     }
 
+    /// Enter waits for a frame of the list a reload brought to the open popup.
+    fn assert_a_reloaded_history_list_is_drawn_before_it_is_used(&mut self, ctx: &LoopCtx) {
+        let histfile = self.home.join(".bash_history");
+        let (search, _wakes) = history_ui::search_with_pending_reload(&histfile, "one\ntwo\n", "one\n");
+        self.app.windows[0].history_search = search;
+        self.draw(ctx);
+        self.app.windows[0].history_search.poll(5);
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(self.app.windows[0].history_search.is_open, "Enter ran an entry no frame has shown");
+        self.draw(ctx);
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(!self.app.windows[0].history_search.is_open, "Enter is still ignored after a frame");
+    }
+
     /// Drag the second tab far below the tab bar, as the pointer does.
     fn tear_off_second_tab(&mut self, ctx: &LoopCtx) {
         self.drag_second_tab_out(ctx);
@@ -534,6 +548,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
 
+        self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_held_shortcuts(ctx);
@@ -658,6 +673,7 @@ fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
         startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
         scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
         shown_config_problems: Default::default(),
+        image_release: Default::default(),
     }
 }
 

@@ -185,6 +185,11 @@ impl Store {
         }
     }
 
+    /// Forget the chunked transmission in progress.
+    pub fn abandon_transfer(&mut self) {
+        self.pending = None;
+    }
+
     /// Assemble chunks and check the command under the grid lock; the returned
     /// job runs without it.
     /// `alt`: the alternate screen is active (scopes deletions).
