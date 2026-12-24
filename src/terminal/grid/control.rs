@@ -2,6 +2,7 @@
 //! OSC payload decoders, and the size limits for OSC / DCS / APC strings.
 
 use super::*;
+use crate::terminal::base64;
 
 /// Longest OSC 0/2 title kept, in bytes; the Wayland title request has the
 /// same limit (ISSUE-021, ISSUE-055).
@@ -208,30 +209,11 @@ pub(super) fn parse_osc7_path(payload: &[u8]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Standard base64 decoder for OSC 52 payloads (capped at 1 MiB of input).
+/// Decode the base64 of an OSC payload: at most 1 MiB of it, and without
+/// spaces, which the image protocol's decoder lets through.
 pub(super) fn decode_base64(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() > 1 << 20 {
+    if data.len() > 1 << 20 || data.contains(&b' ') {
         return None;
     }
-    let mut out = Vec::with_capacity(data.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for &c in data {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
+    base64::decode(data)
 }

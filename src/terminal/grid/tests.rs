@@ -74,6 +74,16 @@ fn osc52_preserves_supported_payload_and_rejects_oversize_atomically() {
 }
 
 #[test]
+fn osc52_skips_padding_and_rejects_spaces() {
+    let mut g = Grid::new(80, 24);
+    for (payload, want) in [("YWJj", Some("abc")), ("=YW=I", Some("ab")), ("YWJ j", None), ("YWJj ", None), ("YW$j", None)] {
+        g.clipboard_request = None;
+        feed(&mut g, &format!("\x1b]52;c;{payload}\x07"));
+        assert_eq!(g.clipboard_request.as_deref(), want, "{payload:?}");
+    }
+}
+
+#[test]
 fn osc_timeout_cancels_clipboard_without_dispatching_a_prefix() {
     let mut g = Grid::new(80, 24);
     let mut parser = vte::Parser::new();
@@ -3767,6 +3777,27 @@ fn rep_keeps_its_cluster_when_its_scroll_collects_clusters() {
                 (_, true) => vec![c.repeat(2), c.repeat(2)],
             };
             assert_eq!(shown, want, "{rows} rows, {c}");
+        }
+    }
+}
+
+/// A pictograph typed at the shell prompt is interned before the wrap that
+/// makes room for it: a scroll in that wrap may collect the clusters.
+#[test]
+fn typed_pictograph_keeps_its_cluster_when_its_wrap_collects_clusters() {
+    for (rows, scrollback) in [(1, 0), (2, 5)] {
+        // A pending wrap, and the last column, too narrow for two.
+        for before in ["\x1b[1Gabcd", "\x1b[4G"] {
+            let mut g = Grid::new(4, rows);
+            g.scrollback = scrollback;
+            // Dead ids below the pictograph's, enough for evictions to count.
+            g.seed_dead_clusters_for_bench(4096);
+            feed(&mut g, &format!("\x1b]133;B\x07\x1b[{rows};1H{before}"));
+            // Due for collection at the next scroll into history.
+            g.clusters.evictions = 256;
+            feed(&mut g, "🌡");
+            assert!(g.cluster_count() < 4096, "nothing was collected");
+            assert_eq!(rep_row(&mut g, rows - 1), "🌡..", "{rows} rows, after {before:?}");
         }
     }
 }

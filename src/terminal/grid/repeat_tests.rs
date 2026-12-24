@@ -62,11 +62,13 @@ fn step(r: &mut Rng, cols: usize, rows: usize) -> String {
         "\x1b[?6h", "\x1b[?6l", "\x1b(0", "\x1b(B", "\x1b]133;A\x07", "\x1b]133;B\x07", "\x1b]133;C\x07",
         "\x1b]8;;https://a.test\x07", "\x1b]8;;https://b.test\x07", "\x1b]8;;\x07", "\x1b[r", "\x1b[2J", "\x1b[3J", "\x1b[!p",
         // An image one column wide and three rows tall; its four pixel rows do
-        // not divide evenly, so clipping in steps shows.
+        // not divide evenly.
         "\x1b_Ga=T,f=24,s=1,v=4,c=1,r=3;AAAAAAAAAAAAAAAA\x1b\\",
         // The same without moving the cursor, so that it stays in a region that
-        // placing it would otherwise scroll it out of.
-        "\x1b_Ga=T,f=24,s=1,v=4,c=1,r=3,C=1;AAAAAAAAAAAAAAAA\x1b\\",
+        // placing it would otherwise scroll it out of. Its two pixel rows are
+        // used up by two clips of one row, not by one clip of two, so this one
+        // shows whether clipping was done in steps.
+        "\x1b_Ga=T,f=24,s=1,v=2,c=1,r=3,C=1;AAAAAAAA\x1b\\",
     ];
     const PENS: [&str; 9] = ["0", "1;31", "7", "2", "8;44", "4:3;58;5;2", "9;3", "42", "38;2;1;2;3"];
     let number = |r: &mut Rng, max: usize| 1 + r.below(max);
