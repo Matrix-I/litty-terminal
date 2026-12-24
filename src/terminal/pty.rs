@@ -1522,6 +1522,26 @@ impl Pty {
         try_write(&self.tx, data)
     }
 
+    /// Everything the child writes until it closes the terminal, read without a
+    /// reader thread. A silent child is given up on after 10 s.
+    #[cfg(test)]
+    pub(crate) fn read_to_end_for_test(&self) -> Vec<u8> {
+        let fd = self.master.as_raw_fd();
+        let mut captured = Vec::new();
+        let mut bytes = [0; 4096];
+        loop {
+            let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd; `bytes` is writable for its length.
+            if unsafe { libc::poll(&mut poll, 1, 10_000) } <= 0 { break; }
+            let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+            if read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock { continue; }
+            // 0 on macOS, EIO on Linux once the child has closed its side.
+            if read <= 0 { break; }
+            captured.extend_from_slice(&bytes[..read as usize]);
+        }
+        captured
+    }
+
     /// Spawn Thread 1: reads into a fixed 64 KB stack buffer, parsed by `vte`
     /// directly into the locked grid. Coalesces back-to-back shell writes
     /// (e.g. `\r\n` + `PROMPT_SP` + multi-line Powerline prompt) so intermediate

@@ -16,10 +16,17 @@
 //!
 //! The parent also feeds the same bytes to a bare `Grid` (no PTY, no drawing)
 //! so each kind reports the in-app rate next to the parser-only rate.
+//!
+//! Both rates count the bytes on the terminal's side of the PTY, which are the
+//! ones the app reads and parses: the driver turns each `\n` the child writes
+//! into `\r\n`, so they are a little more than what was written. (macOS also
+//! repeats a few of those `\r` when its output queue fills, a few bytes per
+//! MiB, which neither figure counts.)
 
 use crate::cli::outln;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::os::fd::RawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,7 +38,7 @@ use crate::terminal::grid::Grid;
 pub const CAT_CHILD_FLAG: &str = "+bench-cat-child";
 pub const GUI_FLAG: &str = "+bench-pty-throughput-gui";
 pub const DEFAULT_MIB: usize = 64;
-/// Upper bound for the stream size; the parent and the child each hold one copy.
+/// Upper bound for the stream size; the parent and the child each hold a copy.
 pub const MAX_MIB: usize = 4096;
 pub const KINDS: [&str; 6] = ["ascii", "sgr", "code", "unicode", "osc8", "region"];
 const RUN_DEADLINE: Duration = Duration::from_secs(180);
@@ -40,8 +47,8 @@ const GRID_RUNS: usize = 3;
 const REPORT_POLL: Duration = Duration::from_millis(20);
 
 /// Lines of one stream kind, repeated until the stream holds at least `bytes`.
-/// Lines end in `\r\n`, so the terminal driver's output processing has no
-/// newline translation to do.
+/// This is what a program writes: lines end in `\n`, which the terminal
+/// driver's output processing turns into `\r\n` (see `received`).
 pub fn generate(kind: &str, bytes: usize) -> Option<Vec<u8>> {
     let mut s = String::with_capacity(bytes + 256);
     if kind == "region" {
@@ -51,21 +58,21 @@ pub fn generate(kind: &str, bytes: usize) -> Option<Vec<u8>> {
     let mut i = 0usize;
     while s.len() < bytes {
         match kind {
-            "ascii" => s.push_str("lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor\r\n"),
+            "ascii" => s.push_str("lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor\n"),
             "sgr" => {
-                let _ = write!(
+                let _ = writeln!(
                     s,
-                    "\x1b[2m2026-11-08T12:00:{:02}Z\x1b[0m \x1b[1;32mINFO\x1b[0m \x1b[36mhttp\x1b[0m req={i} path=/api/v1/items status=200\r\n",
+                    "\x1b[2m2026-11-08T12:00:{:02}Z\x1b[0m \x1b[1;32mINFO\x1b[0m \x1b[36mhttp\x1b[0m req={i} path=/api/v1/items status=200",
                     i % 60
                 );
             }
-            "code" => s.push_str("fn main() { let x: Vec<u32> = (0..10).map(|i| i * 2).collect(); if x.len() >= 3 && x[0] != 1 { println!(\"{:?}\", x); } } // => -> !=\r\n"),
-            "unicode" => s.push_str("Tiếng Việt có dấu ở đây — 日本語のテキスト 한국어 😀👍 mixed ascii text\r\n"),
+            "code" => s.push_str("fn main() { let x: Vec<u32> = (0..10).map(|i| i * 2).collect(); if x.len() >= 3 && x[0] != 1 { println!(\"{:?}\", x); } } // => -> !=\n"),
+            "unicode" => s.push_str("Tiếng Việt có dấu ở đây — 日本語のテキスト 한국어 😀👍 mixed ascii text\n"),
             "osc8" => {
-                let _ = write!(s, "\x1b]8;;https://perf.test/{}\x1b\\link {i}\x1b]8;;\x1b\\\r\n", i % 400);
+                let _ = writeln!(s, "\x1b]8;;https://perf.test/{}\x1b\\link {i}\x1b]8;;\x1b\\", i % 400);
             }
             "region" => {
-                let _ = write!(s, "region scroll line {i} alpha beta gamma delta\r\n");
+                let _ = writeln!(s, "region scroll line {i} alpha beta gamma delta");
             }
             _ => return None,
         }
@@ -77,7 +84,30 @@ pub fn generate(kind: &str, bytes: usize) -> Option<Vec<u8>> {
     Some(s.into_bytes())
 }
 
-/// The report the child leaves: bytes written and nanoseconds it took.
+/// Length of `written` once it has been through the PTY (see `received`).
+fn received_len(written: &[u8]) -> usize {
+    written.len() + written.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// The bytes that come out of the PTY when a program writes `written`.
+fn received(written: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(received_len(written));
+    for &b in written {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// What the parser-only run is fed for one stream kind.
+fn parser_input(kind: &str, bytes: usize) -> Option<Vec<u8>> {
+    generate(kind, bytes).map(|written| received(&written))
+}
+
+/// The report the child leaves: bytes the app received and nanoseconds the
+/// write took.
 pub fn parse_report(text: &str) -> Result<(u64, u64), String> {
     let mut parts = text.split_whitespace().map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next()) {
@@ -112,12 +142,19 @@ fn write_report(out: &Path, bytes: u64, ns: u64) -> std::io::Result<()> {
 /// Child side, run on the pane's PTY. Returns the process exit code.
 pub fn run_cat_child(kind: &str, mib: usize, out: &Path) -> i32 {
     let Some(data) = generate(kind, mib * 1024 * 1024) else { return 2 };
+    write_timed(1, &data, out)
+}
+
+/// Write `data` to `fd` and report how long that took.
+fn write_timed(fd: RawFd, data: &[u8], out: &Path) -> i32 {
+    // Counted before the clock starts.
+    let bytes = received_len(data) as u64;
     let start = Instant::now();
-    if !write_all(1, &data) {
+    if !write_all(fd, data) {
         return 5;
     }
     let ns = start.elapsed().as_nanos().max(1) as u64;
-    if write_report(out, data.len() as u64, ns).is_err() { 6 } else { 0 }
+    if write_report(out, bytes, ns).is_err() { 6 } else { 0 }
 }
 
 /// Parser-only rate for the same bytes: best of a few runs on a 160×50 grid.
@@ -231,7 +268,7 @@ pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
     let exe = crate::bench_input::current_exe()?;
     for kind in KINDS {
         let (bytes, ns) = run_kind(&exe, kind, mib, find).map_err(|e| format!("{kind}: {e}"))?;
-        let data = generate(kind, mib * 1024 * 1024).ok_or("unknown stream kind")?;
+        let data = parser_input(kind, mib * 1024 * 1024).ok_or("unknown stream kind")?;
         outln!("{}", report_line(kind, bytes, ns, grid_only_mb_per_s(&data), find));
     }
     Ok(())
@@ -240,6 +277,7 @@ pub fn run(mib: usize, find: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::pty::Pty;
 
     #[test]
     fn find_query_is_what_the_find_box_keeps() {
@@ -291,11 +329,30 @@ mod tests {
     }
 
     #[test]
-    fn streams_end_every_line_with_crlf() {
-        let data = generate("code", 4096).unwrap();
-        let lf = data.iter().filter(|&&b| b == b'\n').count();
-        let crlf = data.windows(2).filter(|w| w == b"\r\n").count();
-        assert_eq!(lf, crlf);
+    fn streams_are_written_with_bare_newlines() {
+        for kind in KINDS {
+            let data = generate(kind, 4096).unwrap();
+            assert!(data.contains(&b'\n') && !data.contains(&b'\r'), "{kind}");
+        }
+    }
+
+    /// The streams go through a PTY as a program's output does, so the parser-only
+    /// run must be fed what comes out of it, not what was written. The streams
+    /// are short enough never to fill the output queue, where macOS may repeat a
+    /// `\r`.
+    #[test]
+    fn the_parser_only_run_is_fed_what_comes_out_of_the_pty() {
+        let dir = private_dir("pty-test").unwrap();
+        let file = dir.join("stream");
+        for kind in KINDS {
+            std::fs::write(&file, generate(kind, 1024).unwrap()).unwrap();
+            let pty = Pty::spawn_program("/bin/cat", &["cat", file.to_str().unwrap()], &[], (80, 24), (8, 16)).unwrap();
+            let got = pty.read_to_end_for_test();
+            let fed = parser_input(kind, 1024).unwrap();
+            let differs = got.iter().zip(&fed).position(|(a, b)| a != b);
+            assert!(got == fed, "{kind}: PTY gave {} bytes, parser is fed {}, first difference at {differs:?}", got.len(), fed.len());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -307,6 +364,17 @@ mod tests {
         assert!(parse_report("12 34 56").is_err());
         assert!((mb_per_s(1_048_576, 500_000_000) - 2.0).abs() < 1e-9);
         assert_eq!(mb_per_s(10, 0), 0.0);
+    }
+
+    #[test]
+    fn the_child_reports_the_bytes_the_app_receives() {
+        use std::os::fd::AsRawFd as _;
+        let dir = private_dir("count-test").unwrap();
+        let (sink, out) = (std::fs::File::create(dir.join("sink")).unwrap(), dir.join("r.txt"));
+        assert_eq!(write_timed(sink.as_raw_fd(), b"a\nbc\n", &out), 0);
+        let (bytes, _) = parse_report(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(bytes, 7);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

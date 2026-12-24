@@ -339,11 +339,15 @@ was not checked.
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
 - [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
-- [ ] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
+- [x] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
   lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
   while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment
   on `generate` (`src/bench_throughput.rs`) is wrong. A fix moves the
   published figure.
+  Fixed 2026-12-24 (`fix/bench-eol`): the streams are written with `\n` and
+  both rates count the bytes the app receives. README and
+  `docs/development/performance.md` publish no figure of this benchmark. Left:
+  the figures were not re-measured (the benchmark opens a window).
 
 ## 10. Structure and small features
 
