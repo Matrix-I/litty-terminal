@@ -328,6 +328,42 @@ fn test_dynamic_atlas_growth_and_shaper_cap() {
 }
 
 #[test]
+fn only_a_slot_used_since_every_row_was_built_makes_rows_stale() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    let key = |i: u32| 0x2500 + i; // Box drawing and what follows: cheap to draw.
+    let slots = atlas.n_slots;
+    let new = |atlas: &mut Atlas, i: u32| {
+        atlas.slot(&queue, key(i));
+        atlas.take_evicted()
+    };
+    for i in 0..slots {
+        new(&mut atlas, i);
+    }
+
+    // Every row built, showing one glyph: the other slots are free to take.
+    atlas.begin_frame();
+    atlas.begin_all_rows();
+    atlas.slot(&queue, key(slots - 1));
+    atlas.begin_frame();
+    let first = (slots..2 * slots).find(|&i| new(&mut atlas, i));
+    assert_eq!(first, Some(2 * slots - 2), "the slot of the glyph shown is taken last");
+
+    // A cluster reset marks slots unused that rows may still show, so any
+    // slot counts as shown until every row is built again.
+    atlas.begin_frame();
+    atlas.begin_all_rows();
+    atlas.cluster_slots(&queue, "e\u{301}", 1, GlyphStyle::default());
+    for i in 0..4096 {
+        atlas.clusters.push(i.to_string().into());
+    }
+    atlas.begin_frame();
+    atlas.cluster_slots(&queue, "o\u{308}", 1, GlyphStyle::default());
+    assert!(atlas.take_evicted(), "the reset itself");
+    assert!(new(&mut atlas, 2 * slots), "a slot taken after the reset");
+}
+
+#[test]
 fn synthesized_line_metrics_give_a_sane_cell_height() {
     let lm = synthesized_line_metrics(20.0);
     assert!(lm.ascent > 0.0 && lm.descent < 0.0);

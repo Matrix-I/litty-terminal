@@ -192,6 +192,9 @@ impl Renderer {
         self.ensure_buffers(layout.instance_count, panes.len());
         self.atlas.begin_frame();
         let full = self.force_full;
+        if full {
+            self.atlas.begin_all_rows();
+        }
         let mut dirty = DirtyRows::NONE;
         let ctx = FrameCtx {
             layout,
@@ -514,6 +517,7 @@ impl Renderer {
         let active_rect = ctx.active_rect;
             for _ in 0..3 {
                 let _ = self.atlas.grow_if_needed(&self.device, &self.queue);
+                self.atlas.begin_all_rows();
                 if let Some(view) = tab_bar {
                     ui::tab_bar::build(&mut self.cells(cols), view);
                 }

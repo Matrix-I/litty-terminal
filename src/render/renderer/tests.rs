@@ -1400,6 +1400,142 @@ mod custom_shader_pixels {
             stage.renderer.render_panes(panes, None, None, true, None, search, "", None, resize_labels, &[])
         }
 
+        /// Fill the atlas, leaving the glyphs on screen the least recently used.
+        fn fill_atlas(renderer: &mut Renderer) {
+            renderer.atlas.begin_frame();
+            for c in 33..127 {
+                renderer.atlas.slot(&renderer.queue, c);
+            }
+            let mut fillers = [(false, false), (true, false), (false, true), (true, true)].into_iter().flat_map(|(bold, italic)| {
+                (0x2500..0x25A0).chain(0x2800..0x2900).chain(0x100..0x250).chain(0x400..0x460)
+                    .map(move |cp| (cp, crate::render::atlas::GlyphStyle { bold, italic }))
+            });
+            while !renderer.atlas.is_full() {
+                let (cp, style) = fillers.next().expect("enough glyphs to fill the atlas");
+                renderer.atlas.glyph_slots(&renderer.queue, cp, 1, style);
+            }
+            assert!(!renderer.atlas.take_evicted(), "filled without evicting");
+        }
+
+        /// The `n`th glyph of a run no other test text uses.
+        fn new_glyph(n: usize) -> char {
+            char::from_u32(0xAC00 + n as u32).expect("a Hangul syllable")
+        }
+
+        /// Two panes side by side below a tab strip: the first shows new glyphs
+        /// on its top row, the second every kind of glyph (ASCII, wide, color,
+        /// cluster, styled, and shaped where the font has ligatures).
+        fn busy_and_still_pane(stage: &mut Stage) -> [RenderPane; 2] {
+            let (cols, rows) = stage.renderer.grid_size_for_tabs(1);
+            let half = cols / 2;
+            // Below the find box.
+            let still = "\r\n\r\n\r\n\r\n\r\nÀÉÎ plain\r\n漢字\r\n😀🚀\r\ne\u{301}o\u{308}\r\n\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m\r\n-> != === fi";
+            [(1, 0, half, ""), (2, half, cols - half, still)].map(|(id, col, width, text)| {
+                let mut grid = Grid::new(width, rows);
+                feed(&mut grid, &format!("\x1b[?25l{text}"));
+                let rect = PaneRect { id, col, row: 0, cols: width, rows, has_border_right: id == 1, has_border_bottom: false };
+                RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 1 }
+            })
+        }
+
+        /// What each cell of the tab strip and the panes shows: the glyph now in
+        /// its slot, and whether it is drawn in color.
+        fn shown_glyphs(renderer: &Renderer) -> Vec<(u32, bool)> {
+            let (cols, rows) = renderer.grid_size_for_tabs(1);
+            renderer.instances.as_slice()[..cols * (rows + 1)].iter()
+                .map(|i| (i.glyph as u16, i.fg & crate::render::renderer::COLOR_GLYPH != 0))
+                .map(|(slot, color)| (if slot == 0 { 0 } else { renderer.atlas.key_in(slot) }, color))
+                .collect()
+        }
+
+        /// A rebuild of every row pays for many new glyphs, not for one.
+        #[test]
+        fn new_glyphs_on_a_full_atlas_rarely_rebuild_every_row() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let panes = busy_and_still_pane(&mut stage);
+            let titles = ["one".to_string(), "two".to_string()];
+            let search = SearchBar::new();
+            let draw = |stage: &mut Stage| {
+                let tabs = Some(TabBarView::new(&titles, 0));
+                assert!(stage.renderer.render_panes(&panes, tabs, None, true, None, &search, "", None, &[], &[]));
+            };
+            draw(&mut stage);
+            draw_until_settled(&mut stage, &draw);
+            fill_atlas(&mut stage.renderer);
+
+            // A mark in a cell of the still pane's last row: only a rebuild removes it.
+            const MARK: u32 = 0x1234_5600;
+            let marked = stage.renderer.grid_size_for_tabs(1).0 * (panes[1].rect.rows + 1) - 1;
+            let mut rebuilds = 0;
+            for n in 0..100 {
+                feed(&mut panes[0].grid.lock(), &format!("\x1b[1;1H{}", new_glyph(n)));
+                stage.renderer.instances.as_mut_slice()[marked].fg = MARK;
+                draw(&mut stage);
+                rebuilds += u32::from(stage.renderer.instances.as_slice()[marked].fg != MARK);
+                stage.renderer.force_full = false;
+            }
+            assert_eq!(rebuilds, 1, "rebuilds of every row for 100 new glyphs");
+        }
+
+        /// Fallback fonts are opened after a first frame that asks for another.
+        fn draw_until_settled(stage: &mut Stage, draw: &dyn Fn(&mut Stage)) {
+            for _ in 0..8 {
+                if !stage.renderer.take_glyph_redraw() {
+                    return;
+                }
+                draw(stage);
+            }
+            panic!("the fallback fonts never settle");
+        }
+
+        /// New glyphs take every slot of the atlas, twice over, from a pane
+        /// or from the find box: after each frame, the rows that did not change
+        /// (another pane and the tab strip) still show their own glyphs.
+        #[test]
+        fn new_glyphs_never_take_a_slot_a_row_shows() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            for from_overlay in [false, true] {
+                let mut stage = Stage::new();
+                let panes = busy_and_still_pane(&mut stage);
+                let titles = ["one Ø".to_string(), "two Æ".to_string()];
+                let mut search = SearchBar::new();
+                let draw = |stage: &mut Stage, search: &SearchBar| {
+                    let tabs = Some(TabBarView::new(&titles, 0));
+                    assert!(stage.renderer.render_panes(&panes, tabs, None, true, None, search, "", None, &[], &[]));
+                };
+                search.is_open = from_overlay;
+                draw(&mut stage, &search);
+                draw_until_settled(&mut stage, &|stage| draw(stage, &search));
+                fill_atlas(&mut stage.renderer);
+
+                let (cols, rows) = stage.renderer.grid_size_for_tabs(1);
+                // The tab strip, and the still pane below the find box.
+                let still: Vec<usize> = (0..cols * (rows + 1))
+                    .filter(|i| i / cols == 0 || (i % cols >= cols / 2 && i / cols > 4))
+                    .collect();
+                let want = shown_glyphs(&stage.renderer);
+                assert!(still.iter().any(|&i| want[i].1), "a color glyph is checked");
+                let atlas = &stage.renderer.atlas;
+                let slots = (atlas.slots_per_row * (atlas.size / atlas.cell_h)) as usize;
+                const PER_FRAME: usize = 8;
+                for n in 0..slots / PER_FRAME {
+                    let glyphs: String = (n * PER_FRAME..(n + 1) * PER_FRAME).map(new_glyph).collect();
+                    if from_overlay {
+                        search.query = glyphs;
+                    } else {
+                        feed(&mut panes[0].grid.lock(), &format!("\x1b[1;1H{glyphs}"));
+                    }
+                    draw(&mut stage, &search);
+                    // Only evictions may bring a row back, not a font opened late.
+                    stage.renderer.force_full = false;
+                    let got = shown_glyphs(&stage.renderer);
+                    let wrong: Vec<_> = still.iter().filter(|&&i| got[i] != want[i]).map(|i| (i / cols, i % cols)).collect();
+                    assert!(wrong.is_empty(), "frame {n}, from overlay {from_overlay}: cells {wrong:?} show another glyph");
+                }
+            }
+        }
+
         /// Scrolled down by part of a row from a whole one, the row below the
         /// pane comes into view although the first row stays the same.
         #[test]
@@ -1428,21 +1564,7 @@ mod custom_shader_pixels {
             let mut search = SearchBar::new();
             search.is_open = true;
             assert!(render(&mut stage, &panes, &search, &[]));
-            // Fill the atlas, leaving the row's glyphs the least recently used.
-            let renderer = &mut stage.renderer;
-            renderer.atlas.begin_frame();
-            for c in 33..127 {
-                renderer.atlas.slot(&renderer.queue, c);
-            }
-            let mut fillers = [(false, false), (true, false), (false, true), (true, true)].into_iter().flat_map(|(bold, italic)| {
-                (0x2500..0x25A0).chain(0x2800..0x2900).chain(0x100..0x250).chain(0x400..0x460)
-                    .map(move |cp| (cp, crate::render::atlas::GlyphStyle { bold, italic }))
-            });
-            while !renderer.atlas.is_full() {
-                let (cp, style) = fillers.next().expect("enough glyphs to fill the atlas");
-                renderer.atlas.glyph_slots(&renderer.queue, cp, 1, style);
-            }
-            assert!(!renderer.atlas.take_evicted(), "filled without evicting");
+            fill_atlas(&mut stage.renderer);
 
             search.query = "Øß".to_string();
             assert!(render(&mut stage, &panes, &search, &[]));

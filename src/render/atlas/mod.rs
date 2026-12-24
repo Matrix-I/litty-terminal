@@ -201,6 +201,9 @@ pub struct Atlas {
     lru_prev: Vec<u16>,
     lru_next: Vec<u16>,
     frame: u64,
+    /// The last frame that built every row (0: none). A slot unused since then
+    /// is in no row, so taking it leaves none stale.
+    full_frame: u64,
     evicted: bool,
     grow_needed: bool,
     scratch: Vec<u8>,
@@ -321,6 +324,7 @@ impl Atlas {
             lru_prev: vec![0; n_slots as usize],
             lru_next: vec![0; n_slots as usize],
             frame: 1,
+            full_frame: 0,
             evicted: false,
             grow_needed: false,
             scratch: vec![0; (cell_w * cell_h) as usize],
@@ -527,7 +531,12 @@ impl Atlas {
         self.frame += 1;
     }
 
-    /// True if a slot was recycled since the last call (other rows may now be stale).
+    /// Every row, the tab strip included, is built from here on in this frame.
+    pub fn begin_all_rows(&mut self) {
+        self.full_frame = self.frame;
+    }
+
+    /// True if a slot a row may show was recycled since the last call.
     pub fn take_evicted(&mut self) -> bool {
         std::mem::take(&mut self.evicted)
     }
@@ -536,6 +545,12 @@ impl Atlas {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn is_full(&self) -> bool {
         self.next_free >= self.n_slots
+    }
+
+    /// The key of the glyph `slot` holds now. For the renderer's tests.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn key_in(&self, slot: u16) -> u32 {
+        self.slot_cp[slot as usize]
     }
 
     /// Atlas slots for a glyph of display width `width`. Double-width glyphs are
@@ -590,7 +605,7 @@ impl Atlas {
             } else {
                 self.map.remove(&old_cp);
             }
-            self.evicted = true;
+            self.evicted |= self.slot_used[i] >= self.full_frame;
             candidate
         };
         if cp < 128 {
@@ -828,6 +843,8 @@ impl Atlas {
                     self.lru_touch_head(i as u16);
                 }
             }
+            // Rows may still show the slots marked unused above.
+            self.full_frame = 0;
             self.evicted = true;
         }
         let id = match self.cluster_ids.get(text) {
@@ -871,6 +888,8 @@ impl Atlas {
                     self.lru_touch_head(i as u16);
                 }
             }
+            // Rows may still show the slots marked unused above.
+            self.full_frame = 0;
             self.evicted = true;
         }
         changed
