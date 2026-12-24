@@ -8,6 +8,8 @@ pub(crate) mod gui;
 pub(crate) mod input;
 pub(crate) mod process;
 mod types;
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) mod zenity;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;

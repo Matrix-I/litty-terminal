@@ -701,9 +701,13 @@ Found while doing group 13:
   shares the code.
   Fixed 2026-12-24 (`fix/update-progress`). Not yet seen in a running app on
   either platform.
-- [ ] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
+- [x] **RV-99** (S, Linux, run) — without a UTF-8 locale `zenity` refuses text
   with `…`, so a dialog that contains one cannot open. The progress window
   already sends `...`.
+  Fixed 2026-12-24 (`fix/zenity-ellipsis`): without a UTF-8 locale every zenity
+  argument is made ASCII (`…` as `...`, any other such character as `?`). Not
+  run against a real zenity. Left: the `notify-send` fallback gets the text as
+  it is.
 - [x] **RV-100** (S, code) — a Kitty image with `z >= 0` is drawn over the
   popups and boxes of the app (`submit`, `src/render/renderer/frame.rs`).
   Fixed 2026-12-24 (`fix/images-under-popups`). Left: images still hide the
