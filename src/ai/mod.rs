@@ -1664,10 +1664,24 @@ mod integration_tests {
     #[test]
     fn compaction_shows_nothing_more_after_the_last_rules() {
         let key = "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----";
+        // Main hides these too when the chat is compacted. The live turn sends them.
+        for text in [
+            "`tokens`:\n**tokens**=\n`secret key`:`FAKE1234`\nls end",
+            "Token=]\ntoken:|\n\te 7k\ntoken:\ng =FAKEmZm9\nls end",
+            "db_password: |\n\tab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
+            "x 'db_password: |\n  ab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
+        ] {
+            for (form, message) in redacted_live(text).into_iter().enumerate() {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                // Only the arguments of a tool call hide the last ones.
+                assert!(form < 2 && !text.starts_with('`') || !first.contains("FAKE"), "{text}: {first}");
+            }
+        }
         for form in [
             "x 'token: |\n  VALUE\n",
             "tokens: [\n  VALUE\n]\n",
-            "TOKENS=(\n  VALUE\n",
+            "TOKENS=(\n  VALUE\n)\n",
             "curl --token=\\\nVALUE\n",
             "password!: string = 'VALUE'\n",
             "API key: str = \"VALUE\"\n",

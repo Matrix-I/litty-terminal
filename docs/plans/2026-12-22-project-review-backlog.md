@@ -364,9 +364,12 @@ was not checked.
   after an AWS key id, text between two `[REDACTED:...]` markers in one word
   is kept (`src/ai/redact.rs`).
   Fixed 2026-12-25 (`fix/redact-older-forms`): one last rule for the lines below a
-  name covers blocks indented with tabs or behind a quote (`-p 'token: |`), lists
+  name covers blocks whose name stands behind a quote (`-p 'token: |`), closed lists
   and bash arrays over several lines, line continuations, and the same with a
   literal `\n`. Left, in the guide:
+  - blocks indented with tabs, which YAML does not allow: with a marker for a line
+    of several words, a compaction sent the value of the name below, which main
+    hides there
   - a block inside the quoted value of a secret name: that value is replaced to
     the end of its line, and the name in it goes too
   - items of plain words in lists, arrays and sequences, which can be names of
@@ -414,8 +417,7 @@ was not checked.
   Left, in the guide: names in double backticks, in HTML tags or in brackets,
   other characters around the name inside the backticks, `` `NAME` (string): x ``,
   `` "`NAME`": x ``, no blank after the `:` or `=`, values in double backticks,
-  and a value that looks like the next name (`` `API_TOKEN`: mysecret123: ``;
-  with `=` at its end it is hidden since RV-133, except before a quote).
+  and a value that looks like the next name (`` `API_TOKEN`: mysecret123= ``).
   Hides less than before:
   - text with unbalanced quotes or backticks, or glued to a code span
   - a second value that was hidden only by accident, since the wrong name or

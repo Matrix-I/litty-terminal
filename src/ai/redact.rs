@@ -46,7 +46,7 @@ pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
         Some((out, hits)) => (Cow::Owned(out), count + hits),
         None => (out, count),
     };
-    match run_passes(out, count, &[redact_lines_below, redact_typed_strings]) {
+    match run_passes(out, count, &[redact_lines_below, redact_literal_lines_below, redact_typed_strings]) {
         (_, 0) => (Cow::Borrowed(text), 0),
         (out, count) => (Cow::Owned(restore_code(out).into_owned()), count),
     }
@@ -679,6 +679,8 @@ fn is_long_enough(value: &[u8]) -> bool {
 /// apart, since text between the two is not a part of either.
 fn add_replacement(spans: &mut Vec<Replacement>, (mut start, mut end, mut name): Replacement) {
     let later = spans.iter().rev().take_while(|&&(later_start, ..)| later_start >= end).count();
+    #[cfg(test)]
+    crate::test_cost::charge(later);
     let later = spans.split_off(spans.len() - later);
     while let Some((last_start, last_end, last_name)) = spans.pop_if(|&mut (_, last_end, _)| start < last_end) {
         if last_start <= start {
@@ -1239,16 +1241,22 @@ fn add_strings(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> (usiz
 }
 
 /// Rule 10: what stands on the lines below a secret name in forms that rule 5 does not know:
-/// - a YAML block indented with tabs, or whose name is not first on its line: `-p 'token: |`
+/// - a YAML block whose name stands behind a quote: `-p 'token: |`
 /// - the items of a list on lines of their own, also of a bash array: strings, and words that
 ///   look generated
 /// - the first word or string behind a shell line continuation: `--token=\`
 ///
-/// The line breaks can also be a literal `\n` in a string, as for `printf`. Like rule 9 it runs
-/// late and only adds to what the others remove (`can_go`).
+/// Like rule 9 it runs late and only adds to what the others remove (`can_go`).
 fn redact_lines_below(text: &str) -> Option<(String, usize)> {
     let mut spans: Vec<Replacement> = Vec::new();
     add_lines_below(text, 0, "\n", &mut spans);
+    replace_late(text, &spans)
+}
+
+/// Rule 10 for lines that end in a literal `\n` in a string, as for `printf`. There a block can
+/// also start at the start of its line.
+fn redact_literal_lines_below(text: &str) -> Option<(String, usize)> {
+    let mut spans: Vec<Replacement> = Vec::new();
     let mut line_start = 0;
     for line in text.split_inclusive('\n') {
         let line_end = line_start + line.len();
@@ -1260,13 +1268,14 @@ fn redact_lines_below(text: &str) -> Option<(String, usize)> {
     replace_late(text, &spans)
 }
 
-/// Adds what rule 10 finds in `text` from `next_line` on, in lines that end in `line_break`.
+/// Adds what rule 10 finds in `text` from `next_line` on, in lines that end in `line_break`, in
+/// the order of the text.
 fn add_lines_below(text: &str, mut next_line: usize, line_break: &str, spans: &mut Vec<Replacement>) {
     // Column of what opens a block. In `- token: |` the name is a member of an item, and its
     // siblings stand below it.
     let mut block = None;
     // Where the last scan for the items of a list stopped. No text is scanned twice, which
-    // keeps this linear.
+    // keeps this linear and what it adds in order.
     let mut scanned = 0;
     for line in text[next_line..].split_inclusive(line_break) {
         #[cfg(test)]
@@ -1275,21 +1284,25 @@ fn add_lines_below(text: &str, mut next_line: usize, line_break: &str, spans: &m
         next_line += line.len();
         let line = line.strip_suffix(line_break).unwrap_or(line);
         let content = line.trim_ascii();
-        if content.is_empty() {
+        if content.is_empty() || next_line < scanned {
             continue;
         }
-        let indent = line.len() - line.trim_ascii_start().len();
-        block = block.filter(|&opener| indent > opener);
+        // YAML has no tabs here. Lines in them are left: the marker of one with a blank would make
+        // rule 5 read on to the next name when a chat is compacted.
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        block = block.filter(|&opener| indent > opener && !line[indent..].starts_with('\t'));
         if block.is_some() {
-            // The quote around the whole block can close behind its last line.
-            let value = content.strip_suffix(['"', '\'']).unwrap_or(content);
+            // The quote around the whole block can close behind its last line, and more behind it.
+            let is_closing = |c: char| matches!(c, '"' | '\'' | '\\' | '}' | ']' | ')');
+            let quote = content.find(['"', '\'', '\\']).filter(|&at| content[at..].chars().all(is_closing));
+            let value = &content[..quote.unwrap_or(content.len())];
             add_value(text, line_start + indent, value.len(), spans);
         } else if opens_block(content) {
             let after_dashes = content.trim_start_matches(['-', ' ', '\t']);
             let is_item = content.starts_with("- ");
             block = Some(if is_item { indent + content.len() - after_dashes.len() } else { indent });
-        } else if next_line >= scanned && opens_list(content) {
-            scanned = add_items(text, next_line, spans);
+        } else if opens_list(content) {
+            scanned = add_items(text, next_line, line_break, spans);
         } else if content.strip_suffix('\\').and_then(|before| before_secret_name(before, &['='])).is_some() {
             add_first_word(text, next_line, spans);
         }
@@ -1299,7 +1312,7 @@ fn add_lines_below(text: &str, mut next_line: usize, line_break: &str, spans: &m
 /// Adds the value at `start` if it can go.
 fn add_value(text: &str, start: usize, len: usize, spans: &mut Vec<Replacement>) {
     if can_go(&text[start..start + len]) {
-        add_replacement(spans, (start, start + len, None));
+        spans.push((start, start + len, None));
     }
 }
 
@@ -1307,6 +1320,16 @@ fn add_value(text: &str, start: usize, len: usize, spans: &mut Vec<Replacement>)
 /// when a chat is compacted: no other rule starts in it, also not rule 11 (`password!: `).
 fn can_go(value: &str) -> bool {
     value.chars().nth(3).is_some() && is_inert(value) && !value.contains("!:") && !value.contains("?:")
+}
+
+/// Whether the quote at `at` opens a string. The one before it can have opened a value that this
+/// one closes: `x='\npassword!: string = 'abcd'`. When a chat is compacted, rule 5 reads such a
+/// value, and would show more of it with a marker behind the quote.
+fn opens_string(bytes: &[u8], at: usize) -> bool {
+    let before = bytes[..at].iter().rposition(|&b| b == bytes[at]);
+    #[cfg(test)]
+    crate::test_cost::charge(at - before.unwrap_or(0));
+    !before.is_some_and(|quote| matches!(bytes[..quote].trim_ascii_end().last(), Some(b'=' | b':')))
 }
 
 /// Whether `line` ends in a secret name and the start of a list: `tokens: [`, or `TOKENS=(` in a
@@ -1337,9 +1360,13 @@ fn before_secret_name<'a>(text: &'a str, separators: &[char]) -> Option<&'a str>
 }
 
 /// Adds the items of the list from `at` on, with commas and comments between them, and returns
-/// where it stops.
-fn add_items(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> usize {
+/// where it stops. All of them stay without a closing bracket there, which is no list but a line
+/// of a log, and with an item in which another rule can start: when a chat is compacted, such a
+/// rule can hang on the next item (`is_inert`).
+fn add_items(text: &str, mut at: usize, line_break: &str, spans: &mut Vec<Replacement>) -> usize {
     let bytes = text.as_bytes();
+    let count = spans.len();
+    let mut can_all_go = true;
     loop {
         #[cfg(test)]
         let step_start = at;
@@ -1349,11 +1376,12 @@ fn add_items(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> usize {
         let is_joined = matches!(bytes[at - 1], b']' | b'"' | b'\'');
         let step = match bytes[at..] {
             [b',', ..] => 1,
-            [b'#', ..] | [b'/', b'/', ..] => rest.find('\n').unwrap_or(rest.len()),
+            [b'#', ..] | [b'/', b'/', ..] => rest.find(line_break).unwrap_or(rest.len()),
             [quote @ (b'"' | b'\''), ..] if !is_joined => {
                 let Some(len) = rest[1..].find([char::from(quote), '\n', '\\']).filter(|len| bytes[at + 1 + len] == quote) else {
                     break;
                 };
+                can_all_go &= is_inert(&rest[1..=len]) && opens_string(bytes, at);
                 add_value(text, at + 1, len, spans);
                 len + 2
             }
@@ -1367,6 +1395,7 @@ fn add_items(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> usize {
                     if len == 0 || is_joined || rest[..len].ends_with(':') {
                         break;
                     }
+                    can_all_go &= is_inert(&rest[..len]);
                     // `decode64(` is a call.
                     let is_call = rest[len..].starts_with('(');
                     if let Some(end) = generated_value_end(&text[..at + len], at).filter(|_| !is_call) {
@@ -1380,17 +1409,23 @@ fn add_items(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> usize {
         #[cfg(test)]
         crate::test_cost::charge(at - step_start);
     }
+    if !can_all_go || !matches!(bytes.get(at), Some(b']' | b')')) {
+        spans.truncate(count);
+    }
     at
 }
 
-/// Adds the first word or string of the line at `at`.
+/// Adds the first word or string of the line at `at`, unless a name there has a value of its own.
 fn add_first_word(text: &str, at: usize, spans: &mut Vec<Replacement>) {
     let line = text[at..].split(['\n', '\\']).next().unwrap_or_default();
     #[cfg(test)]
     crate::test_cost::charge(line.len());
+    if names_a_value(line.as_bytes()) {
+        return;
+    }
     let value = line.trim_ascii_start();
     let start = at + line.len() - value.len();
-    if let Some(quoted) = value.strip_prefix(['"', '\'']) {
+    if let Some(quoted) = value.strip_prefix(['"', '\'']).filter(|_| opens_string(text.as_bytes(), start)) {
         add_value(text, start + 1, quoted.find(&value[..1]).unwrap_or(0), spans);
     } else {
         add_value(text, start, value.find(|c: char| c.is_ascii_whitespace()).unwrap_or(value.len()), spans);
@@ -1433,7 +1468,7 @@ fn typed_string(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
     let value = &text[start + 1..end - 1];
     // With a string joined to it this is a part of a longer value, which a compaction can hide.
     let is_whole = !text[end..].starts_with(['"', '\'']);
-    (is_whole && can_go(value) && !is_address(value)).then_some((start + 1, end - 1))
+    (is_whole && can_go(value) && !is_address(value) && opens_string(bytes, start)).then_some((start + 1, end - 1))
 }
 
 /// Replaces the value that `find` returns for the start and end of a name.
@@ -1830,15 +1865,12 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     }
     let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
     // A name below a heading in backticks (`**password**:`) keeps its place: a marker there
-    // would hide it from the next form of a compacted chat. With `=` it is more often base64, but
-    // not before a quote, which can open the value of that name.
+    // would hide it from the next form of a compacted chat.
     let is_only_code = before + after == 0;
-    let is_before_quote = opening_quote_len(&bytes[end..]) > 0;
     #[cfg(test)]
     crate::test_cost::charge(end - start);
     if is_only_code
-        && let Some((&separator, word)) = bytes[start..end].split_last()
-        && (separator == b':' || separator == b'=' && is_before_quote)
+        && let Some((b':' | b'=', word)) = bytes[start..end].split_last()
         && word.iter().all(|&b| is_ident_char(b) || matches!(b, b'*' | b'`'))
         && has_secret_keyword(word)
     {
@@ -3630,7 +3662,6 @@ mod tests {
     #[test]
     fn a_block_that_only_the_last_rules_see_is_covered() {
         check(&[
-            ("token: |\n\tFAKE1234\n\tFAKE horse\nend: 1", "token: |\n\t[REDACTED:secret]\n\t[REDACTED:secret]\nend: 1", 2),
             // The name is not first on its line.
             (
                 "kubectl patch x -p 'token: |-\n  FAKE1234'\nls",
@@ -3642,7 +3673,13 @@ mod tests {
                 "YAML=\"db_password: >2\r\n  [REDACTED:secret]\r\n\r\n  [REDACTED:secret]\r\n\"\r\n  ls",
                 2,
             ),
-            // With a literal line break.
+            // With a literal line break, and JSON around the block.
+            (
+                r#"curl -d '{"yaml":"token: |\n  FAKE1234"}'"#,
+                r#"curl -d '{"yaml":"token: |\n  [REDACTED:secret]"}'"#,
+                1,
+            ),
+            (r#"x "{'token: |\n  FAKE one\"}"#, r#"x "{'token: |\n  [REDACTED:secret]\"}"#, 1),
             (
                 r"printf 'user: bob\ntoken: |\n  FAKE1234\n' > f",
                 r"printf 'user: bob\ntoken: |\n  [REDACTED:secret]\n' > f",
@@ -3652,6 +3689,7 @@ mod tests {
         for text in [
             "x 'token: |\nls",
             "x 'token: |\n  abc\nls -la",
+            "token: |\n\tsome text",
             "x 'tokenizer: |\n  some text",
             "x 'user: |\n  some text",
             "x 'token |\n  some text",
@@ -3679,8 +3717,8 @@ mod tests {
             // Behind strings that rule 5 has replaced.
             ("tokens = [\n  'FAKE one',\n  FAKE1234a]", "tokens = [\n  [REDACTED:secret],\n  [REDACTED:secret]]", 2),
             (
-                r"printf 'tokens: [\n  FAKE1234a,\n  FAKE5678b\n]\n'",
-                r"printf 'tokens: [\n  [REDACTED:secret],\n  [REDACTED:secret]\n]\n'",
+                r"printf 'tokens: [\n  # one\n  FAKE1234a,\n  FAKE5678b\n]\n'",
+                r"printf 'tokens: [\n  # one\n  [REDACTED:secret],\n  [REDACTED:secret]\n]\n'",
                 2,
             ),
         ]);
@@ -3689,6 +3727,12 @@ mod tests {
             "names=(\n  abcd1234\n)",
             "tokens = (\n  \"some text\",\n)",
             "tokens = [\n  decode64(x)\n]",
+            // The first quote can close the one before.
+            "x='\nTOKENS=(\n'some text'\n)",
+            // Another rule can start in an item.
+            "tokens = [\n  mysecret123=, some1234text\n]",
+            // Never closed.
+            "Parsed tokens: [\nINFO worker1234 started job ab12cd34\nls",
             // Text joined to what another rule replaced.
             "tokens = [\n  [REDACTED:bearer]some1234text\n]",
             "tokens = [\n  [REDACTED:bearer]\"some text\"\n]",
@@ -3705,7 +3749,7 @@ mod tests {
             ("curl --token=\\\nFAKEhorse -v\nls", "curl --token=\\\n[REDACTED:secret] -v\nls", 1),
             ("export TOKEN=\\\r\n\"FAKE one\" \\\r\nls", "export TOKEN=\\\r\n\"[REDACTED:secret]\" \\\r\nls", 1),
         ]);
-        for text in ["curl --user=\\\nsome text", "curl --token=\\\nabc some text", "curl --token=\\\n\"some text", "curl --token \\\nsome text"] {
+        for text in ["curl --user=\\\nsome text", "curl --token=\\\nabc some text", "curl --token=\\\n\"some text", "curl --token=\\\ntokens = [", "x='\ncurl --token=\\\n'some text'", "curl --token \\\nsome text"] {
             assert_eq!(clean(text), (text.into(), 0), "{text}");
         }
     }
@@ -4391,6 +4435,7 @@ mod tests {
             r#"token?: "some text""#,
             r#"token: int = f("some text")"#,
             r#"token: str = ("some text""more text")"#,
+            "x = '\npassword!: string = 'some text'",
         ] {
             assert_eq!(clean(text), (text.into(), 0), "{text}");
         }
@@ -4443,8 +4488,6 @@ mod tests {
             ("- `API_TOKEN:` FAKE1234 (old)", "- `API_TOKEN:` [REDACTED:secret] (old)", 1),
             ("`API key:` `FAKE one`", "`API key:` [REDACTED:secret]", 1),
             ("- `API_TOKEN:` FAKEsecret123=", "- `API_TOKEN:` [REDACTED:secret]", 1),
-            // Base64 that ends like a name.
-            ("- `SECRET_KEY`: c2VjcmV0FAKEtoken=", "- `SECRET_KEY`: [REDACTED:secret]", 1),
             ("`token`: FAKEé1ü", "`token`: [REDACTED:secret]", 1),
             // As after a bold name, a type alone on its line cannot be told from a password.
             ("- `token`: string", "- `token`: [REDACTED:secret]", 1),
@@ -4482,8 +4525,6 @@ mod tests {
             "`API key`: https://platform.example.com/keys/v2",
             "`token`, `password`: see below",
             "`token`: é",
-            // The quote can open the value of the name before it.
-            "`token`: mysecret123='",
         ] {
             assert_eq!(clean(text), (text.into(), 0), "{text}");
         }
@@ -4999,6 +5040,7 @@ mod tests {
             "secrets:\n  [REDACTED:secret] abcd1234\n",
             "secrets:\n  \"database\": \"abcd1234\"\n",
             ",# tokens: [\n",
+            "tokens: [\na1b2c3d4 token=\\\na1b2c3d4 'token: |\n",
             "tokens: [\n",
             "tokens: [\n,",
             "tokens=(\n# a\n",
@@ -5067,6 +5109,19 @@ mod tests {
                 let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
                 assert!(twice <= 2 * once + 400, "{heading:?} {unit:?}: {once}, then {twice}");
             }
+        }
+        // Two kinds of lines, all of the first before the second.
+        for (first, second) in [
+            ("printf 'tokens: [\\n a1b2c3d4 a1b2c3d4 ]\n", "tokens=(\na1b2c3d4 )\n"),
+            ("tokens: [\\n a1b2c3d4 a1b2c3d4 ]\n", "x 'token: |\n  abcd\n  abcd\n"),
+            ("tokens=(\na1b2c3d4 )\n", "x 'token: |\\n  abcd\\n  abcd\n"),
+        ] {
+            let cost = |repeats: usize| {
+                let text = format!("{}{}", first.repeat(repeats), second.repeat(repeats));
+                crate::test_cost::measure(|| redact(&text).1).1
+            };
+            let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+            assert!(twice <= 2 * once + 400, "{first:?} {second:?}: {once}, then {twice}");
         }
         // One start, and a long run behind it.
         for unit in ["-", "-a", "-a.", "_a", ":a", "=a,"] {
