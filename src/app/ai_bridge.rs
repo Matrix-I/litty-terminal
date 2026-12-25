@@ -5,6 +5,7 @@ use super::terminal_io::write_pty;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::ai;
 use crate::{next_id, Waker};
@@ -14,6 +15,10 @@ use parking_lot::Mutex;
 use crate::terminal::grid::Grid;
 use crate::paste::history_insert_payload;
 use crate::tab::Pane;
+
+/// How long Litty waits for the shell to redraw its prompt. A local shell takes
+/// milliseconds; this leaves room for a slow prompt or a remote one.
+const REPAINT_WAIT: Duration = Duration::from_secs(2);
 
 /// Feed trusted, locally generated UI bytes without ever writing to the PTY under lock.
 pub(super) fn ai_display(grid: &Arc<Mutex<Grid>>, bytes: &str) {
@@ -53,9 +58,14 @@ fn clear_for_answer(grid: &Arc<Mutex<Grid>>, ai: &mut ai::PaneState) {
     } else {
         // The typed line is already above this prompt: drop the whole
         // (possibly multi-line) prompt so the status takes its place.
-        let rows = grid.lock().prompt_rows_above_cursor().min(8);
-        ai.prompt_rows = rows;
-        let up = if rows > 0 { format!("\x1b[{rows}A") } else { String::new() };
+        // Litty moves up eight rows at most; a repaint on SIGWINCH takes all.
+        let (above, padding) = {
+            let g = grid.lock();
+            let above = g.prompt_rows_above_cursor().min(8);
+            (above, if g.ai.repaint_on_winch { rows_taken_back(&g) } else { above })
+        };
+        ai.prompt_rows = padding;
+        let up = if above > 0 { format!("\x1b[{above}A") } else { String::new() };
         ai_display(grid, &format!("{up}\r\x1b[J"));
     }
 }
@@ -72,6 +82,106 @@ fn show_answer(pane: &Pane, ai: &ai::PaneState, mut text: String) {
     text.push_str(&"\r\n".repeat(rows));
     ai_display(&pane.grid, &text);
     request_prompt_repaint(pane);
+}
+
+/// Ends the wait for the prompt that repaints below the answer: what the
+/// answer suggests and what was typed meanwhile go to the shell. A prompt that
+/// has not come when the wait is over is not waited for any longer.
+fn finish_repaint_wait(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch: u64, alt: bool, now: Instant) {
+    let Some(repaint) = ai.repaint_epoch else { return };
+    if !(ready && epoch != repaint && !alt) {
+        if ai.wait_until.is_none_or(|until| now < until) {
+            return;
+        }
+        pane.grid.lock().forget_prompt_input();
+    }
+    ai.repaint_epoch = None;
+    ai.wait_until = None;
+    ai.prompt_epoch = epoch;
+    if let Some(outcome) = ai.result.take() {
+        ai.session = Some(outcome.session);
+        let mut bytes = Vec::new();
+        if !ai.cancel.load(std::sync::atomic::Ordering::Acquire)
+            && let Some((command, pending)) = outcome.command
+        {
+            let bracketed = pane.grid.lock().modes.bracketed_paste;
+            let command: String = command
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect();
+            bytes = history_insert_payload(&command, false, bracketed);
+            ai.suggestion = Some((command, pending));
+            pane.grid.lock().ai.track = true;
+        }
+        if !ai.overflow {
+            bytes.append(&mut ai.queue);
+        } else {
+            ai.queue.clear();
+        }
+        ai.overflow = false;
+        ai.busy = false;
+        ai.status.clear();
+        // Only OSC 133 C confirms execution, including a queued Enter.
+        if !bytes.is_empty() {
+            write_pty(pane, &bytes);
+        }
+    }
+}
+
+/// Draws the answer at the shell's prompt, or the status while there is none.
+/// The shell takes its prompt back to redraw it, after a resize for one; the
+/// answer is held for that, but not beyond the bound or a cancel.
+fn draw_answer_or_status(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch: u64, now: Instant) {
+    if let Some(outcome) = &mut ai.result {
+        if !ready
+            && !ai.cancel.load(std::sync::atomic::Ordering::Acquire)
+            && ai.wait_until.is_none_or(|until| now < until)
+        {
+            ai.wait_until.get_or_insert(now + REPAINT_WAIT);
+            return;
+        }
+        if outcome
+            .command
+            .as_ref()
+            .is_some_and(|(command, _)| command.contains(['\n', '\r']))
+            && !pane.grid.lock().modes.bracketed_paste
+        {
+            outcome.command = None;
+            outcome.text.push_str("\nMultiline suggestion requires bracketed paste; command was not inserted.");
+            ai.queue.clear();
+        }
+        let rendered = if outcome.literal {
+            ai::markdown::clean(&outcome.text)
+        } else {
+            ai::markdown::render(&outcome.text)
+        };
+        let mut text = format!("\r\x1b[2K{}\r\n", rendered.replace('\n', "\r\n"));
+        if ai.overflow {
+            text.push_str("Queued input exceeded 64 KiB and was discarded.\r\n");
+        }
+        ai.repaint_epoch = Some(epoch);
+        ai.wait_until = Some(now + REPAINT_WAIT);
+        show_answer(pane, ai, text);
+    } else if ready && !ai.status.is_empty() {
+        ai_display(
+            &pane.grid,
+            &format!("\r\x1b[2K{}{}\x1b[0m", ai::markdown::BASE, ai.status),
+        );
+    }
+}
+
+/// Ends the waits for a shell's redraw that are over, and returns when the
+/// next one is, if any pane waits.
+pub(super) fn end_overdue_waits(s: &mut State, waker: &Waker, now: Instant) -> Option<Instant> {
+    let next = |s: &State| {
+        let panes = s.tabs.iter().flat_map(|tab| &tab.panes);
+        panes.filter_map(|pane| s.ai.get(&pane.id)?.deadline()).min()
+    };
+    if next(s).is_some_and(|until| until <= now) {
+        handle_ai_requests(s, waker);
+        s.window.request_redraw();
+    }
+    next(s)
 }
 
 pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
@@ -99,6 +209,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 ai.submitted = None;
                 ai.result = None;
                 ai.repaint_epoch = None;
+                ai.wait_until = None;
                 let mut g = pane.grid.lock();
                 g.ai.armed = false;
                 g.ai.track = false;
@@ -126,39 +237,8 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                     ai.queue.clear();
                 }
             }
-            if let Some(repaint) = ai.repaint_epoch {
-                if ready && epoch != repaint && !alt {
-                    ai.repaint_epoch = None;
-                    ai.prompt_epoch = epoch;
-                    if let Some(outcome) = ai.result.take() {
-                        ai.session = Some(outcome.session);
-                        let mut bytes = Vec::new();
-                        if !ai.cancel.load(std::sync::atomic::Ordering::Acquire)
-                            && let Some((command, pending)) = outcome.command
-                        {
-                            let bracketed = pane.grid.lock().modes.bracketed_paste;
-                            let command: String = command
-                                .chars()
-                                .filter(|c| !c.is_control() || *c == '\n')
-                                .collect();
-                            bytes = history_insert_payload(&command, false, bracketed);
-                            ai.suggestion = Some((command, pending));
-                            pane.grid.lock().ai.track = true;
-                        }
-                        if !ai.overflow {
-                            bytes.append(&mut ai.queue);
-                        } else {
-                            ai.queue.clear();
-                        }
-                        ai.overflow = false;
-                        ai.busy = false;
-                        ai.status.clear();
-                        // Only OSC 133 C confirms execution, including a queued Enter.
-                        if !bytes.is_empty() {
-                            write_pty(pane, &bytes);
-                        }
-                    }
-                }
+            if ai.repaint_epoch.is_some() {
+                finish_repaint_wait(pane, ai, ready, epoch, alt, Instant::now());
                 continue;
             }
             if ai.awaiting && !ai.busy && ready && epoch != ai.prompt_epoch && !alt {
@@ -195,35 +275,8 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 clear_for_answer(&pane.grid, ai);
                 ai.status = "Thinking...".into();
             }
-            if ai.busy && ready && !alt && ai.authorized.is_none() && ai.submitted.is_none() {
-                if let Some(outcome) = &mut ai.result {
-                    if outcome
-                        .command
-                        .as_ref()
-                        .is_some_and(|(command, _)| command.contains(['\n', '\r']))
-                        && !pane.grid.lock().modes.bracketed_paste
-                    {
-                        outcome.command = None;
-                        outcome.text.push_str("\nMultiline suggestion requires bracketed paste; command was not inserted.");
-                        ai.queue.clear();
-                    }
-                    let rendered = if outcome.literal {
-                        ai::markdown::clean(&outcome.text)
-                    } else {
-                        ai::markdown::render(&outcome.text)
-                    };
-                    let mut text = format!("\r\x1b[2K{}\r\n", rendered.replace('\n', "\r\n"));
-                    if ai.overflow {
-                        text.push_str("Queued input exceeded 64 KiB and was discarded.\r\n");
-                    }
-                    ai.repaint_epoch = Some(epoch);
-                    show_answer(pane, ai, text);
-                } else if !ai.status.is_empty() {
-                    ai_display(
-                        &pane.grid,
-                        &format!("\r\x1b[2K{}{}\x1b[0m", ai::markdown::BASE, ai.status),
-                    );
-                }
+            if ai.busy && !alt && ai.authorized.is_none() && ai.submitted.is_none() {
+                draw_answer_or_status(pane, ai, ready, epoch, Instant::now());
             }
         }
     }
@@ -319,7 +372,7 @@ mod tests {
     #[test]
     fn a_winch_repaint_is_padded_by_more_than_eight_rows() {
         // Litty's own erase stops at eight rows, a shell's repaint does not.
-        for (on_winch, typed_by_litty, rows) in [(true, true, 9), (false, true, 0), (true, false, 8), (false, false, 8)] {
+        for (on_winch, typed_by_litty, rows) in [(true, true, 9), (false, true, 0), (true, false, 9), (false, false, 8)] {
             let grid = Arc::new(Mutex::new(Grid::new(40, 24)));
             grid.lock().feed_local(&tall_prompt(10));
             grid.lock().ai.repaint_on_winch = on_winch;
@@ -363,6 +416,150 @@ mod tests {
         assert_eq!(padding_after_redraw(false, 1, Some(2)), 0, "chord shell");
     }
 
+    /// A pane whose program reports, in hex, what it reads up to a line feed.
+    struct Listener {
+        pane: Pane,
+        rows: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl Listener {
+        fn new() -> Self {
+            let script = "stty raw -echo; printf %s%s REA DY; got=$(head -n 1 | od -An -tx1 | tr -d ' \\n'); \
+                          printf 'GOT:%s' \"$got\"; printf %s%s :E ND";
+            let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (200, 24), (8, 16)).expect("spawn sh");
+            let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(200, 24))), pty);
+            let (tx, rows) = std::sync::mpsc::channel();
+            let shown = pane.grid.clone();
+            pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(screen(&shown.lock()).concat()); }, |_| {})
+                .expect("spawn reader");
+            let listener = Self { pane, rows };
+            listener.wait_for("READY");
+            listener
+        }
+
+        fn wait_for(&self, mark: &str) -> String {
+            // Bounds a stalled child; the marks decide the outcome.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let text = self.rows.recv_timeout(left).unwrap_or_else(|_| panic!("no {mark} from the program"));
+                if text.contains(mark) {
+                    return text;
+                }
+            }
+        }
+
+        /// Everything the program was sent, closed by the test's own `Z`.
+        fn heard(&self) -> Vec<u8> {
+            self.pane.pty.write(b"Z\n").expect("write to pty");
+            let text = self.wait_for(":END");
+            let hex = text.split("GOT:").nth(1).and_then(|rest| rest.split(":END").next()).expect("bytes read");
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex")).collect()
+        }
+    }
+
+    const CHORD: &[u8] = b"\x1b[24;8~";
+
+    /// A request whose answer has arrived, at a one-row prompt.
+    fn answered(pane: &Pane, on_winch: bool) -> ai::PaneState {
+        pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+        pane.grid.lock().ai.repaint_on_winch = on_winch;
+        let outcome = ai::Outcome {
+            session: ai::Session::default(),
+            command: Some(("echo hi".into(), false)),
+            text: "ANSWER".into(),
+            error: false,
+            literal: false,
+        };
+        let mut ai = ai::PaneState::default();
+        ai.busy = true;
+        ai.prompt_epoch = pane.grid.lock().prompt_epoch;
+        ai.result = Some(outcome);
+        ai
+    }
+
+    /// What the request loop does with a pane whose answer has arrived.
+    fn advance(pane: &Pane, ai: &mut ai::PaneState, now: Instant) {
+        let (ready, epoch, alt) = {
+            let g = pane.grid.lock();
+            (g.prompt_ready(), g.prompt_epoch, g.alt_active)
+        };
+        if ai.repaint_epoch.is_some() {
+            finish_repaint_wait(pane, ai, ready, epoch, alt, now);
+        } else if ai.busy {
+            draw_answer_or_status(pane, ai, ready, epoch, now);
+        }
+    }
+
+    fn answer_shown(pane: &Pane) -> bool {
+        screen(&pane.grid.lock()).iter().any(|row| row == "ANSWER" || row == "Cancelled")
+    }
+
+    #[test]
+    fn the_wait_for_a_repaint_that_never_comes_ends_after_its_bound() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, false);
+        let start = Instant::now();
+        assert_eq!(ai.deadline(), None, "no timer without a wait");
+        advance(&shell.pane, &mut ai, start);
+        assert_eq!(ai.deadline(), Some(start + REPAINT_WAIT));
+        ai.enqueue(b"ls\r");
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT - Duration::from_millis(1));
+        assert!(ai.busy, "within the bound");
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
+        assert!(!ai.busy, "at the bound");
+        assert_eq!(ai.deadline(), None);
+        assert!(!shell.pane.grid.lock().prompt_ready(), "the old mark is not an input line");
+        // The prompt comes after all.
+        shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT * 2);
+        assert!(shell.pane.grid.lock().prompt_ready());
+        // The suggestion replaces the line (Ctrl+E, Ctrl+U), then the queue.
+        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
+    }
+
+    #[test]
+    fn cancel_ends_the_wait_for_a_repaint_at_once() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, false);
+        advance(&shell.pane, &mut ai, Instant::now());
+        ai.enqueue(b"typed before cancel\r");
+        ai.cancel_request();
+        advance(&shell.pane, &mut ai, Instant::now());
+        assert!(!ai.busy);
+        // As after a cancel while thinking: no command, no queued input.
+        assert_eq!(shell.heard(), [CHORD, b"Z\n"].concat());
+    }
+
+    #[test]
+    fn an_answer_held_for_a_redraw_is_drawn_after_its_bound() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, true);
+        // The pane is resized and the shell does not redraw.
+        shell.pane.grid.lock().resize(100, 24);
+        let start = Instant::now();
+        advance(&shell.pane, &mut ai, start);
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT - Duration::from_millis(1));
+        assert!(!answer_shown(&shell.pane), "within the bound");
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
+        assert!(answer_shown(&shell.pane), "at the bound");
+        // The redraw asked for after the answer has a bound of its own.
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT * 2 - Duration::from_millis(1));
+        assert!(ai.busy);
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT * 2);
+        assert!(!ai.busy);
+    }
+
+    #[test]
+    fn cancel_does_not_hold_the_answer_for_a_redraw() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, true);
+        shell.pane.grid.lock().resize(100, 24);
+        ai.cancel_request();
+        advance(&shell.pane, &mut ai, Instant::now());
+        assert!(answer_shown(&shell.pane));
+    }
+
     /// The screen's rows without trailing blanks.
     fn screen(grid: &Grid) -> Vec<String> {
         let mut rows: Vec<String> = (0..grid.rows)
@@ -399,7 +596,7 @@ mod tests {
     /// Runs a direct `yo` request against nushell with Litty's integration and
     /// returns the screen once nushell has repainted its prompt below `answer`;
     /// `None` without nushell.
-    fn screen_after_answer_in_nu(prompt: &str, answer: &[&str], before: &[u16], during: &[u16]) -> Option<(Vec<String>, Vec<String>)> {
+    fn screen_after_answer_in_nu(prompt: &str, answer: &[&str], before: &[u16], during: &[u16], typed_by_litty: bool) -> Option<(Vec<String>, Vec<String>)> {
         let Some(nu) = installed("nu") else {
             eprintln!("nu: skipped (not installed)");
             return None;
@@ -467,7 +664,7 @@ mod tests {
         };
         before.iter().for_each(|&cols| resize(cols));
         ai.prompt_epoch = pane.grid.lock().prompt_epoch;
-        ai.display_query = Some("yo question".into());
+        ai.display_query = typed_by_litty.then(|| "yo question".into());
         clear_for_answer(&pane.grid, &mut ai);
         let status = format!("\r\x1b[2K{}Thinking...\x1b[0m", ai::markdown::BASE);
         ai_display(&pane.grid, &status);
@@ -486,20 +683,20 @@ mod tests {
 
     #[test]
     fn nushell_repaints_a_one_row_prompt_right_below_the_answer() {
-        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1"], &[], &[]) {
+        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1"], &[], &[], true) {
             assert_eq!(shown, ["P>", "yo question", "ANSWER1", "P>"]);
         }
-        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[]) {
+        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[], true) {
             assert_eq!(shown, ["P>", "yo question", "ANSWER1", "ANSWER2", "ANSWER3", "P>"]);
         }
     }
 
     #[test]
     fn nushell_repaints_a_two_row_prompt_right_below_the_answer() {
-        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1"], &[], &[]) {
+        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1"], &[], &[], true) {
             assert_eq!(shown, ["TOP", "P>", "TOP", "yo question", "ANSWER1", "TOP", "P>"]);
         }
-        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[]) {
+        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[], true) {
             assert_eq!(shown, ["TOP", "P>", "TOP", "yo question", "ANSWER1", "ANSWER2", "ANSWER3", "TOP", "P>"]);
         }
     }
@@ -510,7 +707,7 @@ mod tests {
         let path = "/home/someone/projects/litty-terminal/srcs";
         assert_eq!(path.len(), 42);
         for answer in [&["ANSWER1"][..], &["ANSWER1", "ANSWER2", "ANSWER3"]] {
-            if let Some((thinking, shown)) = screen_after_answer_in_nu(path, answer, &[], &[30]) {
+            if let Some((thinking, shown)) = screen_after_answer_in_nu(path, answer, &[], &[30], true) {
                 // The answer takes the status row; nushell's own redraw of the
                 // prompt above it differs between versions and stays as it is.
                 let above = &thinking[..thinking.len() - 1];
@@ -525,9 +722,20 @@ mod tests {
     fn nushell_leaves_no_gap_after_the_pane_is_widened() {
         let path = "/home/someone/projects/litty-terminal/srcs";
         // Two rows of prompt when the request starts, one when it is answered.
-        if let Some((thinking, shown)) = screen_after_answer_in_nu(path, &["ANSWER1"], &[30], &[60]) {
+        if let Some((thinking, shown)) = screen_after_answer_in_nu(path, &["ANSWER1"], &[30], &[60], true) {
             let above = &thinking[..thinking.len() - 1];
             assert_eq!(shown, [above, &owned(&["ANSWER1", &format!("{path}>")])].concat(), "{thinking:?}");
+        }
+    }
+
+    #[test]
+    fn nushell_keeps_the_answer_below_a_tall_prompt_that_litty_cleared() {
+        // A quoted or continued request: Litty moves up eight rows at most.
+        let top = ["TOP"; 9];
+        let prompt = [&top[..], &["P"]].concat().join("\\n");
+        if let Some((_, shown)) = screen_after_answer_in_nu(&prompt, &["ANSWER1"], &[], &[], false) {
+            let drawn = [&top[..], &["P>"]].concat();
+            assert_eq!(shown, [&drawn[..], &["TOP", "ANSWER1"], &drawn].concat());
         }
     }
 }

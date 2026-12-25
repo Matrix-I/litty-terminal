@@ -1,6 +1,6 @@
 # AI Shell Assistance (`yo`)
 
-With shell integration enabled, type `yo <task or question>` in zsh, bash, fish, or nushell. The assistant can suggest a command in your editable prompt, answer inline, or inspect recent terminal output. Commands run when you press Enter. Ctrl+C cancels thinking; typing, paste, and Enter during thinking wait in a per-pane queue until the response and prompt are ready. An Enter queued during thinking can run the suggestion once it appears.
+With shell integration enabled, type `yo <task or question>` in zsh, bash, fish, or nushell. The assistant can suggest a command in your editable prompt, answer inline, or inspect recent terminal output. Commands run when you press Enter. Ctrl+C cancels thinking; typing, paste, and Enter during thinking wait in a per-pane queue until the response and prompt are ready. An Enter queued during thinking can run the suggestion once it appears. Around an answer Litty waits for the shell to redraw its prompt: before showing it when the pane was just resized, and again after it. Each wait lasts 2 seconds at most; then Litty goes on and sends the queued input. Ctrl+C ends such a wait at once and discards that input.
 
 For example, add this to `~/.litty/config` and set `OPENAI_API_KEY` in Litty's environment:
 

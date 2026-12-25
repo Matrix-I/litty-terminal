@@ -35,6 +35,11 @@ impl Grid {
         self.prompt_input_mark.is_some() && !self.alt_active
     }
 
+    /// For a redraw that never came: what follows the old mark is not input.
+    pub fn forget_prompt_input(&mut self) {
+        self.prompt_input_mark = None;
+    }
+
     /// Rows between the start of the current prompt (`133;A`) and the cursor, so a
     /// multi-line prompt can be erased as a whole. Zero without a current prompt.
     pub fn prompt_rows_above_cursor(&self) -> usize {

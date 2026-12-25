@@ -1174,9 +1174,27 @@ Found in the fixes and reviews of 2026-12-24:
   Fixed 2026-12-24 (#319), a fault in the test only: fish's `grep` function
   colours the match, and the codes split the bytes the test looks for. Checked on
   arm64 Linux with fish 4.0.2.
-- [ ] **RV-147** (Low, S, run) — in `tests/yo_shells.rs`, `run()` checks that the
+- [x] **RV-147** (Low, S, run) — in `tests/yo_shells.rs`, `run()` checks that the
   output does not hold `command not found`. That check cannot fail for fish, which
   says `Unknown command` (seen with 4.0.2). Found while fixing RV-146.
+  Fixed (#320): the check looks for the words of every shell the tests run.
+- [x] **RV-148** (Medium, S-M, run) — nushell's prompt repaint erased the end of
+  an AI answer: Litty left no room for the prompt rows nushell takes back. Fixed
+  (#324): nushell repaints on SIGWINCH and the answer is padded by those rows,
+  counted again after a resize. Left: narrowing the pane while the AI works
+  erases the typed `yo` line (0.110.0, 0.118.0) or leaves part of a wrapped
+  prompt above the answer; 0.101.0 leaves a blank row below it.
+- [x] **RV-149** (Low, S, run) — where the shell clears the typed `yo` line
+  itself, the test did not check that the line was not run as well. Fixed (#324):
+  it runs one more command and looks at everything printed up to its end.
+- [ ] **RV-150** (Medium, S-M, run) — three gaps the reviews of RV-148 left. The
+  wait for the prompt after an answer had no bound, so without that prompt the
+  pane only queued keys and Ctrl+C did not end it. The answer held after a resize
+  had none either. A quoted or continued request was padded by 8 rows at most.
+  Fixed on `fix/ai-prompt-wait`, not merged: both waits end after 2 s or on
+  Ctrl+C, and the padding takes all rows. Left: the wait for the first prompt,
+  before the request starts, has no bound and Ctrl+C does not end it (from the
+  code, not run).
 
 ## 13. Improvements
 
