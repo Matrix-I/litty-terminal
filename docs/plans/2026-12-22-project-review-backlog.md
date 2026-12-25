@@ -5,9 +5,8 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** the low items RV-132, RV-133, RV-134 and RV-147. RV-38,
-RV-40 and RV-42 only when working nearby. RV-89 is dropped: the maintainer
-judged it not worth the effort.
+**Next up:** RV-147. RV-89 is dropped: the maintainer judged it not worth the
+effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
 #319: the items up to RV-142, RV-145 and RV-146, except those still open above
 and RV-44 to RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
@@ -40,10 +39,10 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 2 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
-| 8 | Privacy: history and AI | Medium | S–M | 25 | 20 |
+| 8 | Privacy: history and AI | Medium | S–M | 25 | 24 |
 | 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 78 | 73 |
+| 11 | Low priority | Low | S–M | 79 | 78 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -685,8 +684,13 @@ Take these when working nearby.
   report. After a `cd` without a report on a slow mount the title or the
   inspector may show the old directory for those 2 s. Not tried on a real
   dead mount.
-- [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
+- [x] **RV-40** (M, closed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
+  Closed 2026-12-25 (maintainer), a deliberate trade-off, no code changed: under
+  steady output the main thread can wait in `nextDrawable`
+  (`src/render/backend/metal/surface.rs`), since a window has two drawables to
+  save 8-15 MB (`docs/plans/0.10.0.md`). The grid lock is not held meanwhile.
+  Not measured: the delay of a key while output streams. ISSUE-003 stays open.
 - [x] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,
   `src/terminal/graphics/kitty.rs:336`).
   Fixed 2026-12-24 (#266): one decoder in `src/terminal/base64.rs`; OSC
