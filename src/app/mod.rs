@@ -60,6 +60,9 @@ use crate::{AppEvent, Waker};
 use crate::platform::gui::{EventHandler, Flow, LogicalPosition, LoopCtx, PhysicalPosition, WindowEvent, WindowId};
 
 
+/// Title of the box shown when a window did not open.
+const WINDOW_FAILED: &str = "Could not open a window";
+
 struct App {
     waker: Waker,
     activation: Option<platform::ActivationServer>,
@@ -79,7 +82,14 @@ struct App {
     shown_config_problems: config_notice::ShownProblems,
     /// Pending release of the heap that dropped images left behind.
     image_release: image_release::ImageRelease,
+    /// When to release the heap that closed panes left behind.
+    pane_release: Option<std::time::Instant>,
 }
+
+/// Wait after a pane's reader ended before its memory is released: the thread
+/// must be gone, as mimalloc keeps what a live thread freed, and the panes of a
+/// closed tab or window, whose readers end together, share one release.
+const PANE_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl App {
     /// Show what the last config loads found wrong, once per set of problems.
@@ -147,7 +157,8 @@ impl App {
                 self.windows.push(s);
                 self.start_activation_service();
             }
-            Err(e) => eprintln!("litty: failed to open window: {e}"),
+            // Only called without a window, so there is none to show it in.
+            Err(e) => eprintln!("litty: {WINDOW_FAILED}: {e}"),
         }
     }
 
@@ -176,8 +187,12 @@ impl App {
                     self.windows.push(s);
                 }
                 Err(e) => {
-                    eprintln!("litty: failed to open window for the dragged tab: {e}");
-                    if let (Some(torn), Some(origin)) = (pending, self.window_mut(from)) {
+                    let Some(origin) = self.window_mut(from) else {
+                        eprintln!("litty: {WINDOW_FAILED}: {e}");
+                        continue;
+                    };
+                    origin.report_failure(WINDOW_FAILED, &e);
+                    if let Some(torn) = pending {
                         restore_tab(origin, torn);
                         // The tab is back in its bar: the press must not tear it off again on release.
                         end_tab_drag(origin);
@@ -301,7 +316,7 @@ impl App {
                 return;
             }
         }
-        // (cwd, window to attach the new one to as a native tab, position to cascade from)
+        // (asking window, cwd, whether to attach the new one to it as a native tab, position to cascade from)
         let mut requests = Vec::new();
         for s in &mut self.windows {
             let new_window = std::mem::take(&mut s.requests.new_window);
@@ -311,15 +326,15 @@ impl App {
                 let from = (!native_tab && s.window.is_visible() != Some(false))
                     .then(|| s.window.outer_position().ok().map(|p| (p, s.window.scale_factor())))
                     .flatten();
-                requests.push((cwd, native_tab.then(|| s.window.id()), from));
+                requests.push((s.window.id(), cwd, native_tab, from));
             }
         }
-        for (cwd, parent, from) in requests {
+        for (asking, cwd, native_tab, from) in requests {
             let created = create_window(event_loop, &self.waker, cwd.as_deref());
             self.reload_all_windows();
             match created {
                 Ok(s) => {
-                    if let Some(p) = parent.and_then(|id| self.windows.iter().find(|w| w.window.id() == id)) {
+                    if native_tab && let Some(p) = self.windows.iter().find(|w| w.window.id() == asking) {
                         platform::add_tabbed_window(&p.window, &s.window);
                     }
                     // Every new window opens centered: cascade it down-right from the
@@ -333,7 +348,10 @@ impl App {
                     s.window.request_redraw();
                     self.windows.push(s);
                 }
-                Err(e) => eprintln!("litty: failed to open window: {e}"),
+                Err(e) => match self.window_mut(asking) {
+                    Some(s) => s.report_failure(WINDOW_FAILED, &e),
+                    None => eprintln!("litty: {WINDOW_FAILED}: {e}"),
+                },
             }
         }
 
@@ -543,6 +561,9 @@ impl EventHandler<AppEvent> for App {
         if self.image_release.take_due(now) {
             platform::release_free_memory();
         }
+        if self.pane_release.take_if(|at| *at <= now).is_some() {
+            platform::release_free_memory();
+        }
         self.show_config_problems();
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
@@ -602,7 +623,7 @@ impl EventHandler<AppEvent> for App {
                 deadline = Some(deadline.map_or(blink, |d| d.min(blink)));
             }
         }
-        if let Some(release) = self.image_release.deadline() {
+        for release in self.image_release.deadline().into_iter().chain(self.pane_release) {
             deadline = Some(deadline.map_or(release, |d| d.min(release)));
         }
         event_loop.set_flow(deadline.map_or(Flow::Wait, Flow::WaitUntil));
@@ -642,6 +663,7 @@ fn run_app(bench: BenchState, startup_cwd: Option<String>, exec_run: bool) {
         bench,
         shown_config_problems: Default::default(),
         image_release: Default::default(),
+        pane_release: None,
     });
 }
 
@@ -680,6 +702,7 @@ mod wake_up_tests {
             bench: Default::default(),
             shown_config_problems: Default::default(),
             image_release: Default::default(),
+            pane_release: None,
         };
         (app, rx)
     }
@@ -713,6 +736,31 @@ mod wake_up_tests {
         app.user_event(&ctx, AppEvent::WakeUp);
         assert!(app.closed_searches.is_empty(), "its result was not read");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What closing a pane frees is held by its reader until that has ended.
+    #[test]
+    fn the_end_of_closed_panes_readers_releases_their_memory_once() {
+        #[cfg(target_os = "macos")]
+        let native = crate::platform::macos::native::app::NativeLoopCtx::new();
+        #[cfg(target_os = "macos")]
+        let ctx = LoopCtx::from_native(&native);
+        #[cfg(target_os = "linux")]
+        let native = crate::platform::linux::native::app::NativeLoopCtx::new(-1);
+        #[cfg(target_os = "linux")]
+        let ctx = LoopCtx::from_native_linux(&native);
+        let (mut app, _rx) = app();
+        app.about_to_wait(&ctx);
+        assert_eq!(app.pane_release, None, "an idle app does not wake up");
+
+        let closed = std::time::Instant::now();
+        for pane in [1, 2, 3] {
+            app.user_event(&ctx, AppEvent::ChildExit { pane, exec_code: None });
+        }
+        assert!(app.pane_release.is_some_and(|at| at >= closed + PANE_RELEASE_DELAY), "no release after the readers ended");
+        app.pane_release = Some(closed);
+        app.about_to_wait(&ctx);
+        assert_eq!(app.pane_release, None, "the release repeats");
     }
 
     /// The redraw of a real window is covered by the `native_activation`

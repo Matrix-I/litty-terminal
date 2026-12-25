@@ -72,7 +72,7 @@ pub(super) struct State {
     pub(super) background_resize: super::winch::BackgroundResize,
     /// `cols × rows` labels of the panes the last user resize changed.
     pub(super) resize_overlay: super::resize_overlay::ResizeOverlay,
-    /// The box that lists the config lines Litty skipped.
+    /// The box that lists the config lines Litty skipped, or a failure.
     pub(super) config_notice: super::config_notice::ConfigNotice,
     /// When tab titles were last recomputed (they also refresh on OSC 0/2/7).
     pub(super) titles_refreshed_at: std::time::Instant,
@@ -119,6 +119,15 @@ impl State {
         usize::from(self.renderer.titlebar()) + usize::from(tab_count > 1)
     }
 
+    /// Say in this window, and on stderr, why something did not open. Not into
+    /// the terminal, whose screen belongs to its program.
+    pub(super) fn report_failure(&mut self, title: &str, error: &std::io::Error) {
+        eprintln!("litty: {title}: {error}");
+        self.config_notice.show_failure(title, &error.to_string());
+        self.renderer.invalidate();
+        self.window.request_redraw();
+    }
+
     pub(super) fn invalidate_pane_state(&mut self, pane_id: u64) {
         self.ai.remove(&pane_id);
         if self.search.pane_id == Some(pane_id) {
@@ -144,6 +153,8 @@ impl Drop for State {
         platform::cleanup_window(&self.window);
         if self.secure_input && self.focused {
             platform::set_secure_input(false);
+            // The window focused next checks the menu item again if it has it.
+            platform::set_secure_input_menu_state(false);
         }
     }
 }

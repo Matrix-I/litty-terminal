@@ -34,7 +34,9 @@ fn window_to_bring_back(windows: impl Iterator<Item = (bool, Option<std::time::I
 
 impl App {
     pub(super) fn on_child_exit(&mut self, event_loop: &crate::platform::gui::LoopCtx, exited_id: u64, exec_code: Option<i32>) {
-        // A pane of a window that was already closed: nothing to do.
+        // Its reader held the pane's grid until now, also after the user closed it.
+        self.pane_release = Some(std::time::Instant::now() + super::PANE_RELEASE_DELAY);
+        // A pane of a window that was already closed: nothing else to do.
         let Some(s) = self
             .windows
             .iter_mut()

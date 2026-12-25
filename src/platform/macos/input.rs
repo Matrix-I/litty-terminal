@@ -35,6 +35,12 @@ pub fn set_secure_input(on: bool) {
     }
 }
 
+/// Whether this process holds Secure Keyboard Entry now.
+#[cfg(test)]
+pub(crate) fn secure_input_held_for_test() -> bool {
+    SECURE_INPUT_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The system alert sound.
 pub fn beep() {
     // SAFETY: plain AppKit call without arguments.

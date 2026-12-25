@@ -189,6 +189,9 @@ fn yo_line(init: &str, line: &str) -> String {
     format!("\x1b[2J\x1b[H\x1b]778;{init}\x07\x1b]133;A\x07P> \x1b]133;B\x07{line}")
 }
 
+#[path = "native_tabs_test.rs"]
+mod native_tabs_test;
+
 /// The box of config problems through the app's own entry points: a real
 /// window, its frames, key events and reloads.
 struct ConfigBox {
@@ -888,6 +891,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_quitting_waits_for_a_windows_deletion();
         self.assert_input_goes_to_its_pane(ctx);
         self.assert_held_shortcuts(ctx);
+        self.assert_tabs_and_windows(ctx);
         ctx.exit();
     }
     fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}
@@ -1043,6 +1047,7 @@ fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
         bench: Default::default(),
         shown_config_problems: Default::default(),
         image_release: Default::default(),
+        pane_release: None,
     }
 }
 

@@ -1,5 +1,5 @@
-//! The box that lists the config lines Litty skipped: someone who starts it
-//! from the Dock never sees stderr.
+//! The box that lists the config lines Litty skipped, or says why a tab, split
+//! or window did not open: someone who starts it from the Dock never sees stderr.
 
 use crate::input::KeyInput;
 use crate::platform::gui::Ime;
@@ -20,6 +20,12 @@ impl ConfigNotice {
     /// Open the box with `problems`; none leave it closed.
     pub(super) fn show(&mut self, problems: &[String]) {
         self.lines = lines_for(problems);
+        self.drawn = false;
+    }
+
+    /// Open the box with one failure: what did not work, and why.
+    pub(super) fn show_failure(&mut self, title: &str, reason: &str) {
+        self.lines = vec![title.into(), printable(reason), CLOSE_HINT.into()];
         self.drawn = false;
     }
 
@@ -47,6 +53,13 @@ impl ConfigNotice {
     }
 }
 
+const CLOSE_HINT: &str = "Press any key to close";
+
+/// `text` without the control characters it may hold.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
+}
+
 fn lines_for(problems: &[String]) -> Vec<String> {
     if problems.is_empty() {
         return Vec::new();
@@ -54,11 +67,11 @@ fn lines_for(problems: &[String]) -> Vec<String> {
     let plural = if problems.len() == 1 { "" } else { "s" };
     let mut lines = vec![format!("{} config problem{plural}", problems.len())];
     // A problem quotes the config line, which may hold anything.
-    lines.extend(problems.iter().take(MAX_LISTED).map(|p| p.replace(char::is_control, "\u{fffd}")));
+    lines.extend(problems.iter().take(MAX_LISTED).map(|p| printable(p)));
     if problems.len() > MAX_LISTED {
         lines.push(format!("… and {} more", problems.len() - MAX_LISTED));
     }
-    lines.push("Press any key to close".into());
+    lines.push(CLOSE_HINT.into());
     lines
 }
 
@@ -119,6 +132,16 @@ mod tests {
         assert_eq!(notice.lines()[0], "7 config problems");
         assert_eq!(notice.lines()[5], "line 5: bogus: unknown option");
         assert_eq!(notice.lines()[6..], ["… and 2 more", "Press any key to close"]);
+    }
+
+    #[test]
+    fn a_failure_is_shown_with_its_reason_and_closed_like_problems() {
+        let mut notice = ConfigNotice::default();
+        notice.show_failure("Could not open a tab", "Too many\nopen files");
+        assert_eq!(notice.lines(), ["Could not open a tab", "Too many\u{fffd}open files", "Press any key to close"]);
+        assert!(!notice.close_on_typing(), "not drawn yet");
+        notice.mark_drawn();
+        assert!(notice.close_on_typing());
     }
 
     #[test]

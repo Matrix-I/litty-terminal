@@ -138,6 +138,8 @@ fn build_window(
 
     let adopted = adopt.take();
     let is_adopted = adopted.is_some();
+    // Held once the window reports the focus, as in any other window.
+    let secure_input = adopted.as_ref().is_some_and(|torn| torn.secure_input);
     let (mut tab, ai) = match adopted {
         Some(torn) => (torn.tab, torn.ai.into_iter().collect()),
         None => {
@@ -194,7 +196,7 @@ fn build_window(
             last_mouse_report: None,
         },
         last_notification: None,
-        secure_input: false,
+        secure_input,
         config: cfg,
         color_scheme_dark: dark,
         config_mtime,
@@ -239,6 +241,10 @@ fn build_window(
     if is_adopted {
         // The adopted panes were sized for the old window.
         sync_size(&mut state);
+        // Its title changes no more, so nothing else would give it to the
+        // window, with the lock of Secure Keyboard Entry.
+        state.tab_titles.clear();
+        refresh_tab_titles(&mut state);
     }
     Ok(state)
 }
@@ -321,7 +327,10 @@ fn spawn_pane_with_directory(
     shell: Option<crate::terminal::shell_integration::ShellSetup>,
     waker: &Waker,
 ) -> std::io::Result<Pane> {
-    let grid = Arc::new(Mutex::new(Grid::new(cols, rows)));
+    let mut grid = Grid::new(cols, rows);
+    // As the program is told below, so only a later change is one (`resize_tab`).
+    grid.cell_px = (cw as u16, ch as u16);
+    let grid = Arc::new(Mutex::new(grid));
     let first_pane_command = take_first_pane_command();
     let runs_exec = first_pane_command.is_some();
     let pty = if let Some(command) = first_pane_command {
@@ -726,22 +735,25 @@ fn resize_tab(
     now: std::time::Instant,
 ) -> bool {
     let (cw, ch) = cell;
+    let cell_px = (cw as u16, ch as u16);
     let mut any = false;
     for rect in tab.compute_pane_rects(size.0, size.1) {
         let Some(p) = tab.panes.iter().find(|p| p.id == rect.id) else { continue };
-        let changed = {
+        let (changed, cell_changed) = {
             let mut g = p.grid.lock();
-            g.cell_px = (cw as u16, ch as u16);
-            if (g.cols, g.rows) == (rect.cols, rect.rows) {
-                false
-            } else {
+            let cell_changed = std::mem::replace(&mut g.cell_px, cell_px) != cell_px;
+            let changed = (g.cols, g.rows) != (rect.cols, rect.rows);
+            if changed {
                 g.resize(rect.cols, rect.rows);
-                true
             }
+            (changed, cell_changed)
         };
-        if changed {
+        // The size in pixels can change alone, with the display's scale.
+        if changed || cell_changed {
             p.pty.resize(rect.cols as u16, rect.rows as u16, cw, ch);
             winch.resized(p.id, now);
+        }
+        if changed {
             if let Some(overlay) = overlay.as_deref_mut() {
                 overlay.resized(p.id, now);
             }
@@ -1230,6 +1242,29 @@ mod resize_tests {
         let mut overlay = ResizeOverlay::default();
         assert!(!resize_tab(&tab, (100, 50), (8, 16), &mut winch, Some(&mut overlay), now));
         assert!(overlay.panes().is_empty());
+    }
+
+    /// A window that moves to a display with another scale keeps its columns
+    /// and rows, but programs that draw images need the new cell size.
+    #[test]
+    fn a_new_cell_size_alone_reaches_every_program_once() {
+        let mut tab = Tab::new(12, pane(6));
+        tab.panes.push(pane(7));
+        tab.layout.split_pane(6, 7, SplitDirection::Vertical);
+        let now = std::time::Instant::now();
+        resize_tab(&tab, (100, 30), (8, 16), &mut WinchResignal::default(), None, now);
+
+        let (mut winch, mut overlay) = (WinchResignal::default(), ResizeOverlay::default());
+        assert!(!resize_tab(&tab, (100, 30), (16, 32), &mut winch, Some(&mut overlay), now), "no grid changed size");
+        for pane in &tab.panes {
+            assert_eq!(pane.pty.size_for_test(), [50, 30, 50 * 16, 30 * 32], "pane {}", pane.id);
+        }
+        assert!(overlay.panes().is_empty(), "no label: columns and rows are the same");
+        assert!(winch.deadline().is_some());
+
+        let mut winch = WinchResignal::default();
+        resize_tab(&tab, (100, 30), (16, 32), &mut winch, None, now);
+        assert_eq!(winch.deadline(), None, "told again although nothing changed");
     }
 
     #[test]
