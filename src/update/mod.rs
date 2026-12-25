@@ -50,34 +50,93 @@ pub enum AutoUpdateChannel {
     Tip,
 }
 
-/// Parsed semantic version `major.minor.patch`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Parsed semantic version `major.minor.patch`, with `-prerelease` if it has one.
+/// The derived order is the one of semver: `rc.2` < `rc.10` < the release.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    pub stage: Stage,
+}
+
+/// The variants are in semver order, as are those of `Identifier`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Prerelease(Vec<Identifier>),
+    Release,
+}
+
+/// A part of a prerelease suffix between dots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Identifier {
+    Number(u64),
+    Text(String),
+}
+
+impl Identifier {
+    fn parse(s: &str) -> Option<Self> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            None
+        } else if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok().map(Self::Number)
+        } else {
+            Some(Self::Text(s.to_owned()))
+        }
+    }
+}
+
+impl std::fmt::Display for Identifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(number) => number.fmt(f),
+            Self::Text(text) => text.fmt(f),
+        }
+    }
 }
 
 impl Version {
     pub fn parse(s: &str) -> Option<Self> {
         let trimmed = s.trim().trim_start_matches(['v', 'V']);
-        // Handle prerelease tags like "0.3.1-beta.1"
-        let core = trimmed.split_once('-').map_or(trimmed, |(c, _)| c);
+        let (core, stage) = match trimmed.split_once('-') {
+            Some((core, suffix)) => (core, Stage::Prerelease(suffix.split('.').map(Identifier::parse).collect::<Option<_>>()?)),
+            None => (trimmed, Stage::Release),
+        };
         let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
         let patch = parts.next()?.parse().ok()?;
-        Some(Self { major, minor, patch })
+        Some(Self { major, minor, patch, stage })
     }
 
+    pub fn is_prerelease(&self) -> bool {
+        self.stage != Stage::Release
+    }
+
+    /// The version of this build. The package version of a release candidate is
+    /// the one of the release it leads to, so its build also gets the tag.
     pub fn current() -> Self {
-        Self::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Self { major: 0, minor: 0, patch: 0 })
+        Self::of_build(env!("CARGO_PKG_VERSION"), option_env!("LITTY_RELEASE_TAG"))
+    }
+
+    /// A `tag` of another version than `package` is not the one of this build.
+    fn of_build(package: &str, tag: Option<&str>) -> Self {
+        let package = Self::parse(package).unwrap_or(Self { major: 0, minor: 0, patch: 0, stage: Stage::Release });
+        tag.and_then(Self::parse)
+            .filter(|tag| (tag.major, tag.minor, tag.patch) == (package.major, package.minor, package.patch))
+            .unwrap_or(package)
     }
 }
 
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if let Stage::Prerelease(suffix) = &self.stage {
+            for (i, identifier) in suffix.iter().enumerate() {
+                write!(f, "{}{identifier}", if i == 0 { '-' } else { '.' })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -351,13 +410,19 @@ pub fn check_on_startup(mode: AutoUpdateMode, channel: AutoUpdateChannel) {
     });
 }
 
+/// The newest release of the channel in the config file, for the CLI commands.
+fn fetch_for_cli(config: &crate::config::Config, fetch: impl FnOnce(AutoUpdateChannel) -> Result<ReleaseInfo, String>) -> Result<ReleaseInfo, String> {
+    fetch(config.auto_update_channel)
+}
+
 /// CLI command `litty +check-update`.
 pub fn cli_check_update() {
+    let config = crate::config::Config::load();
     let current = Version::current();
     outln!("Litty Terminal — Update Check");
     outln!("Current version: v{current}");
     out!("Checking GitHub releases... ");
-    match fetch_latest_release(AutoUpdateChannel::Stable) {
+    match fetch_for_cli(&config, fetch_latest_release) {
         Ok(release) => {
             outln!("done.");
             outln!("Latest version:  v{}", release.version);
@@ -379,11 +444,12 @@ pub fn cli_check_update() {
 
 /// CLI command `litty +update` (supports `--force`).
 pub fn cli_update(force: bool) {
+    let config = crate::config::Config::load();
     let current = Version::current();
     outln!("Litty Terminal — Self-Updater");
     outln!("Current version: v{current}");
     out!("Checking for new releases... ");
-    let release = match fetch_latest_release(AutoUpdateChannel::Stable) {
+    let release = match fetch_for_cli(&config, fetch_latest_release) {
         Ok(r) => {
             outln!("done (found v{}).", r.version);
             r
@@ -604,19 +670,61 @@ mod tests {
 
     #[test]
     fn test_version_parse() {
-        assert_eq!(Version::parse("v0.3.0"), Some(Version { major: 0, minor: 3, patch: 0 }));
-        assert_eq!(Version::parse("0.3.1"), Some(Version { major: 0, minor: 3, patch: 1 }));
-        assert_eq!(Version::parse("v1.0.0-rc1"), Some(Version { major: 1, minor: 0, patch: 0 }));
+        assert_eq!(Version::parse("v0.3.0"), Some(Version { major: 0, minor: 3, patch: 0, stage: Stage::Release }));
+        assert_eq!(Version::parse("0.3.1"), Some(Version { major: 0, minor: 3, patch: 1, stage: Stage::Release }));
+        assert_eq!(Version::parse("v1.0.0-rc1"), Some(Version { major: 1, minor: 0, patch: 0, stage: Stage::Prerelease(vec![Identifier::Text("rc1".into())]) }));
         assert!(Version::parse("invalid").is_none());
     }
 
     #[test]
+    fn versions_are_in_semver_order() {
+        // The order of semver.org, §11, and that of the candidates of a release.
+        let ascending = [
+            "v0.16.1", "v0.16.2-alpha", "v0.16.2-alpha.1", "v0.16.2-alpha.beta", "v0.16.2-beta", "v0.16.2-beta.2",
+            "v0.16.2-beta.11", "v0.16.2-rc.1", "v0.16.2-rc.2", "v0.16.2-rc.10", "v0.16.2", "v0.16.3-rc.1", "v0.17.0-rc.1", "v0.17.0",
+        ];
+        let versions: Vec<_> = ascending.iter().map(|tag| Version::parse(tag).unwrap()).collect();
+        for (i, a) in versions.iter().enumerate() {
+            assert_eq!(format!("v{a}"), ascending[i]);
+            for (j, b) in versions.iter().enumerate() {
+                assert_eq!(a.cmp(b), i.cmp(&j), "{a} and {b}");
+            }
+        }
+        for bad in ["v1.2.3-", "v1.2.3-rc.", "v1.2.3-rc..1", "v1.2.3-rc_1", "v1.2.3-rc.1+x", "v1.2.3-rc.99999999999999999999"] {
+            assert_eq!(Version::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_candidate_knows_its_tag() {
+        let version = |tag| Version::of_build("0.16.2", tag).to_string();
+        assert_eq!(version(Some("v0.16.2-rc.1")), "0.16.2-rc.1");
+        assert_eq!(version(Some("v0.16.2")), "0.16.2");
+        for other in [None, Some(""), Some("main"), Some("v0.16.3-rc.1"), Some("v0.17.2")] {
+            assert_eq!(version(other), "0.16.2", "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_follows_the_channel_of_the_config() {
+        for (text, channel) in [("", AutoUpdateChannel::Stable), ("auto-update-channel = tip", AutoUpdateChannel::Tip)] {
+            let (config, _) = crate::config::Config::parse(text);
+            let mut asked = None;
+            let _ = fetch_for_cli(&config, |channel| {
+                asked = Some(channel);
+                Err("offline".into())
+            });
+            assert_eq!(asked, Some(channel), "{text:?}");
+        }
+    }
+
+    #[test]
     fn test_version_comparison() {
-        let v030 = Version { major: 0, minor: 3, patch: 0 };
-        let v031 = Version { major: 0, minor: 3, patch: 1 };
-        let v100 = Version { major: 1, minor: 0, patch: 0 };
+        let v030 = Version { major: 0, minor: 3, patch: 0, stage: Stage::Release };
+        let v031 = Version { major: 0, minor: 3, patch: 1, stage: Stage::Release };
+        let v100 = Version { major: 1, minor: 0, patch: 0, stage: Stage::Release };
         assert!(v031 > v030);
         assert!(v100 > v031);
-        assert_eq!(v030, Version { major: 0, minor: 3, patch: 0 });
+        assert_eq!(v030, Version { major: 0, minor: 3, patch: 0, stage: Stage::Release });
     }
 }
