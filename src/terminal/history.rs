@@ -559,17 +559,21 @@ fn split_line_entries(bytes: &[u8], zsh: bool) -> Vec<RawEntry> {
 
 fn line_entry(span: std::ops::Range<usize>, content: &[u8], zsh: bool) -> RawEntry {
     let text = decode_history_bytes(content, zsh);
-    let line = text.trim();
-    if line.starts_with('#') && line.chars().skip(1).all(|c| c.is_ascii_digit()) {
-        return RawEntry { span, command: None, is_timestamp: true };
-    }
-    // Zsh extended format: `: <timestamp>:<duration>;<command>`
-    let cmd = match line.strip_prefix(": ").and_then(|_| line.find(';')) {
-        Some(pos) => line[pos + 1..].trim(),
-        None => line,
-    };
-    let command = (!cmd.is_empty()).then(|| cmd.to_string());
-    RawEntry { span, command, is_timestamp: false }
+    let command = extract_line_command(&text).map(str::to_owned);
+    RawEntry { span, command, is_timestamp: is_bash_timestamp(text.trim()) }
+}
+
+fn is_bash_timestamp(line: &str) -> bool {
+    line.strip_prefix('#').is_some_and(|time| time.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The command of a line in zsh's extended format, `: <start>:<duration>;<command>`.
+/// `: note; cmd` is a command of its own, not one with a timestamp.
+fn strip_zsh_timestamp(line: &str) -> Option<&str> {
+    let (times, command) = line.strip_prefix(": ")?.split_once(';')?;
+    let (start, duration) = times.split_once(':')?;
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    (is_number(start) && is_number(duration)).then_some(command)
 }
 
 /// Reverse fish's history escaping in one pass: `\\` is a backslash and `\n`
@@ -667,13 +671,10 @@ fn decode_history_cow(bytes: &[u8], zsh: bool) -> std::borrow::Cow<'_, str> {
 
 fn extract_line_command(text: &str) -> Option<&str> {
     let line = text.trim();
-    if line.starts_with('#') && line.chars().skip(1).all(|c| c.is_ascii_digit()) {
+    if is_bash_timestamp(line) {
         return None;
     }
-    let cmd = match line.strip_prefix(": ").and_then(|_| line.find(';')) {
-        Some(pos) => line[pos + 1..].trim(),
-        None => line,
-    };
+    let cmd = strip_zsh_timestamp(line).unwrap_or(line).trim();
     (!cmd.is_empty()).then_some(cmd)
 }
 
@@ -1939,6 +1940,38 @@ mod tests {
         assert!(remove_command_from_file(&path, "git commit -m \n  \"multi\"").expect("remove"));
         assert_eq!(std::fs::read(&path).unwrap(), b": 2:0;ls\n");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_zsh_timestamp_is_cut_off_a_command_that_starts_with_a_colon() {
+        // The first two files as written by zsh 5.9 with and without
+        // `extended_history`, the last one as written by Bash.
+        for (name, content, commands, kept) in [
+            (
+                ".zsh_history",
+                &b": 1798172552:0;: something; cmd\n: 1798172552:12;echo a\\\nb; cmd\n: 1798172553:0;cmd\n"[..],
+                &["cmd", "echo a\nb; cmd", ": something; cmd"][..],
+                &b": 1798172552:0;: something; cmd\n: 1798172552:12;echo a\\\nb; cmd\n"[..],
+            ),
+            (".zsh_history", b"\\: something; cmd\ncmd\n", &["cmd", "\\: something; cmd"], b"\\: something; cmd\n"),
+            (
+                ".bash_history",
+                b": something; cmd\n: 5; cmd\n: 1:x;cmd\n: 1:;cmd\n: :1;cmd\ncmd\n",
+                &["cmd", ": :1;cmd", ": 1:;cmd", ": 1:x;cmd", ": 5; cmd", ": something; cmd"],
+                b": something; cmd\n: 5; cmd\n: 1:x;cmd\n: 1:;cmd\n: :1;cmd\n",
+            ),
+        ] {
+            let path = temp_history(name, content);
+            let mut out = Vec::new();
+            parse_history_file(&path, &mut out);
+            assert_eq!(out, commands);
+            let (mut seen, mut listed) = (HashSet::new(), VecDeque::new());
+            parse_history_file_dedup(&path, &mut seen, &mut listed, 100).unwrap();
+            assert_eq!(listed, commands, "the popup lists what a deletion looks for");
+            assert!(remove_command_from_file(&path, "cmd").unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), kept);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
