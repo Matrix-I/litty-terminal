@@ -51,7 +51,7 @@ Litty reads its configuration from:
 | | `clipboard-write` | `true`, `allow`, `false`, `deny` | `true` | Allow programs to write to system clipboard via OSC 52 |
 | | `paste-confirm` | `true`, `false` | `true` | Ask before a multi-line paste, or a paste with control characters such as Ctrl-C or Ctrl-D (TAB excepted), into a program without bracketed paste (including such input-method text); `false` pastes without asking (it can run commands) |
 | **Shell Integration** | `shell-integration` | `detect`, `zsh`, `bash`, `fish`, `nushell`, `elvish`, `none` | `detect` | Automatic shell prompt mark and CWD reporting injection |
-| | `shell-integration-features` | Comma-separated: `cursor`, `sudo`, `title` (or `no-*`) | `cursor,title` | Injected shell features (`cursor` sets bar prompt cursor; `title` reports the directory at the prompt and the running command: zsh, bash, elvish) |
+| | `shell-integration-features` | Comma-separated: `cursor`, `title` (or `no-*`) | `cursor,title` | Injected shell features (`cursor` sets bar prompt cursor; `title` reports the directory at the prompt and the running command: zsh, bash, elvish) |
 | **Splits & Scrollback** | `scrollback-limit` | Integer (bytes) | `10000000` | Scrollback memory per terminal in bytes, as in Ghostty (about 10,400 lines at 80 columns) |
 | | `unfocused-split-opacity` | Float `0.15` .. `1.0` | `0.7` | Opacity/dim factor applied to inactive split panes |
 | | `unfocused-split-fill` | `#rrggbb` | Background | Color inactive splits fade toward |

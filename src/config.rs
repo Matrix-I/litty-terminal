@@ -529,6 +529,8 @@ impl Config {
                             };
                             match name {
                                 "cursor" => f.cursor = on,
+                                // Documented until 0.16.1, but it never did anything.
+                                // Still accepted for the files that have it.
                                 "sudo" => f.sudo = on,
                                 "title" => f.title = on,
                                 other => return Err(format!("unknown feature `{other}`")),
@@ -1215,9 +1217,8 @@ const TEMPLATE: &str = r#"# This is the configuration file for Litty.
 
 # Comma-separated features; prefix with `no-` to disable one.
 #   cursor - blinking bar cursor at the prompt, default cursor while running
-#   sudo   - preserve TERMINFO when running sudo
 #   title  - set the tab/window title to the cwd or running command
-# shell-integration-features = cursor,no-sudo,title
+# shell-integration-features = cursor,title
 "#;
 
 #[cfg(test)]
@@ -1959,6 +1960,19 @@ shell-integration-features = no-cursor,sudo
         for shell in ["detect", "none", "zsh", "bash", "fish", "nushell", "elvish"] {
             assert!(comment.contains(shell), "{shell} is missing: {comment}");
             assert!(Config::parse(&format!("shell-integration = {shell}")).1.is_empty(), "{shell}");
+        }
+    }
+
+    #[test]
+    fn the_sudo_feature_does_nothing_so_it_is_accepted_but_not_documented() {
+        for (name, text) in [("template", TEMPLATE), ("configuration.md", GUIDE)] {
+            let line = text.lines().find(|line| line.contains("shell-integration-features")).unwrap();
+            assert!(line.contains("cursor") && !line.contains("sudo"), "{name}: {line}");
+        }
+        assert!(!TEMPLATE.contains("sudo"));
+        for value in ["sudo", "no-sudo", "cursor,no-sudo,title", "true"] {
+            let (_, errors) = Config::parse(&format!("shell-integration-features = {value}"));
+            assert!(errors.is_empty(), "{value}: {errors:?}");
         }
     }
 
