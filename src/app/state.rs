@@ -57,6 +57,8 @@ pub(super) struct State {
     pub(super) locks: u8,
     pub(super) cursor_blink_epoch: std::time::Instant,
     pub(super) focused: bool,
+    /// When the window last got the focus, for a Dock click with none visible.
+    pub(super) focused_at: Option<std::time::Instant>,
     pub(super) history_search: HistorySearch,
     /// Find-in-terminal box (`Cmd+F` / `Ctrl+Shift+F`).
     pub(super) search: SearchBar,

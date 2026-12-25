@@ -635,6 +635,7 @@ impl App {
         }
         s.focused = focused;
         if focused {
+            s.focused_at = Some(std::time::Instant::now());
             s.occluded = false;
             let sz = s.window.inner_size();
             if sz.width > 0 && sz.height > 0 {

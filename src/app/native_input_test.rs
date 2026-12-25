@@ -6,6 +6,7 @@ use crate::keymap::Action;
 impl ConfigBox {
     pub(super) fn assert_input_goes_to_its_pane(&mut self, ctx: &LoopCtx) {
         self.assert_a_composed_word_stays_in_its_pane(ctx);
+        self.assert_a_dock_click_brings_back_the_window_used_last(ctx);
     }
 
     fn run(&mut self, ctx: &LoopCtx, action: Action) {
@@ -127,5 +128,35 @@ impl ConfigBox {
         let s = &self.app.windows[0];
         assert!(!s.history_search.is_open && s.ime.preedit.is_empty());
         assert_eq!(sent, "", "a word of the history popup reached the shell");
+    }
+
+    fn visible(&self) -> Vec<bool> {
+        self.app.windows.iter().map(|s| s.window.is_visible() == Some(true)).collect()
+    }
+
+    fn assert_a_dock_click_brings_back_the_window_used_last(&mut self, ctx: &LoopCtx) {
+        self.app.windows.truncate(1);
+        for _ in 0..2 {
+            self.open_window(ctx);
+        }
+        for used in [0, 2, 1] {
+            let id = self.app.windows[used].window.id();
+            self.app.window_event(ctx, id, WindowEvent::Focused(true));
+            self.app.window_event(ctx, id, WindowEvent::Focused(false));
+        }
+        self.app.windows[0].window.set_visible(false);
+        self.app.on_reopen(ctx);
+        assert_eq!(self.visible(), [false, true, true], "a window is visible, yet another was brought up");
+
+        self.app.windows.iter().for_each(|s| s.window.set_visible(false));
+        self.app.on_reopen(ctx);
+        assert_eq!(self.visible(), [false, true, false]);
+
+        // The last one used is closed: the one before it.
+        self.app.windows.remove(1);
+        self.app.windows.iter().for_each(|s| s.window.set_visible(false));
+        self.app.on_reopen(ctx);
+        assert_eq!(self.visible(), [false, true]);
+        self.app.windows.truncate(1);
     }
 }

@@ -206,6 +206,7 @@ fn build_window(
         locks: 0,
         cursor_blink_epoch: std::time::Instant::now(),
         focused: true,
+        focused_at: None,
         history_search: HistorySearch::new(waker.clone()),
         search: SearchBar::new(),
         first_frame: true,

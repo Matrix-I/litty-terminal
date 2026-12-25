@@ -21,6 +21,17 @@ use crate::platform::process::spawn_detached;
 #[cfg(target_os = "linux")]
 use crate::platform::process::linux_open_command;
 
+/// The window a Dock click or `open -a` brings back, given for each window
+/// whether it is visible and when it last had the focus: the one used last.
+/// None when one is visible: activation brings those up in their order, with
+/// the keyboard where it was.
+fn window_to_bring_back(windows: impl Iterator<Item = (bool, Option<std::time::Instant>)> + Clone) -> Option<usize> {
+    if windows.clone().any(|(visible, _)| visible) {
+        return None;
+    }
+    windows.enumerate().max_by_key(|(_, (_, focused_at))| *focused_at).map(|(i, _)| i)
+}
+
 impl App {
     pub(super) fn on_child_exit(&mut self, event_loop: &crate::platform::gui::LoopCtx, exited_id: u64, exec_code: Option<i32>) {
         // A pane of a window that was already closed: nothing to do.
@@ -73,17 +84,17 @@ impl App {
                 self.windows.iter_mut().for_each(apply_system_appearance);
             }
         }
-        // Bring the windows back; with none left, open a new one.
-        let Some(s) = self.windows.first_mut() else {
+        if self.windows.is_empty() {
             self.open_window(event_loop);
             return;
-        };
+        }
+        let windows = self.windows.iter().map(|s| (s.window.is_visible() == Some(true), s.focused_at));
+        let Some(s) = window_to_bring_back(windows).map(|i| &mut self.windows[i]) else { return };
         s.occluded = false;
         s.focused = true;
         let sz = s.window.inner_size();
         s.renderer.resize(sz.width, sz.height);
-        s.window.set_visible(true);
-        s.window.focus_window();
+        s.window.restore_and_focus();
         platform::activate_app();
         s.renderer.invalidate();
         s.window.request_redraw();
@@ -208,5 +219,23 @@ impl App {
                 event_loop.exit();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_to_bring_back;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_dock_click_brings_back_the_window_used_last_only_when_none_is_visible() {
+        let start = Instant::now();
+        let at = |secs| Some(start + Duration::from_secs(secs));
+        let pick = |windows: &[(bool, Option<Instant>)]| window_to_bring_back(windows.iter().copied());
+        assert_eq!(pick(&[(false, at(1)), (false, at(3)), (false, at(2))]), Some(1));
+        assert_eq!(pick(&[(false, at(1)), (false, None)]), Some(0), "one that never had the focus");
+        assert_eq!(pick(&[(false, at(3)), (true, at(1))]), None);
+        assert_eq!(pick(&[(false, None)]), Some(0));
+        assert_eq!(pick(&[]), None);
     }
 }
