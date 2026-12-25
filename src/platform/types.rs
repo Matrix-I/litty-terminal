@@ -91,7 +91,7 @@ impl MenuCommand {
 /// Something the OS did that the application must react to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformEvent {
-    /// Dock icon clicked or application activated.
+    /// The Dock icon was clicked, or the running app opened again.
     Reopen,
     /// The system appearance changed.
     SystemAppearance { dark: bool },

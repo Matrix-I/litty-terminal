@@ -42,9 +42,14 @@ pub fn set_terminate_exit_code(code: i32) {
 pub fn register_reopen_handler(sink: crate::platform::EventSink) {
     EVENTS.set(sink);
 
-    extern "C" fn on_reopen(_this: Id, _cmd: Id, _app: Id, _has_visible_windows: bool) -> bool {
-        if !crate::platform::consume_notification_reopen() { send_reopen(); }
-        true
+    extern "C" fn on_reopen(_this: Id, _cmd: Id, _app: Id, has_visible_windows: bool) -> bool {
+        if crate::platform::consume_notification_reopen() {
+            return true;
+        }
+        send_reopen();
+        // With no window visible AppKit would restore one of its own choice,
+        // besides the one the app brings back.
+        has_visible_windows
     }
     extern "C" fn on_activate(_this: Id, _cmd: Id, _notification: Id) {
         // Activation can follow an exact-pane/new-window request. A generic
@@ -416,14 +421,18 @@ mod tests {
             // `terminate:`, which exits before the event loop returns, so
             // the delegate is the only place to withdraw notifications.
             assert!(responds_to(delegate, c"applicationWillTerminate:"));
-            let handled = msg_send!(
-                delegate,
-                c"applicationShouldHandleReopen:hasVisibleWindows:",
-                app => Id,
-                false => bool
-                ; -> bool
-            );
-            assert!(handled);
+            // With no window visible, AppKit would restore one by itself besides
+            // the one Litty restores.
+            for visible in [false, true] {
+                let left_to_appkit = msg_send!(
+                    delegate,
+                    c"applicationShouldHandleReopen:hasVisibleWindows:",
+                    app => Id,
+                    visible => bool
+                    ; -> bool
+                );
+                assert_eq!(left_to_appkit, visible);
+            }
         }
         assert!(seen.lock().unwrap().contains(&crate::platform::PlatformEvent::Reopen));
         seen.lock().unwrap().clear();

@@ -11,6 +11,9 @@ use crate::input::{Key, KeyCode, KeyInput, KeyLocation, NamedKey, PhysicalKey};
 use crate::keymap::Mods;
 use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, PhysicalSize};
 
+#[path = "native_input_test.rs"]
+mod native_input_test;
+
 struct Lifecycle {
     app: App,
     endpoint: Option<PathBuf>,
@@ -526,15 +529,16 @@ impl ConfigBox {
             printf '%s.' "$got" > "$1""#;
         let args = ["sh", "-c", script, "sh", fifo.to_str().expect("UTF-8 path")];
         let mut pty = crate::terminal::pty::Pty::spawn_program("/bin/sh", &args, &[], (80, 24), (8, 16)).expect("spawn sh");
-        let swap = |test: &mut Self, pty: &mut crate::terminal::pty::Pty| {
-            let s = &mut test.app.windows[0];
-            std::mem::swap(&mut s.tabs[s.active].active_pane_mut().expect("pane").pty, pty);
-        };
+        // `act` may select another pane, or tear this one off.
+        let id = self.active_pane().0;
+        fn pane(test: &mut ConfigBox, id: u64) -> &mut crate::Pane {
+            test.app.windows.iter_mut().flat_map(|s| &mut s.tabs).find_map(|t| t.pane_mut(id)).expect("pane")
+        }
+        let swap = |test: &mut Self, pty: &mut crate::terminal::pty::Pty| std::mem::swap(&mut pane(test, id).pty, pty);
         swap(self, &mut pty);
         assert_eq!(std::fs::read_to_string(&fifo).expect("recorder"), "ready");
         act(self);
-        let s = &self.app.windows[0];
-        s.tabs[s.active].active_pane().expect("pane").pty.write(b"Z").expect("end the recording");
+        pane(self, id).pty.write(b"Z").expect("end the recording");
         // The "." keeps the record from being empty: macOS can leave the reader
         // of a FIFO blocked when its writer closes without writing.
         let mut sent = std::fs::read_to_string(&fifo).expect("recorded bytes");
@@ -882,6 +886,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_quitting_waits_for_a_windows_deletion();
+        self.assert_input_goes_to_its_pane(ctx);
         self.assert_held_shortcuts(ctx);
         ctx.exit();
     }
@@ -1085,6 +1090,8 @@ pub(crate) fn run() {
         }
     });
     platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
+    platform::macos::native::app::assert_a_commit_precedes_the_click_that_follows_it();
+    platform::macos::native::events::assert_a_press_outside_the_content_view_is_not_delivered();
     assert_terminate_keeps_the_exec_status();
     assert_terminate_calls_exiting();
     assert_an_exec_run_ends_with_its_program();

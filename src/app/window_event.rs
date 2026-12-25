@@ -3,7 +3,7 @@
 use super::pointer::alt_screen_scroll;
 use super::pointer::drag_scrollbar;
 use super::pointer::pane_cell_at_mouse;
-use super::pointer::report_mouse;
+use super::pointer::{report_held, report_mouse};
 use super::pointer::scrollbar_at_mouse;
 use super::pointer::{link_under_pointer, update_hovered_link};
 use crate::probe::{Wait, UI_WAIT};
@@ -24,7 +24,7 @@ use super::window::apply_system_appearance;
 use super::window::refresh_tab_titles;
 use super::window::{sync_size, sync_size_after_user_resize};
 use super::{config_notice, App};
-use super::ime::handle_ime;
+use super::ime::{drop_composition, finish_composition, handle_ime};
 use super::keyboard::handle_key;
 
 use crate::terminal::grid;
@@ -210,8 +210,11 @@ impl App {
             return;
         }
         if !s.pointer.selecting && !s.history_search.is_open {
-            let button = s.pointer.mouse_button_down.unwrap_or(mouse::Button::None);
-            if report_mouse(s, button, mouse::Action::Motion) {
+            let owned = match s.pointer.reported_presses.dragging() {
+                Some((button, pane_id)) => report_held(s, pane_id, button, mouse::Action::Motion),
+                None => report_mouse(s, mouse::Button::None, mouse::Action::Motion),
+            };
+            if owned {
                 return;
             }
         }
@@ -257,12 +260,28 @@ impl App {
         if s.tabs.is_empty() {
             return;
         }
+        // The history popup's clicks act on the list its query found: a word added
+        // to the query now would change what is under the pointer.
+        if btn_state == ButtonState::Pressed && !s.history_search.is_open {
+            finish_composition(s);
+        }
         let reported = match button {
             MouseButton::Left => Some(mouse::Button::Left),
             MouseButton::Middle => Some(mouse::Button::Middle),
             MouseButton::Right => Some(mouse::Button::Right),
-            _ => None,
+            MouseButton::Side(number) => Some(mouse::Button::Side(number)),
+            MouseButton::Other => None,
         };
+        // A release belongs to the pane that got the press, even one closed since:
+        // the pane now under the pointer never saw that press. A press forgets one
+        // whose release never came.
+        if let Some(b) = reported
+            && let Some(pane_id) = s.pointer.reported_presses.release(b)
+            && btn_state == ButtonState::Released
+        {
+            report_held(s, pane_id, b, mouse::Action::Release);
+            return;
+        }
         if button == MouseButton::Left {
             // A release that never arrived (the new window grabbed the pointer) must not
             // leave the torn-off window following the pointer: a new press ends that drag.
@@ -306,15 +325,16 @@ impl App {
                 return;
             }
         }
-        if let (Some(b), false) = (reported, s.history_search.is_open || s.pointer.selecting) {
-            let action = if btn_state == ButtonState::Pressed { mouse::Action::Press } else { mouse::Action::Release };
-            if report_mouse(s, b, action) {
-                s.pointer.mouse_button_down = (action == mouse::Action::Press).then_some(b);
-                return;
-            }
-        }
-        if btn_state == ButtonState::Released {
-            s.pointer.mouse_button_down = None;
+        if let Some(b) = reported
+            && btn_state == ButtonState::Pressed
+            && !s.history_search.is_open
+            && !s.pointer.selecting
+            && report_mouse(s, b, mouse::Action::Press)
+        {
+            // The press made its pane the active one.
+            let pane_id = s.tabs[s.active].active_pane_id;
+            s.pointer.reported_presses.press(b, pane_id);
+            return;
         }
         if button == MouseButton::Middle
             && btn_state == ButtonState::Pressed
@@ -342,6 +362,7 @@ impl App {
                         let c = cell_col;
                         if c < x0 || c >= x0 + popup_w || r < y0 || r >= y0 + popup_h {
                             s.history_search.close();
+                            drop_composition(s);
                             s.renderer.invalidate();
                             s.window.request_redraw();
                             return;
@@ -355,6 +376,7 @@ impl App {
                                 if let Some(cmd) = s.history_search.click(item_idx, quick) {
                                     // The next click is the first one in the pane.
                                     s.pointer.last_click_time = None;
+                                    drop_composition(s);
                                     if let Some(pane) = s.tabs[s.active].active_pane() {
                                         let payload = history_payload(&cmd, true, s.config.ai.trigger(), &pane.grid.lock());
                                         write_pane_input(pane,&mut s.ai,&payload);
@@ -367,6 +389,7 @@ impl App {
                         }
                     } else {
                         s.history_search.close();
+                        drop_composition(s);
                         s.renderer.invalidate();
                         s.window.request_redraw();
                         return;
@@ -627,6 +650,7 @@ impl App {
         }
         s.focused = focused;
         if focused {
+            s.focused_at = Some(std::time::Instant::now());
             s.occluded = false;
             let sz = s.window.inner_size();
             if sz.width > 0 && sz.height > 0 {

@@ -482,6 +482,7 @@ impl EventHandler<AppEvent> for App {
                 let target = self.windows.iter().position(|s| s.focused).unwrap_or(0);
                 let waker = self.waker.clone();
                 if let Some(s) = self.windows.get_mut(target) {
+                    ime::finish_composition(s);
                     run_action(s, action, &waker);
                 }
                 self.process_window_requests(event_loop);

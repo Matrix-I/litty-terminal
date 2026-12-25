@@ -10,7 +10,7 @@ use crate::platform::gui::{
     CursorIcon, LogicalPosition, LogicalSize, Monitor, PhysicalPosition, PhysicalSize,
     RawHandle, ResizeDirection, Theme, Unsupported, WindowEvent, WindowId, WindowSpec,
 };
-use super::view::{ensure_litty_view_class, set_ime_area};
+use super::view::{discard_marked_text, ensure_litty_view_class, set_ime_area};
 
 static DELEGATE_CLASS_REGISTERED: Once = Once::new();
 static mut SHARED_DELEGATE: Id = std::ptr::null_mut();
@@ -713,6 +713,23 @@ impl NativeWindow {
         let area = ime_area_in_points(position, size, self.scale_factor());
         // SAFETY: self.inner.ns_view is the live LittyView (released only in Drop), messaged on the main thread.
         unsafe { set_ime_area(self.inner.ns_view, area) }
+    }
+
+    /// End the composition without a commit: the app takes the text itself.
+    /// Returns whether text was being composed.
+    pub fn end_composition(&self) -> bool {
+        // SAFETY: self.inner.ns_view is the live LittyView (released only in Drop), messaged on the main thread.
+        unsafe { discard_marked_text(self.inner.ns_view) }
+    }
+
+    /// Compose `text` in the view, as an input method does.
+    #[cfg(test)]
+    pub(crate) fn compose_for_test(&self, text: &str) {
+        let range = super::view::NSRange { location: 0, length: 0 };
+        // SAFETY: self.inner.ns_view is the live LittyView (released only in Drop), messaged on the main thread; the signature matches the method.
+        unsafe {
+            msg_send!(self.inner.ns_view, c"setMarkedText:selectedRange:replacementRange:", ns_string(text).expect("text") => Id, range => super::view::NSRange, range => super::view::NSRange);
+        }
     }
 
     pub fn request_attention(&self, requested: bool) {
