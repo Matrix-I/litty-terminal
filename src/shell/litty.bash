@@ -54,9 +54,7 @@ _litty_prompt_command() {
   printf '\e]7;file://%s%s\a' "${HOSTNAME//[[:cntrl:]]/}" "${_litty_url//\;/%3B}"
   _litty_has title && printf '\e]2;%s\a' "${_litty_pwd/#$HOME/\~}"
   _litty_has cursor && printf '\e[5 q'
-  # Prompt start / end marks, re-added whenever something rebuilds PS1.
-  [[ $PS1 == *'133;A'* ]] || PS1='\[\e]133;A\a\]'"$PS1"
-  [[ $PS1 == *'133;B'* ]] || PS1="$PS1"'\[\e]133;B\a\]'
+  _litty_unmark_prompt
   if [[ -n $_litty_yo_pending ]]; then
     # Emit the query only now, after the prompt Readline redrew for the
     # abandoned `yo` line is erased, so the next prompt-ready mark is the real one.
@@ -64,6 +62,36 @@ _litty_prompt_command() {
     _litty_yo_emit "$_litty_yo_query"
   fi
   return $ret
+}
+
+# Prompt start / end marks. They go around PS1 after the user's prompt hooks,
+# which may build it anew, and come off before those run: a hook that looks at
+# PS1 finds it as it left it, and does not add its part a second time.
+_litty_mark_a='\[\e]133;A\a\]'
+_litty_mark_b='\[\e]133;B\a\]'
+_litty_unmark_prompt() {
+  PS1="${PS1//"$_litty_mark_a"/}"
+  PS1="${PS1//"$_litty_mark_b"/}"
+}
+_litty_prompt_marks() {
+  local ret=$?
+  _litty_unmark_prompt
+  PS1="$_litty_mark_a$PS1$_litty_mark_b"
+  return $ret
+}
+
+# Puts Litty's functions before and after the user's prompt hooks; `$1` is what
+# comes last. Bash runs all of an array from 5.1 on, before that its first entry,
+# which is also what the plain variable names. In a string each part gets a line
+# of its own: a `;` after a hook that ends in one is a syntax error.
+_litty_wrap_prompt_command() {
+  local nl=$'\n'
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
+    && [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(_litty_prompt_command "${PROMPT_COMMAND[@]}" "$1")
+  else
+    PROMPT_COMMAND="_litty_prompt_command$nl${PROMPT_COMMAND-}$nl$1"
+  fi
 }
 
 # PS0 (bash 4.4+) runs after a command is read, before it executes.
@@ -76,11 +104,7 @@ if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )
   else
     PS0='\[\e]133;C\a\]'"$PS0"
   fi
-  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    PROMPT_COMMAND=(_litty_prompt_command "${PROMPT_COMMAND[@]}")
-  else
-    PROMPT_COMMAND="_litty_prompt_command${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
-  fi
+  _litty_wrap_prompt_command _litty_prompt_marks
 elif [[ -z "$(trap -p DEBUG)" ]]; then
   # Older bash (macOS /bin/bash 3.2) has no PS0: a DEBUG trap armed at the end
   # of PROMPT_COMMAND marks the first command the user runs. Skipped when
@@ -94,6 +118,7 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     builtin printf '%s' "${n%%[!0-9]*}"
   }
   _litty_arm() {
+    _litty_prompt_marks
     _litty_armed=1
     # `if`, not `&&`: this is the last PROMPT_COMMAND entry and must leave $? at 0.
     if _litty_has title; then
@@ -118,10 +143,10 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     # A non-zero DEBUG trap status skips the command under `shopt -s extdebug`.
     if _litty_has title; then _litty_history_title; fi
   }
-  PROMPT_COMMAND="_litty_prompt_command${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _litty_arm"
+  _litty_wrap_prompt_command _litty_arm
   trap '_litty_debug' DEBUG
 else
-  PROMPT_COMMAND="_litty_prompt_command${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+  _litty_wrap_prompt_command _litty_prompt_marks
 fi
 
 _litty_yo_emit() {

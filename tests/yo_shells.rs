@@ -497,6 +497,59 @@ fn a_startup_file_keeps_the_test_prompt_bash() {
     assert_eq!(text(prompt).trim_start_matches('\r'), "test> ");
 }
 
+/// The prompt after a finished command has both marks, once each and around
+/// the prompt's text, and no hook failed.
+fn assert_marked_prompt(output: &[u8], what: &str) {
+    let done = find(output, b"133;D").expect("command end mark");
+    let prompt = &output[done..];
+    assert_eq!((count(prompt, b"133;A"), count(prompt, b"133;B")), (1, 1), "{what}: {}", text(output));
+    let shown = strip_ansi(&prompt[find(prompt, b"133;A").expect("start mark")..find(prompt, b"133;B").expect("end mark")]);
+    assert!(has(&shown, b"test> "), "{what}: marks not around the prompt: {}", text(output));
+    assert!(!has(output, b"syntax error") && !has(output, b"command not found"), "{what}: {}", text(output));
+}
+
+/// Hooks in `PROMPT_COMMAND`, a string or an array, that build the prompt anew
+/// each time, leave it alone, or add to its end; also with a `;`, a comment or
+/// a line break at the end.
+#[test]
+fn prompt_command_hooks_keep_the_marks_bash() {
+    for hooks in [
+        r#"PROMPT_COMMAND='PS1="test> "'"#,
+        r#"PROMPT_COMMAND='PS1="test> ";'"#,
+        r#"PROMPT_COMMAND='PS1="test> " ; # git prompt'"#,
+        "PROMPT_COMMAND='PS1=\"test> \"\n'",
+        "PROMPT_COMMAND='true; '",
+        r#"PROMPT_COMMAND=('PS1="test> ";')"#,
+        r#"PROMPT_COMMAND='[[ $PS1 == *"+ " ]] || PS1="$PS1+ "'"#,
+        r#"PROMPT_COMMAND='[[ $PS1 == "(venv) "* ]] || PS1="(venv) $PS1"'"#,
+    ] {
+        let Some((mut session, initial)) = launch_with("bash", &[], &format!("{hooks}\n")) else { return };
+        assert!(!has(&initial, b"syntax error"), "{hooks}: {}", text(&initial));
+        for _ in 0..3 {
+            session.write(b"true\n");
+            assert_marked_prompt(&session.read_command(), hooks);
+        }
+        session.write(b"echo LEN=${#PS1}\n");
+        let first = text(&strip_ansi(command_span(&session.read_command())));
+        session.write(b"echo LEN=${#PS1}\n");
+        let second = text(&strip_ansi(command_span(&session.read_command())));
+        assert_eq!(first, second, "{hooks}: the marks pile up");
+    }
+}
+
+/// The user's hooks see the status of the command, and all of them run.
+#[test]
+fn prompt_command_hooks_see_the_status_bash() {
+    let rc = "PROMPT_COMMAND='printf \"HOOK=%s;\" $?;'\n";
+    let Some((mut session, _)) = launch_with("bash", &[], rc) else { return };
+    session.write(b"sh -c 'exit 7'\n");
+    let output = session.read_command();
+    assert!(has(&output, b"HOOK=7;") && has(&output, b"133;D;7\x07"), "{}", text(&output));
+    session.write(b"echo STATUS=$?\n");
+    let output = session.read_command();
+    assert!(has(command_span(&output), b"STATUS=7"), "{}", text(&output));
+}
+
 #[test]
 fn yo_zsh() {
     run("zsh");
