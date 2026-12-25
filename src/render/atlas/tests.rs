@@ -447,6 +447,31 @@ const CODE_ROWS: [&str; 5] = [
     "<!-- html --> |> :: ... ++ -- ** www ;;",
 ];
 
+/// An unbroken run of any length is shaped as its parts are: nothing after a
+/// buffer's worth of characters is lost, and a ligature there is still one.
+#[test]
+fn a_long_run_is_shaped_to_its_end() {
+    let _features = FEATURES_LOCK.lock();
+    for fonts in shaping_fonts() {
+        let mut shaper = Shaper::new(Vec::new());
+        let mut shape = |text: &str| {
+            let mut out = Vec::new();
+            shaper.shape_row(&fonts, 28.0, 17, &cells(text, false), &mut out);
+            resolved(&shaper, &out)
+        };
+        const TAIL: usize = 8;
+        let short = shape(&format!("{}->{}", "a".repeat(TAIL), "b".repeat(TAIL)));
+        for before in (250..260).chain(500..520) {
+            for after in [TAIL, 20, 40, 300] {
+                let long = shape(&format!("{}->{}", "a".repeat(before), "b".repeat(after)));
+                assert_eq!(long[before - TAIL..][..short.len()], short, "`->` at {before}, {after} characters after it");
+                let elsewhere = long[..before].iter().chain(&long[before + 2..]);
+                assert!(elsewhere.clone().all(|&cell| cell == (0, None)), "`->` at {before}, {after} characters after it: a letter is lost");
+            }
+        }
+    }
+}
+
 #[test]
 fn cached_shaping_matches_fresh_shaping() {
     // HarfBuzz reads the global features while shaping; keep them fixed.

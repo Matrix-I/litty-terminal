@@ -15,6 +15,9 @@ use super::fallback::{DeferredFace, FallbackFaces, Lookup, Resolver};
 use super::shaper::{FontFeature, ShapedGlyph, FONT_FEATURES};
 use super::{synthesized_line_metrics, LineMetrics};
 
+/// A character of a run as this platform's shaper takes it.
+pub(super) type TextUnit = u8;
+
 const FT_LOAD_DEFAULT: i32 = 0;
 const FT_LOAD_RENDER: i32 = 1 << 2;
 const FT_LOAD_COLOR: i32 = 1 << 20;
@@ -472,18 +475,24 @@ impl NativeFont {
         }
     }
 
-    pub(super) fn shape_ascii_run(&self, px: f32, run: &[crate::terminal::grid::Cell], out: &mut Vec<ShapedGlyph>) -> bool {
+    /// Shape a run of ASCII cells with HarfBuzz into `out`. `text` is a buffer
+    /// reused from run to run.
+    pub(super) fn shape_ascii_run(
+        &self,
+        px: f32,
+        run: &[crate::terminal::grid::Cell],
+        text: &mut Vec<TextUnit>,
+        out: &mut Vec<ShapedGlyph>,
+    ) -> bool {
         out.clear();
         let (Some(hb_mutex), Some(api)) = (&self.hb, hb_api()) else { return false };
         let hb = hb_mutex.lock();
-        let mut bytes = [0u8; 256];
-        let n = run.len().min(bytes.len());
-        for (idx, c) in run[..n].iter().enumerate() {
-            bytes[idx] = c.codepoint as u8;
-        }
+        text.clear();
+        text.extend(run.iter().map(|c| c.codepoint as TextUnit));
+        let n = text.len();
         unsafe {
             (api.buffer_clear_contents)(hb.buf);
-            (api.buffer_add_utf8)(hb.buf, bytes.as_ptr() as *const c_char, n as c_int, 0, n as c_int);
+            (api.buffer_add_utf8)(hb.buf, text.as_ptr() as *const c_char, n as c_int, 0, n as c_int);
             (api.buffer_guess_segment_properties)(hb.buf);
             (api.shape)(hb.font, hb.buf, hb.features.as_ptr(), hb.features.len() as c_uint);
             let mut len = 0u32;
