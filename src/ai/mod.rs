@@ -67,8 +67,8 @@ pub struct PaneState {
     pub result: Option<Outcome>,
     pub status: String,
     pub prompt_epoch: u64,
-    /// Rows of the erased prompt above the cursor; the answer is padded by this
-    /// many rows so the shell's prompt repaint lands below it.
+    /// Rows of the prompt above the cursor that its repaint takes back; the
+    /// answer is padded by this many rows so the repaint lands below it.
     pub prompt_rows: usize,
     /// When the request began waiting for the shell's next prompt.
     pub waiting_since: Option<std::time::Instant>,

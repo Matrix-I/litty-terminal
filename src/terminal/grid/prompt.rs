@@ -13,6 +13,8 @@ pub struct AiTrack {
     /// AI bridge is armed only by a user submission at a known shell prompt.
     pub available: bool,
     pub direct: bool,
+    /// The prompt is repainted on SIGWINCH instead of the private key chord.
+    pub repaint_on_winch: bool,
     pub armed: bool,
     pub track: bool,
     pub command: Option<String>,

@@ -38,13 +38,9 @@ def --env --wrapped yo [...rest: string] {
     let payload = ($rest | str join ' ' | encode base64)
     print -n $"(char -i 27)]778;yo;($payload)(char bel)"
 }
-$env.config.keybindings = ($env.config.keybindings | append {
-    name: litty_ai_repaint
-    modifier: control_alt_shift
-    keycode: f12
-    mode: [emacs vi_insert vi_normal]
-    event: {send: repaint}
-})
-
 # `char escape` no longer exists in newer Nushell; ESC is `char -i 27`.
-print -n $"(char -i 27)]778;init;direct(char bel)"
+# `winch`: after an AI answer Litty asks for a new prompt with SIGWINCH, not
+# with a key binding. Text that Litty draws is unknown to the line editor, which
+# then repaints where the prompt was (over the answer), or, from 0.118, writes
+# nothing when its own screen content has not changed.
+print -n $"(char -i 27)]778;init;direct;winch(char bel)"
