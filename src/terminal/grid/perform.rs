@@ -488,7 +488,8 @@ impl Perform for Grid {
             b"8" => {
                 self.osc8(params);
             }
-            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.abort_by_chord=params.get(2)==Some(&b"abort-chord".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());}
+            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.abort_by_chord=params.get(2)==Some(&b"abort-chord".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());self.ai.indicators.clear();}
+            b"778" if params[1] == b"indicator" => self.ai.set_indicators(&params[2..]),
             b"778" if params[1] == b"yo" => {
                 if self.ai.armed && !self.alt_active {
                     self.ai.armed = false;
@@ -506,6 +507,11 @@ impl Perform for Grid {
                 if params[1] == b"C" && self.ai.track && !self.alt_active {
                     self.ai.track=false;
                     self.ai.command=Some(self.full_prompt_input());
+                }
+                // Reported anew before each prompt; a program that now runs has
+                // none, so another shell inside it is read as it is.
+                if params[1] == b"C" {
+                    self.ai.indicators.clear();
                 }
                 match params[1].first() {
                     Some(b'B') => {

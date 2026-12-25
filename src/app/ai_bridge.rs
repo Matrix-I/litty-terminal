@@ -1101,6 +1101,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Writes a nushell home with Litty's integration and `settings`, and returns
+    /// its environment.
+    fn nushell_home(home: &std::path::Path, settings: &str) -> Vec<(&'static str, String)> {
+        let _ = std::fs::remove_dir_all(home);
+        let autoload = home.join("data/nushell/vendor/autoload");
+        let config = home.join("config/nushell");
+        std::fs::create_dir_all(&autoload).expect("create autoload dir");
+        std::fs::create_dir_all(&config).expect("create config dir");
+        std::fs::write(autoload.join("litty.nu"), include_str!("../shell/litty.nu")).expect("write litty.nu");
+        std::fs::write(config.join("env.nu"), "").expect("write env.nu");
+        std::fs::write(config.join("config.nu"), format!("$env.config.show_banner = false\n$env.PROMPT_COMMAND_RIGHT = {{|| \"\" }}\n{settings}")).expect("write config.nu");
+        let dir = |name: &str| home.join(name).to_str().expect("utf-8 temp dir").to_owned();
+        vec![
+            ("HOME", dir("")),
+            ("XDG_CONFIG_HOME", dir("config")),
+            ("XDG_DATA_HOME", dir("data")),
+            ("XDG_DATA_DIRS", dir("data")),
+            ("XDG_CACHE_HOME", dir("cache")),
+            ("TERM", "xterm-256color".into()),
+        ]
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq, Debug)]
+    enum Before { #[default] Typing, ViNormal, Resize, Answer }
+
+    /// Types a `yo` line at nushell's prompt and presses Enter as Litty does:
+    /// the line is taken over with the exact query and never run.
+    #[test]
+    fn a_typed_yo_line_is_intercepted_by_nushell_with_any_prompt_indicator() {
+        let Some(nu) = installed("nu") else {
+            eprintln!("nu: skipped (not installed)");
+            return;
+        };
+        let nu = nu.to_str().expect("utf-8 path to nu");
+        let vi = "$env.config.edit_mode = 'vi'\n";
+        let long = "w".repeat(90);
+        let cases: &[(&str, String, &str, Before)] = &[
+            ("default", String::new(), "", Before::Typing),
+            ("empty", "$env.PROMPT_INDICATOR = \"\"".into(), "", Before::Typing),
+            ("coloured", "$env.PROMPT_INDICATOR = $\"(ansi red)❯ (ansi reset)\"".into(), "", Before::Typing),
+            ("closure", "$env.PROMPT_INDICATOR = {|| \"=> \" }".into(), "", Before::Typing),
+            ("vi insert", vi.into(), "", Before::Typing),
+            ("vi normal", vi.into(), "", Before::ViNormal),
+            ("own vi indicators", format!("{vi}$env.PROMPT_INDICATOR_VI_INSERT = \"I}} \"\n$env.PROMPT_INDICATOR_VI_NORMAL = {{|| \"NORMAL}} \" }}"), "", Before::ViNormal),
+            ("two rows", "$env.PROMPT_COMMAND = {|| \"TOP\\nP\" }".into(), "", Before::Typing),
+            ("wrapped", String::new(), &long, Before::Typing),
+            ("resized", String::new(), "", Before::Resize),
+            ("after an answer", String::new(), "", Before::Answer),
+            ("own hook", "$env.config.hooks.pre_prompt = {|| $env.OWN = 'kept' }".into(), "", Before::Typing),
+        ];
+        let mut failed = Vec::new();
+        for (name, settings, tail, before) in cases {
+            let home = temp_home("nu-indicator");
+            let settings = format!("$env.PROMPT_COMMAND = {{|| \"P\" }}\n{settings}\n");
+            let env = nushell_home(&home, &settings);
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let pty = Pty::spawn_program(nu, &["nu"], &env, (60, 24), (8, 16)).expect("spawn nu");
+            let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(60, 24))), pty);
+            let (tx, rx) = std::sync::mpsc::channel();
+            pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
+            let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
+                // Bounds a stalled shell; the grid and the files decide.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done(&pane.grid.lock()) {
+                    assert!(Instant::now() < deadline, "{name}: no {what}; screen: {:#?}", screen(&pane.grid.lock()));
+                    let _ = rx.recv_timeout(Duration::from_millis(20));
+                }
+            };
+            let quiet = || while rx.recv_timeout(Duration::from_millis(300)).is_ok() {};
+            let write = |bytes: &[u8]| pane.pty.write(bytes).expect("write to nu");
+            wait_for("first prompt", &|g| g.ai.available && g.prompt_ready());
+            quiet();
+            // A short relative name keeps the line on one row.
+            let epoch = pane.grid.lock().prompt_epoch;
+            write(b"cd ~\r");
+            wait_for("prompt at home", &|g| g.prompt_ready() && g.prompt_epoch != epoch && g.last_exit.is_some());
+            quiet();
+            if *before == Before::Resize {
+                let epoch = pane.grid.lock().prompt_epoch;
+                pane.grid.lock().resize(50, 24);
+                pane.pty.resize(50, 24, 8, 16);
+                wait_for("redraw", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            }
+            if *before == Before::Answer {
+                let mut ai = ai::PaneState::default();
+                clear_for_answer(&pane.grid, &mut ai);
+                let epoch = pane.grid.lock().prompt_epoch;
+                show_answer(&pane, &ai, "\r\x1b[2KANSWER\r\n".into());
+                wait_for("repainted prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+                quiet();
+            }
+            let line = format!("yo why; touch RAN{}{tail}", if tail.is_empty() { "" } else { " " });
+            write(line.as_bytes());
+            quiet();
+            if *before == Before::ViNormal {
+                write(b"\x1b");
+                quiet();
+            }
+            let decision = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), false, "yo");
+            let query = decision.intercept.map(|i| i.query);
+            let epoch = pane.grid.lock().prompt_epoch;
+            write(if query.is_some() { ai::abort_keys::abort_line(false) } else { b"\r" });
+            wait_for("the next prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            quiet();
+            let ran = home.join("RAN").exists();
+            if ran || query.as_deref() != Some(&line["yo ".len()..]) {
+                failed.push(format!("{name}: read {:?}, query {query:?}, ran {ran}", decision.input));
+            }
+            drop(pane);
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     #[test]
     fn a_queued_yo_line_is_not_run_by_nushell() {
         let Some(nu) = installed("nu") else {
@@ -1108,25 +1222,8 @@ mod tests {
             return;
         };
         let home = temp_home("nu-queue");
-        let autoload = home.join("data/nushell/vendor/autoload");
-        let config = home.join("config/nushell");
-        std::fs::create_dir_all(&autoload).expect("create autoload dir");
-        std::fs::create_dir_all(&config).expect("create config dir");
-        std::fs::write(autoload.join("litty.nu"), include_str!("../shell/litty.nu")).expect("write litty.nu");
-        std::fs::write(config.join("env.nu"), "").expect("write env.nu");
-        // No indicator: up to nushell 0.110 the input mark comes before it, so
-        // that Litty would read it as part of the line.
-        std::fs::write(config.join("config.nu"), "$env.config.show_banner = false\n$env.PROMPT_COMMAND = {|| \"P> \" }\n$env.PROMPT_INDICATOR = \"\"\n$env.PROMPT_COMMAND_RIGHT = {|| \"\" }\n").expect("write config.nu");
-        let dir = |name: &str| home.join(name).to_str().expect("utf-8 temp dir").to_owned();
-        let (data, configs, cache, own) = (dir("data"), dir("config"), dir("cache"), dir(""));
-        let env = [
-            ("HOME", own.as_str()),
-            ("XDG_CONFIG_HOME", configs.as_str()),
-            ("XDG_DATA_HOME", data.as_str()),
-            ("XDG_DATA_DIRS", data.as_str()),
-            ("XDG_CACHE_HOME", cache.as_str()),
-            ("TERM", "xterm-256color"),
-        ];
+        let env = nushell_home(&home, "$env.PROMPT_COMMAND = {|| \"P\" }\n$env.PROMPT_INDICATOR = \"> \"\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         queued_yo_line_is_not_run("nushell", nu.to_str().expect("utf-8"), &["nu"], &home, &env);
         let _ = std::fs::remove_dir_all(&home);
     }

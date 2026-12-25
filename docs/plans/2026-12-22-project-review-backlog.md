@@ -1231,10 +1231,19 @@ Found in the fixes and reviews of 2026-12-24:
   notice. On those shells an unreadable line is written as before, so a pasted
   line that starts with a space runs as a command. Ctrl+J or Ctrl+M encoded as
   a letter (Kitty, modifyOtherKeys) is not counted as an Enter.
-- [ ] **RV-154** (High, S-M, run) — in nushell 0.101.0 and 0.110.0 with a
-  prompt indicator such as `> `, Litty reads the indicator as a part of the
-  line, so no typed `yo` Enter is intercepted and nushell runs the line.
-  0.118.0 is not affected.
+- [x] **RV-154** (High, S-M, run) — in nushell 0.101.0 and 0.110.0 with a
+  prompt indicator such as `> `, Litty read the indicator as a part of the
+  line, so no typed `yo` Enter was intercepted and nushell ran the line. Those
+  versions print `OSC 133;B` in front of the indicator; 0.118.0 prints it
+  behind. Fixed 2026-12-25 (`fix/nu-prompt-indicator`): below 0.118 the
+  integration reports the indicators before each prompt (`778;indicator`), and
+  the input starts behind the one on screen. Left: nushell 0.111 to 0.117 were
+  not tried. An indicator is not found if its closure shows another text at
+  each call, if it holds a newline, or if the prompt in front of it ends with
+  the same text. Below 0.118 a line taller than the screen is painted without
+  marks and is not intercepted. In every version tried a right prompt on the
+  input row (nushell shows date and time there by default) is read as the end
+  of the line, and so of the query.
 
 ## 13. Improvements
 

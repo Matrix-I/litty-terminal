@@ -38,6 +38,23 @@ def --env --wrapped yo [...rest: string] {
     let payload = ($rest | str join ' ' | encode base64)
     print -n $"(char -i 27)]778;yo;($payload)(char bel)"
 }
+# Up to 0.117 nushell prints `133;B` in front of the prompt indicator, so Litty
+# is told the indicators to tell them from the input. The user's settings are
+# only read.
+if (version).major == 0 and (version).minor < 118 {
+    $env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {||
+        let indicators = if $env.config.edit_mode == "vi" {
+            [$env.PROMPT_INDICATOR_VI_INSERT? $env.PROMPT_INDICATOR_VI_NORMAL?]
+        } else {
+            [$env.PROMPT_INDICATOR?]
+        }
+        let shown = ($indicators
+            | each {|it| if ($it | describe) == "closure" { do $it } else { $it } }
+            | each {|it| $it | into string | ansi strip | encode base64 }
+            | str join ";")
+        print -n $"(char -i 27)]778;indicator;($shown)(char bel)"
+    })
+}
 # `char escape` no longer exists in newer Nushell; ESC is `char -i 27`.
 # `winch`: after an AI answer Litty asks for a new prompt with SIGWINCH, not
 # with a key binding. Text that Litty draws is unknown to the line editor, which
