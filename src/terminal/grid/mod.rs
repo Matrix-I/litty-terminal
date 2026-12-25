@@ -203,6 +203,13 @@ pub struct Grid {
     /// `NO_WITNESS`. Only a hint: a slot counts as used while that cell is live
     /// and still refers to it, so a stale entry just means a scan.
     extras_witness: [u32; 256],
+    /// Per slot, `lines_pushed` when its extra was made: no line before that
+    /// one uses it. 0 once a resize has renumbered the lines.
+    extras_since: [usize; 256],
+    /// Scrollback cells the last full scan read, less what new extras paid off
+    /// since, and `lines_pushed` at that scan (see `reclaim_extra_slot`).
+    extras_scan_debt: usize,
+    extras_scanned_at: usize,
     /// `lines_pushed` when the unused pages of the ring were last given back:
     /// only rows pushed since then can hold more of them. 0 after a resize.
     pages_released_at: usize,
@@ -318,6 +325,9 @@ impl Grid {
             extras_dirty: true,
             extras_full: false,
             extras_witness: [links::NO_WITNESS; 256],
+            extras_since: [0; 256],
+            extras_scan_debt: 0,
+            extras_scanned_at: 0,
             pages_released_at: 0,
             #[cfg(test)]
             page_releases: 0,

@@ -917,6 +917,65 @@ fn saturated_extras_do_not_rescan_the_grid_for_every_new_link() {
     assert!(g.extras_full_scans <= 20, "{} full scans for 4000 lines", g.extras_full_scans);
 }
 
+/// The scrollback is read under the grid lock: finding a free slot for a link
+/// that replaces the one before it must not read all of it each time.
+#[test]
+fn a_link_that_replaces_the_last_one_reads_no_old_scrollback() {
+    const LINKS: usize = 400;
+    let new_link = |i: usize| format!("\x1b[H\x1b]8;;https://n.test/{i}\x1b\\x\x1b]8;;\x1b\\");
+    for screen in ["", "\x1b[?1049h"] {
+        let mut g = Grid::new(80, 24);
+        g.scrollback = 2000;
+        // All slots but one are in use far up in the scrollback.
+        for i in 0..254 {
+            feed(&mut g, &format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+        }
+        feed(&mut g, &"y\r\n".repeat(1500));
+        feed(&mut g, screen);
+        let mut shown = 0;
+        let ((), cost) = crate::test_cost::measure(|| {
+            for i in 0..LINKS {
+                feed(&mut g, &new_link(i));
+                shown += usize::from(g.find_hyperlink_at(0, 0, None).is_some_and(|l| l.url == format!("https://n.test/{i}")));
+            }
+        });
+        // The main screen, the rows just above it and the alternate screen, and
+        // now and then the whole scrollback of 2000 lines.
+        let bound = LINKS * (3 * 24 * 80 + 4096) + 2000 * 80;
+        assert!(cost <= bound as u64, "{screen:?}: {cost} units, bound {bound}");
+        assert!(shown >= LINKS / 2, "{screen:?}: {shown} of {LINKS} links shown");
+        // None of the old ones was given up.
+        feed(&mut g, "\x1b[?1049l");
+        g.scroll_display(5000);
+        assert_eq!(g.find_hyperlink_at(0, 0, None).map(|l| l.url).as_deref(), Some("https://old.test/0"));
+        assert_eq!(g.find_hyperlink_at(23, 0, None).map(|l| l.url).as_deref(), Some("https://old.test/23"));
+    }
+}
+
+/// Each new line pushes one old link out of the scrollback. Its slot is found
+/// a few lines later, together with those of the lines in between.
+#[test]
+fn links_leaving_the_scrollback_one_by_one_are_collected_in_batches() {
+    let mut g = Grid::new(80, 24);
+    g.scrollback = 2000;
+    let lines = |g: &mut Grid, name: &str, n: usize| {
+        let mut shown = 0;
+        for i in 0..n {
+            feed(g, &format!("\x1b]8;;https://{name}.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+            shown += usize::from(g.find_hyperlink_at(22, 0, None).is_some_and(|l| l.url == format!("https://{name}.test/{i}")));
+        }
+        shown
+    };
+    feed(&mut g, &"\r\n".repeat(24));
+    assert_eq!(lines(&mut g, "old", 255), 255);
+    let rest = g.scrollback - g.history + 24 - 1;
+    feed(&mut g, &"y\r\n".repeat(rest));
+    let before = g.extras_full_scans;
+    let shown = lines(&mut g, "new", 255);
+    assert!(g.extras_full_scans - before <= 12, "{} scans", g.extras_full_scans - before);
+    assert!(shown >= 200, "{shown} of 255 links shown");
+}
+
 #[test]
 fn saturated_extras_reclaim_a_slot_once_its_last_cell_is_overwritten() {
     let mut g = Grid::new(80, 24);
