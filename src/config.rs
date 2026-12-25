@@ -11,6 +11,8 @@
 //! `Cmd+Shift+,` / `Ctrl+Shift+,` reloads it; the file is also reloaded
 //! automatically when the window regains focus after the file changed.
 
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -347,14 +349,18 @@ impl Config {
     }
 
     fn load_from(path: &Path, mut report: impl FnMut(String)) -> Config {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
+        let (file, text) = match read_config(path) {
+            Ok(read) => read,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
             Err(e) => {
                 report(format!("cannot read config {}: {e}", path.display()));
                 return Config::default();
             }
         };
+        if holds_api_key(&text)
+            && let Err(e) = hide_from_other_users(&file) {
+                report(format!("config {}: it holds ai-api-key, and other users can read it: {e}", path.display()));
+            }
         let (cfg, errors) = Config::parse(&text);
         for err in errors {
             report(format!("config {}: {err}", path.display()));
@@ -1023,6 +1029,55 @@ pub fn parse_color(v: &str) -> Result<u32, String> {
     Ok(rgb << 8)
 }
 
+/// Mode of a config file Litty creates: it may get an `ai-api-key` later.
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// The open config file with its text, so that a later change of its mode
+/// reaches the file that was read, also behind a symlink.
+fn read_config(path: &Path) -> std::io::Result<(std::fs::File, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok((file, text))
+}
+
+/// Whether a line sets `ai-api-key`, even when a later line resets it: the key
+/// is in the file either way.
+fn holds_api_key(text: &str) -> bool {
+    config_text(text)
+        .lines()
+        .filter_map(parse_line)
+        .any(|line| matches!(line, Ok(("ai-api-key", value)) if !value.is_empty()))
+}
+
+/// Give `file` mode 0600 when its group or others can read it. The file of
+/// another user is an error, also for root, who could change it.
+fn hide_from_other_users(file: &std::fs::File) -> Result<(), String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.mode() & 0o044 == 0 {
+        return Ok(());
+    }
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err("it belongs to another user, so its mode stays as it is".into());
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+        .map_err(|e| format!("cannot change its mode to 0600: {e}"))
+}
+
+/// Write the documented template to a new file at `path`.
+fn create_config_file(path: &Path) -> std::io::Result<()> {
+    let body = TEMPLATE.replace("{path}", &path.display().to_string());
+    // Not `create_new`: a symlink to a missing file creates that file.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(path)?
+        .write_all(body.as_bytes())
+}
+
 /// Create the config file from the template if it does not exist, then open
 /// it in the system's default text editor (like Ghostty's `open_config`).
 pub fn open_config_in_editor() {
@@ -1033,8 +1088,7 @@ pub fn open_config_in_editor() {
                 eprintln!("litty: cannot create {}: {e}", dir.display());
                 return;
             }
-        let body = TEMPLATE.replace("{path}", &path.display().to_string());
-        if let Err(e) = std::fs::write(&path, body) {
+        if let Err(e) = create_config_file(&path) {
             eprintln!("litty: cannot create {}: {e}", path.display());
             return;
         }
@@ -1220,6 +1274,87 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].starts_with("cannot read config "), "{problems:?}");
+    }
+
+    /// A new empty directory of its own for a test that needs real files.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("litty-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    fn write_with_mode(path: &Path, text: &str, mode: u32) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_new_config_file_is_readable_by_its_owner_only() {
+        let dir = test_dir("create");
+        let path = dir.join("config");
+        create_config_file(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&path.display().to_string()));
+
+        // A dotfile manager's link to a file that is not there yet.
+        let (link, target) = (dir.join("link"), dir.join("target"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        create_config_file(&link).unwrap();
+        assert_eq!(mode(&target), 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_with_an_api_key_is_hidden_from_other_users_when_read() {
+        let dir = test_dir("tighten");
+        let path = dir.join("config");
+        for (text, before, after) in [
+            ("ai-api-key = FAKE\n", 0o644, 0o600),
+            ("\u{feff}ai-api-key=\"FAKE\"\n", 0o640, 0o600),
+            ("ai-api-key = FAKE\n", 0o604, 0o600),
+            // Reset by the later line, but still in the file.
+            ("ai-api-key = FAKE\nai-api-key =\n", 0o644, 0o600),
+            ("ai-api-key = FAKE\n", 0o400, 0o400),
+            ("ai-api-key =\n", 0o644, 0o644),
+            ("# ai-api-key = FAKE\nfont-size = 15\n", 0o644, 0o644),
+            ("font-size = 15\n", 0o664, 0o664),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            write_with_mode(&path, text, before);
+            let (_, problems) = Config::load_with_problems_from(&path, |_| {});
+            assert_eq!(mode(&path), after, "{text:?} with mode {before:o}");
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_config_with_an_api_key_stays_a_link_to_a_hidden_file() {
+        let dir = test_dir("symlink");
+        let (link, target) = (dir.join("config"), dir.join("dotfiles-config"));
+        write_with_mode(&target, "ai-api-key = FAKE\n", 0o644);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        Config::load_from(&link, |p| panic!("{p}"));
+        assert_eq!(mode(&target), 0o600);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_file_of_another_user_is_reported_and_left_alone() {
+        // Root owns it and everyone can read it; root itself cannot run this.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let file = std::fs::File::open("/etc/passwd").unwrap();
+        let error = hide_from_other_users(&file).unwrap_err();
+        assert!(error.contains("belongs to another user"), "{error}");
     }
 
     #[test]

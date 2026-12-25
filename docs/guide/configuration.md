@@ -9,6 +9,7 @@ Litty reads its configuration from:
 - Press <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> to live-reload.
 - Configuration is also **automatically reloaded on window focus** whenever the file is modified on disk. Opening a new window reloads it in the other windows too.
 - A line Litty cannot use is skipped, and the rest of the file still applies. The skipped lines are listed in a box in the window (closed by any key) and on stderr.
+- The file can hold an API key (`ai-api-key`), so Litty creates it readable and writable by you only (mode `0600`). When it reads an existing file that has a key and that other users can read, it changes the mode to `0600`, also behind a symlink. If it cannot (for example because the file belongs to another user), it says so and loads the file anyway. A file without a key keeps its mode. Copies you make yourself are not checked.
 - Litty maintains full syntax compatibility with Ghostty configuration keys and loads custom themes from `~/.litty/themes` or `~/.config/ghostty/themes`.
 
 ## Configuration Reference (ConfigMap)
