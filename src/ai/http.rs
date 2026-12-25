@@ -98,6 +98,8 @@ fn once(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| fatal("Cannot start curl"))?;
+    // Before curl gets its request: a quit does not wait for this thread to cancel it.
+    let ends_with_app = crate::platform::exit_signals::kill_on_exit(&child);
     let mut stdin = child.stdin.take().ok_or_else(|| fatal("curl stdin unavailable"))?;
     let stdout = child.stdout.take().ok_or_else(|| fatal("curl stdout unavailable"))?;
     let stderr = child.stderr.take().ok_or_else(|| fatal("curl stderr unavailable"))?;
@@ -118,6 +120,7 @@ fn once(
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
+            drop(ends_with_app);
             let _ = writer.join();
             let _ = reader.join();
             let _ = errors.join();
@@ -129,6 +132,7 @@ fn once(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(ends_with_app);
                 let _ = writer.join();
                 let _ = reader.join();
                 let _ = errors.join();
@@ -136,6 +140,7 @@ fn once(
             }
         }
     };
+    drop(ends_with_app);
     let written = writer.join().map_err(|_| fatal("curl writer failed"))?;
     let bytes = reader
         .join()
@@ -255,6 +260,75 @@ mod cancellation_tests {
         assert_eq!(error.as_deref(), Some("Cancelled"));
         drop(release);
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    /// Runs only as the child of the test below: quits with a request in flight.
+    #[test]
+    #[ignore]
+    fn child() {
+        let (Ok(url), Ok(how)) = (std::env::var("LITTY_AI_QUIT_URL"), std::env::var("LITTY_AI_QUIT_HOW")) else {
+            return;
+        };
+        // The shell that started the tests may have ignored it, which is inherited.
+        // SAFETY: plain FFI; restores the default action.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+        std::thread::spawn(move || {
+            let _ = once(&url, &[], Some("{}"), Duration::from_secs(60), &Arc::new(AtomicBool::new(false)));
+        });
+        // The parent writes once the request has arrived.
+        let _ = std::io::stdin().read(&mut [0]);
+        if how == "exit" {
+            std::process::exit(0);
+        }
+        // SAFETY: plain FFI; only this process gets the signal.
+        unsafe { libc::raise(libc::SIGTERM) };
+    }
+
+    #[test]
+    fn curl_ends_when_the_app_quits() {
+        for how in ["exit", "signal"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut app = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ai::http::quit_tests::child", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("LITTY_AI_QUIT_URL", format!("http://{}", listener.local_addr().unwrap()))
+                .env("LITTY_AI_QUIT_HOW", how)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(Instant::now() < deadline, "{how}: curl never connected");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_nonblocking(false).unwrap();
+            // Far below the time limit of the request.
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"{}") {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "{how}: curl ended before the quit");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            app.stdin.take().unwrap().write_all(b"q").unwrap();
+            app.wait().unwrap();
+            // Only curl still holds the other end.
+            match stream.read(&mut [0; 16]) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("{how}: curl outlives the app: {other:?}"),
+            }
+        }
     }
 }
 
