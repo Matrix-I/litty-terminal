@@ -346,6 +346,32 @@ fn ai_execution_reads_full_edited_wrapped_input_and_exit() {
     assert_eq!(g.ai.command.as_deref(),Some("printf hello_world"));assert_eq!(g.last_exit,Some(7));assert_eq!(g.prompt_epoch,2);
 }
 
+/// Cells that a tab or a cursor jump went over hold nothing, but they are
+/// the blanks between two columns.
+#[test]
+fn text_for_the_ai_keeps_the_blanks_of_skipped_cells() {
+    for (output, text) in [
+        ("a\tb", "a       b"),
+        ("one\x1b[10Gtwo\x1b[20G", "one      two"),
+        ("\u{65e5}\u{672c}\tx", "\u{65e5}\u{672c}    x"),
+        ("123456789012345678\x1b[20G\u{65e5}", "123456789012345678 \u{65e5}"),
+        ("12345678901234567890123\u{65e5}", "12345678901234567890123\u{65e5}"),
+    ] {
+        let mut g = Grid::new(if output.starts_with("12345678901234567890123") { 24 } else { 30 }, 4);
+        feed(&mut g, output);
+        feed(&mut g, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(g.extract_scrollback_lines(1), format!("{text}\n"), "{output:?}");
+    }
+}
+
+#[test]
+fn prompt_input_keeps_the_blanks_of_skipped_cells() {
+    let mut g = Grid::new(30, 4);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[10G\u{65e5}\tx");
+    assert_eq!(g.full_prompt_input(), "ls     \u{65e5}     x");
+    assert_eq!(g.current_prompt_input(), "ls     \u{65e5}     x");
+}
+
 /// Feed 30 lines of output, then scroll the view 5 lines back.
 fn scrolled_back_grid() -> Grid {
     let mut g = Grid::new(20, 5);

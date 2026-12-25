@@ -108,6 +108,21 @@ impl Grid {
         (shown == text).then_some((line, col))
     }
 
+    /// Append the text of `cells[from..to]`, the cells of absolute line `line`.
+    /// A tab or a cursor jump leaves the cells it goes over empty: on screen
+    /// they are blanks, so they are blanks here, or two columns would read as
+    /// one word. The second cell of a wide character is no blank.
+    fn push_line_text(&self, line: usize, cells: &[Cell], from: usize, to: usize, out: &mut String) {
+        for col in from..to.min(cells.len()) {
+            let cell = &cells[col];
+            if cell.codepoint != 0 {
+                self.push_cell_text(cell, out);
+            } else if !(col > 0 && is_wide_cp(cells[col - 1].codepoint) || self.is_wide_wrap_padding(line, col)) {
+                out.push(' ');
+            }
+        }
+    }
+
     /// Rows between the start of the current prompt (`133;A`) and the cursor, so a
     /// multi-line prompt can be erased as a whole. Zero without a current prompt.
     pub fn prompt_rows_above_cursor(&self) -> usize {
@@ -127,9 +142,7 @@ impl Grid {
         let cursor = self.lines_pushed + self.cur.row;
         while let Some(cells) = self.line_cells(line) {
             let first = if line == start { col } else { 0 };
-            for cell in cells.iter().skip(first).filter(|c| c.codepoint != 0) {
-                self.push_cell_text(cell, &mut text);
-            }
+            self.push_line_text(line, cells, first, cells.len(), &mut text);
             let wrapped = self.line_wrapped(line);
             if !wrapped {
                 if line >= cursor {
@@ -175,9 +188,7 @@ impl Grid {
         for line in start..end {
             if let Some(cells) = self.line_cells(line) {
                 let before = out.len();
-                for cell in cells.iter().filter(|c| c.codepoint != 0) {
-                    self.push_cell_text(cell, &mut out);
-                }
+                self.push_line_text(line, cells, 0, cells.len(), &mut out);
                 if !self.line_wrapped(line) {
                     let trimmed = out[before..].trim_end_matches(' ').len();
                     out.truncate(before + trimmed);
@@ -203,11 +214,7 @@ impl Grid {
             return String::new();
         }
         let mut text = String::new();
-        for c in &r[cmd_start..end_col] {
-            if c.codepoint != 0 {
-                self.push_cell_text(c, &mut text);
-            }
-        }
+        self.push_line_text(self.abs_line(self.cur.row), r, cmd_start, end_col, &mut text);
         text.trim().to_string()
     }
 

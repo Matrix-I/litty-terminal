@@ -327,7 +327,7 @@ impl Grid {
     }
 
     /// A wide glyph at the next row can leave an unused final cell before wrapping.
-    fn is_wide_wrap_padding(&self, line: usize, col: usize) -> bool {
+    pub(super) fn is_wide_wrap_padding(&self, line: usize, col: usize) -> bool {
         col + 1 == self.cols
             && self.line_wrapped(line)
             && self.line_cells(line).is_some_and(|cells| cells[col].codepoint == 0)
