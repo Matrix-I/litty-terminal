@@ -1691,6 +1691,9 @@ impl Pty {
                 // (the writer thread exits once every sender is gone).
                 drop(tx);
                 drop(fd);
+                // The app frees memory on `on_exit`, which follows a wait of up
+                // to two seconds for the child: do not keep the screen that long.
+                drop(grid);
                 let status = reaper.finish();
                 on_exit(status.filter(|_| child_ended).map(exit_code_from_wait_status));
             }));
@@ -3448,6 +3451,24 @@ mod tests {
         pty.spawn_reader(Arc::new(Mutex::new(Grid::new(80, 24))), || {}, move |code| { let _ = tx.send(code); })
             .expect("spawn reader");
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), Some(7));
+    }
+
+    /// The app gives memory back when it hears of the end (RV-167), so the
+    /// screen and scrollback must be free by then.
+    #[test]
+    fn the_reader_lets_go_of_the_grid_before_it_reports_its_end() {
+        for closed in [true, false] {
+            let program = if closed { "/bin/cat" } else { "/usr/bin/true" };
+            let pty = Pty::spawn_program(program, &[program], &[], (80, 24), (8, 16)).unwrap();
+            let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
+            let left = Arc::downgrade(&grid);
+            let (tx, rx) = mpsc::channel();
+            pty.spawn_reader(grid.clone(), || {}, move |_| { let _ = tx.send(left.strong_count()); }).unwrap();
+            drop(grid);
+            let kept = (!closed).then_some(pty);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("on_exit fires"), 0, "closed by the user: {closed}");
+            drop(kept);
+        }
     }
 
     #[test]

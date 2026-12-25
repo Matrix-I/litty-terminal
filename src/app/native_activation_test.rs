@@ -1043,6 +1043,7 @@ fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
         bench: Default::default(),
         shown_config_problems: Default::default(),
         image_release: Default::default(),
+        pane_release: None,
     }
 }
 

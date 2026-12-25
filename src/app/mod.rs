@@ -79,7 +79,14 @@ struct App {
     shown_config_problems: config_notice::ShownProblems,
     /// Pending release of the heap that dropped images left behind.
     image_release: image_release::ImageRelease,
+    /// When to release the heap that closed panes left behind.
+    pane_release: Option<std::time::Instant>,
 }
+
+/// Wait after a pane's reader ended before its memory is released: the thread
+/// must be gone, as mimalloc keeps what a live thread freed, and the panes of a
+/// closed tab or window, whose readers end together, share one release.
+const PANE_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl App {
     /// Show what the last config loads found wrong, once per set of problems.
@@ -543,6 +550,9 @@ impl EventHandler<AppEvent> for App {
         if self.image_release.take_due(now) {
             platform::release_free_memory();
         }
+        if self.pane_release.take_if(|at| *at <= now).is_some() {
+            platform::release_free_memory();
+        }
         self.show_config_problems();
         if self.waker.is_queued() {
             event_loop.set_flow(Flow::Poll);
@@ -602,7 +612,7 @@ impl EventHandler<AppEvent> for App {
                 deadline = Some(deadline.map_or(blink, |d| d.min(blink)));
             }
         }
-        if let Some(release) = self.image_release.deadline() {
+        for release in self.image_release.deadline().into_iter().chain(self.pane_release) {
             deadline = Some(deadline.map_or(release, |d| d.min(release)));
         }
         event_loop.set_flow(deadline.map_or(Flow::Wait, Flow::WaitUntil));
@@ -642,6 +652,7 @@ fn run_app(bench: BenchState, startup_cwd: Option<String>, exec_run: bool) {
         bench,
         shown_config_problems: Default::default(),
         image_release: Default::default(),
+        pane_release: None,
     });
 }
 
@@ -680,6 +691,7 @@ mod wake_up_tests {
             bench: Default::default(),
             shown_config_problems: Default::default(),
             image_release: Default::default(),
+            pane_release: None,
         };
         (app, rx)
     }
@@ -713,6 +725,31 @@ mod wake_up_tests {
         app.user_event(&ctx, AppEvent::WakeUp);
         assert!(app.closed_searches.is_empty(), "its result was not read");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What closing a pane frees is held by its reader until that has ended.
+    #[test]
+    fn the_end_of_closed_panes_readers_releases_their_memory_once() {
+        #[cfg(target_os = "macos")]
+        let native = crate::platform::macos::native::app::NativeLoopCtx::new();
+        #[cfg(target_os = "macos")]
+        let ctx = LoopCtx::from_native(&native);
+        #[cfg(target_os = "linux")]
+        let native = crate::platform::linux::native::app::NativeLoopCtx::new(-1);
+        #[cfg(target_os = "linux")]
+        let ctx = LoopCtx::from_native_linux(&native);
+        let (mut app, _rx) = app();
+        app.about_to_wait(&ctx);
+        assert_eq!(app.pane_release, None, "an idle app does not wake up");
+
+        let closed = std::time::Instant::now();
+        for pane in [1, 2, 3] {
+            app.user_event(&ctx, AppEvent::ChildExit { pane, exec_code: None });
+        }
+        assert!(app.pane_release.is_some_and(|at| at >= closed + PANE_RELEASE_DELAY), "no release after the readers ended");
+        app.pane_release = Some(closed);
+        app.about_to_wait(&ctx);
+        assert_eq!(app.pane_release, None, "the release repeats");
     }
 
     /// The redraw of a real window is covered by the `native_activation`
