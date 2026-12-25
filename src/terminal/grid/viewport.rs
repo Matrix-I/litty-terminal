@@ -33,7 +33,9 @@ impl Grid {
         if offset == self.display_offset && (fraction - self.scroll_fraction).abs() < 1e-10 {
             return false;
         }
-        self.all_dirty |= offset != self.display_offset;
+        // Leaving a whole row brings the row below the viewport into view, and
+        // on a whole row the last row draws the divider below the pane itself.
+        self.all_dirty |= offset != self.display_offset || (self.scroll_fraction == 0.0) != (fraction == 0.0);
         self.display_offset = offset;
         self.scroll_fraction = fraction;
         self.viewport_dirty = true;
