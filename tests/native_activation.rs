@@ -27,6 +27,8 @@ use mimalloc as _;
 #[path = "../src/platform/mod.rs"] mod platform;
 #[path = "../src/probe.rs"] mod probe;
 #[path = "../src/render/mod.rs"] mod render;
+#[cfg(test)]
+#[path = "../src/require_shells.rs"] mod require_shells;
 #[path = "../src/scroll.rs"] mod scroll;
 #[path = "../src/split.rs"] mod split;
 #[path = "../src/tab.rs"] mod tab;

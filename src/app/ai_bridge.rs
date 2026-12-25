@@ -948,6 +948,11 @@ mod tests {
         })
     }
 
+    /// `installed` for a shell a test cannot run without.
+    fn find_shell(name: &str) -> Option<std::path::PathBuf> {
+        crate::require_shells::or_skip(name, installed(name))
+    }
+
     /// nushell 0.101 does not move up over a row its prompt soft-wrapped into,
     /// so the row padded for it stays blank.
     fn keeps_wrapped_rows() -> bool {
@@ -959,10 +964,7 @@ mod tests {
     /// returns the screen once nushell has repainted its prompt below `answer`;
     /// `None` without nushell.
     fn screen_after_answer_in_nu(prompt: &str, answer: &[&str], before: &[u16], during: &[u16]) -> Option<(Vec<String>, Vec<String>)> {
-        let Some(nu) = installed("nu") else {
-            eprintln!("nu: skipped (not installed)");
-            return None;
-        };
+        let nu = find_shell("nu")?;
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let home = std::env::temp_dir().join(format!("litty-ai-nu-{}-{unique}", std::process::id()));
@@ -1343,12 +1345,12 @@ mod tests {
 
     #[test]
     fn a_queued_yo_line_is_not_run_by_bash_3() {
-        let version = installed("bash").and_then(|bash| std::process::Command::new(bash).arg("--version").output().ok());
+        let Some(bash) = find_shell("bash") else { return };
+        let version = std::process::Command::new(&bash).arg("--version").output().ok();
         if !version.is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains("version 3.")) {
             eprintln!("bash 3: skipped (not installed)");
             return;
         }
-        let bash = installed("bash").expect("bash");
         let home = temp_home("bash3");
         std::fs::write(home.join("litty.bash"), include_str!("../shell/litty.bash")).expect("write litty.bash");
         std::fs::write(home.join("rc"), "PS1='P> '\nsource \"$HOME/litty.bash\"\n").expect("write rc");
@@ -1370,10 +1372,7 @@ mod tests {
     impl RealShell {
         /// `None` when the shell is not installed.
         fn start(name: &'static str, rc: &str) -> Option<Self> {
-            let Some(program) = installed(name) else {
-                eprintln!("{name}: skipped (not installed)");
-                return None;
-            };
+            let program = find_shell(name)?;
             static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let home = temp_home(&format!("real-{name}-{unique}"));
@@ -1645,7 +1644,7 @@ mod tests {
 
     /// The version of the installed Bash, such as 302 for 3.2.
     fn bash_version() -> Option<u32> {
-        let out = std::process::Command::new(installed("bash")?).args(["-c", "echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))"]).output().ok()?;
+        let out = std::process::Command::new(find_shell("bash")?).args(["-c", "echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))"]).output().ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
 
@@ -1749,10 +1748,7 @@ mod tests {
     /// the line is taken over with the exact query and never run.
     #[test]
     fn a_typed_yo_line_is_intercepted_by_nushell_with_any_prompt_indicator() {
-        let Some(nu) = installed("nu") else {
-            eprintln!("nu: skipped (not installed)");
-            return;
-        };
+        let Some(nu) = find_shell("nu") else { return };
         let nu = nu.to_str().expect("utf-8 path to nu");
         let vi = "$env.config.edit_mode = 'vi'\n";
         let long = "w".repeat(90);
@@ -1836,10 +1832,7 @@ mod tests {
 
     #[test]
     fn a_queued_yo_line_is_not_run_by_nushell() {
-        let Some(nu) = installed("nu") else {
-            eprintln!("nu: skipped (not installed)");
-            return;
-        };
+        let Some(nu) = find_shell("nu") else { return };
         let home = temp_home("nu-queue");
         let env = nushell_home(&home, "$env.PROMPT_COMMAND = {|| \"P\" }\n$env.PROMPT_INDICATOR = \"> \"\n");
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();

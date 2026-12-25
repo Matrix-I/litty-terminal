@@ -24,6 +24,8 @@ mod scroll;
 mod security_poc;
 #[cfg(test)]
 mod layering_tests;
+#[cfg(test)]
+mod require_shells;
 mod split;
 mod tab;
 mod terminal;
