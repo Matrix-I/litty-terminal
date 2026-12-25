@@ -150,7 +150,7 @@ cp dist/Litty.dmg dist/Litty-macos-aarch64.zip dist/litty-macos-aarch64 "$OUT/"
 Cross-compiled with `cargo-zigbuild` (`brew install zig cargo-zigbuild`):
 
 ```bash
-LITTY_MINISIGN_PUBKEY="$(tail -n 1 resources/minisign.pub)" \
+LITTY_RELEASE_TAG="$VERSION" LITTY_MINISIGN_PUBKEY="$(tail -n 1 resources/minisign.pub)" \
   cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.34
 cp target/x86_64-unknown-linux-gnu/release/litty "$OUT/litty-linux-x86_64"
 ```

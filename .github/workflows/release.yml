@@ -15,6 +15,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_TOOLCHAIN: 1.99.1
+  # Compiled in, so that a release candidate knows which one it is.
+  LITTY_RELEASE_TAG: ${{ github.ref_name }}
   ZIG_VERSION: 0.17.1
   ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
   CARGO_ZIGBUILD_VERSION: 0.24.1

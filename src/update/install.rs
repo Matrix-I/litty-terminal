@@ -430,9 +430,17 @@ fn install_release_in(dir: &Path, release: &ReleaseInfo, blocker: Result<Option<
     }
     let _lock = UpdateLock::acquire(dir)?;
     let (file, name) = download_and_verify_in(dir, release, &platform_asset_candidates(), || {})?;
-    apply_update(&file, &name)?;
+    install_download(dir, release, || apply_update(&file, &name))
+}
+
+/// Run `install` for the downloaded `release`, then remove the download, also
+/// when it failed: nobody may try again. Downloads of other releases, which
+/// interrupted updates leave, go as well. The caller holds the `UpdateLock`.
+pub(super) fn install_download(dir: &Path, release: &ReleaseInfo, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let result = install();
+    prune_other_releases(dir, &release.tag_name);
     let _ = fs::remove_dir_all(dir.join(&release.tag_name));
-    Ok(())
+    result
 }
 
 /// Download and verify `release` without installing it (`auto-update = download`).
@@ -553,13 +561,47 @@ fn apply_bundle_with(
     Ok(())
 }
 
+/// Start of the name of a staging directory, before `<process id>-<number>`.
+#[cfg(target_os = "macos")]
+const STAGING_PREFIX: &str = ".litty-update-";
+
+/// The process that made the staging directory called `name`, if it is one.
+#[cfg(target_os = "macos")]
+fn staging_owner(name: &str) -> Option<libc::pid_t> {
+    let (pid, id) = name.strip_prefix(STAGING_PREFIX)?.split_once('-')?;
+    let (pid, id) = (pid.parse::<libc::pid_t>().ok()?, id.parse::<u64>().ok()?);
+    // `parse` also takes `+1` and `01`, which Litty does not write.
+    (pid > 0 && format!("{STAGING_PREFIX}{pid}-{id}") == name).then_some(pid)
+}
+
+/// Remove the staging directories in `parent` that updates of this user left
+/// when their process ended early, each up to a full copy of the app. One whose
+/// process id is in use stays, whatever program has it now.
+#[cfg(target_os = "macos")]
+fn remove_stale_stagings(parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(staging_owner) else { continue };
+        // SAFETY: signal 0 only asks whether the process exists; geteuid cannot fail.
+        let (ended, user) = unsafe {
+            (libc::kill(pid, 0) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH), libc::geteuid())
+        };
+        // `DirEntry::metadata` does not follow a symlink, nor does `remove_dir_all`.
+        if ended && entry.metadata().is_ok_and(|meta| meta.is_dir() && meta.uid() == user) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn create_bundle_staging(parent: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
+    remove_stale_stagings(parent);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..32 {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = parent.join(format!(".litty-update-{}-{id}", std::process::id()));
+        let path = parent.join(format!("{STAGING_PREFIX}{}-{id}", std::process::id()));
         match fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -857,6 +899,71 @@ mod tests {
         assert!(installed.join("Contents/MacOS/litty").is_file());
         assert_eq!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with(".litty-update-")).count(), 0);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The process id of a program that has ended.
+    #[cfg(target_os = "macos")]
+    fn ended_process() -> u32 {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_new_update_removes_what_an_interrupted_one_left_beside_the_app() {
+        let dir = temp_dir("stale-staging");
+        let ended = ended_process();
+        let stale = dir.join(format!(".litty-update-{ended}-0"));
+        fs::create_dir_all(stale.join("Litty.app/Contents")).unwrap();
+        fs::write(stale.join("Litty.app/Contents/Info.plist"), "copy").unwrap();
+
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("file"), "keep").unwrap();
+        let link = dir.join(format!(".litty-update-{ended}-1"));
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let file = dir.join(format!(".litty-update-{ended}-2"));
+        fs::write(&file, "keep").unwrap();
+        // launchd, which this user may not signal, and this process.
+        let mut kept = vec![".litty-update-1-0".to_string(), format!(".litty-update-{}-4000000000", std::process::id())];
+        // Names Litty does not give.
+        kept.extend(["", "-", "-0x", "-+1", "-01", "-1-2", "-1.app"].map(|end| format!(".litty-update-{ended}{end}")));
+        kept.extend([format!(".litty-update-0{ended}-1"), ".litty-update--1-1".into(), ".litty-update-0-1".into(), format!("litty-update-{ended}-1")]);
+        for name in &kept {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+
+        let staging = create_bundle_staging(&dir).unwrap();
+        assert!(staging.is_dir());
+        assert!(!stale.exists(), "the staging directory of a process that has ended");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(elsewhere.join("file")).unwrap(), b"keep");
+        assert!(file.is_file());
+        for name in &kept {
+            assert!(dir.join(name).is_dir(), "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_install_removes_its_download_also_when_it_fails() {
+        for result in [Ok(()), Err("codesign failed".to_string())] {
+            let dir = temp_dir("install-download");
+            let release = release("v9.9.9", &["litty-test"]);
+            for tag in ["v9.9.9", "v9.9.8"] {
+                fs::create_dir(dir.join(tag)).unwrap();
+                fs::write(dir.join(tag).join("litty-test"), "binary").unwrap();
+            }
+            let installed = install_download(&dir, &release, || {
+                assert!(dir.join("v9.9.9/litty-test").is_file());
+                result.clone()
+            });
+            assert_eq!(installed, result);
+            assert!(!dir.join("v9.9.9").exists());
+            assert!(!dir.join("v9.9.8").exists(), "an interrupted update of an older release");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

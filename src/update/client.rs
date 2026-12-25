@@ -110,14 +110,13 @@ pub(crate) fn parse_release_json(body: &str, channel: AutoUpdateChannel) -> Resu
     let json = Json::parse(body)?;
     match channel {
         AutoUpdateChannel::Stable => {
-            parse_release(&json).ok_or_else(|| "GitHub response contains no usable release".to_string())
+            let release = parse_release(&json).ok_or_else(|| "GitHub response contains no usable release".to_string())?;
+            on_channel(release, channel)
         }
         AutoUpdateChannel::Tip => {
             let Json::Arr(list) = &json else {
                 return Err("GitHub response is not a release list".to_string());
             };
-            // Keep the first of equal versions: the list is newest first, so a final
-            // release wins over an older prerelease of the same version.
             list.iter()
                 .filter_map(parse_release)
                 .filter(|r| !r.assets.is_empty())
@@ -127,13 +126,22 @@ pub(crate) fn parse_release_json(body: &str, channel: AutoUpdateChannel) -> Resu
     }
 }
 
+/// `release`, unless it is a prerelease on the stable channel. GitHub's "latest"
+/// leaves out only what was published as a prerelease; the tag says it too.
+fn on_channel(release: ReleaseInfo, channel: AutoUpdateChannel) -> Result<ReleaseInfo, String> {
+    if channel == AutoUpdateChannel::Stable && release.version.is_prerelease() {
+        return Err(format!("the latest release, {}, is not a stable one", release.tag_name));
+    }
+    Ok(release)
+}
+
 /// Fetch the latest GitHub release metadata.
 pub fn fetch_latest_release(channel: AutoUpdateChannel) -> Result<ReleaseInfo, String> {
     match fetch_release_from_api(channel) {
         Ok(release) => Ok(release),
         // The API is rate limited for unauthenticated clients (403); the web redirect is not.
         // It only knows the latest stable release, which is still a valid answer for `tip`.
-        Err(api_err) => fetch_latest_release_redirect().map_err(|e| format!("{api_err}\n(fallback: {e})")),
+        Err(api_err) => fetch_latest_release_redirect().and_then(|release| on_channel(release, channel)).map_err(|e| format!("{api_err}\n(fallback: {e})")),
     }
 }
 
@@ -278,7 +286,7 @@ mod tests {
     fn test_parse_latest_release_with_nested_uploader() {
         let r = parse_release_json(LATEST_JSON, AutoUpdateChannel::Stable).unwrap();
         assert_eq!(r.tag_name, "v0.4.0");
-        assert_eq!(r.version, Version { major: 0, minor: 4, patch: 0 });
+        assert_eq!(r.version, Version { major: 0, minor: 4, patch: 0, stage: crate::update::Stage::Release });
         assert_eq!(r.html_url, "https://github.com/Matrix-I/litty-terminal/releases/tag/v0.4.0");
         let names: Vec<_> = r.assets.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["litty-linux", "SHA256SUMS.txt"]);
@@ -302,6 +310,25 @@ mod tests {
         assert_eq!(r.tag_name, "v0.5.0");
         assert!(parse_release_json("{}", AutoUpdateChannel::Tip).is_err());
         assert!(parse_release_json("[]", AutoUpdateChannel::Tip).is_err());
+    }
+
+    #[test]
+    fn a_candidate_is_offered_the_next_one_on_tip_only() {
+        let release = |tag: &str| format!(r#"{{"tag_name": "{tag}", "assets": [{{"name": "a", "browser_download_url": "https://github.com/x/a"}}]}}"#);
+        let list = |tags: &[&str]| format!("[{}]", tags.iter().map(|tag| release(tag)).collect::<Vec<_>>().join(","));
+        for (tags, newest) in [
+            (&["v0.17.0-rc.2", "v0.17.0-rc.1", "v0.16.2"][..], "v0.17.0-rc.2"),
+            // Published in another order.
+            (&["v0.17.0-rc.9", "v0.17.0-rc.10", "v0.16.2"], "v0.17.0-rc.10"),
+            (&["v0.17.0-rc.2", "v0.17.0", "v0.17.0-rc.1"], "v0.17.0"),
+        ] {
+            let found = parse_release_json(&list(tags), AutoUpdateChannel::Tip).unwrap();
+            assert_eq!(found.tag_name, newest);
+            assert!(found.version > Version::parse("v0.17.0-rc.1").unwrap());
+        }
+        // One published without the prerelease mark.
+        let error = parse_release_json(&release("v0.17.0-rc.2"), AutoUpdateChannel::Stable).unwrap_err();
+        assert!(error.contains("v0.17.0-rc.2"), "{error}");
     }
 
     #[test]

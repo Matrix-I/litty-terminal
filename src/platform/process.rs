@@ -39,14 +39,14 @@ pub(crate) fn play_sound(path: &std::path::Path, volume: f32) {
     }
 }
 
-/// Show a desktop notification. Text from the terminal is passed as separate
-/// arguments (never through a shell), with leading `-` stripped so it cannot be
-/// read as an option.
+/// Show a desktop notification. Text from the terminal never goes through a
+/// shell: macOS gets it on stdin, elsewhere it is passed as separate arguments,
+/// with leading `-` stripped so it cannot be read as an option.
 pub(crate) fn show_notification(title: &str, body: &str) {
     let title = title.trim_start_matches('-');
     let body = body.trim_start_matches('-');
     #[cfg(target_os = "macos")]
-    let res = spawn_detached(&mut osascript_notification(title, body));
+    let res = spawn_detached_with_input(&mut osascript_notification(), notification_input(title, body));
     #[cfg(not(target_os = "macos"))]
     let res = spawn_detached(std::process::Command::new(system_bin("notify-send")).arg("--").arg(title).arg(body));
     if let Err(e) = res {
@@ -54,15 +54,43 @@ pub(crate) fn show_notification(title: &str, body: &str) {
     }
 }
 
-/// The `osascript` helper that shows a notification on macOS.
+/// AppleScript that puts the title and the body from stdin, with NUL between
+/// them, into `theTitle` and `theBody`. They are data there, never script text.
+/// AppleScript's own `read` does not take a pipe.
 #[cfg(target_os = "macos")]
-fn osascript_notification(title: &str, body: &str) -> std::process::Command {
+const READ_NOTIFICATION: [&str; 7] = [
+    "use framework \"Foundation\"",
+    "use scripting additions",
+    "set theData to current application's NSFileHandle's fileHandleWithStandardInput()'s readDataToEndOfFile()",
+    // 4 is NSUTF8StringEncoding.
+    "set theText to (current application's NSString's alloc()'s initWithData:theData encoding:4) as text",
+    "set text item delimiters to character id 0",
+    "set theTitle to text item 1 of theText",
+    "set theBody to text item 2 of theText",
+];
+
+/// `osascript` with a script that ends with the line `last`.
+#[cfg(target_os = "macos")]
+fn osascript_with_notification_text(last: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(system_bin("osascript"));
-    cmd.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\""])
-        .args(["-e", "end run"])
-        .arg(title)
-        .arg(body);
+    for line in READ_NOTIFICATION.iter().chain([&last]) {
+        cmd.args(["-e", line]);
+    }
     cmd
+}
+
+/// The `osascript` helper that shows a notification on macOS. It reads
+/// [`notification_input`], because every account can see the arguments of a
+/// process in `ps`.
+#[cfg(target_os = "macos")]
+fn osascript_notification() -> std::process::Command {
+    osascript_with_notification_text("display notification theBody with title theTitle sound name \"Glass\"")
+}
+
+/// What `osascript_notification` reads.
+#[cfg(target_os = "macos")]
+fn notification_input(title: &str, body: &str) -> Vec<u8> {
+    format!("{}\0{}", title.replace('\0', ""), body.replace('\0', "")).into_bytes()
 }
 
 static IN_FLIGHT_DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -71,6 +99,28 @@ const MAX_CONCURRENT_DETACHED: usize = 16;
 /// Spawn a helper process (`open`, `xdg-open`) and reap it on a background thread
 /// so it never lingers as a zombie, with bounded concurrency to prevent fork bombs.
 pub(crate) fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    spawn_and_reap(cmd, |_| {})
+}
+
+/// `spawn_detached` with `input` on the helper's stdin. The background thread
+/// writes it, so a helper that does not read cannot block the caller.
+#[cfg(target_os = "macos")]
+fn spawn_detached_with_input(cmd: &mut std::process::Command, input: Vec<u8>) -> std::io::Result<()> {
+    spawn_and_reap(cmd.stdin(std::process::Stdio::piped()), move |child| {
+        if let Err(e) = write_input(child, &input) {
+            eprintln!("litty: cannot pass text to a helper: {e}");
+        }
+    })
+}
+
+/// Write `input` to the stdin of `child` and close it, which ends the input.
+#[cfg(target_os = "macos")]
+fn write_input(child: &mut std::process::Child, input: &[u8]) -> std::io::Result<()> {
+    child.stdin.take().map_or(Ok(()), |mut stdin| std::io::Write::write_all(&mut stdin, input))
+}
+
+/// `before_wait` runs on the background thread.
+fn spawn_and_reap(cmd: &mut std::process::Command, before_wait: impl FnOnce(&mut std::process::Child) + Send + 'static) -> std::io::Result<()> {
     if IN_FLIGHT_DETACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONCURRENT_DETACHED {
         IN_FLIGHT_DETACHED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "too many concurrent detached processes"));
@@ -87,6 +137,7 @@ pub(crate) fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result
         .name("reap-helper".into())
         .stack_size(32 * 1024)
         .spawn(move || {
+            before_wait(&mut child);
             let _ = child.wait();
             IN_FLIGHT_DETACHED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         })
@@ -345,12 +396,34 @@ mod tests {
     #[test]
     fn helper_notification_has_a_sound() {
         // Built, never spawned: the test shows nothing and plays nothing.
-        let cmd = super::osascript_notification("Build", "done");
+        let cmd = super::osascript_notification();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert!(
             args.iter().any(|a| a.starts_with("display notification ") && a.contains(" sound name ")),
             "osascript notification names no sound: {args:?}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_text_is_not_in_the_arguments_and_reaches_the_script_as_data() {
+        let (title, body) = ("Tiêu đề 😀 \" & (do shell script \"id\")", "-e return\nline 2 \\ 'end'\0");
+        // The whole script with another last line, which returns the text.
+        let mut cmd = super::osascript_with_notification_text("return theTitle & \"|\" & theBody");
+        for shown in [&cmd, &super::osascript_notification()] {
+            assert!(shown.get_args().all(|a| !a.to_string_lossy().contains("id\")") && !a.to_string_lossy().contains("line 2")));
+            assert_eq!(shown.get_envs().count(), 0);
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        super::write_input(&mut child, &super::notification_input(title, body)).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{title}|{}\n", body.trim_end_matches('\0')));
     }
 
     #[test]

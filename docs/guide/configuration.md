@@ -9,6 +9,7 @@ Litty reads its configuration from:
 - Press <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>,</kbd> to live-reload.
 - Configuration is also **automatically reloaded on window focus** whenever the file is modified on disk. Opening a new window reloads it in the other windows too.
 - A line Litty cannot use is skipped, and the rest of the file still applies. The skipped lines are listed in a box in the window (closed by any key) and on stderr.
+- The file can hold an API key (`ai-api-key`), so Litty creates it readable and writable by you only (mode `0600`). When it reads an existing file that has a key and that other users can read, it changes the mode to `0600`, also behind a symlink. If it cannot (for example because the file belongs to another user), it says so and loads the file anyway. A file without a key keeps its mode. Copies you make yourself are not checked.
 - Litty maintains full syntax compatibility with Ghostty configuration keys and loads custom themes from `~/.litty/themes` or `~/.config/ghostty/themes`.
 
 ## Configuration Reference (ConfigMap)
@@ -50,7 +51,7 @@ Litty reads its configuration from:
 | | `clipboard-write` | `true`, `allow`, `false`, `deny` | `true` | Allow programs to write to system clipboard via OSC 52 |
 | | `paste-confirm` | `true`, `false` | `true` | Ask before a multi-line paste, or a paste with control characters such as Ctrl-C or Ctrl-D (TAB excepted), into a program without bracketed paste (including such input-method text); `false` pastes without asking (it can run commands) |
 | **Shell Integration** | `shell-integration` | `detect`, `zsh`, `bash`, `fish`, `nushell`, `elvish`, `none` | `detect` | Automatic shell prompt mark and CWD reporting injection |
-| | `shell-integration-features` | Comma-separated: `cursor`, `sudo`, `title` (or `no-*`) | `cursor,title` | Injected shell features (`cursor` sets bar prompt cursor; `title` reports the directory at the prompt and the running command: zsh, bash, elvish) |
+| | `shell-integration-features` | Comma-separated: `cursor`, `title` (or `no-*`) | `cursor,title` | Injected shell features (`cursor` sets bar prompt cursor; `title` reports the directory at the prompt and the running command: zsh, bash, elvish) |
 | **Splits & Scrollback** | `scrollback-limit` | Integer (bytes) | `10000000` | Scrollback memory per terminal in bytes, as in Ghostty (about 10,400 lines at 80 columns) |
 | | `unfocused-split-opacity` | Float `0.15` .. `1.0` | `0.7` | Opacity/dim factor applied to inactive split panes |
 | | `unfocused-split-fill` | `#rrggbb` | Background | Color inactive splits fade toward |

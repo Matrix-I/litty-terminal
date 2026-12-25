@@ -130,6 +130,46 @@ fn measure_stream(term: &mut BenchTerm, log: &[u8]) -> StreamTiming {
     StreamTiming { elapsed, reads, stall_count, worst_stall, probe: t_probe.elapsed() }
 }
 
+/// Shells the spawn check starts.
+const SPAWN_PASSES: usize = 3;
+
+/// The mean time to start a shell, in milliseconds. One that does not start
+/// is an error: it has no time, and must not make the mean look good.
+fn measure_spawns(passes: usize, mut spawn: impl FnMut() -> std::io::Result<pty::Pty>) -> std::io::Result<f64> {
+    let mut total = Duration::ZERO;
+    for _ in 0..passes {
+        let start = Instant::now();
+        let pty = spawn()?;
+        total += start.elapsed();
+        if let Err(error) = pty.write(b"exit\r") {
+            eprintln!("litty: benchmark PTY input failed: {error}");
+        }
+    }
+    Ok(total.as_secs_f64() * 1000.0 / passes as f64)
+}
+
+fn spawn_ok(mean_ms: &std::io::Result<f64>) -> bool {
+    mean_ms.as_ref().is_ok_and(|&ms| ms <= 6.0)
+}
+
+/// Whether BiDi layout still does what its time is measured for. A row without
+/// right-to-left characters is rejected before its characters are copied, one
+/// with an emoji is laid out and left as it is, and Hebrew is reversed.
+fn bidi_ok() -> bool {
+    let mut term = BenchTerm::new(8, 3);
+    term.feed("he\u{0301}llo\r\nab \u{2764}\u{fe0f}\r\nab \u{05d0}\u{05d1}\u{05d2}".as_bytes());
+    let grid = term.grid.into_inner();
+    // Not a character of the rows, so it shows whether they were copied.
+    const UNTOUCHED: [char; 1] = ['?'];
+    let mut results = (0..3).map(|row| {
+        let (mut chars, mut levels, mut order) = (UNTOUCHED.to_vec(), Vec::new(), Vec::new());
+        let reordered = grid.bidi_order(row, &mut chars, &mut levels, &mut order);
+        (chars != UNTOUCHED, reordered.then_some(order))
+    });
+    let hebrew = vec![0, 1, 2, 5, 4, 3, 6, 7];
+    results.next() == Some((false, None)) && results.next() == Some((true, None)) && results.next() == Some((true, Some(hebrew)))
+}
+
 const STRESS_PROBE: &[u8] = b"\x1b[2K\rProbe Responsiveness OK\r\n";
 
 /// The scrollback the find benchmark searches: 5,000 log lines.
@@ -145,6 +185,146 @@ fn search_scrollback() -> Grid {
 /// Repetitions of a micro-measurement; the fastest pass is reported so that
 /// tight budgets are not tripped by one-off scheduler noise.
 const BEST_OF_PASSES: usize = 10;
+
+/// The commands the history search looks through.
+fn fzf_commands() -> Vec<String> {
+    (0..10_000)
+        .map(|i| match i % 8 {
+            0 => format!("git commit -m 'feat: optimize latency step {}'", i),
+            1 => format!("cargo test --release --target x86_64-unknown-linux-gnu --job {}", i),
+            2 => format!("docker compose -f docker-compose.prod.yml up -d --build service_{}", i),
+            3 => format!("kubectl get pods -n production -l app=litty --watch --field-selector={}", i),
+            4 => format!("nvim src/renderer.rs +{}", i),
+            5 => format!("ssh user@server-{}.internal.corp -p 2222", i),
+            6 => format!("tail -f /var/log/system_{}.log | grep -E 'ERROR|WARN'", i),
+            _ => format!("cd ~/Desktop/personal/litty-terminal/src_{}", i),
+        })
+        .collect()
+}
+
+/// Queries, each with the number of `fzf_commands` it matches. Every kind of
+/// command is an eighth of them; `prod` is in two kinds, as is `litty`.
+const FZF_QUERIES: [(&str, usize); 6] =
+    [("git commit", 1250), ("'renderer", 1250), ("^cargo", 1250), ("docker", 1250), ("!prod", 7500), ("litty", 2500)];
+
+struct FzfTiming {
+    /// The fastest pass over all queries.
+    best_ms: f64,
+    /// Matches of each query.
+    matches: [usize; FZF_QUERIES.len()],
+}
+
+impl FzfTiming {
+    fn accuracy_pct(&self) -> f64 {
+        let right = self.matches.iter().zip(FZF_QUERIES).filter(|(found, (_, expected))| *found == expected).count();
+        100.0 * right as f64 / FZF_QUERIES.len() as f64
+    }
+
+    fn correct(&self) -> bool {
+        self.matches == FZF_QUERIES.map(|(_, expected)| expected)
+    }
+}
+
+fn measure_fzf(commands: &[String]) -> FzfTiming {
+    let mut timing = FzfTiming { best_ms: f64::MAX, matches: [0; FZF_QUERIES.len()] };
+    for _ in 0..BEST_OF_PASSES {
+        let start = Instant::now();
+        for ((query, _), matches) in FZF_QUERIES.iter().zip(&mut timing.matches) {
+            let terms = history::parse_fzf_query(query);
+            let prepared: Vec<history::PreparedTerm> = terms.iter().map(history::FzfTerm::prepare).collect();
+            *matches = commands
+                .iter()
+                .enumerate()
+                .filter(|(idx, command)| history::match_prepared_terms(&prepared, command, *idx).is_some())
+                .count();
+        }
+        timing.best_ms = timing.best_ms.min(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    timing
+}
+
+/// A pattern to find in `search_scrollback`, with the matches it has there.
+struct FindShape {
+    pattern: &'static str,
+    case_insensitive: bool,
+    regex: bool,
+    matches: usize,
+}
+
+const fn find_shape(pattern: &'static str, case_insensitive: bool, regex: bool, matches: usize) -> FindShape {
+    FindShape { pattern, case_insensitive, regex, matches }
+}
+
+/// The first one has the time limit. The others are one per engine path, so a
+/// fast `ERR_\d{4}` cannot hide a slow one, or one that finds nothing.
+const FIND_SHAPES: [FindShape; 8] = [
+    find_shape(r"ERR_\d{4}", false, true, 5000),
+    find_shape("error_code", true, false, 5000),
+    find_shape(r"ERR_\d{2,4}", false, true, 5000),
+    find_shape(r"\d{4}-\d{2}", false, true, 5000),
+    find_shape(r"status=\w+", false, true, 5000),
+    find_shape("ERR|WARN", false, true, 5000),
+    // Eleven words a line.
+    find_shape(r"\w+", false, true, 55_000),
+    find_shape("[^z]*z", false, true, 0),
+];
+
+struct FindMeasured {
+    best_ms: f64,
+    matches: usize,
+}
+
+struct FindTiming {
+    /// In the order of `FIND_SHAPES`.
+    shapes: Vec<FindMeasured>,
+}
+
+impl FindTiming {
+    fn main_ms(&self) -> f64 {
+        self.shapes[0].best_ms
+    }
+
+    fn correct(&self) -> bool {
+        self.shapes.iter().map(|measured| measured.matches).eq(FIND_SHAPES.iter().map(|shape| shape.matches))
+    }
+}
+
+fn measure_find(text: &str) -> FindTiming {
+    let shapes = FIND_SHAPES.iter().map(|shape| {
+        let regex = crate::terminal::regex_lite::Regex::with_options(shape.pattern, shape.case_insensitive, shape.regex).expect("regex");
+        let mut measured = FindMeasured { best_ms: f64::MAX, matches: 0 };
+        for _ in 0..BEST_OF_PASSES {
+            let start = Instant::now();
+            measured.matches = regex.find_iter(text).count();
+            measured.best_ms = measured.best_ms.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        measured
+    });
+    FindTiming { shapes: shapes.collect() }
+}
+
+/// Whether a tree of split panes holds the right panes after 1,000 splits,
+/// some of them followed by a removal.
+fn split_tree_ok() -> bool {
+    use crate::split::{SplitDirection, SplitNode};
+    let mut layout = SplitNode::new_leaf(1);
+    let mut expected = std::collections::BTreeSet::from([1]);
+    let mut done = true;
+    let mut next_pane = 2u64;
+    for i in 0..1000 {
+        let direction = if i % 2 == 0 { SplitDirection::Vertical } else { SplitDirection::Horizontal };
+        let target = if i % 3 == 0 { 1 } else { next_pane - 1 };
+        done &= layout.split_pane(target, next_pane, direction) && expected.insert(next_pane);
+        next_pane += 1;
+        if i % 5 == 0 && next_pane > 5 {
+            done &= layout.remove_pane(next_pane - 3) && expected.remove(&(next_pane - 3));
+        }
+    }
+    let mut panes = Vec::new();
+    layout.all_pane_ids(&mut panes);
+    panes.sort_unstable();
+    done && panes.into_iter().eq(expected)
+}
 
 /// Passes of the BiDi measurement. One pass takes about 0.1 ms, so ten of them
 /// fit in one slow moment of the CPU; this many run for tens of milliseconds.
@@ -776,23 +956,13 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     outln!("      • 500 Saturated extras    : {:>6.3} ms", dur_extras_ms);
 
     // 3. PTY Shell Spawn Latency (Process creation & FD sanitization)
-    outln!("\n  [3] Measuring PTY Shell Spawn Latency (3 iterations)...");
-    let mut spawn_times = Vec::new();
-    for _ in 0..3 {
-        let t_sp = Instant::now();
-        if let Ok(pty) = crate::terminal::pty::Pty::spawn_in(80, 24, 8, 16, None, None) {
-            spawn_times.push(t_sp.elapsed().as_secs_f64() * 1000.0);
-            if let Err(error) = pty.write(b"exit\r") {
-                eprintln!("litty: benchmark PTY input failed: {error}");
-            }
-        }
+    outln!("\n  [3] Measuring PTY Shell Spawn Latency ({SPAWN_PASSES} iterations)...");
+    let spawned = measure_spawns(SPAWN_PASSES, || crate::terminal::pty::Pty::spawn_in(80, 24, 8, 16, None, None));
+    let pty_spawn_avg_ms = *spawned.as_ref().unwrap_or(&0.0);
+    match &spawned {
+        Ok(ms) => outln!("      • PTY Shell Spawn (avg)   : {:>6.3} ms", ms),
+        Err(e) => outln!("      • FAILED: {e}"),
     }
-    let pty_spawn_avg_ms = if !spawn_times.is_empty() {
-        spawn_times.iter().sum::<f64>() / spawn_times.len() as f64
-    } else {
-        0.0
-    };
-    outln!("      • PTY Shell Spawn (avg)   : {:>6.3} ms", pty_spawn_avg_ms);
 
     // 4. BiDi Grapheme Cluster Fast-Reject & Layout (500 rows with accents & emojis)
     outln!("\n  [4] Measuring BiDi Cluster Fast-Reject & Layout (500 rows)...");
@@ -824,8 +994,9 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     let pass_apc = dur_apc_ms <= 3.0;
     let pass_sixel = dur_sixel_ms <= 5.0;
     let pass_extras = dur_extras_ms <= 4.0;
-    let pass_spawn = pty_spawn_avg_ms <= 6.0;
-    let pass_bidi = dur_bidi_ms <= 0.2;
+    let pass_spawn = spawn_ok(&spawned);
+    let bidi_correct = bidi_ok();
+    let pass_bidi = bidi_correct && dur_bidi_ms <= 0.2;
     let passed = pass_pty_avg
         && pass_pty_p99
         && pass_file_64kb
@@ -844,8 +1015,8 @@ pub fn run_latency_benchmark() -> LatencyMetrics {
     outln!("  • 256 KB Kitty APC  <= 3 ms  : {}", if pass_apc { format!("{green}PASS ({:.2} ms){reset}", dur_apc_ms) } else { format!("{red}FAIL ({:.2} ms > 3 ms){reset}", dur_apc_ms) });
     outln!("  • 256 KB Sixel DCS  <= 5 ms  : {}", if pass_sixel { format!("{green}PASS ({:.2} ms){reset}", dur_sixel_ms) } else { format!("{red}FAIL ({:.2} ms > 5 ms){reset}", dur_sixel_ms) });
     outln!("  • 500 Saturated URL <= 4 ms  : {}", if pass_extras { format!("{green}PASS ({:.2} ms){reset}", dur_extras_ms) } else { format!("{red}FAIL ({:.2} ms > 4 ms){reset}", dur_extras_ms) });
-    outln!("  • PTY Spawn Latency <= 6 ms  : {}", if pass_spawn { format!("{green}PASS ({:.2} ms){reset}", pty_spawn_avg_ms) } else { format!("{red}FAIL ({:.2} ms > 6 ms){reset}", pty_spawn_avg_ms) });
-    outln!("  • 500 BiDi Clusters <= 0.2 ms  : {}", if pass_bidi { format!("{green}PASS ({:.2} ms){reset}", dur_bidi_ms) } else { format!("{red}FAIL ({:.2} ms > 0.2 ms){reset}", dur_bidi_ms) });
+    outln!("  • PTY Spawn Latency <= 6 ms  : {}", if pass_spawn { format!("{green}PASS ({:.2} ms){reset}", pty_spawn_avg_ms) } else { format!("{red}FAIL ({}){reset}", spawned.as_ref().map_or_else(|_| "no shell".to_owned(), |ms| format!("{ms:.2} ms > 6 ms"))) });
+    outln!("  • 500 BiDi Clusters <= 0.2 ms  : {}", if pass_bidi { format!("{green}PASS ({:.2} ms){reset}", dur_bidi_ms) } else { format!("{red}FAIL ({}){reset}", if bidi_correct { format!("{dur_bidi_ms:.2} ms > 0.2 ms") } else { "wrong layout".to_owned() }) });
 
     outln!("\n{bold}Latency Verdict:{reset} {}", if passed {
         format!("{green}✔ ALL LATENCY CHECKS PASSED{reset}")
@@ -944,7 +1115,7 @@ pub fn run_render_stress_benchmark(line_count: usize) -> RenderStressMetrics {
     outln!("  • Throughput        >= {STRESS_MIN_LABEL} lines/s : {}", if pass_throughput { format!("{green}PASS ({:.0} lines/s){reset}", throughput_lines_s) } else { format!("{red}FAIL ({:.0} < {STRESS_MIN_LABEL}){reset}", throughput_lines_s) });
     outln!("  • Worst Frame Stall <= 3.0 ms       : {}", if pass_stall { format!("{green}PASS ({:.2} ms){reset}", worst_stall_ms) } else { format!("{red}FAIL ({:.2} ms > 3.0 ms){reset}", worst_stall_ms) });
     outln!("  • Post-stress Probe <= 0.05 ms        : {}", if pass_probe { format!("{green}PASS ({:.3} ms){reset}", probe_ms) } else { format!("{red}FAIL ({:.3} ms > 0.05 ms){reset}", probe_ms) });
-    outln!("  • Ringbuffer Retained                : {green}PASS ({} lines buffered){reset}", scrollback_count);
+    outln!("  • Ringbuffer Retained >= 1,000 lines  : {}", if pass_scrollback { format!("{green}PASS ({scrollback_count} lines buffered){reset}") } else { format!("{red}FAIL ({scrollback_count} lines buffered){reset}") });
 
     outln!("\n{bold}Render Stress Verdict:{reset} {}", if passed {
         format!("{green}✔ NO STALLS OR HANGS DETECTED (ULTRA SMOOTH){reset}")
@@ -986,95 +1157,30 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
 
     // 1. FZF History Search on 10,000 items
     outln!("  [1] FZF Fuzzy History Search (10,000 Commands)...");
-    let sample_commands: Vec<String> = (0..10_000)
-        .map(|i| match i % 8 {
-            0 => format!("git commit -m 'feat: optimize latency step {}'", i),
-            1 => format!("cargo test --release --target x86_64-unknown-linux-gnu --job {}", i),
-            2 => format!("docker compose -f docker-compose.prod.yml up -d --build service_{}", i),
-            3 => format!("kubectl get pods -n production -l app=litty --watch --field-selector={}", i),
-            4 => format!("nvim src/renderer.rs +{}", i),
-            5 => format!("ssh user@server-{}.internal.corp -p 2222", i),
-            6 => format!("tail -f /var/log/system_{}.log | grep -E 'ERROR|WARN'", i),
-            _ => format!("cd ~/Desktop/personal/litty-terminal/src_{}", i),
-        })
-        .collect();
-
-    let queries = ["git commit", "'renderer", "^cargo", "docker", "!prod", "litty"];
-    let iters = BEST_OF_PASSES;
-    let mut match_count = 0usize;
-    let mut best_pass_ms = f64::MAX;
-
-    for _ in 0..iters {
-        let t_pass = Instant::now();
-        for q in &queries {
-            let q_terms = history::parse_fzf_query(q);
-            let prepared: Vec<history::PreparedTerm> = q_terms.iter().map(history::FzfTerm::prepare).collect();
-            for (idx, cmd) in sample_commands.iter().enumerate() {
-                if history::match_prepared_terms(&prepared, cmd, idx).is_some() {
-                    match_count += 1;
-                }
-            }
-        }
-        best_pass_ms = best_pass_ms.min(t_pass.elapsed().as_secs_f64() * 1000.0);
+    let sample_commands = fzf_commands();
+    let fzf = measure_fzf(&sample_commands);
+    let fzf_per_search_ms = fzf.best_ms / FZF_QUERIES.len() as f64;
+    for ((query, expected), found) in FZF_QUERIES.iter().zip(&fzf.matches) {
+        outln!("      • {query:<18}: {found:>5} matches{}", if found == expected { String::new() } else { format!(" {red}(expected {expected}){reset}") });
     }
-    let fzf_per_search_ms = best_pass_ms / queries.len() as f64;
-    outln!("      • Queries evaluated : {} ({:>5} matches)", iters * queries.len(), match_count);
     outln!("      • Time per search   : {bold}{:>6.3} ms{reset} per 10,000 items", fzf_per_search_ms);
 
     // 2. Find in Terminal (Regex Search on 5,000 lines)
     outln!("\n  [2] Find in Terminal (Regex Search on 5,000 Scrollback Lines)...");
     let search_data = search_scrollback().search_text();
-    let regex_pat = crate::terminal::regex_lite::Regex::new(r"ERR_\d{4}").expect("regex");
-    let mut regex_matches = 0usize;
-    let mut regex_dur_ms = f64::MAX;
-    for _ in 0..BEST_OF_PASSES {
-        let t_regex = Instant::now();
-        regex_matches = regex_pat.find_iter(&search_data.text).count();
-        regex_dur_ms = regex_dur_ms.min(t_regex.elapsed().as_secs_f64() * 1000.0);
-    }
-    outln!("      • Regex scan time   : {bold}{:>6.3} ms{reset} across 5,000 lines ({} matches)", regex_dur_ms, regex_matches);
-    // One pattern per engine path, so a fast `ERR_\d{4}` cannot hide a slow one:
-    // (pattern, case-insensitive, regex mode).
-    let shapes: [(&str, bool, bool); 7] = [
-        ("error_code", true, false),
-        (r"ERR_\d{2,4}", false, true),
-        (r"\d{4}-\d{2}", false, true),
-        (r"status=\w+", false, true),
-        ("ERR|WARN", false, true),
-        (r"\w+", false, true),
-        ("[^z]*z", false, true),
-    ];
-    for (pattern, case_insensitive, regex_mode) in shapes {
-        let re = crate::terminal::regex_lite::Regex::with_options(pattern, case_insensitive, regex_mode).expect("regex");
-        let mut matches = 0usize;
-        let mut best_ms = f64::MAX;
-        for _ in 0..BEST_OF_PASSES {
-            let t = Instant::now();
-            matches = re.find_iter(&search_data.text).count();
-            best_ms = best_ms.min(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        let label = format!("{pattern}{}", if case_insensitive { " (ci)" } else { "" });
-        outln!("        {label:<18}: {best_ms:>6.3} ms ({matches} matches)");
+    let find = measure_find(&search_data.text);
+    let regex_dur_ms = find.main_ms();
+    outln!("      • Regex scan time   : {bold}{:>6.3} ms{reset} across 5,000 lines ({} matches)", regex_dur_ms, find.shapes[0].matches);
+    for (shape, measured) in FIND_SHAPES.iter().zip(&find.shapes) {
+        let label = format!("{}{}", shape.pattern, if shape.case_insensitive { " (ci)" } else { "" });
+        let wrong = if measured.matches == shape.matches { String::new() } else { format!(" {red}(expected {}){reset}", shape.matches) };
+        outln!("        {label:<18}: {:>6.3} ms ({} matches){wrong}", measured.best_ms, measured.matches);
     }
 
     // 3. Split Pane Layout Stress
     outln!("\n  [3] Split Panes Tree Stress (1,000 operations)...");
-    use crate::split::{SplitDirection, SplitNode};
-    let mut layout = SplitNode::new_leaf(1);
-    let mut pane_counter = 2u64;
-    for i in 0..1000 {
-        let dir = if i % 2 == 0 { SplitDirection::Vertical } else { SplitDirection::Horizontal };
-        let active = if i % 3 == 0 { 1 } else { pane_counter - 1 };
-        layout.split_pane(active, pane_counter, dir);
-        pane_counter += 1;
-        if i % 5 == 0 && pane_counter > 5 {
-            layout.remove_pane(pane_counter - 3);
-        }
-    }
-    let mut all_panes = Vec::new();
-    layout.all_pane_ids(&mut all_panes);
-    let splits_ok = !all_panes.is_empty();
-    outln!("      • Split ops executed: 1,000 splits & removes without panic ({bold}OK{reset})");
+    let splits_ok = split_tree_ok();
+    outln!("      • Panes after 1,000 splits & removes: {bold}{}{reset}", if splits_ok { "OK" } else { "WRONG" });
 
     // 4. Bracketed Paste Injection Security
     outln!("\n  [4] Bracketed Paste Security & Escape Injection Sanitization...");
@@ -1088,13 +1194,14 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
     outln!("      • Injected terminator neutralized: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
 
     // SLAs
-    let pass_fzf = fzf_per_search_ms <= 2.0;
-    let pass_regex = regex_dur_ms <= 0.5;
+    let pass_fzf = fzf.correct() && fzf_per_search_ms <= 2.0;
+    let pass_regex = find.correct() && regex_dur_ms <= 0.5;
+    let too_slow_or_wrong = |correct: bool, ms: f64, limit: &str| if correct { format!("{ms:.3} ms > {limit} ms") } else { "wrong matches".to_owned() };
     let passed = pass_fzf && pass_regex && splits_ok && paste_secure;
 
     outln!("\n{bold}Features SLA Evaluation:{reset}");
-    outln!("  • FZF 10k Search    <= 2.0 ms : {}", if pass_fzf { format!("{green}PASS ({:.3} ms){reset}", fzf_per_search_ms) } else { format!("{red}FAIL ({:.3} ms > 2.0 ms){reset}", fzf_per_search_ms) });
-    outln!("  • Regex 5k Scan     <= 0.5 ms   : {}", if pass_regex { format!("{green}PASS ({:.3} ms){reset}", regex_dur_ms) } else { format!("{red}FAIL ({:.3} ms > 0.5 ms){reset}", regex_dur_ms) });
+    outln!("  • FZF 10k Search    <= 2.0 ms : {}", if pass_fzf { format!("{green}PASS ({:.3} ms){reset}", fzf_per_search_ms) } else { format!("{red}FAIL ({}){reset}", too_slow_or_wrong(fzf.correct(), fzf_per_search_ms, "2.0")) });
+    outln!("  • Regex 5k Scan     <= 0.5 ms   : {}", if pass_regex { format!("{green}PASS ({:.3} ms){reset}", regex_dur_ms) } else { format!("{red}FAIL ({}){reset}", too_slow_or_wrong(find.correct(), regex_dur_ms, "0.5")) });
     outln!("  • Split Panes Tree            : {}", if splits_ok { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
     outln!("  • Bracketed Paste Sanitization: {}", if paste_secure { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") });
 
@@ -1107,7 +1214,7 @@ pub fn run_critical_features_benchmark() -> FeatureMetrics {
 
     FeatureMetrics {
         fzf_10k_avg_query_ms: fzf_per_search_ms,
-        fzf_accuracy_pct: 100.0,
+        fzf_accuracy_pct: fzf.accuracy_pct(),
         regex_search_5k_lines_ms: regex_dur_ms,
         split_panes_1000_ops_passed: splits_ok,
         paste_security_passed: paste_secure,
@@ -1147,6 +1254,51 @@ mod tests {
         let line = "Log line 00000 timestamp 2026-10-29 error_code=ERR_0000 status=CRITICAL\r\n";
         let (fed, _) = bytes_fed_by(search_scrollback);
         assert_eq!(fed, line.len() * 5000, "find");
+    }
+
+    #[test]
+    fn a_shell_that_does_not_start_fails_the_spawn_check() {
+        let mut calls = 0;
+        let spawned = measure_spawns(SPAWN_PASSES, || {
+            calls += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(calls, 1);
+        assert!(spawned.is_err());
+        assert!(!spawn_ok(&spawned));
+        assert!(spawn_ok(&Ok(6.0)));
+        assert!(!spawn_ok(&Ok(6.001)));
+    }
+
+    #[test]
+    fn the_bidi_check_passes_for_the_real_layout() {
+        assert!(bidi_ok());
+    }
+
+    #[test]
+    fn a_find_that_misses_a_match_fails() {
+        let text = search_scrollback().search_text().text;
+        assert!(measure_find(&text).correct());
+        assert!(!measure_find("").correct(), "nothing found is fast, but wrong");
+        assert!(!measure_find(&text.replacen("ERR_", "ERS_", 1)).correct(), "one of 5,000");
+        assert!(!measure_find(&format!("{text}z")).correct(), "one too many");
+    }
+
+    #[test]
+    fn a_history_search_that_misses_a_command_fails() {
+        let mut commands = fzf_commands();
+        let timing = measure_fzf(&commands);
+        assert!(timing.correct(), "{:?}", timing.matches);
+        assert_eq!(timing.accuracy_pct(), 100.0);
+        commands.remove(1);
+        let timing = measure_fzf(&commands);
+        assert!(!timing.correct());
+        assert!(timing.accuracy_pct() < 100.0);
+    }
+
+    #[test]
+    fn the_split_check_passes_for_the_real_tree() {
+        assert!(split_tree_ok());
     }
 
     #[test]
