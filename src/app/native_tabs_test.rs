@@ -7,8 +7,12 @@ use crate::split::Direction;
 
 impl ConfigBox {
     pub(super) fn assert_tabs_and_windows(&mut self, ctx: &LoopCtx) {
+        // It could cover the box of a failure.
+        self.app.windows[0].inspector.shown = false;
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
         self.assert_leaving_a_zoomed_split_resizes_its_pane(ctx);
         self.assert_a_torn_off_tab_leaves_the_find_box_behind(ctx);
+        self.assert_a_failed_open_is_shown_in_the_window(ctx);
     }
 
     /// Run `action` in window 0; a pane it opens runs `program`.
@@ -106,6 +110,38 @@ impl ConfigBox {
         assert_eq!(self.app.windows.len(), 1, "the tab did not come back");
         self.release(ctx);
         assert_eq!(self.matches(0), 0, "highlights of the find box of the closed window");
+    }
+
+    /// A tab, split or window whose program cannot start opens nothing, and the
+    /// window it was asked for in says so until a key is pressed.
+    fn assert_a_failed_open_is_shown_in_the_window(&mut self, ctx: &LoopCtx) {
+        self.start_over();
+        self.act_with(ctx, Action::SplitRight, "/bin/cat");
+        let shape = |app: &App| app.windows.iter().map(|s| (s.tabs.len(), s.tabs[0].panes.len())).collect::<Vec<_>>();
+        for (action, title) in [
+            (Action::NewTab, "Could not open a tab"),
+            (Action::SplitRight, "Could not open a split"),
+            (Action::NewWindow, "Could not open a window"),
+        ] {
+            // A split ends the zoom, also when it fails.
+            self.act(ctx, Action::ToggleSplitZoom);
+            window::set_first_pane_command(window::FirstPaneCommand {
+                program: "/nonexistent/litty-shell".into(), argv: vec!["litty-shell".into()], cwd: None,
+            });
+            self.act(ctx, action);
+            self.app.about_to_wait(ctx);
+            assert_eq!(shape(&self.app), [(1, 2)], "{title}: something was opened");
+            let lines = self.app.windows[0].config_notice.lines();
+            assert_eq!(lines.first().map(String::as_str), Some(title));
+            assert!(lines[1].contains("No such file"), "{title}: no reason in {lines:?}");
+            self.assert_panes_fit(title);
+            self.draw_held(ctx);
+            self.type_char(ctx, "x");
+            assert_eq!(self.titles(), [None], "{title}: a key does not close the box");
+            if self.app.windows[0].tabs[0].zoomed_pane_id.is_some() {
+                self.act(ctx, Action::ToggleSplitZoom);
+            }
+        }
     }
 
     fn assert_leaving_a_zoomed_split_resizes_its_pane(&mut self, ctx: &LoopCtx) {

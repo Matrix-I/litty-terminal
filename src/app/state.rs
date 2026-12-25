@@ -72,7 +72,7 @@ pub(super) struct State {
     pub(super) background_resize: super::winch::BackgroundResize,
     /// `cols × rows` labels of the panes the last user resize changed.
     pub(super) resize_overlay: super::resize_overlay::ResizeOverlay,
-    /// The box that lists the config lines Litty skipped.
+    /// The box that lists the config lines Litty skipped, or a failure.
     pub(super) config_notice: super::config_notice::ConfigNotice,
     /// When tab titles were last recomputed (they also refresh on OSC 0/2/7).
     pub(super) titles_refreshed_at: std::time::Instant,
@@ -117,6 +117,15 @@ impl State {
     /// `bands` as it will be once the window holds `tab_count` tabs.
     pub(super) fn bands_for(&self, tab_count: usize) -> usize {
         usize::from(self.renderer.titlebar()) + usize::from(tab_count > 1)
+    }
+
+    /// Say in this window, and on stderr, why something did not open. Not into
+    /// the terminal, whose screen belongs to its program.
+    pub(super) fn report_failure(&mut self, title: &str, error: &std::io::Error) {
+        eprintln!("litty: {title}: {error}");
+        self.config_notice.show_failure(title, &error.to_string());
+        self.renderer.invalidate();
+        self.window.request_redraw();
     }
 
     pub(super) fn invalidate_pane_state(&mut self, pane_id: u64) {

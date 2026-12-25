@@ -60,6 +60,9 @@ use crate::{AppEvent, Waker};
 use crate::platform::gui::{EventHandler, Flow, LogicalPosition, LoopCtx, PhysicalPosition, WindowEvent, WindowId};
 
 
+/// Title of the box shown when a window did not open.
+const WINDOW_FAILED: &str = "Could not open a window";
+
 struct App {
     waker: Waker,
     activation: Option<platform::ActivationServer>,
@@ -154,7 +157,8 @@ impl App {
                 self.windows.push(s);
                 self.start_activation_service();
             }
-            Err(e) => eprintln!("litty: failed to open window: {e}"),
+            // Only called without a window, so there is none to show it in.
+            Err(e) => eprintln!("litty: {WINDOW_FAILED}: {e}"),
         }
     }
 
@@ -183,8 +187,12 @@ impl App {
                     self.windows.push(s);
                 }
                 Err(e) => {
-                    eprintln!("litty: failed to open window for the dragged tab: {e}");
-                    if let (Some(torn), Some(origin)) = (pending, self.window_mut(from)) {
+                    let Some(origin) = self.window_mut(from) else {
+                        eprintln!("litty: {WINDOW_FAILED}: {e}");
+                        continue;
+                    };
+                    origin.report_failure(WINDOW_FAILED, &e);
+                    if let Some(torn) = pending {
                         restore_tab(origin, torn);
                         // The tab is back in its bar: the press must not tear it off again on release.
                         end_tab_drag(origin);
@@ -308,7 +316,7 @@ impl App {
                 return;
             }
         }
-        // (cwd, window to attach the new one to as a native tab, position to cascade from)
+        // (asking window, cwd, whether to attach the new one to it as a native tab, position to cascade from)
         let mut requests = Vec::new();
         for s in &mut self.windows {
             let new_window = std::mem::take(&mut s.requests.new_window);
@@ -318,15 +326,15 @@ impl App {
                 let from = (!native_tab && s.window.is_visible() != Some(false))
                     .then(|| s.window.outer_position().ok().map(|p| (p, s.window.scale_factor())))
                     .flatten();
-                requests.push((cwd, native_tab.then(|| s.window.id()), from));
+                requests.push((s.window.id(), cwd, native_tab, from));
             }
         }
-        for (cwd, parent, from) in requests {
+        for (asking, cwd, native_tab, from) in requests {
             let created = create_window(event_loop, &self.waker, cwd.as_deref());
             self.reload_all_windows();
             match created {
                 Ok(s) => {
-                    if let Some(p) = parent.and_then(|id| self.windows.iter().find(|w| w.window.id() == id)) {
+                    if native_tab && let Some(p) = self.windows.iter().find(|w| w.window.id() == asking) {
                         platform::add_tabbed_window(&p.window, &s.window);
                     }
                     // Every new window opens centered: cascade it down-right from the
@@ -340,7 +348,10 @@ impl App {
                     s.window.request_redraw();
                     self.windows.push(s);
                 }
-                Err(e) => eprintln!("litty: failed to open window: {e}"),
+                Err(e) => match self.window_mut(asking) {
+                    Some(s) => s.report_failure(WINDOW_FAILED, &e),
+                    None => eprintln!("litty: {WINDOW_FAILED}: {e}"),
+                },
             }
         }
 

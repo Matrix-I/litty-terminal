@@ -16,6 +16,9 @@ use crate::{next_id, Pane, Tab, Waker};
 
 use crate::split::{Direction, PaneRect, SplitDirection};
 
+/// Title of the box shown when a tab did not open.
+const TAB_FAILED: &str = "Could not open a tab";
+
 pub(super) fn open_fresh_tab(
     s: &mut State,
     waker: &Waker,
@@ -57,7 +60,7 @@ pub(super) fn open_fresh_tab(
             s.renderer.invalidate();
             s.window.request_redraw();
         }
-        Err(e) => eprintln!("litty: failed to spawn fresh tab: {e}"),
+        Err(e) => s.report_failure(TAB_FAILED, &e),
     }
 }
 
@@ -95,7 +98,7 @@ pub(super) fn duplicate_active_tab(
             s.renderer.invalidate();
             s.window.request_redraw();
         }
-        Err(e) => eprintln!("litty: failed to spawn duplicate tab: {e}"),
+        Err(e) => s.report_failure(TAB_FAILED, &e),
     }
 }
 
@@ -278,7 +281,9 @@ pub(super) fn split_active_pane(
         }
         Err(e) => {
             tab.layout.remove_pane(new_id);
-            eprintln!("litty: failed to spawn split pane: {e}");
+            // The pane that was split may have been zoomed.
+            sync_size(s);
+            s.report_failure("Could not open a split", &e);
         }
     }
 }
