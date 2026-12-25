@@ -926,7 +926,7 @@ mod tests {
         let file = dir.join(format!(".litty-update-{ended}-2"));
         fs::write(&file, "keep").unwrap();
         // launchd, which this user may not signal, and this process.
-        let mut kept = vec![format!(".litty-update-1-0"), format!(".litty-update-{}-4000000000", std::process::id())];
+        let mut kept = vec![".litty-update-1-0".to_string(), format!(".litty-update-{}-4000000000", std::process::id())];
         // Names Litty does not give.
         kept.extend(["", "-", "-0x", "-+1", "-01", "-1-2", "-1.app"].map(|end| format!(".litty-update-{ended}{end}")));
         kept.extend([format!(".litty-update-0{ended}-1"), ".litty-update--1-1".into(), ".litty-update-0-1".into(), format!("litty-update-{ended}-1")]);
