@@ -1,5 +1,6 @@
 //! User event handlers split out of `ApplicationHandler::user_event`.
 
+use super::ime::drop_composition;
 use super::tabs::duplicate_active_tab;
 use super::tabs::open_fresh_tab;
 use super::tabs::remove_split_pane;
@@ -32,6 +33,11 @@ impl App {
         };
         // Only a pane still open ended by itself; a closed one was ended by the user.
         record_exec_exit(exec_code);
+        // Not into the shell that gets the input next. The history popup stays
+        // open, and with it what is typed there.
+        if !s.history_search.is_open && s.tabs.get(s.active).is_some_and(|t| t.active_pane_id == exited_id) {
+            drop_composition(s);
+        }
         if let Some(tab_pos) = s.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == exited_id)) {
             if s.tabs[tab_pos].panes.len() > 1 {
                 remove_split_pane(s, tab_pos, exited_id);

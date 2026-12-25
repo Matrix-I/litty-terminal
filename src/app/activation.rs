@@ -1,6 +1,7 @@
 //! Activation requests change app state only on its event loop.
 use super::{
     App,
+    ime::finish_composition,
     window::{create_activation_window, refresh_tab_titles, sync_size},
 };
 use crate::platform::{
@@ -50,8 +51,11 @@ impl App {
         Ok(())
     }
 
-    fn activate_pane(&mut self, id: u64) {
+    pub(super) fn activate_pane(&mut self, id: u64) {
         for state in &mut self.windows {
+            if state.tabs.iter().any(|tab| tab.pane(id).is_some()) {
+                finish_composition(state);
+            }
             let Some(at) = state.tabs.iter_mut().position(|tab| tab.select_pane(id)) else {
                 continue;
             };

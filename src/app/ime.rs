@@ -100,6 +100,26 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
     }
 }
 
+/// Commit the text being composed where it was typed, before something other
+/// than a key moves the input to another pane: a click, a menu item, a clicked
+/// notification. The input method commits only later, or never, and its commit
+/// would go to the pane that has the input by then. Keys need no call: those
+/// that skip the input method arrive after an `Ime::Accept`.
+pub(super) fn finish_composition(s: &mut State) {
+    // Without text to give up, a commit has already been sent or none will be.
+    if s.window.end_composition() {
+        handle_ime(s, Ime::Accept);
+    }
+}
+
+/// Drop the text being composed: the pane or popup it was typed in is going away.
+pub(super) fn drop_composition(s: &mut State) {
+    if s.window.end_composition() {
+        s.ime.preedit.clear();
+        s.window.request_redraw();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CommitTarget as T, commit_target, committed_text, ime_area_cell};

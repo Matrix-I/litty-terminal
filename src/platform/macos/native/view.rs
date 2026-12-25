@@ -120,13 +120,29 @@ pub(super) unsafe fn set_ime_area(view: Id, area: NSRect) {
 /// # Safety
 /// `view` is a live `LittyView`, on the main thread.
 unsafe fn accept_marked_text(view: Id) {
-    // SAFETY: view is a live LittyView on the main thread per this fn's contract, meeting set_marked_len's and view_window_id's contracts; inputContext returns nil (checked) or a live NSTextInputContext, whose discardMarkedText takes no arguments and returns nothing.
+    // SAFETY: view is a live LittyView on the main thread per this fn's contract, which meets the contracts of view_window_id and discard_marked_text.
     unsafe {
         // The input method may answer the discard by calling the view back, so the
         // word is accepted first: a `setMarkedText:` with no text would empty the
-        // preedit, and with no marked text left `unmarkText` does nothing.
-        set_marked_len(view, 0);
+        // preedit.
         emit_event(view_window_id(view), WindowEvent::Ime(Ime::Accept));
+        discard_marked_text(view);
+    }
+}
+
+/// Make the input method forget the text being composed in `view`, which the app
+/// has taken or drops. Returns whether any was being composed.
+///
+/// # Safety
+/// `view` is a live `LittyView`, on the main thread.
+pub(super) unsafe fn discard_marked_text(view: Id) -> bool {
+    // SAFETY: view is a live LittyView on the main thread per this fn's contract, meeting marked_len's and set_marked_len's contracts; inputContext returns nil (checked) or a live NSTextInputContext, whose discardMarkedText takes no arguments and returns nothing.
+    unsafe {
+        if marked_len(view) == 0 {
+            return false;
+        }
+        // With no marked text left, an `unmarkText` in answer does nothing.
+        set_marked_len(view, 0);
         let context = msg_send!(view, c"inputContext"; -> Id);
         if !context.is_null() {
             // As within a key press, `insertText:` then stores its text instead of
@@ -135,6 +151,7 @@ unsafe fn accept_marked_text(view: Id) {
             msg_send!(context, c"discardMarkedText");
             KEY_DOWN.take();
         }
+        true
     }
 }
 

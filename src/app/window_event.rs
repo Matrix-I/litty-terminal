@@ -24,7 +24,7 @@ use super::window::apply_system_appearance;
 use super::window::refresh_tab_titles;
 use super::window::{sync_size, sync_size_after_user_resize};
 use super::{config_notice, App};
-use super::ime::handle_ime;
+use super::ime::{drop_composition, finish_composition, handle_ime};
 use super::keyboard::handle_key;
 
 use crate::terminal::grid;
@@ -257,6 +257,11 @@ impl App {
         if s.tabs.is_empty() {
             return;
         }
+        // The history popup's clicks act on the list its query found: a word added
+        // to the query now would change what is under the pointer.
+        if btn_state == ButtonState::Pressed && !s.history_search.is_open {
+            finish_composition(s);
+        }
         let reported = match button {
             MouseButton::Left => Some(mouse::Button::Left),
             MouseButton::Middle => Some(mouse::Button::Middle),
@@ -342,6 +347,7 @@ impl App {
                         let c = cell_col;
                         if c < x0 || c >= x0 + popup_w || r < y0 || r >= y0 + popup_h {
                             s.history_search.close();
+                            drop_composition(s);
                             s.renderer.invalidate();
                             s.window.request_redraw();
                             return;
@@ -355,6 +361,7 @@ impl App {
                                 if let Some(cmd) = s.history_search.click(item_idx, quick) {
                                     // The next click is the first one in the pane.
                                     s.pointer.last_click_time = None;
+                                    drop_composition(s);
                                     if let Some(pane) = s.tabs[s.active].active_pane() {
                                         let payload = history_payload(&cmd, true, s.config.ai.trigger(), &pane.grid.lock());
                                         write_pane_input(pane,&mut s.ai,&payload);
@@ -367,6 +374,7 @@ impl App {
                         }
                     } else {
                         s.history_search.close();
+                        drop_composition(s);
                         s.renderer.invalidate();
                         s.window.request_redraw();
                         return;

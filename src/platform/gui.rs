@@ -573,6 +573,17 @@ impl Window {
         }
     }
 
+    /// End the input method's composition without a commit, for the app to take
+    /// the text itself. Returns whether the input method gave up such text.
+    pub fn end_composition(&self) -> bool {
+        match &self.0 {
+            #[cfg(target_os = "macos")]
+            WindowInner::Native(w) => w.end_composition(),
+            #[cfg(target_os = "linux")]
+            WindowInner::NativeLinux(w) => w.end_composition(),
+        }
+    }
+
     pub fn request_attention(&self, requested: bool) {
         match &self.0 {
             #[cfg(target_os = "macos")]

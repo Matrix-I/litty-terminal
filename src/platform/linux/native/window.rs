@@ -433,6 +433,11 @@ impl NativeWindow {
         }
     }
 
+    /// Not supported: the input method keeps its text and commits it itself.
+    pub fn end_composition(&self) -> bool {
+        false
+    }
+
     /// Best-effort attention request; Wayland cannot revoke compositor urgency.
     pub fn request_attention(&self, requested: bool) {
         if let Some(x11) = self.x11() {

@@ -375,6 +375,9 @@ unsafe fn dispatch_event<T: 'static, H: EventHandler<T>>(app: Id, event: Id, han
             return;
         }
         if event_type != NS_EVENT_KEY_DOWN && event_type != NS_EVENT_KEY_UP {
+            // What the input method did while the loop waited comes first: its
+            // commit must not land in the pane this event is about to select.
+            deliver_pending_events(&mut *handler.borrow_mut(), loop_ctx);
             let win = event_window(app, event, event_type);
             if let Some(id) = litty_window_id(win) {
                 let view = msg_send!(win, c"contentView"; -> Id);
@@ -561,6 +564,63 @@ pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T
         TERMINATE_HOOK.set(None);
         handler.borrow_mut().exiting();
         crate::platform::shutdown_notifications();
+    }
+}
+
+/// A handler that records the pointer and input method events it gets.
+#[cfg(test)]
+#[derive(Default)]
+struct RecordsInput(Vec<WindowEvent>);
+
+#[cfg(test)]
+impl EventHandler<()> for RecordsInput {
+    fn cycle_started(&mut self, _timer_fired: bool) {}
+    fn resumed(&mut self, _ctx: &LoopCtx) {}
+    fn user_event(&mut self, _ctx: &LoopCtx, _event: ()) {}
+    fn window_event(&mut self, _ctx: &LoopCtx, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Ime(_)) {
+            self.0.push(event);
+        }
+    }
+    fn about_to_wait(&mut self, _ctx: &LoopCtx) {}
+}
+
+/// Run by the `native_activation` executable: `NSWindow` needs the main thread.
+/// The window is never shown. The input method can commit while the loop waits
+/// for the click; the click may select another pane, so the commit goes first.
+#[cfg(test)]
+pub(crate) fn assert_a_commit_precedes_the_click_that_follows_it() {
+    use crate::platform::gui::{Ime, LogicalSize, WindowSpec};
+    use crate::platform::macos::native::window::NativeWindow;
+    ensure_litty_view_class();
+    // SAFETY: main thread per the harness; the event's selector has the signature Apple documents and a nil context is allowed; the window outlives the call.
+    unsafe {
+        let app = shared_application().expect("NSApplication");
+        let window = NativeWindow::create(&WindowSpec {
+            title: "order", decorations: true, visible: false, transparent: false,
+            inner_size: LogicalSize::new(600.0, 400.0), position: None,
+        })
+        .expect("window");
+        let native_ctx = NativeLoopCtx::new();
+        let handler = RefCell::new(RecordsInput::default());
+        queue_event(window.id(), WindowEvent::Ime(Ime::Commit("word".into())));
+        let click = msg_send!(
+            class(c"NSEvent").unwrap(),
+            c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            3usize => usize, // NSEventTypeRightMouseDown
+            NSPoint { x: 100.0, y: 100.0 } => NSPoint,
+            0usize => usize,
+            0.0f64 => f64,
+            msg_send!(window.ns_window(), c"windowNumber"; -> isize) => isize,
+            std::ptr::null_mut::<c_void>() => Id,
+            0isize => isize,
+            1isize => isize,
+            1.0f32 => f32
+            ; -> Id
+        );
+        dispatch_event(app, click, &handler, &LoopCtx::from_native(&native_ctx));
+        let seen = &handler.borrow().0;
+        assert!(matches!(seen[..], [WindowEvent::Ime(Ime::Commit(_)), WindowEvent::MouseInput { .. }]), "{seen:?}");
     }
 }
 
