@@ -4,7 +4,6 @@ use super::keyboard::litty_drops_line;
 use super::state::State;
 use super::terminal_io::write_pty;
 
-use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,14 +77,18 @@ fn show_answer(pane: &Pane, ai: &ai::PaneState, mut text: String) {
 }
 
 /// An Enter in queued input that must not reach the shell: the line it ends is,
-/// or could be, a `yo` line that the shell would run. `before` is what Litty
-/// types in front of the queue. Returns how much of the queue may be sent, and
-/// whether more than that Enter is left out: a `yo` line typed behind a
-/// suggestion is left out whole, as it would be a part of that command.
+/// or could be, a `yo` line that the shell would run. `before` is the suggestion
+/// that Litty types in front of the queue. Returns how much of the queue may be sent, and
+/// whether more than that Enter is left out.
+///
+/// Behind a suggestion no line is entered at all: the user has not seen the
+/// command that it would run. The text of that line is left out with it, as it
+/// was not meant as a part of that command.
 ///
 /// Only printable text tells what is on the line. After any other key, a paste
 /// for one, a shell whose lines Litty drops is not sent the Enter either.
 fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool) -> Option<(usize, bool)> {
+    let suggested = !before.is_empty();
     let (mut line, mut at) = (0, 0);
     while at < queue.len() {
         let rest = &queue[at..];
@@ -95,21 +98,20 @@ fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool
             at = end.map_or(queue.len(), |end| at + PASTE_START.len() + end + PASTE_END.len());
             continue;
         }
-        let Some(len) = enter_len(rest) else {
+        // Ctrl+O also enters a line, in zsh and Bash.
+        let ctrl_o = suggested && rest[0] == 0x0f;
+        let Some(len) = enter_len(rest).or(ctrl_o.then_some(1)) else {
             at += 1;
             continue;
         };
-        let typed = std::str::from_utf8(&queue[line..at]).ok().filter(|typed| !typed.contains(char::is_control));
-        if line == 0 && !before.is_empty() && typed.is_some_and(|typed| ai::query(typed, trigger).is_some()) {
-            return Some((0, true));
+        if suggested {
+            return Some((0, queue.len() > len));
         }
+        let typed = std::str::from_utf8(&queue[line..at]).ok().filter(|typed| !typed.contains(char::is_control));
         let held = match typed {
-            Some(typed) => {
-                let text = if line == 0 { Cow::Owned(format!("{before}{typed}")) } else { Cow::Borrowed(typed) };
-                // The shell's binding takes a `\r`; another Enter may get past it.
-                ai::query(&text, trigger)
-                    .is_some_and(|query| litty_drops_line(shell_direct, &text, query) || &rest[..len] != b"\r")
-            }
+            // The shell's binding takes a `\r`; another Enter may get past it.
+            Some(typed) => ai::query(typed, trigger)
+                .is_some_and(|query| litty_drops_line(shell_direct, typed, query) || &rest[..len] != b"\r"),
             None => shell_direct,
         };
         if held {
@@ -149,8 +151,9 @@ fn enter_len(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-/// Takes the Enter off a queued `yo` line that the shell would run, so that the
-/// line waits at the prompt for the user's own, which Litty intercepts. What was
+/// Takes the Enter off a queued `yo` line that the shell would run, or off what
+/// stands behind a suggestion, so that the line waits at the prompt for the
+/// user's own. What was
 /// queued behind it is dropped, and the return value tells whether anything but
 /// that Enter was.
 fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool {
@@ -159,11 +162,11 @@ fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool
         (g.ai.available, g.ai.direct)
     };
     let Some(outcome) = &ai.result else { return false };
+    let suggestion = outcome.command.as_ref().map_or("", |(command, _)| command.as_str());
     // Without shell integration no Enter is intercepted.
-    if !available || trigger.is_empty() || ai.overflow {
+    if suggestion.is_empty() && (!available || trigger.is_empty()) || ai.overflow {
         return false;
     }
-    let suggestion = outcome.command.as_ref().map_or("", |(command, _)| command.as_str());
     let Some((keep, dropped)) = entered_yo_line(suggestion, &ai.queue, trigger, direct) else { return false };
     ai.queue.truncate(keep);
     dropped
@@ -677,11 +680,11 @@ mod tests {
         let mut ai = answered(&shell.pane, false);
         let start = Instant::now();
         advance(&shell.pane, &mut ai, start);
-        ai.enqueue(b"ls\r");
+        ai.enqueue(b" -l");
         shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
         advance(&shell.pane, &mut ai, start);
         assert!(!ai.busy && !notice_shown(&shell.pane));
-        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
+        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b" -l", b"Z\n"].concat());
     }
 
     /// The reader thread can feed the prompt between the request loop's look at
@@ -692,13 +695,13 @@ mod tests {
         let mut ai = answered(&shell.pane, false);
         let start = Instant::now();
         advance(&shell.pane, &mut ai, start);
-        ai.enqueue(b"ls\r");
+        ai.enqueue(b" -l");
         let seen = shell.pane.grid.lock().prompt_epoch;
         shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
         finish_repaint_wait(&shell.pane, &mut ai, "yo", false, seen, false, start + REPAINT_WAIT);
         assert!(shell.pane.grid.lock().prompt_ready(), "the new prompt's mark was dropped");
         advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
-        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
+        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b" -l", b"Z\n"].concat());
     }
 
     #[test]
@@ -1013,10 +1016,32 @@ mod tests {
         assert_eq!(sent_after_answer(DIRECT, "ai", None, b"ai b\r").0, [CHORD, b"ai b"].concat());
         assert_eq!(sent_after_answer(DIRECT, "ai", None, b"yo b\r").0, [CHORD, b"yo b\r"].concat());
         assert_eq!(sent_after_answer(DIRECT, "", None, b"yo\x7f\r").0, [CHORD, b"yo\x7f\r"].concat());
-        for (suggestion, queue, entered) in [("echo hi", &b"\r"[..], true), ("yo b", b"\r", false), ("yo", b" b\r", false)] {
-            let (sent, _) = sent_after_answer(DIRECT, "yo", Some(suggestion), queue);
-            let typed = &queue[..queue.len() - usize::from(!entered)];
-            assert_eq!(sent, [CHORD, b"\x05\x15", suggestion.as_bytes(), typed].concat(), "{suggestion}");
+    }
+
+    /// The user has not seen the command that an Enter queued earlier would run.
+    #[test]
+    fn a_queued_enter_does_not_run_the_suggestion() {
+        for init in [DIRECT, MEDIATED, ""] {
+            for trigger in ["yo", ""] {
+                for enter in [&b"\r"[..], b"\n", b"\x1b\r", b"\x1b[13u", b"\x1b[27;5;13~", b"\x1bOM", b"\x0f"] {
+                    let shown = String::from_utf8_lossy(enter);
+                    let (sent, told) = sent_after_answer(init, trigger, Some("echo hi"), enter);
+                    assert_eq!(sent, [CHORD, b"\x05\x15echo hi"].concat(), "{init:?} {shown:?}");
+                    assert!(!told, "{init:?} {shown:?}");
+                }
+            }
+        }
+        // Text of a line of its own is no part of the command either.
+        for queue in [&b"ls\r"[..], b"\r\r", b"\rpwd\r", b"\x1b[200~a\rb\x1b[201~\r", b"\x1b[A\r"] {
+            let (sent, told) = sent_after_answer(MEDIATED, "yo", Some("echo hi"), queue);
+            let shown = String::from_utf8_lossy(queue);
+            assert_eq!(sent, [CHORD, CHORD, b"\x05\x15echo hi"].concat(), "{shown:?}");
+            assert!(told, "{shown:?}");
+        }
+        // Without an Enter it is added, for the user to see; a paste enters nothing.
+        for queue in [&b" -h"[..], b"\x1b[200~a\rb\x1b[201~"] {
+            let sent = sent_after_answer(MEDIATED, "yo", Some("ls"), queue).0;
+            assert_eq!(sent, [CHORD, b"\x05\x15ls", queue].concat());
         }
     }
 
@@ -1029,10 +1054,9 @@ mod tests {
                 assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls -la"].concat(), "{init:?} {shown:?}");
                 assert!(told, "{init:?} {shown:?}");
             }
-            assert_eq!(sent_after_answer(init, "yo", Some("ls"), b" -h\r").0, [CHORD, b"\x05\x15ls -h\r"].concat(), "{init:?}");
         }
         let (sent, told) = sent_after_answer(DIRECT, "yo", Some("ls"), b"\ryo b\rpwd\r");
-        assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls\ryo b"].concat());
+        assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls"].concat());
         assert!(told);
     }
 
