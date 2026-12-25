@@ -401,6 +401,7 @@ pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &st
     let intercept = query.map(|query| {
         let direct = litty_drops_line(g.ai.direct, &input, query);
         g.ai.track = false;
+        g.mark_question();
         g.ai.line_dropped = direct;
         if direct {
             g.ai.request = Some(query.into());
@@ -784,6 +785,31 @@ mod tests {
             assert_eq!((d.input.as_str(), d.intercept), ("yo hi", None));
             assert!(!g.ai.armed && g.ai.request.is_none() && !g.ai.line_dropped);
         }
+    }
+
+    /// What goes to the model after a suggested command: from the question on.
+    #[test]
+    fn the_text_for_the_next_step_starts_at_the_question() {
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B;t0k\x07";
+        let ran = |line: &str, output: &str| format!("{line}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07{prompt}");
+        let mut g = prompt_with("");
+        feed(&mut g, &ran("cat notes", "PRIVATE\r\n"));
+        feed(&mut g, "yo old question");
+        inspect_enter(&mut g, true, "yo");
+        feed(&mut g, &format!("\r\nold answer\r\n{prompt}yo fix it"));
+        inspect_enter(&mut g, true, "yo");
+        feed(&mut g, &format!("\r\nanswer\r\n{prompt}{}", ran("make", "failed\r\n")));
+        let expected = "$ yo fix it\nanswer\n$ make\nfailed\n";
+        assert_eq!(g.extract_since_question(200), expected);
+        assert_eq!(g.extract_since_question(2), "$ make\nfailed\n", "still at most the newest lines");
+        // The question moves with its line.
+        g.resize(9, 8);
+        assert_eq!(g.extract_since_question(200), expected);
+        // Cleared and written over: only the last command.
+        g.resize(80, 8);
+        feed(&mut g, &format!("\x1b[H\x1b[2J\x1b[3J{prompt}"));
+        feed(&mut g, &ran("ls", "a b\r\n"));
+        assert_eq!(g.extract_since_question(200), "$ ls\na b\n");
     }
 
     #[test]

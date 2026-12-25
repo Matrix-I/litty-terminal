@@ -414,7 +414,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 continue;
             }
             if ai.awaiting && !ai.busy && ready && epoch != ai.prompt_epoch && !alt {
-                let output = pane.grid.lock().extract_scrollback_lines(200);
+                let output = pane.grid.lock().extract_since_question(200);
                 let actual = ai.executed.take().unwrap_or_default();
                 ai.submitted = Some(ai::continuation_query(&actual, exit, &output));
                 ai.waiting_since = Some(std::time::Instant::now());

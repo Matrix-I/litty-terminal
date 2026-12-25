@@ -71,6 +71,9 @@ pub struct PromptMark {
     pub prompt: usize,
     /// First output line (OSC 133;C) and the line after the last (OSC 133;D).
     pub output: Option<(usize, Option<usize>)>,
+    /// A question for the AI assistant was entered here. Kept with the line, so
+    /// that a resize moves both.
+    pub asked: bool,
 }
 
 impl AiTrack {
@@ -237,8 +240,30 @@ impl Grid {
         text.trim_end().to_owned()
     }
 
+    /// The user entered a question at the current prompt.
+    pub fn mark_question(&mut self) {
+        if let Some(prompt) = self.prompts.last_mut() {
+            prompt.asked = true;
+        }
+    }
+
+    /// `extract_scrollback_lines`, but nothing from before the last question. If
+    /// its line is gone, or a cleared screen was written over since, that is the
+    /// last command with its output.
+    pub fn extract_since_question(&self, max_lines: usize) -> String {
+        let question = self.prompts.iter().rposition(|p| p.asked);
+        let in_order = |&i: &usize| self.prompts[i..].windows(2).all(|pair| pair[0].prompt <= pair[1].prompt);
+        let from = question.filter(in_order).or_else(|| self.prompts.iter().rposition(|p| p.output.is_some()));
+        from.map_or_else(String::new, |i| self.extract_lines_from(self.prompts[i].prompt, max_lines))
+    }
+
     /// A bounded copy of recent logical lines, excluding the current prompt.
     pub fn extract_scrollback_lines(&self, max_lines: usize) -> String {
+        self.extract_lines_from(0, max_lines)
+    }
+
+    /// The last `max_lines` logical lines from absolute line `from` on.
+    fn extract_lines_from(&self, from: usize, max_lines: usize) -> String {
         if self.alt_active || max_lines == 0 {
             return String::new();
         }
@@ -251,9 +276,10 @@ impl Grid {
         let mut start = end;
         let mut count = 0;
         let limit = max_lines.min(1000);
-        while start > self.first_line() && count < limit {
+        let first = self.first_line().max(from);
+        while start > first && count < limit {
             start -= 1;
-            if start == self.first_line() || !self.line_wrapped(start - 1) {
+            if start == first || !self.line_wrapped(start - 1) {
                 count += 1;
             }
             // Bound even a pathological single wrapped logical line.
@@ -552,7 +578,7 @@ impl Grid {
                 if self.prompts.len() == MAX_PROMPTS {
                     self.prompts.remove(0);
                 }
-                self.prompts.push(PromptMark { prompt: line, output: None });
+                self.prompts.push(PromptMark { prompt: line, output: None, asked: false });
             }
             Some(b'C') => {
                 if let Some(p) = self.prompts.last_mut() {
