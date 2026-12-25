@@ -10,6 +10,10 @@ pub const FG_BOLD: u32 = 0x01;
 pub const FG_ITALIC: u32 = 0x02;
 /// `fg` low byte bits 2..=6: low 5 bits of the cell's extra-attribute index.
 pub const FG_EXTRA: u32 = 0x7C;
+/// `fg` of the blank cell at the end of a wrapped row whose next character is
+/// double-width and did not fit (see [`Cell::is_wrap_filler`]). A color bit
+/// without `FG_SET`, which no other cell has.
+pub const FG_WRAP_FILLER: u32 = 1 << 8;
 /// `bg` low byte bit: explicit background color (otherwise default bg).
 pub const BG_SET: u32 = 0x80;
 /// `bg` low byte bits 0..=2: underline style (`UNDERLINE_*`, 0 = none).
@@ -76,6 +80,13 @@ impl Cell {
     #[inline]
     pub fn extra(&self) -> u8 {
         (((self.fg & FG_EXTRA) >> 2) | ((self.bg & BG_EXTRA) << 1)) as u8
+    }
+
+    /// The cell a double-width character left empty because it needed one more
+    /// column: not part of the text, unlike other blanks.
+    #[inline]
+    pub fn is_wrap_filler(&self) -> bool {
+        self.codepoint == 0 && self.fg == FG_WRAP_FILLER
     }
 }
 

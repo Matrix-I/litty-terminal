@@ -2009,6 +2009,68 @@ fn resize_reflow_keeps_wide_chars_whole() {
     assert_eq!(g.display_row(2)[0].codepoint, '文' as u32);
 }
 
+/// The column a wide character left empty by wrapping is not part of the text:
+/// widening the window, copying and finding all go over it.
+#[test]
+fn the_column_a_wide_character_did_not_fit_in_is_not_text() {
+    // Three columns hold one wide character, so every row has such a column.
+    for (text, find) in [("中文字符", "文字"), ("a中文b字", "文b字"), ("😀👍🏽😀", "👍🏽😀")] {
+        // Written at that width, and wrapped to it by a resize.
+        for narrow in [false, true] {
+            let mut g = Grid::new(if narrow { 20 } else { 3 }, 6);
+            feed(&mut g, &format!("{text}\r\n$ "));
+            if narrow {
+                g.resize(3, 6);
+            }
+            let name = format!("{text}, resized to it: {narrow}");
+            assert_eq!(g.search_text().find(&crate::terminal::regex_lite::Regex::new(find).unwrap()).len(), 1, "{name}: find");
+            assert_eq!(g.search_text().text, g.dense_search_text().text, "{name}");
+            g.select_all();
+            assert_eq!(g.selected_text(), Some(format!("{text}\n$")), "{name}: copy");
+            for cols in [5, 4, 20] {
+                g.resize(cols, 6);
+                g.select_all();
+                assert_eq!(g.selected_text(), Some(format!("{text}\n$")), "{name}: {cols} columns");
+            }
+            let row: String = g.display_row(0).iter().filter(|c| c.codepoint != 0).map(|c| {
+                let mut out = String::new();
+                g.push_cell_text(c, &mut out);
+                out
+            }).collect();
+            assert_eq!(row, text, "{name}: one row again");
+            assert!(g.display_row(0)[unicode_cells(text)..].iter().all(|c| c.codepoint == 0), "{name}: no gap in it");
+            assert_eq!((g.cur.row, g.cur.col), (1, 2), "{name}: cursor");
+        }
+    }
+}
+
+/// Columns of a text whose wide characters are above U+1000.
+fn unicode_cells(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// A column that is blank because its character was overwritten or never
+/// written is text, although the next row starts with a wide character.
+#[test]
+fn a_real_blank_before_a_wrapped_wide_character_is_kept() {
+    let mut g = Grid::new(4, 4);
+    // The wide character in columns 3 and 4 loses its left half to an `x`.
+    feed(&mut g, "ab中文\x1b[1;3Hx\x1b[3;1H");
+    g.set_selection(Some(Selection { start: (0, 0), end: (1, 1) }));
+    assert_eq!(g.selected_text().as_deref(), Some("abx 文"));
+    assert_eq!(g.search_text().find(&crate::terminal::regex_lite::Regex::new("x 文").unwrap()).len(), 1);
+    g.resize(8, 4);
+    g.set_selection(Some(Selection { start: (0, 0), end: (0, 7) }));
+    assert_eq!(g.selected_text().as_deref(), Some("abx 文"));
+
+    // Spaces that were printed stay too.
+    let mut g = Grid::new(4, 4);
+    feed(&mut g, "ab  中");
+    g.resize(8, 4);
+    g.select_all();
+    assert_eq!(g.selected_text().as_deref(), Some("ab  中"));
+}
+
 #[test]
 fn alt_screen_restores() {
     let mut g = Grid::new(4, 2);
@@ -3913,7 +3975,7 @@ fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
         n += 1;
     }
     let mut snapshot = g.search_text();
-    assert!(snapshot.live().0.starts_with("abcdefghi "), "the wrapped line is the oldest history");
+    assert!(snapshot.live().0.starts_with("abcdefghi日"), "the wrapped line is the oldest history");
     let mut steps = 0;
     while snapshot.live().0.starts_with(|c: char| c != 's') {
         let first = snapshot.history.expect("main screen keeps a mark").first;

@@ -434,10 +434,11 @@ impl Grid {
             self.extras_dirty = true;
         }
         // What `put_char` does when it wraps, `scroll` rows at once.
-        if !self.wrap_pending {
-            self.clear_cols(bot, self.cur.col, self.cols);
+        if self.wrap_pending {
+            self.set_wrapped(bot, true);
+        } else {
+            self.wrap_before_wide();
         }
-        self.set_wrapped(bot, true);
         if to_history {
             self.scroll_up_in(top, bot, scroll, true);
         } else {
@@ -593,6 +594,15 @@ impl Grid {
         Some((codepoint, w))
     }
 
+    /// End the cursor's row, whose last column is too narrow for the character
+    /// to come.
+    fn wrap_before_wide(&mut self) {
+        let (row, last) = (self.cur.row, self.cols - 1);
+        self.clear_cols(row, last, self.cols);
+        self.row_mut(row)[last].fg = FG_WRAP_FILLER;
+        self.set_wrapped(row, true);
+    }
+
     /// The wrap a `w` columns wide character needs before it is written. False
     /// if it does not fit and is dropped.
     #[inline(always)]
@@ -609,8 +619,7 @@ impl Grid {
             if !self.modes.autowrap {
                 return false;
             }
-            self.clear_cols(self.cur.row, self.cur.col, self.cols);
-            self.set_wrapped(self.cur.row, true);
+            self.wrap_before_wide();
             self.cur.col = 0;
             self.linefeed();
         }
