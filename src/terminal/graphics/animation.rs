@@ -18,6 +18,8 @@ pub struct Image {
     pub rgba: Arc<[u8]>,
     /// Whether this image was automatically assigned an ID by the terminal.
     pub auto: bool,
+    /// The number (`I=`) its sender gave it, 0 for none. Not unique.
+    pub(super) number: u32,
     /// Transmitted while the alternate screen was active. Kitty keeps one
     /// image store per screen; uppercase deletes free only their own screen's.
     pub(super) alt: bool,
@@ -94,7 +96,7 @@ impl Drop for Image {
 impl Image {
     pub(super) fn new(width: u32, height: u32, rgba: Arc<[u8]>) -> Self {
         let anim = Animation { root_gap: DEFAULT_GAP, ..Animation::default() };
-        Image { key: next_key(), width, height, rgba, auto: false, alt: false, frames: Vec::new(), anim }
+        Image { key: next_key(), width, height, rgba, auto: false, number: 0, alt: false, frames: Vec::new(), anim }
     }
 
     pub(super) fn frame_count(&self) -> usize {

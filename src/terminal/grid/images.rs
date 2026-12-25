@@ -31,6 +31,19 @@ impl ImageJob {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Palette colors compared with a placeholder's on this thread; tests bound it.
+    pub(super) static COLORS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The image id a placeholder cell gives as its 24-bit text color, with the
+/// high byte from its third diacritic.
+fn placeholder_name(cell: &Cell) -> u32 {
+    let msb = if (cell.codepoint >> 27) & 3 == 3 { (cell.codepoint >> 18) & 0xFF } else { 0 };
+    cell.fg >> 8 | msb << 24
+}
+
 impl Grid {
     pub(super) fn apc_dispatch(&mut self) {
         let body = std::mem::take(&mut self.apc_buf);
@@ -160,34 +173,77 @@ impl Grid {
         if self.graphics.virtuals.is_empty() {
             return;
         }
-        let mut referenced = std::collections::HashSet::new();
+        let names = self.placeholder_names();
+        // Per name, the extras (which hold the placement id) it was seen with.
+        let mut seen = vec![[false; 256]; names.len()];
+        let mut last = None;
+        let mut scan = |cells: &[Cell]| {
+            #[cfg(test)]
+            crate::test_cost::charge(cells.len());
+            for cell in cells {
+                if cell.codepoint & PH_FLAG == 0 || cell.fg & FG_SET == 0 {
+                    continue;
+                }
+                let key = (placeholder_name(cell), cell.extra());
+                if last.replace(key) != Some(key)
+                    && let Ok(i) = names.binary_search_by_key(&key.0, |&(name, _)| name)
+                {
+                    seen[i][key.1 as usize] = true;
+                }
+            }
+        };
         // Check valid main screen and scrollback rows
         for r in 0..(self.history + self.rows) {
-            let physical_row = (self.top + self.cap - self.history + r) % self.cap;
-            let start = physical_row * self.cols;
-            let end = start + self.cols;
-            #[cfg(test)]
-            crate::test_cost::charge(self.cols);
-            for cell in &self.cells[start..end] {
-                if cell.codepoint & PH_FLAG != 0
-                    && let Some((id, pid)) = self.placeholder_ids(cell) {
-                        referenced.insert((id, pid));
-                    }
-            }
+            let start = (self.top + self.cap - self.history + r) % self.cap * self.cols;
+            scan(&self.cells[start..start + self.cols]);
         }
         // Check alt screen if active
-        if self.alt_active {
-            for cell in &self.alt {
-                if cell.codepoint & PH_FLAG != 0
-                    && let Some((id, pid)) = self.placeholder_ids(cell) {
-                        referenced.insert((id, pid));
-                    }
-            }
+        scan(&self.alt);
+
+        let mut referenced: Vec<(u32, u32)> = Vec::new();
+        for (&(_, id), extras) in names.iter().zip(&seen) {
+            let extras = (0..=u8::MAX).filter(|&e| extras[e as usize]);
+            referenced.extend(extras.map(|e| (id, self.placeholder_placement(e))));
         }
-        self.graphics.virtuals.retain(|v| {
-            referenced.iter().any(|&(id, pid)| id == v.image_id && (pid == v.placement_id || pid == 0 || v.placement_id == 0))
+        referenced.sort_unstable();
+        let shows = |id: u32, pid: u32| referenced.binary_search(&(id, pid)).is_ok();
+        self.graphics.virtuals.retain(|v| match v.placement_id {
+            0 => referenced.get(referenced.partition_point(|&(id, _)| id < v.image_id)).is_some_and(|&(id, _)| id == v.image_id),
+            pid => shows(v.image_id, pid) || shows(v.image_id, 0),
         });
         self.graphics.prune_dead_auto_ids();
+    }
+
+    /// What a placeholder cell can say (see [`placeholder_name`]) to show some
+    /// virtual placement, with the image it then shows, sorted: the lookups of
+    /// [`Self::placeholder_ids`] turned round, so that a scan over many cells
+    /// does not repeat them.
+    fn placeholder_names(&self) -> Vec<(u32, u32)> {
+        let mut ids: Vec<u32> = self.graphics.virtuals.iter().map(|v| v.image_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut names: Vec<(u32, u32)> = ids.iter().map(|&id| (id, id)).collect();
+        // An id in the palette's range can also be written as that color.
+        let mut colors = [None; 256];
+        for &id in ids.iter().filter(|&&id| id & 0xFF_FFFF <= 0xFF) {
+            let index = id as u8;
+            let color = *colors[index as usize].get_or_insert_with(|| {
+                let rgb = palette_with(&self.palette_override, index);
+                (rgb, self.palette_index(rgb) == Some(index))
+            });
+            let name = color.0 >> 8 | id & 0xFF00_0000;
+            // A color stands for its first index, and only if no image has it as its id.
+            if color.1 && ids.binary_search(&name).is_err() {
+                names.push((name, id));
+            }
+        }
+        names.sort_unstable();
+        names
+    }
+
+    /// The placement id a placeholder cell with this extra names.
+    fn placeholder_placement(&self, extra: u8) -> u32 {
+        self.extra_at(extra).map_or(0, |e| e.underline_color >> 8)
     }
 
     /// Rows in view: a partial scroll shows part of one more. The frame timer
@@ -255,15 +311,24 @@ impl Grid {
             return None;
         }
         let rgb = cell.fg & !0xFF;
-        let msb = if (cell.codepoint >> 27) & 3 == 3 { (cell.codepoint >> 18) & 0xFF } else { 0 };
-        let pid = self.extra_at(cell.extra()).map_or(0, |e| e.underline_color >> 8);
-        let id = (rgb >> 8) | msb << 24;
+        let msb = placeholder_name(cell) >> 24;
+        let pid = self.placeholder_placement(cell.extra());
+        let id = placeholder_name(cell);
         if self.graphics.virtual_for(id, pid).is_some() {
             return Some((id, pid));
         }
-        let index = (0..=255u8).find(|&i| palette_with(&self.palette_override, i) == rgb)? as u32;
+        let index = self.palette_index(rgb)? as u32;
         let id = index | msb << 24;
         self.graphics.virtual_for(id, pid).map(|_| (id, pid))
+    }
+
+    /// The first palette entry with color `rgb` (`0xRRGGBB00`).
+    fn palette_index(&self, rgb: u32) -> Option<u8> {
+        (0..=255u8).find(|&i| {
+            #[cfg(test)]
+            COLORS_COMPARED.set(COLORS_COMPARED.get() + 1);
+            palette_with(&self.palette_override, i) == rgb
+        })
     }
 
     /// Image pieces for the placeholder cells of visible row `r`. A cell

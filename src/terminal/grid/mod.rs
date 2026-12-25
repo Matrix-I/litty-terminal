@@ -203,6 +203,19 @@ pub struct Grid {
     /// `NO_WITNESS`. Only a hint: a slot counts as used while that cell is live
     /// and still refers to it, so a stale entry just means a scan.
     extras_witness: [u32; 256],
+    /// Per slot, `lines_pushed` when its extra was made: no line before that
+    /// one uses it. 0 once a resize has renumbered the lines.
+    extras_since: [usize; 256],
+    /// Scrollback cells the last full scan read, less what new extras paid off
+    /// since, and `lines_pushed` at that scan (see `reclaim_extra_slot`).
+    extras_scan_debt: usize,
+    extras_scanned_at: usize,
+    /// `lines_pushed` when the unused pages of the ring were last given back:
+    /// only rows pushed since then can hold more of them. 0 after a resize.
+    pages_released_at: usize,
+    /// Times that was done; tests bound it.
+    #[cfg(test)]
+    page_releases: usize,
     /// Times `collect_extras` walked the cells; tests bound it.
     #[cfg(test)]
     extras_full_scans: usize,
@@ -312,6 +325,12 @@ impl Grid {
             extras_dirty: true,
             extras_full: false,
             extras_witness: [links::NO_WITNESS; 256],
+            extras_since: [0; 256],
+            extras_scan_debt: 0,
+            extras_scanned_at: 0,
+            pages_released_at: 0,
+            #[cfg(test)]
+            page_releases: 0,
             #[cfg(test)]
             extras_full_scans: 0,
             clusters: ClusterTable::default(),
@@ -410,16 +429,17 @@ impl Grid {
         self.clusters.held = 0;
     }
 
-    /// Before repeats wrap at the bottom of a region that drops the lines it
-    /// scrolls out: scroll once for all the rows the `n` characters need, as
-    /// each scroll moves the whole region. Returns the characters still to be
-    /// written, without the rows that would scroll out again.
+    /// Before repeats wrap at the bottom of a region: scroll once for all the
+    /// rows the `n` characters need, as each scroll moves the rows of the
+    /// region, or those below it. Returns the characters still to be written,
+    /// without the rows that would scroll out again of a region that drops them.
     fn scroll_for_repeats(&mut self, w: usize, n: usize) -> usize {
         let (top, bot) = (self.scroll_top, self.scroll_bot);
         let wraps = self.wrap_pending || self.cur.col + w > self.cols;
-        // Lines that go to the scrollback cost O(1) each and must all be kept.
-        let to_history = !self.alt_active && top == 0 && bot == self.rows - 1;
-        if !self.modes.autowrap || !wraps || self.cur.row != bot || to_history {
+        // Lines that go to the scrollback must all be kept, and cost O(1) each
+        // if there is no row below the region.
+        let to_history = !self.alt_active && top == 0;
+        if !self.modes.autowrap || !wraps || self.cur.row != bot || (to_history && bot == self.rows - 1) {
             return n;
         }
         let per_row = self.cols / w;
@@ -429,18 +449,26 @@ impl Grid {
         // other, which flags their hyperlink or underline colour: at the second
         // row in a partial region, past a screenful where the screen rotates.
         let rotates = self.alt_active && top == 0 && bot == self.rows - 1;
-        if rows > if rotates { scroll } else { 1 } && self.cur.pen.extra != 0 {
+        if !to_history && rows > if rotates { scroll } else { 1 } && self.cur.pen.extra != 0 {
             self.extras_dirty = true;
         }
         // What `put_char` does when it wraps, `scroll` rows at once.
-        if !self.wrap_pending {
-            self.clear_cols(bot, self.cur.col, self.cols);
+        if self.wrap_pending {
+            self.set_wrapped(bot, true);
+        } else {
+            self.wrap_before_wide();
         }
-        self.set_wrapped(bot, true);
-        self.scroll_rows_of_repeats(top, bot, scroll, rows);
+        if to_history {
+            self.scroll_up_in(top, bot, scroll, true);
+        } else {
+            self.scroll_rows_of_repeats(top, bot, scroll, rows);
+        }
         self.cur.row = bot + 1 - scroll;
         self.cur.col = 0;
         self.wrap_pending = false;
+        if to_history {
+            return n;
+        }
         n - (rows - scroll) * per_row
     }
 
@@ -451,12 +479,9 @@ impl Grid {
         let placements = std::mem::take(&mut self.graphics.placements);
         self.scroll_up_in(top, bot, scroll, false);
         self.graphics.placements = placements;
-        if !self.alt_active {
-            return;
-        }
         let (first, last) = (self.lines_pushed + top, self.lines_pushed + bot);
         if !self.graphics.placements.is_empty() {
-            self.graphics.scroll_alt_by_rows(first, last, rows);
+            self.graphics.scroll_up_by_rows(first, last, rows, self.alt_active);
         }
     }
 
@@ -585,6 +610,15 @@ impl Grid {
         Some((codepoint, w))
     }
 
+    /// End the cursor's row, whose last column is too narrow for the character
+    /// to come.
+    fn wrap_before_wide(&mut self) {
+        let (row, last) = (self.cur.row, self.cols - 1);
+        self.clear_cols(row, last, self.cols);
+        self.row_mut(row)[last].fg = FG_WRAP_FILLER;
+        self.set_wrapped(row, true);
+    }
+
     /// The wrap a `w` columns wide character needs before it is written. False
     /// if it does not fit and is dropped.
     #[inline(always)]
@@ -601,8 +635,7 @@ impl Grid {
             if !self.modes.autowrap {
                 return false;
             }
-            self.clear_cols(self.cur.row, self.cur.col, self.cols);
-            self.set_wrapped(self.cur.row, true);
+            self.wrap_before_wide();
             self.cur.col = 0;
             self.linefeed();
         }
@@ -872,15 +905,7 @@ impl Grid {
                         let top = self.lines_pushed;
                         self.graphics.delete_lines(top..top + rows, self.alt_active);
                     }
-                    3 => {
-                        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
-                        self.history = 0;
-                        self.display_offset = 0;
-                        self.scroll_fraction = 0.0;
-                        self.graphics.prune(self.lines_pushed);
-                        self.release_scrollback_pages();
-                        self.all_dirty = true;
-                    }
+                    3 => self.erase_scrollback(),
                     _ => {}
                 }
             }
@@ -1334,7 +1359,6 @@ impl Grid {
         self.clusters.texts.clear();
         self.clusters.ids.clear();
         self.clear_rows(0, self.rows);
-        self.trim_extras();
         self.apc_state = 0;
         self.apc_buf.clear();
         self.apc_buf.shrink_to_fit();
@@ -1344,6 +1368,7 @@ impl Grid {
         self.dcs_buf.shrink_to_fit();
         self.dcs_start = None;
         // Drop the history length with the pages; releasing them alone leaves blank lines.
+        // The extras no cell uses any more go with it.
         self.clear_history();
     }
 

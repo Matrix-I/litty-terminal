@@ -90,6 +90,8 @@ impl Grid {
         self.graphics.delete_lines(self.lines_pushed..self.lines_pushed + rows, self.alt_active);
         self.graphics.virtuals.clear();
         self.graphics.prune_dead_auto_ids();
+        // What its sender still sends is not the rest of an image any more.
+        self.graphics.abandon_transfer();
         self.cur.row = 0;
         self.cur.col = 0;
         self.wrap_pending = false;

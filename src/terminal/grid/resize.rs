@@ -119,6 +119,9 @@ impl Grid {
                 row_pos.push((line_spans.len(), current_len));
             }
             logical_cells.extend_from_slice(&self.cells[p * self.cols..(p + 1) * self.cols]);
+            if self.wrapped[p] && logical_cells.last().is_some_and(Cell::is_wrap_filler) {
+                logical_cells.pop();
+            }
             if self.wrapped[p] && i + 1 < total {
                 continue;
             }
@@ -154,6 +157,10 @@ impl Grid {
                 let cell = line[i];
                 let w = if is_wide_cp(cell.codepoint) { 2.min(cols) } else { 1 };
                 if col + w > cols {
+                    if col < cols {
+                        // As `wrap_before_wide` leaves it, in the same background.
+                        *out.last_mut().unwrap() = Cell { codepoint: 0, fg: FG_WRAP_FILLER, bg: cell.bg & (BG_SET | !0xFF) };
+                    }
                     *out_wrapped.last_mut().unwrap() = true;
                     out.resize(out.len() + cols, Cell::default());
                     out_wrapped.push(false);
@@ -294,6 +301,9 @@ impl Grid {
         self.dirty.fill_ones(rows);
         self.all_dirty = true;
         self.extras_dirty = true;
+        self.pages_released_at = 0;
+        self.extras_since = [0; 256];
+        self.extras_scan_debt = 0;
         if !self.graphics.virtuals.is_empty() {
             self.prune_dead_virtuals();
         }

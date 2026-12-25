@@ -917,6 +917,65 @@ fn saturated_extras_do_not_rescan_the_grid_for_every_new_link() {
     assert!(g.extras_full_scans <= 20, "{} full scans for 4000 lines", g.extras_full_scans);
 }
 
+/// The scrollback is read under the grid lock: finding a free slot for a link
+/// that replaces the one before it must not read all of it each time.
+#[test]
+fn a_link_that_replaces_the_last_one_reads_no_old_scrollback() {
+    const LINKS: usize = 400;
+    let new_link = |i: usize| format!("\x1b[H\x1b]8;;https://n.test/{i}\x1b\\x\x1b]8;;\x1b\\");
+    for screen in ["", "\x1b[?1049h"] {
+        let mut g = Grid::new(80, 24);
+        g.scrollback = 2000;
+        // All slots but one are in use far up in the scrollback.
+        for i in 0..254 {
+            feed(&mut g, &format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+        }
+        feed(&mut g, &"y\r\n".repeat(1500));
+        feed(&mut g, screen);
+        let mut shown = 0;
+        let ((), cost) = crate::test_cost::measure(|| {
+            for i in 0..LINKS {
+                feed(&mut g, &new_link(i));
+                shown += usize::from(g.find_hyperlink_at(0, 0, None).is_some_and(|l| l.url == format!("https://n.test/{i}")));
+            }
+        });
+        // The main screen, the rows just above it and the alternate screen, and
+        // now and then the whole scrollback of 2000 lines.
+        let bound = LINKS * (3 * 24 * 80 + 4096) + 2000 * 80;
+        assert!(cost <= bound as u64, "{screen:?}: {cost} units, bound {bound}");
+        assert!(shown >= LINKS / 2, "{screen:?}: {shown} of {LINKS} links shown");
+        // None of the old ones was given up.
+        feed(&mut g, "\x1b[?1049l");
+        g.scroll_display(5000);
+        assert_eq!(g.find_hyperlink_at(0, 0, None).map(|l| l.url).as_deref(), Some("https://old.test/0"));
+        assert_eq!(g.find_hyperlink_at(23, 0, None).map(|l| l.url).as_deref(), Some("https://old.test/23"));
+    }
+}
+
+/// Each new line pushes one old link out of the scrollback. Its slot is found
+/// a few lines later, together with those of the lines in between.
+#[test]
+fn links_leaving_the_scrollback_one_by_one_are_collected_in_batches() {
+    let mut g = Grid::new(80, 24);
+    g.scrollback = 2000;
+    let lines = |g: &mut Grid, name: &str, n: usize| {
+        let mut shown = 0;
+        for i in 0..n {
+            feed(g, &format!("\x1b]8;;https://{name}.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+            shown += usize::from(g.find_hyperlink_at(22, 0, None).is_some_and(|l| l.url == format!("https://{name}.test/{i}")));
+        }
+        shown
+    };
+    feed(&mut g, &"\r\n".repeat(24));
+    assert_eq!(lines(&mut g, "old", 255), 255);
+    let rest = g.scrollback - g.history + 24 - 1;
+    feed(&mut g, &"y\r\n".repeat(rest));
+    let before = g.extras_full_scans;
+    let shown = lines(&mut g, "new", 255);
+    assert!(g.extras_full_scans - before <= 12, "{} scans", g.extras_full_scans - before);
+    assert!(shown >= 200, "{shown} of 255 links shown");
+}
+
 #[test]
 fn saturated_extras_reclaim_a_slot_once_its_last_cell_is_overwritten() {
     let mut g = Grid::new(80, 24);
@@ -2009,6 +2068,68 @@ fn resize_reflow_keeps_wide_chars_whole() {
     assert_eq!(g.display_row(2)[0].codepoint, '文' as u32);
 }
 
+/// The column a wide character left empty by wrapping is not part of the text:
+/// widening the window, copying and finding all go over it.
+#[test]
+fn the_column_a_wide_character_did_not_fit_in_is_not_text() {
+    // Three columns hold one wide character, so every row has such a column.
+    for (text, find) in [("中文字符", "文字"), ("a中文b字", "文b字"), ("😀👍🏽😀", "👍🏽😀")] {
+        // Written at that width, and wrapped to it by a resize.
+        for narrow in [false, true] {
+            let mut g = Grid::new(if narrow { 20 } else { 3 }, 6);
+            feed(&mut g, &format!("{text}\r\n$ "));
+            if narrow {
+                g.resize(3, 6);
+            }
+            let name = format!("{text}, resized to it: {narrow}");
+            assert_eq!(g.search_text().find(&crate::terminal::regex_lite::Regex::new(find).unwrap()).len(), 1, "{name}: find");
+            assert_eq!(g.search_text().text, g.dense_search_text().text, "{name}");
+            g.select_all();
+            assert_eq!(g.selected_text(), Some(format!("{text}\n$")), "{name}: copy");
+            for cols in [5, 4, 20] {
+                g.resize(cols, 6);
+                g.select_all();
+                assert_eq!(g.selected_text(), Some(format!("{text}\n$")), "{name}: {cols} columns");
+            }
+            let row: String = g.display_row(0).iter().filter(|c| c.codepoint != 0).map(|c| {
+                let mut out = String::new();
+                g.push_cell_text(c, &mut out);
+                out
+            }).collect();
+            assert_eq!(row, text, "{name}: one row again");
+            assert!(g.display_row(0)[unicode_cells(text)..].iter().all(|c| c.codepoint == 0), "{name}: no gap in it");
+            assert_eq!((g.cur.row, g.cur.col), (1, 2), "{name}: cursor");
+        }
+    }
+}
+
+/// Columns of a text whose wide characters are above U+1000.
+fn unicode_cells(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// A column that is blank because its character was overwritten or never
+/// written is text, although the next row starts with a wide character.
+#[test]
+fn a_real_blank_before_a_wrapped_wide_character_is_kept() {
+    let mut g = Grid::new(4, 4);
+    // The wide character in columns 3 and 4 loses its left half to an `x`.
+    feed(&mut g, "ab中文\x1b[1;3Hx\x1b[3;1H");
+    g.set_selection(Some(Selection { start: (0, 0), end: (1, 1) }));
+    assert_eq!(g.selected_text().as_deref(), Some("abx 文"));
+    assert_eq!(g.search_text().find(&crate::terminal::regex_lite::Regex::new("x 文").unwrap()).len(), 1);
+    g.resize(8, 4);
+    g.set_selection(Some(Selection { start: (0, 0), end: (0, 7) }));
+    assert_eq!(g.selected_text().as_deref(), Some("abx 文"));
+
+    // Spaces that were printed stay too.
+    let mut g = Grid::new(4, 4);
+    feed(&mut g, "ab  中");
+    g.resize(8, 4);
+    g.select_all();
+    assert_eq!(g.selected_text().as_deref(), Some("ab  中"));
+}
+
 #[test]
 fn alt_screen_restores() {
     let mut g = Grid::new(4, 2);
@@ -2117,6 +2238,92 @@ fn scroll_region() {
     assert_eq!(line(&g, 1), "3");
     assert_eq!(line(&g, 2), "");
     assert_eq!(line(&g, 3), "4");
+}
+
+/// A status line pinned with a region that starts at the first row, as `apt`
+/// does for its progress bar: the output above it goes to the scrollback.
+#[test]
+fn rows_leaving_a_region_from_the_first_row_go_to_the_scrollback() {
+    let mut g = Grid::new(10, 4);
+    feed(&mut g, "\x1b[4;1Hstatus\x1b[1;3r\x1b[1;1H");
+    let output: Vec<String> = (0..19).map(|i| format!("line {i}")).collect();
+    feed(&mut g, &output.join("\r\n"));
+    assert_eq!(g.history, 16);
+    assert_eq!(screen(&g), ["line 16", "line 17", "line 18", "status"]);
+    g.scroll_display(16);
+    assert_eq!(screen(&g), output[..4], "the oldest lines, in order");
+    // CSI S scrolls the same way, more than one row at once.
+    feed(&mut g, "\x1b[2S");
+    assert_eq!(g.history, 18);
+    g.reset_display();
+    assert_eq!(screen(&g), ["line 18", "", "", "status"]);
+    // DL deletes its rows, and the alternate screen keeps none.
+    feed(&mut g, "\x1b[1;1H\x1b[M");
+    assert_eq!(g.history, 18);
+    feed(&mut g, "\x1b[?1049h\x1b[3;1H\n\n");
+    assert_eq!(g.history, 18);
+}
+
+/// The rows below such a region stay where they are while the lines above them
+/// are numbered on, and what is tied to their lines stays with them.
+#[test]
+fn marks_stay_with_their_text_when_a_region_scrolls_into_the_scrollback() {
+    let mut g = Grid::new(10, 5);
+    // A finished command on rows 0 and 1, a prompt on the last row.
+    feed(&mut g, "\x1b]133;A\x07$ one\r\n\x1b]133;C\x07output\r\n\x1b]133;D\x07\x1b[5;1H\x1b]133;A\x07$ \x1b]133;B\x07two");
+    let id = g.graphics.insert(9, 1, 1, vec![0; 4]);
+    g.graphics.place(image_at(id, g.lines_pushed + 1, 8, false));
+    g.graphics.place(image_at(id, g.lines_pushed + 4, 8, false));
+    let hit = |row: usize, col: usize| Selection { start: (row, col), end: (row, col + 2) };
+    g.set_search_matches(vec![hit(1, 0), hit(4, 2)]);
+    g.set_selection(Some(Selection { start: (4, 2), end: (4, 4) }));
+
+    // Two lines in the output region, over text on every row, then three.
+    feed(&mut g, "\x1b[1;4r\x1b[4;1H\n\n\x1b[3S\x1b[r\x1b[5;6H");
+    assert_eq!(g.history, 5);
+    assert_eq!(screen(&g), ["", "", "", "", "$ two"]);
+    assert_eq!(g.selected_text().as_deref(), Some("two"));
+    assert!(g.is_selected(4, 2) && !g.is_selected(3, 2));
+    assert_eq!(g.full_prompt_input(), "two");
+    assert_eq!(g.search_hits(4).at(2), SearchHit::Current);
+    assert_eq!(g.prompt_rows_above_cursor(), 0);
+    let lines: Vec<usize> = g.graphics.placements.iter().map(|p| p.line).collect();
+    assert_eq!(lines, [1, g.lines_pushed + 4]);
+    // The lines that went to the scrollback kept their marks.
+    assert_eq!(g.select_last_output().as_deref(), Some("output"));
+    assert!(g.jump_to_prompt(1));
+
+    // A view scrolled back keeps showing the same lines.
+    g.scroll_display(5);
+    feed(&mut g, "\x1b[1;4r\x1b[4;1H\n");
+    assert_eq!((g.display_offset, line(&g, 0).as_str(), line(&g, 1).as_str()), (6, "$ one", "output"));
+
+    // Output that fills the region ends on its last row, not below it.
+    let mut g = Grid::new(10, 3);
+    feed(&mut g, "\x1b[1;2r\x1b]133;A\x07\x1b]133;C\x07a\r\nb\x1b]133;D\x07\n");
+    assert_eq!(g.prompts[0].output, Some((0, Some(2))));
+}
+
+/// The rows below the region are moved with their wrap flag and links, and the
+/// scrollback still ends at its limit.
+#[test]
+fn a_region_scroll_into_a_full_scrollback_keeps_the_rows_below() {
+    for scrollback in [0, 1, 3] {
+        let mut g = Grid::with_small_scrollback(4, 6, scrollback);
+        g.wrapped.truncate(g.cap);
+        feed(&mut g, "\x1b[5;1H\x1b]8;;https://a.test\x1b\\abcdef\x1b]8;;\x1b\\\x1b[1;4r\x1b[1;1H");
+        for i in 0..20 {
+            feed(&mut g, &format!("{i}\r\n"));
+            assert_eq!((line(&g, 4), line(&g, 5)), ("abcd".into(), "ef".into()), "scrollback {scrollback}, line {i}");
+            assert!(g.line_wrapped(g.lines_pushed + 4) && !g.line_wrapped(g.lines_pushed + 3));
+        }
+        assert_eq!(g.history, scrollback);
+        assert_eq!(screen(&g)[..4], ["17", "18", "19", ""]);
+        let link = g.find_hyperlink_at(4, 0, None).expect("link below the region");
+        assert_eq!((link.url.as_str(), link.spans.len()), ("https://a.test", 2));
+        g.scroll_display(9);
+        assert_eq!(line(&g, 0), format!("{}", 17 - scrollback));
+    }
 }
 
 #[test]
@@ -2730,6 +2937,44 @@ fn full_reset_empties_scrollback_instead_of_blanking_it() {
     assert_eq!(g.display_offset, 0, "nothing to scroll back to after RIS");
 }
 
+/// The lock is held while output is parsed: a flood of clears must not give
+/// the same pages back to the system each time.
+#[test]
+fn repeated_scrollback_clears_release_its_pages_once() {
+    for clear in ["\x1b[3J", "\x1bc", "\n\x1b[3J"] {
+        for batched in [false, true] {
+            let feed = |g: &mut Grid, s: &str| if batched { feed_fast(g, s.as_bytes()) } else { feed(g, s) };
+            let mut g = Grid::new(80, 24);
+            let output = "line\r\n".repeat(3000);
+            feed(&mut g, &output);
+            feed(&mut g, &clear.repeat(200));
+            assert_eq!(g.page_releases, 1, "{clear:?}");
+            assert!(g.history <= 1);
+            // As much output again is worth another release.
+            feed(&mut g, &output);
+            feed(&mut g, &clear.repeat(2));
+            assert_eq!(g.page_releases, 2, "{clear:?}");
+            // A resize lays the rows out anew.
+            g.resize(70, 24);
+            feed(&mut g, clear);
+            assert_eq!(g.page_releases, 3, "{clear:?} after a resize");
+        }
+    }
+}
+
+/// A reset leaves no text, so it need not look for links in the scrollback.
+#[test]
+fn a_reset_reads_no_scrollback() {
+    let mut g = Grid::new(80, 24);
+    let link = "\x1b]8;;https://a.test\x1b\\link\x1b]8;;\x1b\\\r\n";
+    feed(&mut g, &link.repeat(3000));
+    let ((), cost) = crate::test_cost::measure(|| feed(&mut g, "\x1bc"));
+    assert!(cost <= 24 * 80, "{cost} cells read");
+    assert_eq!(g.extras.len(), 1);
+    let ((), cost) = crate::test_cost::measure(|| feed(&mut g, &"\x1bc".repeat(100)));
+    assert_eq!(cost, 0, "there is nothing left to look for");
+}
+
 #[test]
 fn clear_screen_and_history_trims_extras() {
     let mut g = Grid::new(20, 5);
@@ -2863,6 +3108,21 @@ fn unclosed_apc_stream_cleans_up_on_reset_and_clear() {
     assert!(g.apc_start.is_none());
 }
 
+/// The chunks of an image upload that stopped between two of them are freed by
+/// Cmd+K and by a reset, and what comes after is not taken for its rest.
+#[test]
+fn an_unfinished_image_upload_is_freed_on_reset_and_clear() {
+    for (name, clear) in [("clear", Grid::clear_screen_and_history as fn(&mut Grid)), ("reset", |g| feed(g, "\x1bc"))] {
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, "\x1b_Ga=T,i=7,f=24,s=1,v=1,m=1;/w\x1b\\");
+        assert!(g.graphics.age_transfer(std::time::Duration::ZERO), "{name}: upload in progress");
+        clear(&mut g);
+        assert!(!g.graphics.age_transfer(std::time::Duration::ZERO), "{name}: its chunks are kept");
+        feed(&mut g, "\x1b_Gm=0;AA\x1b\\");
+        assert!(g.graphics.image(7).is_none() && g.graphics.placements.is_empty(), "{name}");
+    }
+}
+
 #[test]
 fn dcs_stream_cleans_up_on_reset_and_clear() {
     let mut g = Grid::new(20, 3);
@@ -2955,6 +3215,54 @@ fn alt_screen_linefeed_scroll_prunes_stale_placements() {
     g.scroll_up_in(0, 3, 1, true);
     assert!(g.graphics.placements.is_empty(), "placement pruned after scrolling off alt screen");
     assert!(g.graphics.image(id).is_none(), "auto-id image freed after placement pruned");
+}
+
+/// Images go where their text rows go when a region scrolls or lines are
+/// inserted and deleted, on either screen.
+#[test]
+fn images_follow_their_rows_in_region_scrolls_and_line_edits() {
+    // A 1x8 pixel image, four rows tall, at screen row 2 of 8. Each case: the
+    // rows left as (screen row, rows, first pixel row, pixel rows).
+    type Parts = &'static [(isize, usize, u32, u32)];
+    let cases: [(&str, &str, Parts); 10] = [
+        ("region scrolls up", "\x1b[2;7r\x1b[7;1H\n", &[(1, 4, 0, 8)]),
+        ("clipped at its top", "\x1b[2;7r\x1b[7;1H\n\n\n", &[(1, 2, 4, 4)]),
+        ("gone past its top", "\x1b[2;7r\x1b[5S", &[]),
+        ("region scrolls down", "\x1b[2;7r\x1b[2;1H\x1bM", &[(3, 4, 0, 8)]),
+        ("clipped at its bottom", "\x1b[2;7r\x1b[3T", &[(5, 2, 0, 4)]),
+        ("lines inserted above", "\x1b[1;1H\x1b[2L", &[(4, 4, 0, 8)]),
+        ("lines deleted above", "\x1b[2;1H\x1b[M", &[(1, 4, 0, 8)]),
+        ("lines inserted in it", "\x1b[4;1H\x1b[2L", &[(5, 3, 2, 6), (2, 1, 0, 2)]),
+        ("lines deleted in it", "\x1b[4;1H\x1b[M", &[(3, 2, 4, 4), (2, 1, 0, 2)]),
+        ("lines edited below", "\x1b[7;1H\x1b[L\x1b[M\x1b[7;8r\x1b[8;1H\n\x1b[7;1H\x1bM", &[(2, 4, 0, 8)]),
+    ];
+    for (name, edit, want) in cases {
+        for screen in ["", "\x1b[?1049h"] {
+            let mut g = Grid::new(10, 8);
+            feed(&mut g, &format!("{screen}\x1b[3;1H"));
+            let id = g.graphics.insert(0, 1, 8, vec![0; 32]);
+            g.place_image(id, [0; 4], 1, 4, 0, 0, true, false);
+            feed(&mut g, edit);
+            let top = g.lines_pushed as isize;
+            let parts: Vec<_> = g.graphics.placements.iter().map(|p| (p.line as isize - top, p.rows, p.src[1], p.src[3])).collect();
+            assert_eq!(parts, want, "{name} {screen:?}");
+            assert_eq!(g.graphics.image(id).is_some(), !want.is_empty(), "{name} {screen:?}: image data");
+        }
+    }
+}
+
+/// The part of an image that is in the scrollback stays there.
+#[test]
+fn line_edits_on_the_screen_leave_the_scrollback_part_of_an_image() {
+    for (edit, want) in [("\x1b[1;1H\x1b[M", [(0, 1, 4, 2), (-1, 1, 0, 2)]), ("\x1b[1;1H\x1bM", [(1, 2, 2, 4), (-1, 1, 0, 2)])] {
+        let mut g = Grid::new(10, 4);
+        let id = g.graphics.insert(0, 1, 6, vec![0; 24]);
+        g.place_image(id, [0; 4], 1, 3, 0, 0, true, false);
+        feed(&mut g, &format!("\x1b[4;1H\n{edit}"));
+        let top = g.lines_pushed as isize;
+        let parts: Vec<_> = g.graphics.placements.iter().map(|p| (p.line as isize - top, p.rows, p.src[1], p.src[3])).collect();
+        assert_eq!(parts, want, "{edit:?}");
+    }
 }
 
 #[test]
@@ -3827,7 +4135,7 @@ fn incremental_search_text_drops_rows_inside_a_wrapped_line() {
         n += 1;
     }
     let mut snapshot = g.search_text();
-    assert!(snapshot.live().0.starts_with("abcdefghi "), "the wrapped line is the oldest history");
+    assert!(snapshot.live().0.starts_with("abcdefghi日"), "the wrapped line is the oldest history");
     let mut steps = 0;
     while snapshot.live().0.starts_with(|c: char| c != 's') {
         let first = snapshot.history.expect("main screen keeps a mark").first;
@@ -3944,7 +4252,7 @@ fn image_is_freed_on_the_scroll_that_expires_its_placement() {
 
 #[test]
 fn image_is_freed_at_once_when_a_clear_or_reverse_scroll_removes_its_placement() {
-    for (name, alt, sequence) in [("delete_lines", false, "\x1b[2J"), ("scroll_alt_down", true, "\x1b[T")] {
+    for (name, alt, sequence) in [("delete_lines", false, "\x1b[2J"), ("scroll_down", true, "\x1b[T")] {
         let mut g = Grid::new(20, 5);
         if alt {
             feed(&mut g, "\x1b[?1049h");
@@ -5161,6 +5469,70 @@ fn linefeeds_over_a_history_of_placeholders_do_not_rescan_it_each_time() {
         }
         assert_eq!(g.graphics.virtuals.len(), placements as usize, "referenced placements are kept");
     }
+}
+
+/// A placeholder whose image is gone costs the scan no more than any cell: the
+/// lock is held for it, on the UI thread at each step of a resize.
+#[test]
+fn a_scan_over_placeholders_of_deleted_images_reads_each_cell_once() {
+    const HISTORY: usize = 200;
+    for live in [1, 1000] {
+        let mut g = placeholder_grid(HISTORY, &[]);
+        g.graphics.insert(0x0A_0000, 1, 1, vec![0; 4]);
+        // Another deleted image in each row.
+        feed(&mut g, &(0..HISTORY + PH_ROWS).map(|i| placeholder_line(1 + i as u32 % 250).replace("\u{10EEEE}", &"\u{10EEEE}".repeat(9))).collect::<String>());
+        let cells = (g.history + g.rows) * g.cols;
+        for pid in 0..live {
+            g.place_virtual(0x0A_0000, 1, 1, 0, pid);
+        }
+        assert_eq!(g.graphics.virtuals.len(), live as usize);
+        let compared = super::images::COLORS_COMPARED.get();
+        let ((), cost) = crate::test_cost::measure(|| g.prune_dead_virtuals());
+        assert!(cost <= cells as u64, "{live} placements: {cost} of {cells} cells read");
+        let compared = super::images::COLORS_COMPARED.get() - compared;
+        assert_eq!(compared, 0, "{live} placements: the palette is searched for each cell");
+        assert!(g.graphics.virtuals.is_empty(), "nothing shows it");
+    }
+}
+
+/// The scan keeps exactly the placements that `placeholder_ids`, which finds
+/// the image to draw, returns for some cell.
+#[test]
+fn a_scan_keeps_the_placements_that_some_placeholder_shows() {
+    let mut r = crate::test_rng::Rng::new(0x5CA_0214);
+    // Ids below 256 are also reached by a palette color; 0x0100_0005 needs its
+    // high byte. 0xCD0000 is the color of index 1 set below, and 9 shares it.
+    const IDS: [u32; 7] = [1, 5, 9, 200, 0x0100_0005, 0xCD_0000, 0x0212_3456];
+    let mut kept = 0;
+    for round in 0..crate::test_rng::rounds(300) {
+        let mut g = Grid::new(10, PH_ROWS);
+        feed(&mut g, "\x1b]4;1;#cd0000;9;#cd0000\x07");
+        for _ in 0..1 + r.below(6) {
+            let id = *r.pick(&IDS);
+            if g.graphics.image(id).is_none() {
+                g.graphics.insert(id, 1, 1, vec![0; 4]);
+            }
+            g.place_virtual(id, 1, 1, 0, r.below(3) as u32);
+        }
+        for i in 0..r.below(12) {
+            let id = *r.pick(&IDS);
+            let msb = char::from_u32(crate::terminal::graphics::PLACEHOLDER_DIACRITICS[(id >> 24) as usize]).unwrap();
+            let color = match id & 0xFF_FFFF {
+                low @ 0..=255 if r.below(2) == 0 => format!("38;5;{low}"),
+                low => format!("38;2;{};{};{}", low >> 16, low >> 8 & 0xFF, low & 0xFF),
+            };
+            let under = ["59", "58;2;0;0;1", "58;2;0;0;2"][r.below(3)];
+            let marks = if id >> 24 == 0 && r.below(2) == 0 { String::new() } else { format!("\u{305}\u{305}{msb}") };
+            feed(&mut g, &format!("\x1b[{color};{under}m\u{10EEEE}{marks}\x1b[0m{}", ["", "\r\n", "\x1b[m\u{10EEEE}"][i % 3]));
+        }
+        let shown: Vec<(u32, u32)> = g.cells.iter().filter(|c| c.codepoint & PH_FLAG != 0).filter_map(|c| g.placeholder_ids(c)).collect();
+        let mut want = g.graphics.virtuals.clone();
+        want.retain(|v| shown.iter().any(|&(id, pid)| id == v.image_id && (pid == v.placement_id || pid == 0 || v.placement_id == 0)));
+        g.prune_dead_virtuals();
+        assert_eq!(g.graphics.virtuals, want, "round {round}, shown {shown:x?}");
+        kept += want.len();
+    }
+    assert!(kept > 0);
 }
 
 #[test]

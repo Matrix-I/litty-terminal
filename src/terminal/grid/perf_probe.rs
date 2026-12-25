@@ -82,6 +82,17 @@ fn region_scroll() -> String {
     s
 }
 
+/// The same with a region that starts at the first row, as `apt` sets it to
+/// keep its progress bar.
+fn status_line_scroll() -> String {
+    let mut s = String::from("\x1b[1;49r\x1b[49;1H");
+    for i in 0..5_000 {
+        let _ = write!(s, "region line {i} lorem ipsum dolor sit amet\r\n");
+    }
+    s.push_str("\x1b[r");
+    s
+}
+
 fn alt_redraw() -> String {
     let bar = "=".repeat(120);
     let mut s = String::from("\x1b[?1049h");
@@ -145,12 +156,13 @@ fn osc8_ls() -> String {
 #[test]
 #[ignore = "release-mode performance probe; run explicitly for refactor gates"]
 fn grid_throughput_probe() {
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         ("ascii_scroll", ascii_scroll),
         ("sgr_log", sgr_log),
         ("unicode_mixed", unicode_mixed),
         ("emoji_clusters", emoji_clusters),
         ("region_scroll", region_scroll),
+        ("status_line_scroll", status_line_scroll),
         ("alt_redraw", alt_redraw),
         ("alt_scroll", alt_scroll),
         ("vietnamese", vietnamese),
@@ -211,5 +223,85 @@ fn resize_probe() {
             std::hint::black_box(&grid);
         }
         println!("RESIZE_PROBE {name} {best:.4}");
+    }
+}
+
+/// How long the grid lock is held for input that makes the grid read or free
+/// its whole scrollback. Prints `LOCK_PROBE <case> <ms>`, per 8 KB of input
+/// where there is input (best of `RUNS`):
+/// `cargo test --release grid::perf_probe::lock_time -- --ignored --nocapture`
+#[test]
+#[ignore = "release-mode performance probe; run explicitly for refactor gates"]
+fn lock_time() {
+    const COLS: usize = 80;
+    let run = |g: &mut Grid, data: &str| {
+        let mut parser = vte::Parser::new();
+        let mut off = 0;
+        while off < data.len() {
+            off += g.feed_bytes(&mut parser, &data.as_bytes()[off..]);
+        }
+    };
+    // As many 8 KB as it takes, so that the first pass over a full scrollback
+    // does not decide the result.
+    let flood = |unit: &dyn Fn(usize) -> String| {
+        let mut out = String::new();
+        let mut i = 0;
+        while out.len() < 8 * 8192 {
+            out.push_str(&unit(i));
+            i += 1;
+        }
+        out
+    };
+    let text = format!("{}\r\n", "x".repeat(COLS - 1)).repeat(12_000);
+    let old_link = |i: usize| format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n");
+    // One slot short of full: each new link below overwrites the one before,
+    // so there is always exactly one slot to find.
+    let full_table = format!("{text}{}{}", (0..254).map(old_link).collect::<String>(), "y\r\n".repeat(100));
+    // The same with a link on every line, so that each line pushed out of the
+    // scrollback frees one.
+    let spread = format!("{text}{}", (0..12_000).map(old_link).collect::<String>());
+    let cases: [(&str, &str, String); 6] = [
+        ("full reset", &text, flood(&|_| "\x1bc".into())),
+        ("clear scrollback", &text, flood(&|_| "\x1b[3J".into())),
+        ("line and clear scrollback", &text, flood(&|_| "\n\x1b[3J".into())),
+        ("new links, full table", &full_table, flood(&|i| format!("\x1b[H\x1b]8;;http://n/{i}\x1b\\x\x1b]8;;\x1b\\"))),
+        ("new link per line", &spread, flood(&|i| format!("\x1b]8;;http://n/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"))),
+        ("new underline colors", &full_table, flood(&|i| format!("\x1b[H\x1b[4;58;2;{};{};7mx", i / 256 % 256, i % 256))),
+    ];
+    for (name, before, data) in cases {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let mut g = Grid::new(COLS, 24);
+            run(&mut g, before);
+            let start = Instant::now();
+            run(&mut g, &data);
+            best = best.min(start.elapsed().as_secs_f64() * 1e3 / (data.len() as f64 / 8192.0));
+            std::hint::black_box(&g);
+        }
+        println!("LOCK_PROBE {name:<28} {best:8.3} ms");
+    }
+    // A scrollback of placeholders whose images are gone, one image still there.
+    for (name, distinct) in [("one dead image", 1usize), ("a dead image per cell", usize::MAX)] {
+        let mut g = Grid::new(COLS, 24);
+        let mut line = String::new();
+        for i in 0..12_000 * (COLS - 1) {
+            let id = 0x01_0000 + i.min(distinct - 1) % 0xFE_0000;
+            line.push_str(&format!("\x1b[38;2;{};{};{}m\u{10EEEE}", id >> 16, id >> 8 & 0xFF, id & 0xFF));
+            if i % (COLS - 1) == COLS - 2 {
+                line.push_str("\r\n");
+                run(&mut g, &line);
+                line.clear();
+            }
+        }
+        g.graphics.insert(7, 1, 1, vec![0; 4]);
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            g.place_virtual(7, 1, 1, 0, 0);
+            let start = Instant::now();
+            g.prune_dead_virtuals();
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            assert!(g.graphics.virtuals.is_empty());
+        }
+        println!("LOCK_PROBE {name:<28} {best:8.3} ms");
     }
 }

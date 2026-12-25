@@ -9,6 +9,11 @@ use super::*;
 /// `extras_witness` value for a slot no scan has seen in a cell.
 pub(super) const NO_WITNESS: u32 = u32::MAX;
 
+/// Scrollback cells a scan for unused extras may read for each new extra asked
+/// for. Slots freed since the last scan wait until enough were asked for, and
+/// are then found together.
+const SCAN_CELLS_PER_EXTRA: usize = 4096;
+
 /// URI schemes Litty opens, from OSC 8 links and from plain text.
 const LINK_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "mailto"];
 /// How a link in plain text starts: one of `LINK_SCHEMES` and its separator.
@@ -216,6 +221,7 @@ impl Grid {
         if self.extras.len() <= u8::MAX as usize {
             return Some(self.extras.len());
         }
+        self.extras_scan_debt = self.extras_scan_debt.saturating_sub(SCAN_CELLS_PER_EXTRA);
         match self.extras.iter().skip(1).position(Option::is_none) {
             Some(i) => Some(i + 1),
             None if self.extras_full && !self.extras_dirty => None,
@@ -225,8 +231,26 @@ impl Grid {
                 self.extras_dirty = false;
                 None
             }
-            None => self.collect_extras(),
+            None => self.reclaim_extra_slot(),
         }
+    }
+
+    /// Look for unused slots, first among the extras made since the lines now
+    /// on screen were pushed: older rows cannot use those. The rest of the
+    /// scrollback is only read once the new extras asked for and the lines
+    /// pushed since the last time make up for it.
+    fn reclaim_extra_slot(&mut self) -> Option<usize> {
+        let recent = self.lines_pushed.saturating_sub(self.rows);
+        if recent > self.first_line() {
+            if let Some(slot) = self.scan_extras(recent) {
+                return Some(slot);
+            }
+            let pushed = (self.lines_pushed - self.extras_scanned_at) * self.cols;
+            if self.extras_scan_debt > pushed {
+                return None;
+            }
+        }
+        self.collect_extras()
     }
 
     fn store_extra(&mut self, slot: usize, hash: u32, extra: CellExtra) -> u8 {
@@ -236,6 +260,7 @@ impl Grid {
             self.extras[slot] = Some(extra);
         }
         self.extras_hash[slot] = hash;
+        self.extras_since[slot] = self.lines_pushed;
         slot as u8
     }
 
@@ -273,14 +298,40 @@ impl Grid {
         {
             self.extras_full_scans += 1;
         }
-        let mut used = [false; 256];
-        let mut used_count = 0usize;
+        self.extras_scan_debt = self.history.saturating_sub(self.rows) * self.cols;
+        self.extras_scanned_at = self.lines_pushed;
+        let free = self.scan_extras(self.first_line());
+        self.extras_dirty = false;
+        self.extras_full = free.is_none();
+        free
+    }
+
+    /// Free the slots made since absolute line `from` was the first on screen
+    /// that no cell or saved pen refers to; returns the first free slot. Reads
+    /// the rows from `from` on: all of them for the first line there is.
+    fn scan_extras(&mut self, from: usize) -> Option<usize> {
+        const SLOTS: usize = u8::MAX as usize;
         let c = self.cols;
+        let from = from.max(self.first_line());
+        let skipped = from - self.first_line();
+        // Older slots are taken as used, unless every row is read.
+        let mut used = [false; 256];
+        if skipped > 0 {
+            for (used, &since) in used.iter_mut().zip(&self.extras_since).skip(1) {
+                *used = since < from;
+            }
+        }
+        let mut used_count = used.iter().filter(|&&u| u).count();
+        if used_count >= SLOTS {
+            return None;
+        }
         if c > 0 && self.cap > 0 {
             let (start_row, active_rows) = self.live_ring_rows();
             // Newest rows first: the cell recorded for each slot is then the one
             // that stays in the scrollback longest.
-            for k in (0..active_rows).rev() {
+            for k in (skipped..active_rows).rev() {
+                #[cfg(test)]
+                crate::test_cost::charge(c);
                 let row_start = (start_row + k) % self.cap * c;
                 for (i, cell) in self.cells[row_start..row_start + c].iter().enumerate() {
                     if ((cell.fg & FG_EXTRA) | (cell.bg & BG_EXTRA)) == 0 {
@@ -291,57 +342,40 @@ impl Grid {
                         used[extra] = true;
                         used_count += 1;
                         self.extras_witness[extra] = u32::try_from(row_start + i).unwrap_or(NO_WITNESS);
-                        if used_count >= 255 {
-                            self.extras_full = true;
-                            self.extras_dirty = false;
+                        if used_count >= SLOTS {
                             return None;
                         }
                     }
                 }
             }
         }
-
-        for cell in &self.alt {
-            if ((cell.fg & FG_EXTRA) | (cell.bg & BG_EXTRA)) != 0 {
-                let extra = cell.extra() as usize;
-                if extra != 0 && !used[extra] {
-                    used[extra] = true;
-                    used_count += 1;
-                    if used_count >= 255 {
-                        self.extras_full = true;
-                        self.extras_dirty = false;
-                        return None;
-                    }
-                }
-            }
-        }
-        for c in [&self.cur, &self.saved, &self.saved_main] {
-            let extra = c.pen.extra as usize;
+        #[cfg(test)]
+        crate::test_cost::charge(self.alt.len());
+        let pens = [&self.cur, &self.saved, &self.saved_main].map(|c| c.pen.extra);
+        for extra in self.alt.iter().map(Cell::extra).chain(pens) {
+            let extra = extra as usize;
             if extra != 0 && !used[extra] {
                 used[extra] = true;
                 used_count += 1;
-                if used_count >= 255 {
-                    self.extras_full = true;
-                    self.extras_dirty = false;
+                if used_count >= SLOTS {
                     return None;
                 }
             }
         }
-
         for (slot, &is_used) in self.extras.iter_mut().zip(used.iter()).skip(1) {
             if !is_used {
                 *slot = None;
             }
         }
-        self.extras_dirty = false;
-        let free = self.extras.iter().skip(1).position(Option::is_none).map(|i| i + 1);
-        self.extras_full = free.is_none();
-        free
+        self.extras.iter().skip(1).position(Option::is_none).map(|i| i + 1)
     }
 
     /// Reclaim unused extra slots and shrink trailing empty entries.
     pub(super) fn trim_extras(&mut self) {
-        self.collect_extras();
+        // An empty table needs no scan.
+        if self.extras.len() > 1 {
+            self.collect_extras();
+        }
         while self.extras.len() > 1 && self.extras.last().is_some_and(Option::is_none) {
             self.extras.pop();
         }

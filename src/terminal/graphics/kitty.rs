@@ -190,20 +190,37 @@ impl Store {
         self.pending = None;
     }
 
+    /// Forget a chunked transmission whose sender stopped sending. Returns how
+    /// long one still in progress may wait for its next chunk.
+    pub(crate) fn expire_transfer(&mut self, now: Instant) -> Option<Duration> {
+        const CHUNKED_TIMEOUT: Duration = Duration::from_secs(5);
+        let (_, _, last_active) = self.pending.as_ref()?;
+        let left = CHUNKED_TIMEOUT.saturating_sub(now.duration_since(*last_active));
+        if left.is_zero() {
+            self.pending = None;
+            return None;
+        }
+        Some(left)
+    }
+
+    /// Whether a chunked transmission is in progress; `age` makes it older.
+    #[cfg(test)]
+    pub(crate) fn age_transfer(&mut self, age: Duration) -> bool {
+        if let Some((_, _, last_active)) = &mut self.pending {
+            *last_active -= age;
+        }
+        self.pending.is_some()
+    }
+
     /// Assemble chunks and check the command under the grid lock; the returned
     /// job runs without it.
     /// `alt`: the alternate screen is active (scopes deletions).
     pub(crate) fn prepare_kitty(&mut self, cmd: KittyCommand, payload: &[u8], alt: bool) -> KittyPreparation {
-        // Abandoned chunked transmission timeout: free buffers if sender stalled > 5s.
-        const CHUNKED_TIMEOUT: Duration = Duration::from_secs(5);
         let now = Instant::now();
-        if let Some((_, _, last_active)) = self.pending
-            && now.duration_since(last_active) > CHUNKED_TIMEOUT {
-                self.pending = None;
-            }
+        self.expire_transfer(now);
 
         // Chunked transmissions: collect until `m=0`; only the first chunk has the keys.
-        let (cmd, data) = match self.pending.take() {
+        let (mut cmd, data) = match self.pending.take() {
             Some((first, mut data, _)) if matches!(first.action, b't' | b'T' | b'q' | b'f') => {
                 data.extend_from_slice(payload);
                 if data.len() > STORE_LIMIT {
@@ -224,6 +241,9 @@ impl Store {
             }
             _ => (cmd, payload.to_vec()),
         };
+        if cmd.id == 0 && matches!(cmd.action, b'p' | b'f' | b'c' | b'a') {
+            cmd.id = self.id_of_number(cmd.number);
+        }
         let work = match cmd.action {
             b't' | b'T' | b'q' => Ok(KittyWork::Decode(data)),
             b'f' => self.prepare_frame(&cmd).map(|base| KittyWork::Frame(data, base)),
@@ -239,6 +259,12 @@ impl Store {
         }
     }
 
+    /// The newest image sent with `I=number`, or 0, which no image has.
+    fn id_of_number(&self, number: u32) -> u32 {
+        let has_number = |id: &&u32| number != 0 && self.images.get(id).is_some_and(|img| img.number == number);
+        self.order.iter().rev().find(has_number).copied().unwrap_or(0)
+    }
+
     /// Store what a [`KittyJob`] made, under the grid lock.
     pub(crate) fn finish_kitty(&mut self, cmd: KittyCommand, result: KittyResult, alt: bool) -> (KittyOutcome, Option<String>) {
         match result {
@@ -249,6 +275,7 @@ impl Store {
                 let id = self.insert(cmd.id, w, h, rgba);
                 if let Some(img) = self.images.get_mut(&id) {
                     img.alt = alt;
+                    img.number = cmd.number;
                 }
                 let out = if cmd.action == b'T' { KittyOutcome::Place { id } } else { KittyOutcome::None };
                 let mut reply_cmd = cmd;

@@ -326,12 +326,9 @@ impl Grid {
         self.selected_text().unwrap_or_default()
     }
 
-    /// A wide glyph at the next row can leave an unused final cell before wrapping.
+    /// Whether a wide glyph that did not fit left this cell empty and wrapped.
     pub(super) fn is_wide_wrap_padding(&self, line: usize, col: usize) -> bool {
-        col + 1 == self.cols
-            && self.line_wrapped(line)
-            && self.line_cells(line).is_some_and(|cells| cells[col].codepoint == 0)
-            && self.line_cells(line + 1).is_some_and(|cells| is_wide_cp(cells[0].codepoint))
+        col + 1 == self.cols && self.line_wrapped(line) && self.line_cells(line).is_some_and(|cells| cells[col].is_wrap_filler())
     }
 
     /// Absolute bounds of the token at `(row, col)`, across soft wraps only.
@@ -540,7 +537,7 @@ impl Grid {
         let mut skip_next = false;
         let mut ascii_run = false;
         let wrapped = self.line_wrapped(l);
-        let end = if wrapped { cells.len() } else {
+        let end = if wrapped { cells.len() - usize::from(self.is_wide_wrap_padding(l, cells.len() - 1)) } else {
             cells.iter().rposition(|cell| !Self::is_blank(cell.codepoint)).map_or(0, |col| col + 1)
         };
         for (col, cell) in cells[..end].iter().enumerate() {
@@ -677,7 +674,7 @@ impl Grid {
             rows.push((row_start, l));
             let mut skip_next = false;
             for (col, cell) in cells.iter().enumerate() {
-                if std::mem::take(&mut skip_next) { continue; }
+                if std::mem::take(&mut skip_next) || self.is_wide_wrap_padding(l, col) { continue; }
                 skip_next = is_wide_cp(cell.codepoint);
                 let width = if skip_next { 2 } else { 1 };
                 columns.push((text.len(), col, width));
