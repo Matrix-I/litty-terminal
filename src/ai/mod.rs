@@ -67,8 +67,8 @@ pub struct PaneState {
     pub result: Option<Outcome>,
     pub status: String,
     pub prompt_epoch: u64,
-    /// Rows of the erased prompt above the cursor; the answer is padded by this
-    /// many rows so the shell's prompt repaint lands below it.
+    /// Rows of the prompt above the cursor that its repaint takes back; the
+    /// answer is padded by this many rows so the repaint lands below it.
     pub prompt_rows: usize,
     /// When the request began waiting for the shell's next prompt.
     pub waiting_since: Option<std::time::Instant>,
@@ -1370,6 +1370,24 @@ mod integration_tests {
         ])
     }
 
+    fn reply(text: &str) -> Json {
+        json::obj([("role", "assistant".into()), ("content", text.into())])
+    }
+
+    fn tool_input(command: &str) -> Json {
+        let input = json::obj([("command", command.into())]);
+        let block = json::obj([("type", "tool_use".into()), ("input", input)]);
+        json::obj([("role", "assistant".into()), ("content", Json::Arr(vec![block]))])
+    }
+
+    /// A reply, an input object and the arguments of a tool call that hold `text` as the live
+    /// turn left it, with both ways to write a line break in the arguments.
+    fn redacted_live(text: &str) -> [Json; 4] {
+        let live = redact::redact(text).0;
+        let arguments = json::obj([("command", (&*live).into())]).encode();
+        [reply(&live), tool_input(&live), tool_call(&arguments), tool_call(&arguments.replace(r"\u000a", r"\n"))]
+    }
+
     #[test]
     fn compaction_keeps_the_commands_after_a_secret_in_tool_arguments() {
         for quote in ["'", r#"\""#, r#"\\\""#] {
@@ -1465,6 +1483,84 @@ mod integration_tests {
                 let first = &sent[..sent.find("turn 0").unwrap()];
                 assert!(!first.contains("FAKE") && first.contains("ls end"), "{command}: {first}");
             }
+        }
+    }
+
+    #[test]
+    fn compaction_removes_the_value_of_a_name_in_backticks() {
+        for text in [
+            "- `API_TOKEN`: FAKE1234\nls end",
+            "`tokens`:\n`password`: `FAKE one`\nls end",
+            "`password` = 'FAKE one'\nls end",
+            "`password`: FAKEhorse\nls end",
+            "Secrets:\n\n- `API_TOKEN`: FAKE1234\n- `DB_TOKEN`: `FAKE one`\nls end",
+            "## API tokens:\n`API_TOKEN`: FAKE1234\n`DB_TOKEN`: `FAKE one`\nls end",
+            "**Secrets:**\n\n`API_TOKEN` = FAKE1234\n`DB_TOKEN` = 'FAKE one'\nls end",
+            "Secrets:\n\n`API_TOKEN`: `FAKE one`\nls end",
+            "Secrets:\n\n- `API_TOKEN:` FAKE1234\n- `DB_TOKEN:` `FAKE one`\nls end",
+            // A value that looks like a name.
+            "Secrets:\n**API_TOKEN**: `FAKE8xTokenQ9==`\n ls end",
+            "Secrets:\n\n**API key**: `FAKE8xTokenQ9==`\n ls end",
+            "Secrets:\n**API_TOKEN**: `FAKE-token-1=`\n ls end",
+            "Secrets:\n**API_TOKEN**: `FAKE-token-1:`\n ls end",
+            "Secrets:\n\n**API_TOKEN:** `FAKE one FAKEmysecret=`\n ls end",
+            "**password**: `FAKE8xTokenQ9==`\n`tokens`: `FAKE6x`\n ls end",
+        ] {
+            let arguments = json::obj([("command", text.into())]).encode();
+            for message in [
+                reply(text),
+                tool_input(text),
+                tool_call(&arguments),
+                tool_call(&arguments.replace(r"\u000a", r"\n")),
+            ] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains("ls end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// Only the forms that the app has: `redact_replay` cleans a reply before it is stored, so
+    /// the arguments of a tool call are redacted once already. As they came, some of these would
+    /// be sent, mostly since the value of the first line then reaches to the one below it.
+    #[test]
+    fn compaction_removes_values_from_messages_that_were_redacted_live() {
+        for text in [
+            // The assignment takes the end of the first code span with it.
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  access key: `FAKE5horse`\nls end",
+            "Secrets:\n  `API key`: `export TOKEN=FAKE1234`\n  **password**: `FAKE5horse`\nls end",
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  **API key:** `FAKE5horse`\nls end",
+            "Secrets:\n  `API_TOKEN`: `export TOKEN=FAKE1234`\n  \"API key\": `FAKE5horse`\nls end",
+            "Secrets:\n  **API key**: `export TOKEN=FAKE`\n  **password**: `FAKE5horse`\nls end",
+            // A value that looks like a name.
+            "Secrets:\naccess key: `FAKEmysecret123=`\n ls end",
+            "Secrets:\ntoken: str = `FAKE8xTokenQ9=`\n ls end",
+            "Secrets:\nsetenv(\"token\", `FAKE8xTokenQ9=`)\n ls end",
+            "**`password`**: FAKEmysecret123=\nls end",
+            "Secrets:\n**API_TOKEN**: `X-Auth-Token:`, _password:_ `FAKEhorse5`\nls end",
+            "Secrets:\n**API_TOKEN**: `DB_PASSWORD=`, **password:** \"`FAKEhorse5`\"\nls end",
+            "Secrets:\n**API_TOKEN**: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`\nls end",
+            "Secrets:\n`API_TOKEN`: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`\nls end",
+            "Secrets:\n**API_TOKEN**: `FAKE8xTokenQ9=`, password: str = `FAKE5horse`\nls end",
+        ] {
+            let live = redact::redact(text).0;
+            assert!(!live.contains("FAKE") && live.contains("ls end"), "{text}: {live}");
+            for message in [reply(text), tool_input(text)].into_iter().chain(redacted_live(text)) {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains("ls end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// The name below the first one stays readable, so that its value goes with the next form.
+    /// The live turn sends that value, since no blank stands before it.
+    #[test]
+    fn compaction_does_not_hide_a_name_below_a_name_in_backticks() {
+        for message in redacted_live("`tokens`:\n**password**:\n\n`API_TOKEN`=`FAKE`\nls end") {
+            let sent = compacted_text(message);
+            let first = &sent[..sent.find("turn 0").unwrap()];
+            assert!(!first.contains("FAKE") && first.contains("**password**") && first.contains("ls end"), "{first}");
         }
     }
 
