@@ -705,21 +705,45 @@ fn replace_all(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
     if spans.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(text.len());
-    let mut last_copy = 0;
     let mut hits = 0;
-    for &(start, end, name) in spans {
-        out.push_str(&text[last_copy..start]);
+    let out = replace_spans(text, spans, |out, (start, end, name)| {
         if name.is_some_and(|name| is_code_value(text, name, start, end)) {
-            push_code_marker(&mut out, &text[start..end]);
+            push_code_marker(out, &text[start..end]);
         } else {
             out.push_str(value_marker(&text[start..end]));
             hits += 1;
         }
+    });
+    Some((out, hits))
+}
+
+/// `text` with what `push_marker` adds for each of `spans` in its place.
+fn replace_spans(text: &str, spans: &[Replacement], mut push_marker: impl FnMut(&mut String, Replacement)) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_copy = 0;
+    for &(start, end, name) in spans {
+        let (start, end) = whole_chars(text, start, end);
+        debug_assert!(start >= last_copy, "the ranges of a rule overlap or are not in order");
+        let start = start.max(last_copy);
+        let end = end.max(start);
+        out.push_str(&text[last_copy..start]);
+        push_marker(&mut out, (start, end, name));
         last_copy = end;
     }
     out.push_str(&text[last_copy..]);
-    Some((out, hits))
+    out
+}
+
+/// `start..end`, which a rule has computed, or the whole characters around it. A fault in a rule
+/// must neither end the app, as a slice inside a character does, nor show a secret.
+fn whole_chars(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let range = widened(text, start, end);
+    debug_assert_eq!(range, (start, end), "a rule returned a range that is not whole characters");
+    range
+}
+
+fn widened(text: &str, start: usize, end: usize) -> (usize, usize) {
+    (text.floor_char_boundary(start.min(end)), text.ceil_char_boundary(start.max(end)))
 }
 
 /// Stands for a bare value that is ordinary code while the rules run: to them it is a
@@ -993,15 +1017,13 @@ fn redact_members(text: &str, original: &str) -> Option<(String, usize)> {
 
 /// `text` with a marker for each of `spans`, which rules 9 to 12 found, and how many they are.
 fn replace_late(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
-    let mut out = String::with_capacity(text.len());
-    let mut last_copy = 0;
-    for &(start, end, _) in spans {
-        out.push_str(&text[last_copy..start]);
-        out.push_str(if holds_key_line(&text[start..end]) { LONG_MARKER } else { SECRET_MARKER });
-        last_copy = end;
+    if spans.is_empty() {
+        return None;
     }
-    out.push_str(&text[last_copy..]);
-    (!spans.is_empty()).then_some((out, spans.len()))
+    let out = replace_spans(text, spans, |out, (start, end, _)| {
+        out.push_str(if holds_key_line(&text[start..end]) { LONG_MARKER } else { SECRET_MARKER });
+    });
+    Some((out, spans.len()))
 }
 
 /// Stands for the name of a member that says nothing about its value.
@@ -1645,8 +1667,14 @@ fn redact_forms(text: &str, forms: &[FormFinder]) -> Option<(String, usize)> {
 }
 
 fn add_secret(text: &str, spans: &mut Vec<Replacement>, start: usize, end: usize) {
+    add_secret_if(text, spans, (start, end), |_| true);
+}
+
+/// Adds `start..end` unless it is too short, replaced already or no secret for `is_secret`.
+fn add_secret_if(text: &str, spans: &mut Vec<Replacement>, (start, end): (usize, usize), is_secret: impl Fn(&str) -> bool) {
+    let (start, end) = whole_chars(text, start, end);
     let value = &text[start..end];
-    if !is_replaced(value) && value.chars().nth(MIN_SECRET_CHARS - 1).is_some() {
+    if is_secret(value) && !is_replaced(value) && value.chars().nth(MIN_SECRET_CHARS - 1).is_some() {
         spans.push((start, end, None));
     }
 }
@@ -2340,12 +2368,23 @@ fn ends_word(bytes: &[u8], at: usize) -> bool {
 fn unquoted(bytes: &[u8], word: &Word) -> (usize, usize, bool) {
     let Some((q, open)) = word.quote else { return (word.start, word.end, false) };
     let start = word.start + open;
-    let is_closed = word.end >= start + open && bytes[word.end - 1] == q;
-    (start, if is_closed { word.end - open } else { word.end }, q == b'\'')
+    (start, closing_start(bytes, start, word.end, (q, open)).unwrap_or(word.end), q == b'\'')
 }
 
-/// The password in `user:password` at `start..end`, unless it is a variable or stands for one.
-fn password_of_pair(text: &str, start: usize, end: usize, mut is_single: bool) -> Option<(usize, usize)> {
+/// Where the quote `q` at the end of `start..end` starts, if there is one. Behind an opening `\"`
+/// (`open` is 2) that can be a bare `"`: a tool cut off the command, and the string around it ends.
+fn closing_start(bytes: &[u8], start: usize, end: usize, (q, open): (u8, usize)) -> Option<usize> {
+    let body = bytes[start..end].strip_suffix(&[q])?;
+    let backslashes = body.iter().rev().take_while(|&&b| b == b'\\').count();
+    #[cfg(test)]
+    crate::test_cost::charge(backslashes);
+    // In `"` two of them are one that is escaped itself.
+    let is_escaped = open == 2 && if q == b'"' { backslashes % 2 == 1 } else { backslashes > 0 };
+    Some(end - if is_escaped { 2 } else { 1 })
+}
+
+/// The password in `user:password` at `start..end`, and whether it is in single quotes.
+fn password_of_pair(text: &str, start: usize, end: usize, mut is_single: bool) -> Option<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut at = start;
@@ -2368,11 +2407,14 @@ fn password_of_pair(text: &str, start: usize, end: usize, mut is_single: bool) -
     let (mut start, mut end) = (colon + 1, end);
     // `user:"password"`
     let open = opening_quote_len(&bytes[start..end]);
-    if open > 0 && end - start >= 2 * open && bytes[end - 1] == bytes[start + open - 1] {
-        is_single = bytes[end - 1] == b'\'';
-        (start, end) = (start + open, end - open);
+    if open > 0 {
+        let q = bytes[start + open - 1];
+        if let Some(close) = closing_start(bytes, start + open, end, (q, open)) {
+            is_single = q == b'\'';
+            (start, end) = (start + open, close);
+        }
     }
-    is_password(&text[start..end], is_single).then_some((start, end))
+    Some((start, end, is_single))
 }
 
 /// Whether the argument of an option is a password itself: no variable, and nothing that
@@ -2443,8 +2485,8 @@ fn curl_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize 
             // The argument can have quotes of its own: `--user="a:b"`, `-u'a:b'`.
             let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
             let (from, to, is_single_inside) = unquoted(bytes, &inner);
-            if let Some((start, end)) = password_of_pair(text, from, to, is_single || is_single_inside) {
-                add_secret(text, spans, start, end);
+            if let Some((start, end, is_single)) = password_of_pair(text, from, to, is_single || is_single_inside) {
+                add_secret_if(text, spans, (start, end), |value| is_password(value, is_single));
             }
         }
         if closer.is_some() && bytes.get(word.end).copied() == closer {
@@ -2509,8 +2551,8 @@ fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usi
         if option == b'p' {
             let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
             let (from, to, is_single_inside) = unquoted(bytes, &inner);
-            if from < to && is_password(&text[from..to], is_single || is_single_inside) {
-                add_secret(text, spans, from, to);
+            if from < to {
+                add_secret_if(text, spans, (from, to), |value| is_password(value, is_single || is_single_inside));
             }
         }
     }
@@ -6649,6 +6691,33 @@ mod tests {
         check_kept(&[&hf[..36], &sg[..68], &format!("{sg}a"), &format!("{hf}_x"), &format!("M{sg}"), "hf_hub_download(repo_id)", "SG.example.com"]);
     }
 
+    /// A tool cuts off a command in JSON, so the `"` at the end closes the string around it and not
+    /// the `\"` before the password. That one stays, but no character before it.
+    #[test]
+    fn a_bare_quote_does_not_close_an_escaped_one() {
+        check_forms(&[
+            (r#""cmd": "curl -u \"admin:FAKEhors…""#, r#""cmd": "curl -u \"admin:<S>""#),
+            ("{\n  \"cmd\": \"curl -u \\\"admin:FAKEhors…\"\n}", "{\n  \"cmd\": \"curl -u \\\"admin:<S>\"\n}"),
+            (r#""cmd": "sshpass -p \"FAKEhors…""#, r#""cmd": "sshpass -p \"<S>""#),
+            (r#""cmd": "sshpass -p\"FAKEhors…""#, r#""cmd": "sshpass -p<S>""#),
+            (r#"curl -u \"user:FAKEé""#, r#"curl -u \"user:<S>""#),
+            (r#"curl -u admin:\"FAé"é""#, r#"curl -u admin:\"<S>""#),
+            (r#"curl --user=\"user:FAKEé""#, r#"curl --user=\"user:<S>""#),
+            (r"curl -u \'user:FAKEé'", r"curl -u \'user:<S>'"),
+            (r#"curl -u \"admin:FAKEhorse""#, r#"curl -u \"admin:<S>""#),
+            (r#"sshpass -p \"FAKEhorse""#, r#"sshpass -p \"<S>""#),
+            // The last `\` is escaped itself, so it belongs to the password.
+            (r#"curl -u \"admin:FAKEhorse\\""#, r#"curl -u \"admin:<S>""#),
+            // These are closed.
+            (r#"curl -u \"admin:FAKEé\" h"#, r#"curl -u \"admin:<S>\" h"#),
+            (r#"curl -u admin:\"FAKEé\" h"#, r#"curl -u admin:\"<S>\" h"#),
+            (r#"curl -u "admin:FAKEé\\" h"#, r#"curl -u "admin:<S>" h"#),
+            ("sshpass -p '\u{1f511}FAKE\\' h", "sshpass -p '<S>' h"),
+        ]);
+        // Shorter than four characters.
+        check_kept(&[r#"curl -u admin:\"é"é""#, r#"sshpass -p \"é""#]);
+    }
+
     /// Every pair and triple of what the last rules look for, joined in the ways that text has.
     #[test]
     fn the_last_rules_never_panic_and_settle() {
@@ -6669,6 +6738,49 @@ mod tests {
                         assert!(without_markers(&twice).chars().count() <= without_markers(&once).chars().count(), "{text}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_range_is_made_wider_and_never_shorter() {
+        let text = "aéb\u{1f511}";
+        for (range, expected) in [((0, 1), (0, 1)), ((1, 3), (1, 3)), ((2, 2), (1, 3)), ((0, 2), (0, 3)), ((2, 5), (1, 8)), ((4, 99), (4, 8)), ((3, 1), (1, 3))] {
+            assert_eq!(widened(text, range.0, range.1), expected, "{range:?}");
+        }
+    }
+
+    /// Longer texts than the test above can try in full: an opener of each rule and command, then
+    /// quotes, escapes and characters of several bytes in any order. The texts are the same in
+    /// each run.
+    #[test]
+    fn quotes_and_long_characters_behind_every_opener_never_panic() {
+        const TEXTS_PER_OPENER: u64 = 400;
+        const MAX_TAIL: usize = 8;
+        let openers = [
+            "curl -u ", "curl -u", "curl -u a:", "curl --user=", "curl --proxy-user a:", "sshpass -p ", "sshpass -p", "mysql -p", "mysql -u a -p",
+            "password=", "\"token\": ", "\\\"token\\\": ", "token: |\n  ", "token = [", "token=\\\n", "Bearer ", "https://u:", "Authorization: Basic ",
+            "Cookie: a=", "Set-Cookie: a=", "machine a.b password ", "machine a.b login c password ", "h:5432:d:u:", "API key: ", "cfg['token'] = ",
+            "define('token', ", "password: str = ", "password!: string = ", "**token:** ", "**token**: `", "token:\n  - ", "token:\n  a: ",
+            "tokens = [ # a\n", "-p 'token: |\\n  ", "passphrase: ", "A_KEY=", "name: token\nvalue: ", "-----BEGIN PRIVATE KEY-----", "AKIAIOSFODNN7EXAMPLE:",
+            "[REDACTED:aws-key]%3A", "[REDACTED:keep-", concat!("sk", "-FAKEfake0123FAKEfake0123"), concat!("hf", "_FAKE"), concat!("SG", ".FAKE"),
+        ];
+        let tail = [
+            "\\\"", "\\\"", "\"", "\"", "é", "\u{1f511}", "é\"", "\u{1f511}\"", "…\"", "\\", "\\\\", "'", "\\'", "é'", "FAKE", "a:", ":", " ", "\n", "\\n", "$(", ")", "`",
+        ];
+        let mut rng = crate::test_rng::Rng::new(0x9e37_79b9_7f4a_7c15);
+        for opener in openers {
+            for _ in 0..crate::test_rng::rounds(TEXTS_PER_OPENER) {
+                let mut text = rng.pick(&["", "\"cmd\": \"", "é "]).to_string();
+                text.push_str(opener);
+                for _ in 0..2 + rng.below(MAX_TAIL - 1) {
+                    text.push_str(rng.pick(&tail));
+                }
+                let (once, hits) = clean(&text);
+                assert!(hits > 0 || once == text, "{text}");
+                // A second pass only hides more.
+                let twice = clean(&once).0;
+                assert!(without_markers(&twice).chars().count() <= without_markers(&once).chars().count(), "{text}");
             }
         }
     }
