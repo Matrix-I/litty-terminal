@@ -289,6 +289,12 @@ impl App {
         }
     }
 
+    /// Report the history deletions of all windows, open or closed.
+    fn report_deletions_at_exit(&mut self, bound: std::time::Duration, alert: impl FnMut(&str, &str)) {
+        let open = self.windows.iter_mut().map(|s| &mut s.history_search);
+        self.closed_searches.report_at_exit(open, bound, alert);
+    }
+
     /// Apply what event handlers asked for: quit, open new windows, close emptied ones.
     fn process_window_requests(&mut self, event_loop: &LoopCtx) {
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.reload_config)) {
@@ -375,6 +381,10 @@ fn exits_on_close(open: usize, exec_run: bool, has_dock: bool, bench_ram: bool) 
 }
 
 impl EventHandler<AppEvent> for App {
+    fn exiting(&mut self) {
+        self.report_deletions_at_exit(history_ui::DELETION_EXIT_WAIT, platform::alert);
+    }
+
     fn cycle_started(&mut self, timer_fired: bool) {
         if timer_fired {
             for s in self.windows.iter().filter(|s| !s.tabs.is_empty() && !s.occluded) {

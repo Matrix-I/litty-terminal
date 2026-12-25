@@ -788,6 +788,9 @@ pub trait EventHandler<T: 'static> {
     fn user_event(&mut self, ctx: &LoopCtx, event: T);
     fn window_event(&mut self, ctx: &LoopCtx, id: WindowId, event: WindowEvent);
     fn about_to_wait(&mut self, ctx: &LoopCtx);
+    /// The process is about to end: after `LoopCtx::exit`, or on macOS inside
+    /// `terminate:` (Dock Quit, logout), which never returns to the loop.
+    fn exiting(&mut self) {}
 }
 
 /// Run the event loop until the handler exits it. `make` receives the proxy
