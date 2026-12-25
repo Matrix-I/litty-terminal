@@ -220,10 +220,9 @@ fn without_comments(user: &str) -> String {
     let comment_start = |text: &str| text.match_indices('/').map(|(at, _)| at).find(|&at| text[at + 1..].starts_with(['/', '*']));
     while let Some(start) = comment_start(rest) {
         let (before, comment) = rest.split_at(start);
-        let len = if comment.starts_with("/*") {
-            comment[2..].find("*/").map_or(comment.len(), |end| 2 + end + 2)
-        } else {
-            line_comment_len(comment)
+        let len = match comment.strip_prefix("/*") {
+            Some(text) => text.find("*/").map_or(comment.len(), |end| end + "/**/".len()),
+            None => line_comment_len(comment),
         };
         code.push_str(before);
         code.push(' ');
