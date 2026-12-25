@@ -703,6 +703,16 @@ fn a_debug_trap_installed_at_the_first_prompt_works_bash() {
     run_debug_trap(&tool("if type _litty_debug >/dev/null 2>&1; then _litty_debug; fi"), true, Some("OWN[echo RUN]"));
 }
 
+/// Functions, command substitutions and subshells fire the trap too.
+#[test]
+fn an_inherited_debug_trap_marks_only_the_users_commands_bash() {
+    for option in ["set -T", "shopt -s extdebug"] {
+        for more in ["", "PS1='$(true)test> '\n", "hook() { true; }; PROMPT_COMMAND=hook\n"] {
+            run_debug_trap(&format!("{option}\n{more}"), true, None);
+        }
+    }
+}
+
 /// The user's hooks see the status of the command, and all of them run.
 #[test]
 fn prompt_command_hooks_see_the_status_bash() {

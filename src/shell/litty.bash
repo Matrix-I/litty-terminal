@@ -176,19 +176,25 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     cmd="${cmd#"${cmd%%[![:space:]]*}"}"
     builtin printf '\e]2;%s\a' "${cmd//[[:cntrl:]]/}"
   }
-  # Whether the command is a hook behind Litty's last one.
+  # Whether the command is a hook behind Litty's last one, or runs in one or in a
+  # function of Litty's: under `set -T` or `extdebug` the trap fires there too.
   _litty_in_hook() {
-    local hooks="${PROMPT_COMMAND-}"
+    local IFS=' ' word hooks="${PROMPT_COMMAND-}" outer="${FUNCNAME[${#FUNCNAME[@]}-1]}"
+    [[ " ${FUNCNAME[*]:2}" != *" _litty_"* ]] || return 0
     hooks=" ${hooks##*"$_litty_arm_last"} "
-    [[ $hooks == *[!A-Za-z0-9_./-]"$BASH_COMMAND"[!A-Za-z0-9_./-]* ]]
+    for word in "$BASH_COMMAND" "$outer"; do
+      [[ $hooks != *[!A-Za-z0-9_./-]"$word"[!A-Za-z0-9_./-]* ]] || return 0
+    done
+    return 1
   }
   _litty_debug() {
     if [[ $BASH_COMMAND == _litty_prompt_command* ]]; then
       [[ -n ${FUNCNAME[1]-} ]] || _litty_own_trap=1
       return 0
     fi
-    # Nor the repaint chord's function, which the user did not run.
-    [[ -n $_litty_armed && $BASH_COMMAND != _litty_ai_repaint ]] || return 0
+    # Nor the repaint chord's function, which the user did not run, nor what the
+    # prompt itself runs.
+    [[ -n $_litty_armed && $BASH_COMMAND != _litty_ai_repaint && $BASH_SUBSHELL == 0 ]] || return 0
     ! _litty_in_hook || return 0
     _litty_armed=
     _litty_has cursor && printf '\e[0 q'
