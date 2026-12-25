@@ -1759,8 +1759,9 @@ mod custom_shader_pixels {
             assert!(got == want, "a row shows another glyph until the next full frame");
         }
 
-        /// A screen with more glyphs than the atlas can ever hold shows wrong
-        /// ones, but must not ask for frame after frame to repair them.
+        /// A screen with more glyphs than the atlas can ever hold leaves some
+        /// out, also those whose slots the size label takes, and must not ask
+        /// for frame after frame to repair that.
         #[test]
         fn glyphs_that_never_fit_the_atlas_leave_the_window_idle() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
@@ -1779,7 +1780,94 @@ mod custom_shader_pixels {
             assert!(render(&mut stage, &panes, &search, &[1]));
             assert!(!stage.renderer.take_glyph_redraw(), "a frame was asked for");
             assert!(!render(&mut stage, &panes, &search, &[1]), "an unchanged window drew again");
-            assert!(stage.renderer.atlas.take_evicted(), "the size label still evicts after the repair");
+            assert!(stage.renderer.atlas.is_starved(), "the rest still does not fit after the repair");
+            assert!(!stage.renderer.atlas.take_evicted(), "no slot was taken from a glyph on screen");
+            let cells = &stage.renderer.instances.as_slice()[..text.len()];
+            let label = |i: &&crate::render::renderer::Instance| i.bg & 16 != 0;
+            assert!(cells.iter().filter(label).filter(|i| i.glyph as u16 != 0).count() >= 3, "the size label is drawn");
+            for (cell, want) in cells.iter().zip(text.bytes()).filter(|(cell, _)| !label(cell)) {
+                let slot = cell.glyph as u16;
+                assert!(slot == 0 || stage.renderer.atlas.key_in(slot) == u32::from(want), "slot {slot} is not {:?}", want as char);
+            }
+        }
+
+        /// `count` different color clusters, two columns each.
+        fn emoji_pairs(count: usize) -> String {
+            let face = |i: usize| char::from_u32(0x1F600 + i as u32).expect("an emoji");
+            (0..count).map(|i| format!("{}\u{200D}{}", face(i % 64), face(i / 64))).collect()
+        }
+
+        /// The atlas slots of the color cells of the window grid.
+        fn color_slots(renderer: &Renderer, cells: std::ops::Range<usize>) -> Vec<u16> {
+            renderer.instances.as_slice()[cells].iter()
+                .filter(|i| i.fg & crate::render::renderer::COLOR_GLYPH != 0)
+                .map(|i| i.glyph as u16)
+                .collect()
+        }
+
+        /// A screen of more clusters than the atlas remembers at first, all of
+        /// which it has room for: every one is drawn, and then nothing is.
+        #[test]
+        fn thousands_of_clusters_settle() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            stage.renderer.set_font_px(10.0, 1.0);
+            stage.resize(1300, 900);
+            let count = 4300;
+            let panes = stage.full_pane(&format!("\x1b[?25l{}", emoji_pairs(count)));
+            assert!(stage.cols / 2 * (stage.rows - 1) > count, "{}x{} cells", stage.cols, stage.rows);
+            let search = SearchBar::new();
+            assert!(render(&mut stage, &panes, &search, &[]));
+            draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+            assert!(!render(&mut stage, &panes, &search, &[]), "an unchanged window drew again");
+            let mut slots = color_slots(&stage.renderer, 0..stage.cols * stage.rows);
+            assert_eq!(slots.len(), 2 * count, "every cluster is drawn in color");
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), 2 * count, "each with its own glyph");
+        }
+
+        /// With more color clusters than the largest atlas holds, those that fit
+        /// are drawn, the others left blank, and the window goes idle. Once some
+        /// are gone the others are drawn, also in rows that did not change.
+        #[test]
+        fn clusters_that_do_not_fit_are_left_out_until_there_is_room() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            stage.renderer.set_font_px(200.0, 1.0);
+            let (cw, ch) = stage.renderer.cell_size();
+            let side = 4096;
+            let slots = (side / cw * (side / ch)) as usize;
+            // More than fit, and than the lines CoreText's cache keeps.
+            let count = slots / 2 + 40;
+            assert!(count > 256, "{count} clusters");
+            let cols = 30;
+            let rows = count.div_ceil(cols / 2) + 1;
+            stage.resize(cols * cw as usize + 16, rows * ch as usize + 8);
+            assert_eq!((stage.cols, stage.rows), (cols, rows));
+            let panes = stage.full_pane(&format!("\x1b[?25l{}", emoji_pairs(count)));
+            let search = SearchBar::new();
+            for labels in [&[][..], &[1]] {
+                stage.renderer.invalidate();
+                assert!(render(&mut stage, &panes, &search, labels));
+                draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, labels)));
+                assert!(!render(&mut stage, &panes, &search, labels), "an unchanged window drew again");
+                let mut shown = color_slots(&stage.renderer, 0..cols * rows);
+                assert!((slots - 40..slots).contains(&shown.len()), "{} of {slots} slots shown", shown.len());
+                let drawn = shown.len();
+                shown.sort_unstable();
+                shown.dedup();
+                assert_eq!(shown.len(), drawn, "a cluster shows the glyph of another");
+            }
+
+            // Rows 1 to 6 go, which makes room for the last ones.
+            feed(&mut panes[0].grid.lock(), "\x1b[6;1H\x1b[1J");
+            assert!(render(&mut stage, &panes, &search, &[]));
+            draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+            assert!(!render(&mut stage, &panes, &search, &[]), "an unchanged window drew again");
+            let left = 2 * count - 5 * cols;
+            let shown = color_slots(&stage.renderer, 0..cols * rows).len();
+            assert!((left - 2..=left).contains(&shown), "{shown} of {left} cells of the clusters left are drawn");
         }
 
         /// Output that changes a row in place is seen while scrolled back, also

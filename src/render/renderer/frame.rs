@@ -191,6 +191,8 @@ impl Renderer {
 
         self.ensure_buffers(layout.instance_count, panes.len());
         self.atlas.begin_frame();
+        // Something changed: glyphs left out of any row may fit now.
+        self.force_full |= self.atlas.is_starved();
         let full = self.force_full;
         if full {
             self.atlas.begin_all_rows();
@@ -205,6 +207,7 @@ impl Renderer {
             active_rect: panes.iter().find(|p| p.is_active).map(|p| p.rect),
         };
 
+        self.atlas.set_steal(false);
         if let Some(view) = tab_bar
             && (full || view.dirty) {
                 ui::tab_bar::build(&mut self.cells(layout.cols), view);
@@ -517,6 +520,7 @@ impl Renderer {
         let active_rect = ctx.active_rect;
         // The low 16 bits of `glyph` are the slot.
         self.atlas.keep_slots(self.instances.as_slice()[..ctx.layout.grid_cells].iter().map(|i| i.glyph as u16));
+            self.atlas.set_steal(false);
             for _ in 0..3 {
                 let _ = self.atlas.grow_if_needed(&self.device, &self.queue);
                 self.atlas.begin_all_rows();
@@ -572,6 +576,7 @@ impl Renderer {
         let FrameLayout { cols, top_rows, total_rows, .. } = ctx.layout;
         let hovered_link = ctx.hovered_link;
         let OverlayInputs { preedit, search, history_search, inspector, resize_labels, config_notice } = *overlays;
+        self.atlas.set_steal(true);
         // Drawn first: the interactive overlays below cover them.
         for rect in ui::resize_label::labelled(panes, resize_labels) {
             if let Some((x, y, w)) = ui::resize_label::build(&mut self.cells(cols), top_rows, total_rows, rect, dirty) {
