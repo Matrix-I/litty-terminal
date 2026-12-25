@@ -225,10 +225,9 @@ mod tests {
 
     #[test]
     fn curl_failure_shows_curls_error_line() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let error = run_curl(curl().arg(format!("https://127.0.0.1:{port}/")), "probe").unwrap_err();
+        // Nothing ever listened there. The port of a dropped listener can still accept while a
+        // child that another test forks holds a copy of it.
+        let error = run_curl(curl().arg("https://127.0.0.1:1/"), "probe").unwrap_err();
         assert!(error.starts_with("probe failed: (7) Failed to connect to 127.0.0.1"), "{error}");
         assert!(!error.contains("curl: ") && !error.contains("Some("), "{error}");
     }

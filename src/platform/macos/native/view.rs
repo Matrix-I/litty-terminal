@@ -433,7 +433,8 @@ fn register_litty_view_class() {
         }
         class_addMethod(cls, sel(c"setMarkedText:selectedRange:replacementRange:"), set_marked_text as *const (), c"v@:@{_NSRange=QQ}{_NSRange=QQ}".as_ptr() as *const _);
 
-        // - (void)unmarkText
+        // - (void)unmarkText: the marked text is taken as if it had been inserted. An
+        // input method that cancels a word empties the marked text first.
         /// # Safety
         /// Called by the Objective-C runtime on the main thread with a live `LittyView` receiver and the arguments its selector documents.
         unsafe extern "C" fn unmark_text(this: Id, _cmd: Id) {
@@ -441,7 +442,9 @@ fn register_litty_view_class() {
             unsafe {
                 if marked_len(this) > 0 {
                     set_marked_len(this, 0);
-                    emit_event(view_window_id(this), WindowEvent::Ime(Ime::Preedit(String::new())));
+                    // The key that did this is used up, like one that commits.
+                    KEY_DOWN.with(|k| k.borrow_mut().committed = true);
+                    emit_event(view_window_id(this), WindowEvent::Ime(Ime::Accept));
                 }
             }
         }
@@ -460,7 +463,7 @@ fn register_litty_view_class() {
                 // it is the key's own text (a plain key) or a replacement.
                 let plain = KEY_DOWN.with(|k| {
                     let mut k = k.borrow_mut();
-                    let plain = k.active && !k.composing_before && !composing;
+                    let plain = k.active && !k.composing_before && !k.committed && !composing;
                     if plain {
                         k.inserted.get_or_insert_with(String::new).push_str(&text);
                     } else {
@@ -714,31 +717,124 @@ mod tests {
         assert!(KEY_DOWN.with(|k| !k.borrow().active && k.borrow().inserted.is_none()), "the guard is dropped");
     }
 
+    /// An autoreleased key-down event.
+    fn key_down_event(flags: usize, text: &str, key_code: u16) -> Id {
+        // SAFETY: the selector has the signature Apple documents, its strings are live autoreleased NSStrings and a nil context is allowed.
+        let event = unsafe {
+            msg_send!(
+                class(c"NSEvent").unwrap(),
+                c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                10usize => usize, // NSEventTypeKeyDown
+                NSPoint { x: 0.0, y: 0.0 } => NSPoint,
+                flags => usize,
+                0.0f64 => f64,
+                0isize => isize,
+                std::ptr::null_mut::<c_void>() => Id,
+                ns_string(text).unwrap() => Id,
+                ns_string(text).unwrap() => Id,
+                0i8 => i8,
+                key_code => u16
+                ; -> Id
+            )
+        };
+        assert!(!event.is_null(), "AppKit built no key event");
+        event
+    }
+
+    /// Send `insertText:` with `text` to `view`.
+    ///
+    /// # Safety
+    /// `view` is a live `LittyView`.
+    unsafe fn insert(view: Id, text: &str) {
+        let range = NSRange { location: NS_NOT_FOUND, length: 0 };
+        // SAFETY: view is live per this fn's contract; the signature matches the method.
+        unsafe { msg_send!(view, c"insertText:replacementRange:", ns_string(text).unwrap() => Id, range => NSRange) }
+    }
+
+    /// `unmarkText` takes the marked text as if it had been inserted
+    /// (NSTextInputClient), but only text that is still marked.
+    #[test]
+    fn unmark_text_accepts_the_marked_text_once() {
+        const WORD: &str = "Preedit(\"chào\")";
+        sent_by_views();
+        autoreleasepool(|| {
+            // SAFETY: the name is used by this test only; the view is live, and every message is one LittyView or the subclass implements.
+            unsafe {
+                let view = view_answering_discard(c"LittyViewUnmarking", 103);
+                let sent = |act: &dyn Fn()| {
+                    let before = sent_by(103).len();
+                    act();
+                    msg_send!(view, c"unmarkText");
+                    assert_eq!(marked_len(view), 0);
+                    sent_by(103).split_off(before)
+                };
+                assert_eq!(sent(&|| ()), [""; 0], "nothing marked");
+                assert_eq!(sent(&|| compose(view)), [WORD, "Accept"]);
+                assert_eq!(sent(&|| ()), [""; 0], "a second unmarkText");
+                let inserted = sent(&|| {
+                    compose(view);
+                    insert(view, "chào");
+                });
+                assert_eq!(inserted, [WORD, "Commit(\"chào\")"], "insertText: took the word");
+                let cancelled = sent(&|| {
+                    compose(view);
+                    let range = NSRange { location: 0, length: 0 };
+                    msg_send!(view, c"setMarkedText:selectedRange:replacementRange:", ns_string("").unwrap() => Id, range => NSRange, range => NSRange);
+                });
+                assert_eq!(cancelled, [WORD, "Preedit(\"\")"], "Escape or backspace emptied the word");
+                let discarded = sent(&|| {
+                    compose(view);
+                    assert!(discard_marked_text(view));
+                });
+                assert_eq!(discarded, [WORD, "Preedit(\"\")"], "the app took or dropped the word");
+            }
+        });
+    }
+
+    /// `interpretKeyEvents:` of an input method that composes and unmarks a word
+    /// within one key, then inserts what the key itself types: "." only.
+    unsafe extern "C" fn compose_and_unmark(this: Id, _cmd: Id, events: Id) {
+        // SAFETY: this is the LittyView subclass instance of the test; events is the live, non-empty NSArray of keyDown:.
+        unsafe {
+            compose(this);
+            msg_send!(this, c"unmarkText");
+            let event = msg_send!(events, c"objectAtIndex:", 0usize => usize; -> Id);
+            if ns_string_to_string(msg_send!(event, c"characters"; -> Id)).as_deref() == Some(".") {
+                insert(this, ".");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_unmarked_within_its_first_key_is_not_followed_by_the_key() {
+        sent_by_views();
+        autoreleasepool(|| {
+            ensure_litty_view_class();
+            // SAFETY: the class pair is registered once, by this test only; the method has the C signature of its type encoding. The instance stands in for a view as in view_answering_discard.
+            unsafe {
+                let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), c"LittyViewUnmarkingInKey".as_ptr(), 0);
+                class_addMethod(cls, sel(c"interpretKeyEvents:"), compose_and_unmark as *const (), c"v@:@".as_ptr() as *const _);
+                objc_registerClassPair(cls);
+                let view = msg_send!(cls, c"alloc"; -> Id);
+                msg_send!(view, c"setTag:", 104usize => usize);
+                msg_send!(view, c"keyDown:", key_down_event(0, "o", 31) => Id);
+                assert_eq!(sent_by(104), ["Preedit(\"chào\")", "Accept"]);
+                msg_send!(view, c"keyDown:", key_down_event(0, ".", 47) => Id);
+                assert_eq!(sent_by(104)[2..], ["Preedit(\"chào\")", "Accept", "Commit(\".\")"]);
+            }
+        });
+    }
+
     /// The word goes out once, before the paste.
     #[test]
     fn cmd_v_while_composing_accepts_the_word_then_sends_the_key() {
         sent_by_views();
         autoreleasepool(|| {
-            // SAFETY: the name is used by this test only; the event's selector has the signature Apple documents, its strings are live autoreleased NSStrings and a nil context is allowed.
+            // SAFETY: the name is used by this test only; the view and the event are live.
             unsafe {
                 let view = view_answering_discard(c"LittyViewTakingCmdV", 102);
                 compose(view);
-                let event = msg_send!(
-                    class(c"NSEvent").unwrap(),
-                    c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
-                    10usize => usize, // NSEventTypeKeyDown
-                    NSPoint { x: 0.0, y: 0.0 } => NSPoint,
-                    super::super::events::MODIFIER_COMMAND => usize,
-                    0.0f64 => f64,
-                    0isize => isize,
-                    std::ptr::null_mut::<c_void>() => Id,
-                    ns_string("v").unwrap() => Id,
-                    ns_string("v").unwrap() => Id,
-                    0i8 => i8,
-                    9u16 => u16
-                    ; -> Id
-                );
-                assert!(!event.is_null(), "AppKit built no key event");
+                let event = key_down_event(super::super::events::MODIFIER_COMMAND, "v", 9);
                 msg_send!(view, c"keyDown:", event => Id);
             }
         });

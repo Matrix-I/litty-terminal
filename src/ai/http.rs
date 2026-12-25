@@ -475,18 +475,15 @@ mod retry_tests {
         assert!(error.starts_with("AI transport failed: (28) "), "{error}");
     }
 
-    /// A local URL where nothing listens: connecting is refused at once.
-    fn refused_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
-    }
+    /// A local URL where nothing ever listened: connecting is refused at once. The port of a
+    /// listener that was dropped will not do: a child that another test forks meanwhile holds a
+    /// copy until it execs, so the port still accepts and is then reset.
+    const REFUSED_URL: &str = "http://127.0.0.1:1";
 
     #[test]
     fn transport_failure_shows_curls_error() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let message = once(&refused_url(), &[], None, TIME_LIMIT, &cancel).err().unwrap().message;
+        let message = once(REFUSED_URL, &[], None, TIME_LIMIT, &cancel).err().unwrap().message;
         assert!(message.starts_with("AI transport failed: (7) Failed to connect to 127.0.0.1"), "{message}");
         assert!(!message.contains("Some("), "{message}");
     }
@@ -497,7 +494,7 @@ mod retry_tests {
         let statuses = std::sync::Mutex::new(Vec::new());
         let mut last = String::new();
         let result = request(
-            &refused_url(),
+            REFUSED_URL,
             &[],
             None,
             &cancel,

@@ -461,10 +461,12 @@ fn run_handlers<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &Loop
 }
 
 fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, events: &UserEvents<T>, timer_fired: bool) -> bool {
-    // 1. Process user events from proxy
-    events.deliver_queued(|user_ev| handler.user_event(loop_ctx, user_ev));
+    // 1. Deliver pending view/window events: a commit that the input method sent
+    // while the loop waited must not land in the pane a user event selects.
+    deliver_pending_events(handler, loop_ctx);
 
-    // 2. Deliver pending view/window events
+    // 2. Process user events from proxy, then the view/window events they caused
+    events.deliver_queued(|user_ev| handler.user_event(loop_ctx, user_ev));
     deliver_pending_events(handler, loop_ctx);
 
     handler.cycle_started(timer_fired);
@@ -622,6 +624,50 @@ pub(crate) fn assert_a_commit_precedes_the_click_that_follows_it() {
         let seen = &handler.borrow().0;
         assert!(matches!(seen[..], [WindowEvent::Ime(Ime::Commit(_)), WindowEvent::MouseInput { .. }]), "{seen:?}");
     }
+}
+
+/// Records commits and user events; each user event queues a view event, as one
+/// that opens or resizes a window does.
+#[cfg(test)]
+#[derive(Default)]
+struct RecordsOrder(Vec<&'static str>);
+
+#[cfg(test)]
+impl EventHandler<()> for RecordsOrder {
+    fn cycle_started(&mut self, _timer_fired: bool) {
+        self.0.push("cycle");
+    }
+    fn resumed(&mut self, _ctx: &LoopCtx) {}
+    fn user_event(&mut self, _ctx: &LoopCtx, _event: ()) {
+        self.0.push("user event");
+        queue_event(WindowId::from_raw(1), WindowEvent::Focused(true));
+    }
+    fn window_event(&mut self, _ctx: &LoopCtx, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::Ime(_) => self.0.push("commit"),
+            WindowEvent::Focused(_) => self.0.push("focused"),
+            _ => {}
+        }
+    }
+    fn about_to_wait(&mut self, _ctx: &LoopCtx) {}
+}
+
+/// Run by the `native_activation` executable: the queue of view events is
+/// process-wide, and unit tests on other threads drain it. A menu item, a
+/// notification click or the exit of a child may select another pane, so a
+/// commit from before it goes first.
+#[cfg(test)]
+pub(crate) fn assert_a_commit_precedes_the_user_event_of_its_cycle() {
+    let native_ctx = NativeLoopCtx::new();
+    let (tx, rx) = channel();
+    let events = UserEvents::new(rx);
+    let mut handler = RecordsOrder::default();
+    tx.send(()).unwrap();
+    queue_event(WindowId::from_raw(1), WindowEvent::Ime(crate::platform::gui::Ime::Commit("word".into())));
+    let more = run_handlers(&mut handler, &LoopCtx::from_native(&native_ctx), &events, false);
+    assert!(!more);
+    // What the user event caused must not wait for the next event either.
+    assert_eq!(handler.0, ["commit", "user event", "focused", "cycle"]);
 }
 
 #[cfg(test)]

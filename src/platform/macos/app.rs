@@ -29,6 +29,17 @@ fn send_reopen() {
     EVENTS.emit(crate::platform::PlatformEvent::Reopen);
 }
 
+/// Answer a reopen request, which a notification click sends besides its own
+/// activation request. Returns whether AppKit may do its default for it.
+fn reopen(from_notification: bool, has_visible_windows: bool) -> bool {
+    if !from_notification {
+        send_reopen();
+    }
+    // With no window visible AppKit would restore one of its own choice,
+    // besides the one the app brings back.
+    has_visible_windows
+}
+
 /// The status a quit through `terminate:` ends the process with; 0 leaves
 /// the exit to AppKit.
 static TERMINATE_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -43,13 +54,7 @@ pub fn register_reopen_handler(sink: crate::platform::EventSink) {
     EVENTS.set(sink);
 
     extern "C" fn on_reopen(_this: Id, _cmd: Id, _app: Id, has_visible_windows: bool) -> bool {
-        if crate::platform::consume_notification_reopen() {
-            return true;
-        }
-        send_reopen();
-        // With no window visible AppKit would restore one of its own choice,
-        // besides the one the app brings back.
-        has_visible_windows
+        reopen(crate::platform::consume_notification_reopen(), has_visible_windows)
     }
     extern "C" fn on_activate(_this: Id, _cmd: Id, _notification: Id) {
         // Activation can follow an exact-pane/new-window request. A generic
@@ -436,6 +441,12 @@ mod tests {
         }
         assert!(seen.lock().unwrap().contains(&crate::platform::PlatformEvent::Reopen));
         seen.lock().unwrap().clear();
+        // A notification click restores the window of its pane: neither the app
+        // nor AppKit may bring back another one.
+        for visible in [false, true] {
+            assert_eq!(reopen(true, visible), visible, "a notification click, window visible: {visible}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "a notification click is not a Dock reopen");
         // Becoming active is not a Dock reopen: it must not redirect the exact
         // pane/window selected by a notification or an explicit reuse request.
         // AppKit wires `application*:` notification methods to the delegate

@@ -101,10 +101,11 @@ pub(super) fn handle_ime(s: &mut State, ime: Ime) {
 }
 
 /// Commit the text being composed where it was typed, before something other
-/// than a key moves the input to another pane or window: a click, a menu item, a
-/// clicked notification, the window losing the focus. The input method commits only later, or never, and its commit
-/// would go to the pane that has the input by then. Keys need no call: those
-/// that skip the input method arrive after an `Ime::Accept`.
+/// than a key moves the input to another pane or window: a click, a wheel turn over
+/// another split, a menu item, a clicked notification, the window losing the focus.
+/// The input method commits only later, or never, and its commit would go to the
+/// pane that has the input by then. Keys need no call: those that skip the input
+/// method arrive after an `Ime::Accept`.
 pub(super) fn finish_composition(s: &mut State) {
     // Without text to give up, a commit has already been sent or none will be.
     if s.window.end_composition() {

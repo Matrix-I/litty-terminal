@@ -6,6 +6,7 @@ use crate::keymap::Action;
 impl ConfigBox {
     pub(super) fn assert_input_goes_to_its_pane(&mut self, ctx: &LoopCtx) {
         self.assert_a_composed_word_stays_in_its_pane(ctx);
+        self.assert_a_wheel_over_another_split_leaves_a_composed_word(ctx);
         self.assert_focus_loss_commits_a_composed_word_once(ctx);
         self.assert_a_release_goes_to_the_pane_that_got_the_press(ctx);
         self.assert_a_dock_click_brings_back_the_window_used_last(ctx);
@@ -132,6 +133,40 @@ impl ConfigBox {
         assert_eq!(sent, "", "a word of the history popup reached the shell");
     }
 
+    /// A wheel event that the application of another split takes selects its pane.
+    fn assert_a_wheel_over_another_split_leaves_a_composed_word(&mut self, ctx: &LoopCtx) {
+        const WORD: &str = "6368c3a06f";
+        let [left, right] = self.split_in_two(ctx);
+        for pane in &self.app.windows[0].tabs[0].panes {
+            let mut g = pane.grid.lock();
+            g.modes.mouse_tracking = crate::terminal::grid::MouseTracking::Click;
+            g.modes.mouse_sgr = true;
+        }
+        let wheel_over = |test: &mut Self, id| {
+            let at = test.cell_of(id, 2, 2);
+            test.move_to(ctx, at);
+            test.send(ctx, WindowEvent::MouseWheel { delta: platform::gui::ScrollDelta::Lines { y: 1.0 }, phase: platform::gui::TouchPhase::Moved });
+        };
+
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            wheel_over(test, left);
+        });
+        assert!(sent.starts_with("1b5b3c36343b") && !sent.contains(WORD), "only wheel reports: {sent}");
+        assert_eq!(self.app.windows[0].ime.preedit, "ch\u{e0}o", "scrolling in the same pane ended the word");
+
+        let sent = self.bytes_sent(|test| wheel_over(test, right));
+        assert_eq!(sent, WORD, "the wheel over the other split");
+        assert_eq!(self.active_pane().0, right);
+        assert_eq!(self.app.windows[0].ime.preedit, "", "the word moved to the other pane");
+        assert!(!self.app.windows[0].window.end_composition(), "the input method still holds the word");
+        // The later checks split the tab themselves.
+        self.app.on_child_exit(ctx, right, None);
+        let mut g = self.app.windows[0].tabs[0].pane(left).expect("left pane").grid.lock();
+        g.modes.mouse_tracking = crate::terminal::grid::MouseTracking::Off;
+        g.modes.mouse_sgr = false;
+    }
+
     fn focus_elsewhere_and_back(&mut self, ctx: &LoopCtx) {
         self.send(ctx, WindowEvent::Focused(false));
         self.send(ctx, WindowEvent::Focused(true));
@@ -174,6 +209,16 @@ impl ConfigBox {
             test.send(ctx, WindowEvent::Focused(true));
         });
         assert_eq!(sent, WORD, "a commit after the focus loss");
+
+        // `unmarkText` leaves the word to the app.
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.input_method_ends_the_composition();
+            test.send(ctx, WindowEvent::Focused(false));
+            test.send(ctx, WindowEvent::Ime(Ime::Accept));
+            test.send(ctx, WindowEvent::Focused(true));
+        });
+        assert_eq!(sent, WORD, "a word accepted after the focus loss");
 
         // Escape empties the marked text.
         let sent = self.bytes_sent(|test| {
