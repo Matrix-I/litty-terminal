@@ -738,6 +738,10 @@ fn parse_line(raw: &str) -> Option<Result<(&str, &str), &str>> {
         return None;
     }
     let Some((key, value)) = line.split_once('=') else { return Some(Err(line)) };
+    // The `=` can be the end of a key that was written without one before it.
+    if key.trim_end().strip_prefix("ai-api-key").is_some_and(|rest| !rest.is_empty()) {
+        return Some(Err(line));
+    }
     let mut value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         value = &value[1..value.len() - 1];
@@ -1043,13 +1047,16 @@ fn read_config(path: &Path) -> std::io::Result<(std::fs::File, String)> {
     Ok((file, text))
 }
 
-/// Whether a line sets `ai-api-key`, even when a later line resets it: the key
-/// is in the file either way.
+/// Whether a line has a value for `ai-api-key`. It counts when the `=` is
+/// missing or a later line resets it, too: the key is in the file either way.
 fn holds_api_key(text: &str) -> bool {
     config_text(text)
         .lines()
         .filter_map(parse_line)
-        .any(|line| matches!(line, Ok(("ai-api-key", value)) if !value.is_empty()))
+        .any(|line| match line {
+            Ok((key, value)) => key == "ai-api-key" && !value.is_empty(),
+            Err(line) => line.strip_prefix("ai-api-key").is_some_and(|rest| !rest.trim().is_empty()),
+        })
 }
 
 /// Give `file` mode 0600 when its group or others can read it. The file of
@@ -1322,6 +1329,9 @@ mod tests {
             ("ai-api-key = FAKE\nai-api-key =\n", 0o644, 0o600),
             ("ai-api-key = FAKE\n", 0o400, 0o400),
             ("ai-api-key =\n", 0o644, 0o644),
+            ("ai-api-key\n", 0o644, 0o644),
+            ("ai-api-key FAKE\n", 0o644, 0o600),
+            ("ai-api-key: FAKE==\n", 0o644, 0o600),
             ("# ai-api-key = FAKE\nfont-size = 15\n", 0o644, 0o644),
             ("font-size = 15\n", 0o664, 0o664),
         ] {
@@ -1329,7 +1339,9 @@ mod tests {
             write_with_mode(&path, text, before);
             let (_, problems) = Config::load_with_problems_from(&path, |_| {});
             assert_eq!(mode(&path), after, "{text:?} with mode {before:o}");
-            assert!(problems.is_empty(), "{problems:?}");
+            let malformed = text.lines().filter(|line| matches!(parse_line(line), Some(Err(_)))).count();
+            assert_eq!(problems.len(), malformed, "{problems:?}");
+            assert!(!problems.concat().contains("FAKE"), "{problems:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_dir_all(&dir).unwrap();
