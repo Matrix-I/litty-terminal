@@ -103,6 +103,9 @@ _litty_prompt_marks() {
   local ret=$?
   _litty_unmark_prompt
   PS1="$_litty_mark_a$PS1$_litty_mark_b"
+  # A program can leave bracketed paste on. Readline turns it on again for its
+  # prompt where it knows it; to Bash 3.2 the marks of a paste would be keys.
+  builtin printf '\e[?2004l'
   _litty_announce_prompt
   return $ret
 }

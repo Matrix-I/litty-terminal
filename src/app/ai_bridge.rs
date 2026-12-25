@@ -193,20 +193,28 @@ fn enter_len(bytes: &[u8]) -> Option<usize> {
 /// suggestion. What was queued behind that is dropped, and the return value tells
 /// whether anything but an Enter was.
 fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool {
-    let (available, direct) = {
+    let (available, direct, bracketed) = {
         let g = pane.grid.lock();
-        (g.ai.available, g.ai.direct)
+        (g.ai.available, g.ai.direct, g.modes.bracketed_paste)
     };
     let Some(outcome) = &ai.result else { return false };
     let suggestion = outcome.command.as_ref().map_or("", |(command, _)| command.as_str());
+    // A paste made while the mode seemed to be on: its marks would be keys.
+    let unknown_paste = (!bracketed && !ai.overflow)
+        .then(|| ai.queue.windows(PASTE_START.len()).position(|bytes| bytes == PASTE_START))
+        .flatten();
+    if let Some(at) = unknown_paste {
+        ai.queue.truncate(at);
+    }
+    let dropped_paste = unknown_paste.is_some();
     // Without shell integration no Enter is intercepted.
     if suggestion.is_empty() && (!available || trigger.is_empty()) || ai.overflow {
-        return false;
+        return dropped_paste;
     }
     let end = if suggestion.is_empty() { entered_yo_line(&ai.queue, trigger, direct) } else { end_behind_suggestion(&ai.queue) };
-    let Some((keep, dropped)) = end else { return false };
+    let Some((keep, dropped)) = end else { return dropped_paste };
     ai.queue.truncate(keep);
-    dropped
+    dropped || dropped_paste
 }
 
 /// Ends the wait for the prompt that repaints below the answer: what the
@@ -1104,6 +1112,9 @@ mod tests {
         let shell = Listener::new();
         let mut ai = answered(&shell.pane, false);
         shell.pane.grid.lock().feed_local(init);
+        if has_marks(queue) {
+            shell.pane.grid.lock().feed_local("\x1b[?2004h");
+        }
         if let Some(outcome) = &mut ai.result {
             outcome.command = suggestion.map(|command| (command.into(), false));
         }
@@ -1128,6 +1139,34 @@ mod tests {
         assert!(heard.ends_with(b"Z\n"), "the test's own end mark");
         heard.truncate(heard.len() - 2);
         (heard, told)
+    }
+
+    /// A paste has marks only where the shell has bracketed paste on.
+    fn has_marks(queue: &[u8]) -> bool {
+        queue.windows(PASTE_START.len()).any(|bytes| bytes == PASTE_START)
+    }
+
+    /// `command` as Litty puts it on the prompt of a shell that was sent `queue`.
+    fn inserted(command: &str, queue: &[u8]) -> Vec<u8> {
+        history_insert_payload(command, false, has_marks(queue))
+    }
+
+    /// The marks of a paste are keys to a shell that does not have the mode on.
+    #[test]
+    fn a_queued_paste_with_marks_is_not_sent_where_the_mode_is_off() {
+        for (suggestion, expected) in [(None, &b"pwd "[..]), (Some("ls"), b"\x05\x15lspwd ")] {
+            let off = format!("{DIRECT}\x1b[?2004l");
+            let shell = Listener::new();
+            let mut ai = answered(&shell.pane, false);
+            shell.pane.grid.lock().feed_local(&off);
+            ai.result.as_mut().expect("an answer").command = suggestion.map(|command| (command.into(), false));
+            ai.enqueue(b"pwd \x1b[200~a\rb\x1b[201~\r");
+            assert!(hold_back_yo_line(&shell.pane, &mut ai, "yo"), "told");
+            assert!(!hold_back_yo_line(&shell.pane, &mut ai, "yo"));
+            let mut sent = suggestion.map_or_else(Vec::new, |command| inserted(command, b""));
+            sent.extend_from_slice(&ai.queue);
+            assert_eq!(sent, expected);
+        }
     }
 
     const DIRECT: &str = "\x1b]778;t0k;init;direct\x07";
@@ -1203,7 +1242,7 @@ mod tests {
         for queue in [&b"ls\r"[..], b"\r\r", b"\rpwd\r", b"\x1b[200~a\rb\x1b[201~\r", b"\x1b[A\r"] {
             let (sent, told) = sent_after_answer(MEDIATED, "yo", Some("echo hi"), queue);
             let shown = String::from_utf8_lossy(queue);
-            assert_eq!(sent, [CHORD, CHORD, b"\x05\x15echo hi"].concat(), "{shown:?}");
+            assert_eq!(sent, [CHORD, CHORD, &inserted("echo hi", queue)].concat(), "{shown:?}");
             assert!(told, "{shown:?}");
         }
         // Of other keys Litty cannot tell what the shell does at them: the text in
@@ -1212,14 +1251,14 @@ mod tests {
             for behind in [&b""[..], b"rm -rf x\r"] {
                 let (sent, told) = sent_after_answer(MEDIATED, "yo", Some("ls"), &[b" -h \xc3\xa9", key, behind].concat());
                 let shown = String::from_utf8_lossy(key);
-                assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls -h \xc3\xa9"].concat(), "{shown:?}");
+                assert_eq!(sent, [CHORD, CHORD, &inserted("ls", key), b" -h \xc3\xa9"].concat(), "{shown:?}");
                 assert!(told, "{shown:?}");
             }
         }
         // Without an Enter it is added, for the user to see; a paste enters nothing.
         for queue in [&b" -h"[..], b"\x1b[200~a\rb\x1b[201~"] {
             let sent = sent_after_answer(MEDIATED, "yo", Some("ls"), queue).0;
-            assert_eq!(sent, [CHORD, b"\x05\x15ls", queue].concat());
+            assert_eq!(sent, [CHORD, &inserted("ls", queue), queue].concat());
         }
     }
 
@@ -1577,6 +1616,48 @@ mod tests {
             assert_eq!(screen(&g).last().map(String::as_str), Some("P> echo kept"), "{round}: {:#?}", screen(&g));
             drop(g);
             shell.send(b"\x15");
+        }
+    }
+
+    /// The version of the installed Bash, such as 302 for 3.2.
+    fn bash_version() -> Option<u32> {
+        let out = std::process::Command::new(installed("bash")?).args(["-c", "echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+
+    /// Bracketed paste is on at a prompt only if Readline turned it on, whatever
+    /// a program left behind.
+    #[test]
+    fn bracketed_paste_is_as_bash_has_it() {
+        let Some(version) = bash_version() else { return };
+        for (rc, on) in [("", version >= 501), ("bind 'set enable-bracketed-paste on' 2>/dev/null", version >= 404), ("bind 'set enable-bracketed-paste off' 2>/dev/null", false)] {
+            let shell = RealShell::start("bash", rc).expect("bash");
+            shell.run("printf '\\033[?2004h'");
+            assert_eq!(shell.pane.grid.lock().modes.bracketed_paste, on, "{rc:?} in {version}");
+            shell.run("printf '\\033[?2004l'");
+            assert_eq!(shell.pane.grid.lock().modes.bracketed_paste, on, "{rc:?} in {version}");
+        }
+    }
+
+    /// Lines of a suggestion, and of a paste that waited behind it, are run by
+    /// the user's Enter only.
+    #[test]
+    fn several_lines_put_on_a_bash_prompt_are_not_run() {
+        for marks in [false, true] {
+            for suggestion in [Some("touch A\ntouch B\ntouch C"), Some("ls"), None] {
+                let Some(shell) = RealShell::start("bash", "") else { return };
+                shell.run("cd");
+                shell.run("printf '\\033[?2004h'");
+                // Also a paste made before the mode was known to be off. Without a
+                // suggestion an unmarked paste is typed input, which runs.
+                let paste = |g: &Grid| match suggestion {
+                    None if !marks && !g.modes.bracketed_paste => Vec::new(),
+                    _ => crate::paste::paste_payload("touch D\ntouch E\ntouch F", marks || g.modes.bracketed_paste),
+                };
+                shell.ask(suggestion, paste);
+                let made: Vec<_> = "ABCDEF".chars().filter(|name| shell.home.join(name.to_string()).exists()).collect();
+                assert!(made.is_empty(), "{suggestion:?} {marks}: ran {made:?}: {:#?}", screen(&shell.pane.grid.lock()));
+            }
         }
     }
 
