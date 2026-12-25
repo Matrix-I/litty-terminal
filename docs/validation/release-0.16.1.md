@@ -1,7 +1,9 @@
 # v0.16.1 Release Validation
 
-Status: in preparation (2026-12-25).
+Status: published as [v0.16.1](https://github.com/Matrix-I/litty-terminal/releases/tag/v0.16.1)
+on 2026-12-25 (04:02:03 UTC).
 Source: `ad9fc83` plus v0.16.1 version metadata and documentation only.
+Release commit: `7b97122` (`chore(release): prepare v0.16.1`), pushed to `main`.
 
 ## Verification
 
@@ -91,3 +93,36 @@ were reviewed, most were not. #332 and #333 were not reviewed.
   on foreign layouts and `yo` with a real provider were not checked on screen.
 - Ignored tests were not enabled, except in CI on Linux.
 - Startup and keystroke-to-frame times were not re-measured.
+
+## Final CI and published-release verification
+
+[CI run 51717235843](https://github.com/Matrix-I/litty-terminal/actions/runs/51717235843)
+on `main` at `7b97122`: Ubuntu passed. The macOS job was cancelled after 15
+minutes because no hosted runner took it, so this run ended as failed without
+a macOS result.
+
+[Release workflow 51717823417](https://github.com/Matrix-I/litty-terminal/actions/runs/51717823417)
+completed at tag `v0.16.1` on its second attempt: version check, macOS aarch64
+(1631 + 1 + 41 tests passed on the runner, 24 ignored), Linux x86_64, Debian
+and Fedora packages, signing and draft creation. In the first attempt the
+macOS job was cancelled after 15 minutes; no job failed.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.16.1` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.16.1 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.16.1; the downloaded
+  `litty-macos-aarch64` prints `litty 0.16.1`.
+- CI binaries: macOS 2,736,144 bytes; Linux x86_64 4,899,904 bytes, 100,096
+  below the 5,000,000-byte budget. The newest glibc symbol the Linux binary
+  names is 2.34.
+
+After publication: the draft's generated notes had been replaced with the
+written release notes; the release is the repository's latest, not a
+prerelease; the manifest, its signature and the app ZIP were downloaded again
+and verify.
+
+Not checked: the update check and `litty +update` from an older installed
+version, and installing the `.dmg`, `.deb` or `.rpm` from the release.
