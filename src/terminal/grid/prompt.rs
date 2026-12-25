@@ -265,6 +265,17 @@ impl Grid {
     /// Where the typed text starts: at the `133;B` mark, or after the indicator
     /// that the shell printed behind it.
     fn input_start(&self) -> Option<(usize, usize)> {
+        self.typed_from().map(|at| self.past_full_row(at))
+    }
+
+    /// The place behind the last column is the start of the next row, once the
+    /// cursor has gone there.
+    pub(super) fn past_full_row(&self, (line, col): (usize, usize)) -> (usize, usize) {
+        if col >= self.cols && self.cursor_line() > line { (line + 1, 0) } else { (line, col) }
+    }
+
+    /// `input_start`, where a full row still ends behind its last column.
+    fn typed_from(&self) -> Option<(usize, usize)> {
         let (line, col) = self.prompt_input_mark?;
         // Most shells report no indicator: nothing is read or allocated.
         if self.ai.indicators.is_empty() {
@@ -517,9 +528,10 @@ impl Grid {
         }
         let r = self.display_row(self.cur.row);
         let cur_col = self.cur.col.min(self.cols);
+        let cursor = cur_col + usize::from(self.wrap_pending);
         let cmd_start = match self.input_start() {
             // Shell integration (OSC 133;B) marked exactly where the input begins.
-            Some((line, col)) if line == self.abs_line(self.cur.row) && col <= cur_col => col,
+            Some((line, col)) if line == self.abs_line(self.cur.row) && col <= cursor => col,
             _ => self.guess_command_start(r, cur_col),
         };
 
@@ -621,6 +633,10 @@ impl Grid {
         // OSC 133;B identifies editable input even across hard line breaks.
         // Without integration, only soft wraps reliably belong to the same input.
         let marked = self.input_start();
+        if marked.is_some_and(|(_, col)| col >= self.cols) {
+            // Nothing is typed yet behind a prompt that fills its row.
+            return None;
+        }
         let input_start = marked.and_then(|(line, col)| {
             line.checked_sub(self.lines_pushed)
                 .filter(|&row| row <= self.cur.row && row < self.rows)

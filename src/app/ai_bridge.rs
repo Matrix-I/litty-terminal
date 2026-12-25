@@ -1492,6 +1492,25 @@ mod tests {
         }
     }
 
+    /// The same with a prompt that ends in the last of the 40 columns.
+    #[test]
+    fn a_question_is_taken_behind_a_prompt_that_fills_the_row() {
+        for name in ["zsh", "bash", "fish"] {
+            let prompt = format!("{}$", "p".repeat(39));
+            let rc = if name == "fish" { format!("function fish_prompt; echo -n '{prompt}'; end") } else { format!("PS1='{prompt}'") };
+            let Some(shell) = RealShell::start(name, &rc) else { continue };
+            assert!(screen(&shell.pane.grid.lock()).contains(&prompt), "{name}");
+            shell.send(b"yo why");
+            let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");
+            let intercept = decision.intercept.unwrap_or_else(|| panic!("{name}: not taken: {:?}", decision.input));
+            assert_eq!(intercept.query, "why", "{name}");
+            shell.send(if intercept.direct { ai::abort_keys::abort_line(false) } else { b"\r" });
+            shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
+            let asked = shell.pane.grid.lock().ai.request.take();
+            assert_eq!(asked.as_deref().map(str::trim), Some("why"), "{name}");
+        }
+    }
+
     /// The integration adds nothing to the user's `psvar`, which prompts test
     /// for being empty.
     #[test]

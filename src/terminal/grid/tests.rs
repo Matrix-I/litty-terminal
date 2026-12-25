@@ -718,6 +718,63 @@ fn delete_before_cursor_counts_wide_characters_once_and_a_filled_last_column() {
     assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
 }
 
+/// A prompt that fills its row leaves the cursor on the last character, with a
+/// wrap pending: the input starts behind it, on the next row once that exists.
+#[test]
+fn input_behind_a_prompt_that_fills_the_row_starts_on_the_next() {
+    // The last one ends in a wide character.
+    for prompt in ["~/project$", "12345678\u{65e5}"] {
+        // On the last row the wrap scrolls the prompt up.
+        for above in ["", "\r\n\r\n\r\n\r\n"] {
+            let mut g = Grid::new(10, 4);
+            g.ai.set_token("t0k");
+            feed(&mut g, &format!("{above}\x1b]778;t0k;prompt\x07\x1b]133;A\x07{prompt}\x1b]133;B\x07"));
+            assert!(g.wrap_pending && g.shell_prompt_ready());
+            let state = |g: &Grid| (g.full_prompt_input(), g.current_prompt_input(), g.calculate_delete_before_cursor());
+            assert_eq!(state(&g), (String::new(), String::new(), None), "{prompt}: nothing typed");
+            assert_eq!(g.calculate_cursor_movement_to(g.cur.row, 3), None, "{prompt}: nothing typed");
+
+            feed(&mut g, "yo $ x");
+            assert_eq!(state(&g), ("yo $ x".into(), "yo $ x".into(), Some(vec![0x7f; 6])), "{prompt}");
+            assert_eq!(g.prompt_command_range(), (0, 6), "{prompt}");
+            assert_eq!(g.calculate_cursor_movement_to(g.cur.row, 0), Some(b"\x1b[D".repeat(6)), "{prompt}");
+            // Over a further row.
+            feed(&mut g, " 12345");
+            assert_eq!(g.full_prompt_input(), "yo $ x 12345", "{prompt}");
+            assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 12]), "{prompt}");
+        }
+    }
+}
+
+/// Readline leaves the full row itself, and fish 4 prints a second mark.
+#[test]
+fn a_second_end_mark_behind_a_full_row_is_no_new_prompt() {
+    for between in ["", " \r", "\r\n"] {
+        let mut g = Grid::new(10, 4);
+        feed(&mut g, "\x1b]133;A\x07~/project$\x1b]133;B\x07");
+        let epoch = g.prompt_epoch;
+        feed(&mut g, &format!("{between}\x1b]133;B\x07"));
+        assert_eq!(g.prompt_epoch, epoch, "{between:?}");
+        feed(&mut g, "ls -la xyz");
+        assert_eq!(g.full_prompt_input(), "ls -la xyz", "{between:?}");
+    }
+}
+
+#[test]
+fn a_prompt_that_filled_the_row_is_read_after_a_resize() {
+    for cols in [5, 10, 20] {
+        let mut g = Grid::new(10, 6);
+        let prompt = "\x1b]133;A\x07~/project$\x1b]133;B\x07";
+        feed(&mut g, &format!("{prompt}ls"));
+        g.resize(cols, 5);
+        // No place is known until the shell has drawn its prompt anew.
+        assert!(cols == 10 || !g.prompt_ready());
+        feed(&mut g, &format!("\r\x1b[J{prompt}ls -la"));
+        assert_eq!(g.full_prompt_input(), "ls -la", "{cols} columns");
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 6]), "{cols} columns");
+    }
+}
+
 /// Feed 30 lines of output, then scroll the view 5 lines back.
 fn scrolled_back_grid() -> Grid {
     let mut g = Grid::new(20, 5);

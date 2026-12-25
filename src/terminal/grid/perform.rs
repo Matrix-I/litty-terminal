@@ -539,9 +539,10 @@ impl Perform for Grid {
                 }
                 match params[1].first() {
                     Some(b'B') => {
+                        // With a wrap pending, the cursor is past the character it sits on.
+                        let mark = Some((self.cursor_line(), self.cur.col + usize::from(self.wrap_pending)));
                         // fish 4 prints the mark behind Litty's own: one prompt.
-                        let mark = Some((self.cursor_line(), self.cur.col));
-                        if self.prompt_input_mark != mark {
+                        if self.prompt_input_mark.map(|at| self.past_full_row(at)) != mark {
                             self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
                             self.prompt_input_mark = mark;
                         }
