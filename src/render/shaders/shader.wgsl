@@ -126,6 +126,21 @@ fn cursor_rgb() -> vec3<f32> {
     return select(vec3<f32>(0.44, 0.47, 0.59), unpack(u.cursor_color), (u.cursor_color & 1u) != 0u);
 }
 
+// `base` under a glyph of the title bar or tab strip: `ink` is premultiplied
+// color for a color glyph, else coverage of `fg` in its red channel.
+fn bar_text(base: vec3<f32>, fg: vec3<f32>, ink: vec4<f32>, is_color: bool) -> vec3<f32> {
+    if (is_color) {
+        return ink.rgb + base * (1.0 - ink.a);
+    }
+    if (ink.r >= 1.0) {
+        return fg;
+    }
+    if (ink.r <= 0.0) {
+        return base;
+    }
+    return linear_to_srgb(mix(srgb_to_linear(base), srgb_to_linear(fg), ink.r));
+}
+
 // WCAG relative luminance and contrast ratio.
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(srgb_to_linear(c), vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -452,12 +467,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                 let title_fg = select(v.fg, vec3<f32>(0.12, 0.12, 0.14), luma > 0.5);
                 let slot_y = f32(v.flags >> 16u);
                 let uv = vec2<f32>(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                let ga = textureSampleLevel(atlas, samp, uv, 0.0).r;
-                if (ga >= 1.0) {
-                    col_rgb = title_fg;
-                } else if (ga > 0.0) {
-                    col_rgb = linear_to_srgb(mix(srgb_to_linear(col_rgb), srgb_to_linear(title_fg), ga));
-                }
+                let is_color = (v.flags & 8192u) != 0u;
+                let ink = select(textureSampleLevel(atlas, samp, uv, 0.0), textureSampleLevel(color_atlas, samp, uv, 0.0), is_color);
+                col_rgb = bar_text(col_rgb, title_fg, ink, is_color);
             }
             return vec4<f32>(col_rgb, 1.0);
         }
@@ -562,14 +574,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             if ((gy >= 0.0) & (gy < u.cell.y) & (d_pill < -1.5)) {
                 let slot_y = f32(v.flags >> 16u);
                 let uv = vec2<f32>(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                let ga = textureSampleLevel(atlas, samp, uv, 0.0).r;
-                if (ga >= 1.0) {
-                    pill_col = v.fg;
-                } else if (ga > 0.0) {
-                    let pill_lin = srgb_to_linear(pill_col);
-                    let fg_lin = srgb_to_linear(v.fg);
-                    pill_col = linear_to_srgb(mix(pill_lin, fg_lin, ga));
-                }
+                let is_color = (v.flags & 8192u) != 0u;
+                let ink = select(textureSampleLevel(atlas, samp, uv, 0.0), textureSampleLevel(color_atlas, samp, uv, 0.0), is_color);
+                pill_col = bar_text(pill_col, v.fg, ink, is_color);
             }
 
             col_rgb = mix(bar_bg, pill_col, fill_a);

@@ -1448,6 +1448,68 @@ mod custom_shader_pixels {
                 .collect()
         }
 
+        /// The bell mark and an emoji in a title look in the tab strip and in the
+        /// title bar as they do in a pane with the same background.
+        #[test]
+        fn an_emoji_in_a_title_is_drawn_in_color() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            // As `window.rs` puts an unseen bell before a title. The first tab is
+            // active, the second is not.
+            let titles = ["🔔 one".to_string(), "🔔 two".to_string()];
+            let search = SearchBar::new();
+            let (cw, ch) = stage.renderer.cell_size();
+            let (cw, ch) = (cw as usize, ch as usize);
+            // The fills of `shader.metal`: active and inactive pill.
+            let fills = [[0.204, 0.208, 0.231f32], [0.141, 0.145, 0.161]].map(|c| c.map(|v| (v * 255.0).round() as u8));
+            let sgr = |[r, g, b]: [u8; 3]| format!("\x1b[48;2;{r};{g};{b}m🔔\x1b[0m");
+            let panes = stage.full_pane(&format!("\x1b[?25l{}\r\n{}\r\n🔔", sgr(fills[0]), sgr(fills[1])));
+            stage.renderer.set_titlebar(true);
+            let view = TabBarView { titlebar: true, title: "🔔 window", ..TabBarView::new(&titles, 0) };
+            let draw = |stage: &mut Stage| {
+                stage.renderer.invalidate();
+                assert!(stage.renderer.render_panes(&panes, Some(view), None, true, None, &search, "", None, &[], &[]));
+            };
+            draw(&mut stage);
+            draw_until_settled(&mut stage, &draw);
+            let _ = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+            draw(&mut stage);
+            let frame = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+
+            let color_cells = |row: usize| -> Vec<usize> {
+                stage.renderer.instances.as_slice()[row * stage.cols..(row + 1) * stage.cols].iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.fg & crate::render::renderer::COLOR_GLYPH != 0)
+                    .map(|(col, _)| col)
+                    .collect()
+            };
+            let (title, strip) = (color_cells(0), color_cells(1));
+            assert_eq!((title.len(), strip.len()), (2, 4), "two cells for each bell");
+            // The first and last rows of a tab's text touch the pill's border.
+            let block = |x: usize, y: usize| -> Vec<u8> {
+                (y + 2..y + ch - 2).flat_map(|y| frame[(y * WIDTH + x) * 4..][..2 * cw * 4].to_vec()).collect()
+            };
+            let bar = (ch as f32 * 1.56).floor();
+            let text_top = (bar * 0.5 - ch as f32 * 0.5).floor() as usize;
+            let strip_top = stage.renderer.tab_strip_top() as usize;
+            for (name, col, top, row) in [
+                ("active tab", strip[0], strip_top, 0),
+                ("inactive tab", strip[2], strip_top, 1),
+                ("title bar", title[0], 0, 2),
+            ] {
+                let at = |row, col| {
+                    let (x, y) = stage.renderer.cell_origin_px(row, col, 2);
+                    (x as usize, y as usize)
+                };
+                let (x, y) = at(row, 0);
+                let want = block(x, y);
+                assert!(want.chunks(4).any(|p| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 60), "the bell has color");
+                let got = block(at(0, col).0, top + text_top);
+                let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst <= Some(2), "{name}: off by {worst:?} from the bell in a pane");
+            }
+        }
+
         /// A rebuild of every row pays for many new glyphs, not for one.
         #[test]
         fn new_glyphs_on_a_full_atlas_rarely_rebuild_every_row() {

@@ -146,6 +146,21 @@ static inline float3 linear_to_srgb(float3 c) {
     return select(higher, lower, cutoff);
 }
 
+// `base` under a glyph of the title bar or tab strip: `ink` is premultiplied
+// color for a color glyph, else coverage of `fg` in its red channel.
+static inline float3 bar_text(float3 base, float3 fg, float4 ink, bool is_color) {
+    if (is_color) {
+        return ink.rgb + base * (1.0f - ink.a);
+    }
+    if (ink.r >= 1.0f) {
+        return fg;
+    }
+    if (ink.r <= 0.0f) {
+        return base;
+    }
+    return linear_to_srgb(mix(srgb_to_linear(base), srgb_to_linear(fg), ink.r));
+}
+
 // WCAG relative luminance and contrast ratio.
 static inline float luminance(float3 c) {
     return dot(srgb_to_linear(c), float3(0.2126f, 0.7152f, 0.0722f));
@@ -467,12 +482,9 @@ fragment float4 fs_main(
                 float3 title_fg = (luma > 0.5f) ? float3(0.12f, 0.12f, 0.14f) : v.fg;
                 float slot_y = float(v.flags >> 16u);
                 float2 uv = float2(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                float ga = atlas.sample(samp, uv, level(0.0f)).r;
-                if (ga >= 1.0f) {
-                    col_rgb = title_fg;
-                } else if (ga > 0.0f) {
-                    col_rgb = linear_to_srgb(mix(srgb_to_linear(col_rgb), srgb_to_linear(title_fg), ga));
-                }
+                bool is_color = (v.flags & 8192u) != 0u;
+                float4 ink = is_color ? color_atlas.sample(samp, uv, level(0.0f)) : atlas.sample(samp, uv, level(0.0f));
+                col_rgb = bar_text(col_rgb, title_fg, ink, is_color);
             }
             return float4(col_rgb, 1.0f);
         }
@@ -563,14 +575,9 @@ fragment float4 fs_main(
             if (gy >= 0.0f && gy < u.cell.y && d_pill < -1.5f) {
                 float slot_y = float(v.flags >> 16u);
                 float2 uv = float2(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                float ga = atlas.sample(samp, uv, level(0.0f)).r;
-                if (ga >= 1.0f) {
-                    pill_col = v.fg;
-                } else if (ga > 0.0f) {
-                    float3 pill_lin = srgb_to_linear(pill_col);
-                    float3 fg_lin = srgb_to_linear(v.fg);
-                    pill_col = linear_to_srgb(mix(pill_lin, fg_lin, ga));
-                }
+                bool is_color = (v.flags & 8192u) != 0u;
+                float4 ink = is_color ? color_atlas.sample(samp, uv, level(0.0f)) : atlas.sample(samp, uv, level(0.0f));
+                pill_col = bar_text(pill_col, v.fg, ink, is_color);
             }
 
             col_rgb = mix(bar_bg, pill_col, fill_a);
