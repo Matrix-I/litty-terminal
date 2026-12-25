@@ -1,6 +1,14 @@
 # Litty shell integration for bash. Litty starts `bash --rcfile <this file>`
 # (works on every bash, including macOS's 3.2), so load the login startup files
 # as the login shell Litty would otherwise start, then install the hooks.
+
+# The pane's token tells this shell's marks from those that a program prints.
+# Taken out of the environment before any program can start; it is not exported,
+# and PS1 only refers to it. Without one, in a shell that Litty did not start,
+# the AI assistant stays off.
+_litty_token=${LITTY_PANE_TOKEN-${_litty_token-}}
+builtin unset LITTY_PANE_TOKEN
+
 if [ -n "$LITTY_BASH_INJECT" ]; then
   builtin unset LITTY_BASH_INJECT
   if [ -r /etc/profile ]; then builtin source /etc/profile; fi
@@ -68,7 +76,7 @@ _litty_prompt_command() {
 # which may build it anew, and come off before those run: a hook that looks at
 # PS1 finds it as it left it, and does not add its part a second time.
 _litty_mark_a='\[\e]133;A\a\]'
-_litty_mark_b='\[\e]133;B\a\]'
+_litty_mark_b='\[\e]133;B;${_litty_token}\a\]'
 _litty_unmark_prompt() {
   PS1="${PS1//"$_litty_mark_a"/}"
   PS1="${PS1//"$_litty_mark_b"/}"
@@ -76,6 +84,8 @@ _litty_unmark_prompt() {
 _litty_prompt_marks() {
   local ret=$?
   _litty_unmark_prompt
+  # Without `promptvars` the reference would not be read, and no `yo` taken.
+  shopt -q promptvars || _litty_mark_b='\[\e]133;B;'$_litty_token'\a\]'
   PS1="$_litty_mark_a$PS1$_litty_mark_b"
   return $ret
 }
@@ -147,16 +157,20 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
   trap '_litty_debug' DEBUG
 else
   _litty_wrap_prompt_command _litty_prompt_marks
+  # Nothing tells Litty when a command starts, so it could take what a program
+  # prints for the input at the prompt: no AI assistant here.
+  _litty_token=
 fi
 
 _litty_yo_emit() {
   local payload
   payload=$(builtin printf '%s' "$1" | command base64 | command tr -d '\r\n')
-  builtin printf '\e]778;yo;%s\a' "$payload"
+  builtin printf '\e]778;%s;yo;%s\a' "$_litty_token" "$payload"
 }
 # The trigger word comes from the `ai-trigger` config key; empty means off.
 _litty_trigger=${LITTY_AI_TRIGGER-yo}
 [[ $_litty_trigger =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || _litty_trigger=
+[[ -n $_litty_token ]] || _litty_trigger=
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
@@ -200,8 +214,10 @@ done
 builtin unset _litty_map
 # From vi command mode `i` comes first: what Litty types next is then text.
 bind -m vi-command '"\e[24;8~":"i\C-x\C-z"'
-if (( BASH_VERSINFO[0] >= 4 )); then
-  builtin printf '\e]778;init\a'
+if [[ -z $_litty_token ]]; then
+  :
+elif (( BASH_VERSINFO[0] >= 4 )); then
+  builtin printf '\e]778;%s;init\a' "$_litty_token"
 else
-  builtin printf '\e]778;init;direct\a'
+  builtin printf '\e]778;%s;init;direct\a' "$_litty_token"
 fi

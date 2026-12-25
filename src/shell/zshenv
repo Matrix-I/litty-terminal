@@ -1,3 +1,7 @@
+# Taken out of the environment before any program can start: see the integration.
+typeset -gH +x _litty_token=${LITTY_PANE_TOKEN-}
+unset LITTY_PANE_TOKEN
+
 # Litty injects this file by pointing ZDOTDIR here. Restore the user's
 # ZDOTDIR, load their .zshenv, then the integration for interactive shells.
 if [[ -n "${LITTY_ZDOTDIR+x}" ]]; then

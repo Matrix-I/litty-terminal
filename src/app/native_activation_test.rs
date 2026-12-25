@@ -186,7 +186,7 @@ impl EventHandler<AppEvent> for Lifecycle {
 /// A cleared screen with `line` typed at the prompt of a shell that reported
 /// `init`.
 fn yo_line(init: &str, line: &str) -> String {
-    format!("\x1b[2J\x1b[H\x1b]778;{init}\x07\x1b]133;A\x07P> \x1b]133;B\x07{line}")
+    format!("\x1b[2J\x1b[H\x1b]778;t0k;{init}\x07\x1b]133;A\x07P> \x1b]133;B;t0k\x07{line}")
 }
 
 #[path = "native_tabs_test.rs"]
@@ -503,6 +503,8 @@ impl ConfigBox {
     fn active_pane(&self) -> (u64, std::sync::Arc<parking_lot::Mutex<crate::terminal::grid::Grid>>) {
         let s = &self.app.windows[0];
         let pane = s.tabs[s.active].active_pane().expect("pane");
+        // The token that the marks of these tests carry.
+        pane.grid.lock().ai.set_token("t0k");
         (pane.id, pane.grid.clone())
     }
 
@@ -587,7 +589,7 @@ impl ConfigBox {
             (0, Standard, Mods { alt: true, ..none }, "1b0d"),
         ] {
             grid.lock().feed_local(&format!(
-                "\x1b[2J\x1b[H\x1b[={flags}u\x1b]778;init;direct\x07\x1b]133;A\x07P> \x1b]133;B\x07yo hi"
+                "\x1b[2J\x1b[H\x1b[={flags}u\x1b]778;t0k;init;direct\x07\x1b]133;A\x07P> \x1b]133;B;t0k\x07yo hi"
             ));
             let sent = self.bytes_sent(|test| {
                 test.send(ctx, WindowEvent::ModifiersChanged(mods));

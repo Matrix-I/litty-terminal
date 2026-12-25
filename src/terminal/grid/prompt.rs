@@ -6,7 +6,7 @@ use super::*;
 /// Prompts remembered for jump-to-prompt and output selection.
 pub const MAX_PROMPTS: usize = 1000;
 
-/// Shell-integration state for the AI bridge (OSC 778 `init` / `yo`, OSC 133 `C`).
+/// Shell-integration state for the AI bridge (OSC 778, OSC 133 `B` and `C`).
 /// The grid only records it; the AI module and the app decide what it means.
 #[derive(Default)]
 pub struct AiTrack {
@@ -24,12 +24,23 @@ pub struct AiTrack {
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
+    /// The pane's token, known to its shell alone: what it does not mark with
+    /// it is no word of the shell for the AI bridge. `None` trusts nothing.
+    token: Option<String>,
+    /// The shell said that it prints its prompt, and no command ran since. For
+    /// a shell that prints `133;B` itself, without the token (nushell).
+    pub(super) prompting: bool,
+    /// Whether the input mark is the shell's own.
+    pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
     /// up to 0.117), as they show on screen.
     pub(super) indicators: Vec<String>,
 }
 
 const MAX_INDICATOR_BASE64: usize = 512;
+
+/// Longest question a shell reports, in base64.
+const MAX_QUESTION_BASE64: usize = 65536;
 
 /// Longest prompt input read or deleted as a whole.
 const MAX_INPUT: usize = 65536;
@@ -69,7 +80,17 @@ impl AiTrack {
         self.abort_by_chord && self.line_dropped
     }
 
-    /// The base64 texts of `778;indicator`: emacs has one, vi mode two.
+    pub fn set_token(&mut self, token: &str) {
+        self.token = Some(token).filter(|token| !token.is_empty()).map(str::to_owned);
+    }
+
+    /// Whether `given` is the pane's token. A plain comparison will do: what
+    /// prints a wrong one cannot measure how long it took to be refused.
+    pub(super) fn trusts(&self, given: &[u8]) -> bool {
+        self.token.as_ref().is_some_and(|token| token.as_bytes() == given)
+    }
+
+    /// The base64 texts of `778;<token>;indicator`: emacs has one, vi mode two.
     pub(super) fn set_indicators(&mut self, encoded: &[&[u8]]) {
         self.indicators = encoded
             .iter()
@@ -84,6 +105,40 @@ impl AiTrack {
 impl Grid {
     pub fn prompt_ready(&self) -> bool {
         self.prompt_input_mark.is_some() && !self.alt_active
+    }
+
+    /// `prompt_ready` at the prompt of the pane's own shell. A mark that another
+    /// program printed, a shell on another machine say, is good for selecting
+    /// and jumping, but the AI bridge reads no question there.
+    pub fn shell_prompt_ready(&self) -> bool {
+        self.prompt_ready() && self.ai.at_prompt
+    }
+
+    /// What the integration script tells Litty: `init` with how it handles the
+    /// line, `prompt`, `indicator`, and `yo` with a question.
+    pub(super) fn shell_message(&mut self, message: &[&[u8]]) {
+        let option = |i: usize, name: &[u8]| message.get(i).is_some_and(|given| *given == name);
+        match message.first().copied().unwrap_or_default() {
+            b"init" => {
+                self.ai.available = true;
+                self.ai.direct = option(1, b"direct");
+                self.ai.abort_by_chord = option(1, b"abort-chord");
+                self.ai.repaint_on_winch = option(2, b"winch");
+                self.ai.indicators.clear();
+            }
+            b"prompt" => self.ai.prompting = true,
+            b"indicator" => self.ai.set_indicators(&message[1..]),
+            b"yo" if self.ai.armed && !self.alt_active => {
+                self.ai.armed = false;
+                if let Some(payload) = message.get(1).filter(|payload| payload.len() <= MAX_QUESTION_BASE64)
+                    && let Some(bytes) = super::control::decode_base64(payload)
+                    && let Ok(question) = String::from_utf8(bytes)
+                {
+                    self.ai.request = Some(question);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// For a redraw that never came: what follows the old mark is not input.

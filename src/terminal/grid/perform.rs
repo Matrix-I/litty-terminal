@@ -517,18 +517,8 @@ impl Perform for Grid {
             b"8" => {
                 self.osc8(params);
             }
-            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.abort_by_chord=params.get(2)==Some(&b"abort-chord".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());self.ai.indicators.clear();}
-            b"778" if params[1] == b"indicator" => self.ai.set_indicators(&params[2..]),
-            b"778" if params[1] == b"yo" => {
-                if self.ai.armed && !self.alt_active {
-                    self.ai.armed = false;
-                    if let Some(payload)=params.get(2).filter(|p|p.len()<=65536)
-                        && let Some(bytes)=decode_base64(payload)
-                        && let Ok(query)=String::from_utf8(bytes) {
-                            self.ai.request=Some(query);
-                        }
-                }
-            }
+            // `778 ; token ; message ; ...`: only this pane's shell knows the token.
+            b"778" if self.ai.trusts(params[1]) => self.shell_message(&params[2..]),
             b"133" => {
                 if params[1] == b"C" {
                     self.ai.line_dropped = false;
@@ -541,11 +531,13 @@ impl Perform for Grid {
                 // none, so another shell inside it is read as it is.
                 if params[1] == b"C" {
                     self.ai.indicators.clear();
+                    self.ai.prompting = false;
                 }
                 match params[1].first() {
                     Some(b'B') => {
                         self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
                         self.prompt_input_mark = Some((self.cursor_line(), self.cur.col));
+                        self.ai.at_prompt = self.ai.prompting || params.get(2).is_some_and(|token| self.ai.trusts(token));
                     }
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}

@@ -192,6 +192,10 @@ fn monotonic_ns() -> io::Result<u64> {
 pub(super) fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
+/// 128 random bits from the OS, in hex.
+pub(crate) fn random_token() -> io::Result<String> {
+    Ok(hex(&os::nonce()?))
+}
 fn hex(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

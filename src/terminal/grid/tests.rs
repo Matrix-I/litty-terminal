@@ -268,25 +268,72 @@ fn line(g: &Grid, r: usize) -> String {
         .to_string()
 }
 
+/// What a program prints is not taken for the shell's word: only a mark with the
+/// pane's token makes a prompt where the AI bridge reads a question.
+#[test]
+fn only_marks_with_the_token_of_the_pane_are_trusted() {
+    let messages = ["init;direct;winch", "yo;aGVsbG8=", "indicator;PiA=", "prompt"];
+    for token in ["", "other", "t0", "t0kk"] {
+        let mut g = Grid::new(20, 6);
+        g.ai.set_token("t0k");
+        g.ai.armed = true;
+        for message in messages {
+            feed(&mut g, &format!("\x1b]778;{token};{message}\x07\x1b]778;{message}\x07"));
+        }
+        assert!(!g.ai.available && !g.ai.direct && !g.ai.repaint_on_winch && g.ai.armed, "{token:?}");
+        assert!(g.ai.request.is_none() && g.ai.indicators.is_empty(), "{token:?}");
+        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B;{token}\x07ls"));
+        // Still good for selecting and jumping.
+        assert!(g.prompt_ready() && !g.shell_prompt_ready(), "{token:?}");
+        assert_eq!(g.full_prompt_input(), "ls");
+        feed(&mut g, "\r\x1b]133;B;t0k\x07");
+        assert!(g.shell_prompt_ready());
+        feed(&mut g, "\r\x1b]133;B\x07");
+        assert!(!g.shell_prompt_ready(), "a later mark without the token");
+    }
+    // A pane without a token trusts none, and an empty one is none.
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("");
+    feed(&mut g, "\x1b]778;;init\x07\x1b]133;B;\x07");
+    assert!(!g.ai.available && !g.shell_prompt_ready());
+}
+
+/// Nushell prints the marks itself: it says so before its prompt, and that
+/// holds for every redraw until a command starts.
+#[test]
+fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("t0k");
+    let prompt = "\r\x1b]133;A\x07> \x1b]133;B\x07";
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07{prompt}"));
+    assert!(g.shell_prompt_ready());
+    feed(&mut g, prompt);
+    assert!(g.shell_prompt_ready());
+    feed(&mut g, "ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+    feed(&mut g, prompt);
+    assert!(g.prompt_ready() && !g.shell_prompt_ready());
+}
+
 #[test]
 fn ai_bridge_requires_user_arming_and_bounds_payloads() {
-    let mut g=Grid::new(20,6);
-    feed(&mut g,"\x1b]778;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
-    g.ai.armed=true;feed(&mut g,"\x1b]778;yo;aGVsbG8=\x07");assert_eq!(g.ai.request.take().as_deref(),Some("hello"));assert!(!g.ai.armed);
-    g.ai.armed=true;feed(&mut g,"\x1b]778;yo;%%%\x07");assert!(g.ai.request.is_none());
-    g.ai.armed=true;feed(&mut g,"\x1b[?1049h\x1b]778;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
+    let mut g=Grid::new(20,6);g.ai.set_token("t0k");
+    feed(&mut g,"\x1b]778;t0k;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
+    g.ai.armed=true;feed(&mut g,"\x1b]778;t0k;yo;aGVsbG8=\x07");assert_eq!(g.ai.request.take().as_deref(),Some("hello"));assert!(!g.ai.armed);
+    g.ai.armed=true;feed(&mut g,"\x1b]778;t0k;yo;%%%\x07");assert!(g.ai.request.is_none());
+    g.ai.armed=true;feed(&mut g,"\x1b[?1049h\x1b]778;t0k;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
 }
 
 #[test]
 fn ai_init_says_how_the_shell_repaints_its_prompt() {
     let mut g = Grid::new(20, 6);
-    feed(&mut g, "\x1b]778;init;direct;winch\x07");
+    g.ai.set_token("t0k");
+    feed(&mut g, "\x1b]778;t0k;init;direct;winch\x07");
     assert!(g.ai.available && g.ai.direct && g.ai.repaint_on_winch);
     // A shell started in the same pane later answers for itself.
-    feed(&mut g, "\x1b]778;init;direct\x07");
+    feed(&mut g, "\x1b]778;t0k;init;direct\x07");
     assert!(g.ai.direct && !g.ai.repaint_on_winch && !g.ai.abort_by_chord);
     // fish: the shell widget takes the line, Litty only for some lines.
-    feed(&mut g, "\x1b]778;init;abort-chord\x07");
+    feed(&mut g, "\x1b]778;t0k;init;abort-chord\x07");
     assert!(g.ai.available && !g.ai.direct && g.ai.abort_by_chord);
 }
 
@@ -5944,9 +5991,10 @@ fn the_limits_of_a_string_hold_after_local_text() {
 #[test]
 fn a_prompt_indicator_after_the_input_mark_is_not_input() {
     // "> " and "NOR❯ " in base64, as for the two modes of vi.
-    const INDICATORS: &str = "\x1b]778;init;direct;winch\x07\x1b]778;indicator;PiA=;Tk9S4p2vIA==\x07";
+    const INDICATORS: &str = "\x1b]778;t0k;init;direct;winch\x07\x1b]778;t0k;indicator;PiA=;Tk9S4p2vIA==\x07";
     let read = |prompt: &str| {
         let mut g = Grid::new(20, 8);
+        g.ai.set_token("t0k");
         g.feed_local(&format!("{INDICATORS}{prompt}"));
         (g.full_prompt_input(), g.current_prompt_input())
     };
@@ -5966,10 +6014,12 @@ fn a_prompt_indicator_after_the_input_mark_is_not_input() {
     assert_eq!(read("\x1b]133;A\x07CMD NOR❯ \x1b]133;B\x07> yo why"), both("> yo why"));
     // A command takes them away: the next prompt may be another program's.
     let mut g = Grid::new(20, 8);
+    g.ai.set_token("t0k");
     g.feed_local(&format!("{INDICATORS}\x1b]133;C\x07{mark}> yo why"));
     assert_eq!(g.full_prompt_input(), "> yo why");
     // Another shell that starts reports none.
     let mut g = Grid::new(20, 8);
-    g.feed_local(&format!("{INDICATORS}\x1b]778;init\x07{mark}> yo why"));
+    g.ai.set_token("t0k");
+    g.feed_local(&format!("{INDICATORS}\x1b]778;t0k;init\x07{mark}> yo why"));
     assert_eq!(g.full_prompt_input(), "> yo why");
 }

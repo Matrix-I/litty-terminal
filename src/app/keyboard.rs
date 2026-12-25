@@ -396,7 +396,7 @@ pub(super) fn litty_drops_line(shell_direct: bool, line: &str, query: &str) -> b
 pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
-    let query = (g.prompt_ready() && g.ai.available)
+    let query = (g.shell_prompt_ready() && g.ai.available)
         .then(|| ai::query(&input, trigger))
         .flatten();
     let intercept = query.map(|query| {
@@ -589,7 +589,8 @@ mod tests {
 
     fn prompt_with(input: &str) -> Grid {
         let mut g = Grid::new(80, 8);
-        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07{input}"));
+        g.ai.set_token("t0k");
+        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B;t0k\x07{input}"));
         g.ai.available = true;
         g.ai.track = true;
         g
@@ -675,10 +676,11 @@ mod tests {
 
     #[test]
     fn the_status_of_a_dropped_line_is_not_the_last_exit_status() {
-        let prompt = "\x1b]133;A\x07P> \x1b]133;B\x07";
+        let prompt = "\x1b]133;A\x07P> \x1b]133;B;t0k\x07";
         let mut g = Grid::new(80, 8);
+        g.ai.set_token("t0k");
         // Bash 3.2: a command that failed, the next prompt and the typed line.
-        g.feed_local(&format!("\x1b]778;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
+        g.feed_local(&format!("\x1b]778;t0k;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
         assert!(inspect_enter(&mut g, true, "yo").intercept.is_some_and(|i| i.direct));
         // What it prints for Litty's Ctrl+C.
         g.feed_local(&format!("^C\r\n\x1b]133;D;1\x07{prompt}"));
@@ -759,6 +761,20 @@ mod tests {
         assert_eq!(d.intercept, None);
         assert_eq!(d.input, "ls -la");
         assert!(g.ai.track && !g.ai.armed && g.ai.request.is_none());
+    }
+
+    /// A prompt that the pane's own shell did not mark: another machine's, or
+    /// what a program printed. The line goes where every other one goes.
+    #[test]
+    fn enter_at_a_prompt_that_is_not_the_shells_is_not_intercepted() {
+        for direct in [true, false] {
+            let mut g = prompt_with("exit");
+            g.ai.direct = direct;
+            feed(&mut g, "\r\n\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;B\x07yo hi");
+            let d = inspect_enter(&mut g, true, "yo");
+            assert_eq!((d.input.as_str(), d.intercept), ("yo hi", None));
+            assert!(!g.ai.armed && g.ai.request.is_none() && !g.ai.line_dropped);
+        }
     }
 
     #[test]

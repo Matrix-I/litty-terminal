@@ -9,7 +9,9 @@
 //! - elvish: the same entry puts `elvish/lib/litty.elv` on the module path;
 //!   elvish has no autoload, so `use litty` in `rc.elv` enables it.
 //!
-//! The scripts emit OSC 133 prompt marks and OSC 7 directories.
+//! The scripts emit OSC 133 prompt marks and OSC 7 directories. Those that the
+//! AI assistant relies on carry the pane's token, which says that this shell
+//! sent them: `133;B;<token>` where the input starts, and `778;<token>;...`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -32,9 +34,14 @@ pub struct ShellFeatures {
     pub title: bool,
 }
 
-/// What a new shell is started with: how to integrate, which features, and the
-/// AI trigger word its scripts define (empty = AI invocation off).
-pub type ShellSetup = (ShellIntegration, ShellFeatures, String);
+/// What a new shell is started with: how to integrate, which features, the AI
+/// trigger word its scripts define (empty = AI invocation off), and the token
+/// that its marks carry (empty = none of them is trusted).
+pub type ShellSetup = (ShellIntegration, ShellFeatures, String, String);
+
+/// Hands the pane's token to the scripts, which take it out of the environment
+/// before they start a program.
+const TOKEN_ENV: &str = "LITTY_PANE_TOKEN";
 
 const ZSHENV: &str = include_str!("../shell/zshenv");
 const ZSH: &str = include_str!("../shell/litty-integration.zsh");
@@ -71,15 +78,20 @@ fn shell_kind(shell_name: &str, configured: ShellIntegration) -> Option<ShellInt
 
 /// The injection for `shell_name`, or `None` when the shell is not supported or
 /// the scripts could not be written. `get_env` reads the inherited environment.
-pub fn prepare(shell_name: &str, configured: ShellIntegration, get_env: impl Fn(&str) -> Option<String>) -> Option<Injection> {
+pub fn prepare(shell_name: &str, configured: ShellIntegration, token: &str, get_env: impl Fn(&str) -> Option<String>) -> Option<Injection> {
     let kind = shell_kind(shell_name, configured)?;
     let dir = scripts_dir()?;
-    Some(injection(kind, dir, get_env))
+    Some(injection(kind, dir, token, get_env))
 }
 
-fn injection(kind: ShellIntegration, dir: &Path, get_env: impl Fn(&str) -> Option<String>) -> Injection {
+fn injection(kind: ShellIntegration, dir: &Path, token: &str, get_env: impl Fn(&str) -> Option<String>) -> Injection {
     let dir_str = dir.to_string_lossy().into_owned();
     let mut env = vec![("LITTY_SHELL_INTEGRATION_DIR".to_string(), dir_str.clone())];
+    // Elvish has no AI support, and its script runs only if `rc.elv` asks for
+    // it: nothing would take the token away.
+    if !token.is_empty() && kind != ShellIntegration::Elvish {
+        env.push((TOKEN_ENV.into(), token.into()));
+    }
     let mut argv = None;
     match kind {
         ShellIntegration::Zsh => {
@@ -298,23 +310,35 @@ mod tests {
     #[test]
     fn injections_per_shell() {
         let dir = Path::new("/c/litty");
-        let zsh = injection(ShellIntegration::Zsh, dir, |k| (k == "ZDOTDIR").then(|| "/home/u/.config/zsh".into()));
+        let zsh = injection(ShellIntegration::Zsh, dir, "", |k| (k == "ZDOTDIR").then(|| "/home/u/.config/zsh".into()));
         assert_eq!(env_of(&zsh, "ZDOTDIR").as_deref(), Some("/c/litty/zsh"));
         assert_eq!(env_of(&zsh, "LITTY_ZDOTDIR").as_deref(), Some("/home/u/.config/zsh"));
         assert_eq!(zsh.argv, None);
 
-        let bash = injection(ShellIntegration::Bash, dir, |_| None);
+        let bash = injection(ShellIntegration::Bash, dir, "", |_| None);
         let argv = vec!["bash".to_string(), "--rcfile".to_string(), "/c/litty/bash/litty.bash".to_string()];
         assert_eq!(bash.argv, Some(argv));
         assert_eq!(env_of(&bash, "LITTY_BASH_INJECT").as_deref(), Some("1"));
 
-        let fish = injection(ShellIntegration::Fish, dir, |_| None);
+        let fish = injection(ShellIntegration::Fish, dir, "", |_| None);
         assert_eq!(env_of(&fish, "XDG_DATA_DIRS").as_deref(), Some("/c/litty/data:/usr/local/share:/usr/share"));
         assert_eq!(env_of(&fish, "LITTY_SHELL_INTEGRATION_XDG_DIR").as_deref(), Some("/c/litty/data"));
 
-        let nu = injection(ShellIntegration::Nushell, dir, |k| (k == "XDG_DATA_DIRS").then(|| "/opt/share".into()));
+        let nu = injection(ShellIntegration::Nushell, dir, "", |k| (k == "XDG_DATA_DIRS").then(|| "/opt/share".into()));
         assert_eq!(env_of(&nu, "XDG_DATA_DIRS").as_deref(), Some("/c/litty/data:/opt/share"));
         assert_eq!(nu.argv, None);
+    }
+
+    /// Only a script that takes the token out of the environment is given one.
+    #[test]
+    fn the_token_goes_to_the_shells_that_take_it_away() {
+        use ShellIntegration::{Bash, Elvish, Fish, Nushell, Zsh};
+        for (kind, script) in [(Zsh, Some(ZSHENV)), (Bash, Some(BASH)), (Fish, Some(FISH)), (Nushell, Some(NU)), (Elvish, None)] {
+            let given = env_of(&injection(kind, Path::new("/c"), "t0k", |_| None), TOKEN_ENV);
+            assert_eq!(given.as_deref(), script.map(|_| "t0k"), "{kind:?}");
+            assert!(script.is_none_or(|script| script.contains(TOKEN_ENV)), "{kind:?}");
+            assert_eq!(env_of(&injection(kind, Path::new("/c"), "", |_| None), TOKEN_ENV), None, "{kind:?}");
+        }
     }
 
     #[test]

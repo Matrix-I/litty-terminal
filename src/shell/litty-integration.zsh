@@ -1,6 +1,15 @@
 # Litty shell integration for zsh: OSC 133 prompt / command marks, OSC 7
 # working directory and, per LITTY_SHELL_INTEGRATION_FEATURES, a bar cursor
 # at the prompt (`cursor`) and the window title (`title`).
+
+# The pane's token tells this shell's marks from those that a program prints.
+# It is not exported, not shown by `typeset`, and PS1 only refers to it. Without
+# one, in a shell that Litty did not start, the AI assistant stays off.
+if (( ${+LITTY_PANE_TOKEN} )); then
+  typeset -gH +x _litty_token=$LITTY_PANE_TOKEN
+  unset LITTY_PANE_TOKEN
+fi
+(( ${+_litty_token} )) || typeset -gH +x _litty_token=
 [[ -o interactive ]] || return 0
 (( ${+_litty_loaded} )) && return 0
 typeset -g _litty_loaded=1
@@ -8,6 +17,16 @@ typeset -g _litty_running=0
 
 _litty_feats="${LITTY_SHELL_INTEGRATION_FEATURES-}"
 _litty_has() { [[ ",${_litty_feats}," == *",$1,"* ]] }
+
+# The end mark gets the token as `%99v`, the 99th element of `psvar`, which works
+# with and without PROMPT_SUBST. PS1 itself may be printed or exported. `-H` keeps
+# the values out of what `typeset` and `set` list.
+typeset -gH +x psvar PSVAR
+_litty_mark_b=$'%{\e]133;B;%99v\a%}'
+_litty_show_token() {
+  setopt local_options no_xtrace no_all_export
+  psvar[99]=$_litty_token
+}
 
 _litty_precmd() {
   local ret=$?
@@ -32,7 +51,8 @@ _litty_precmd() {
   _litty_has cursor && builtin print -n "\e[5 q"
   # Prompt start / end marks, re-added whenever a theme rebuilds PS1.
   [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
-  [[ $PS1 == *$'\e]133;B'* ]] || PS1="$PS1"$'%{\e]133;B\a%}'
+  [[ $PS1 == *"$_litty_mark_b"* ]] || PS1="$PS1$_litty_mark_b"
+  _litty_show_token
   # The chord that asks for a repaint. Bound here, after the .zshrc, which may
   # pick another main keymap or reset them all.
   local _litty_map
@@ -62,11 +82,12 @@ add-zsh-hook preexec _litty_preexec
 _litty_yo_emit() {
   local payload
   payload=$(builtin printf '%s' "$1" | command base64 | command tr -d '\r\n')
-  builtin printf '\e]778;yo;%s\a' "$payload"
+  builtin printf '\e]778;%s;yo;%s\a' "$_litty_token" "$payload"
 }
 # The trigger word comes from the `ai-trigger` config key; empty means off.
 _litty_trigger=${LITTY_AI_TRIGGER-yo}
 [[ $_litty_trigger =~ '^[A-Za-z_][A-Za-z0-9_-]*$' ]] || _litty_trigger=
+[[ -n $_litty_token ]] || _litty_trigger=
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
@@ -84,7 +105,7 @@ _litty_accept_line() {
     BUFFER=''
     _litty_yo_emit "$query"
     PS1=${PS1//$'%{\e]133;A\a%}'/}
-    PS1=${PS1//$'%{\e]133;B\a%}'/}
+    PS1=${PS1//"$_litty_mark_b"/}
   fi
   zle .accept-line
 }
@@ -97,4 +118,4 @@ _litty_ai_repaint() {
 }
 zle -N _litty_ai_repaint
 
-builtin printf '\e]778;init\a'
+[[ -z $_litty_token ]] || builtin printf '\e]778;%s;init\a' "$_litty_token"

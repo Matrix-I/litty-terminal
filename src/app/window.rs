@@ -318,6 +318,19 @@ fn exec_code_for_pane(runs_exec: bool, code: Option<i32>) -> Option<i32> {
     code.filter(|_| runs_exec)
 }
 
+/// Gives the shell and the grid of a new pane a token of their own. Without one
+/// the grid trusts no mark, and `yo` is off in that pane.
+fn with_token(
+    (kind, features, trigger, _): crate::terminal::shell_integration::ShellSetup, grid: &Mutex<Grid>,
+) -> crate::terminal::shell_integration::ShellSetup {
+    let token = crate::platform::random_token().unwrap_or_else(|e| {
+        eprintln!("litty: no random token for the shell, AI questions are off in this pane: {e}");
+        String::new()
+    });
+    grid.lock().ai.set_token(&token);
+    (kind, features, trigger, token)
+}
+
 fn spawn_pane_with_directory(
     pane_id: u64,
     cols: usize,
@@ -331,6 +344,7 @@ fn spawn_pane_with_directory(
     // As the program is told below, so only a later change is one (`resize_tab`).
     grid.cell_px = (cw as u16, ch as u16);
     let grid = Arc::new(Mutex::new(grid));
+    let shell = shell.map(|setup| with_token(setup, &grid));
     let first_pane_command = take_first_pane_command();
     let runs_exec = first_pane_command.is_some();
     let pty = if let Some(command) = first_pane_command {

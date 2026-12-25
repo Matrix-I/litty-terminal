@@ -308,7 +308,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 (
                     g.ai.request.take(),
                     g.ai.command.take(),
-                    g.prompt_ready(),
+                    g.shell_prompt_ready(),
                     g.prompt_epoch,
                     g.last_exit,
                     g.alt_active,
@@ -430,6 +430,13 @@ mod tests {
         assert_eq!(shown.trim_end_matches('\0'), "Thinking...");
     }
 
+    /// The grid of a pane whose shell marks its prompts with `t0k`.
+    fn shell_grid(cols: usize, rows: usize) -> Arc<Mutex<Grid>> {
+        let mut grid = Grid::new(cols, rows);
+        grid.ai.set_token("t0k");
+        Arc::new(Mutex::new(grid))
+    }
+
     /// Runs a repaint request against a program on a real PTY and returns what
     /// it saw: whether SIGWINCH reached it, and the bytes it read, in hex.
     fn repaint_request_as_seen(on_winch: bool) -> (bool, String) {
@@ -440,7 +447,7 @@ mod tests {
         let script = "trap 'printf %s%s WIN CHED >/dev/tty' WINCH; stty raw -echo; printf %s%s REA DY; \
                       got=$(head -n 1 | od -An -tx1 | tr -d ' \\n'); printf 'GOT:%s' \"$got\"; printf %s%s :E ND";
         let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (80, 24), (8, 16)).expect("spawn sh");
-        let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(80, 24))), pty);
+        let pane = Pane::new(1, shell_grid(80, 24), pty);
         let row = |g: &Grid| g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>();
         let (tx, rx) = std::sync::mpsc::channel();
         let shown = pane.grid.clone();
@@ -481,8 +488,8 @@ mod tests {
     #[test]
     fn the_status_takes_the_place_of_the_new_prompt() {
         for on_winch in [true, false] {
-            let grid = Arc::new(Mutex::new(Grid::new(40, 8)));
-            grid.lock().feed_local("\x1b]133;A\x07TOP\r\nP> \x1b]133;B\x07");
+            let grid = shell_grid(40, 8);
+            grid.lock().feed_local("\x1b]133;A\x07TOP\r\nP> \x1b]133;B;t0k\x07");
             grid.lock().ai.repaint_on_winch = on_winch;
             let mut ai = ai::PaneState::default();
             clear_for_answer(&grid, &mut ai);
@@ -493,14 +500,14 @@ mod tests {
 
     /// A prompt of `rows` rows, with the marks of Litty's integration.
     fn tall_prompt(rows: usize) -> String {
-        format!("\x1b]133;A\x07{}P> \x1b]133;B\x07", "TOP\r\n".repeat(rows - 1))
+        format!("\x1b]133;A\x07{}P> \x1b]133;B;t0k\x07", "TOP\r\n".repeat(rows - 1))
     }
 
     #[test]
     fn a_winch_repaint_is_padded_by_more_than_eight_rows() {
         // Litty's own erase stops at eight rows, a shell's repaint does not.
         for (on_winch, rows) in [(true, 9), (false, 8)] {
-            let grid = Arc::new(Mutex::new(Grid::new(40, 24)));
+            let grid = shell_grid(40, 24);
             grid.lock().feed_local(&tall_prompt(10));
             grid.lock().ai.repaint_on_winch = on_winch;
             let mut ai = ai::PaneState::default();
@@ -518,7 +525,7 @@ mod tests {
     fn padding_after_redraw(on_winch: bool, before: usize, during: Option<usize>) -> usize {
         // Only the grid is read here; `cat` stands in for the shell.
         let pty = Pty::spawn_program("/bin/cat", &["cat"], &[], (40, 40), (8, 16)).expect("spawn cat");
-        let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(40, 40))), pty);
+        let pane = Pane::new(1, shell_grid(40, 40), pty);
         pane.grid.lock().feed_local(&tall_prompt(before));
         pane.grid.lock().ai.repaint_on_winch = on_winch;
         let mut ai = ai::PaneState::default();
@@ -552,7 +559,7 @@ mod tests {
             let script = "stty raw -echo; printf %s%s REA DY; got=$(head -n 1 | od -An -tx1 | tr -d ' \\n'); \
                           printf 'GOT:%s' \"$got\"; printf %s%s :E ND";
             let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (200, 24), (8, 16)).expect("spawn sh");
-            let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(200, 24))), pty);
+            let pane = Pane::new(1, shell_grid(200, 24), pty);
             let (tx, rows) = std::sync::mpsc::channel();
             let shown = pane.grid.clone();
             pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(screen(&shown.lock()).concat()); }, |_| {})
@@ -607,7 +614,7 @@ mod tests {
     fn advance(pane: &Pane, ai: &mut ai::PaneState, now: Instant) {
         let (ready, epoch, alt) = {
             let g = pane.grid.lock();
-            (g.prompt_ready(), g.prompt_epoch, g.alt_active)
+            (g.shell_prompt_ready(), g.prompt_epoch, g.alt_active)
         };
         if ai.repaint_epoch.is_some() {
             finish_repaint_wait(pane, ai, "yo", ready, epoch, alt, now);
@@ -801,11 +808,11 @@ mod tests {
             ("XDG_DATA_HOME", data.as_str()),
             ("XDG_DATA_DIRS", data.as_str()),
             ("XDG_CACHE_HOME", cache.as_str()),
-            ("TERM", "xterm-256color"),
+            ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k"),
         ];
         let nu = nu.to_str().expect("utf-8 path to nu");
         let pty = Pty::spawn_program(nu, &["nu"], &env, (60, 24), (8, 16)).expect("spawn nu");
-        let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(60, 24))), pty);
+        let pane = Pane::new(1, shell_grid(60, 24), pty);
         let (tx, rx) = std::sync::mpsc::channel();
         pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
         let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
@@ -821,7 +828,7 @@ mod tests {
 
         // The prompt as it shows on an empty line.
         let drawn: Vec<String> = format!("{}> ", prompt.replace("\\n", "\n")).split('\n').map(|l| l.trim_end().to_owned()).collect();
-        let shows = |g: &Grid, above: &[String]| g.prompt_ready() && screen(g) == [above, &drawn].concat();
+        let shows = |g: &Grid, above: &[String]| g.shell_prompt_ready() && screen(g) == [above, &drawn].concat();
         wait_for("first prompt", &|g| shows(g, &[]));
         pane.pty.write(b"yo question").expect("type the request");
         wait_for("echo", &|g| screen(g).iter().any(|row| row.ends_with("> yo question")));
@@ -840,7 +847,7 @@ mod tests {
             let epoch = pane.grid.lock().prompt_epoch;
             pane.grid.lock().resize(cols.into(), 24);
             pane.pty.resize(cols, 24, 8, 16);
-            wait_for("redraw after the resize", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            wait_for("redraw after the resize", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
         };
         before.iter().for_each(|&cols| resize(cols));
         ai.prompt_epoch = pane.grid.lock().prompt_epoch;
@@ -853,7 +860,7 @@ mod tests {
         let epoch = pane.grid.lock().prompt_epoch;
         let lines: String = answer.iter().map(|line| format!("{line}\r\n")).collect();
         show_answer(&pane, &ai, format!("\r\x1b[2K{lines}"));
-        wait_for("repainted prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+        wait_for("repainted prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
         let shown = screen(&pane.grid.lock());
         drop(pane);
         let _ = std::fs::remove_dir_all(&home);
@@ -940,7 +947,7 @@ mod tests {
             shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
             let (ready, epoch) = {
                 let g = shell.pane.grid.lock();
-                (g.prompt_ready(), g.prompt_epoch)
+                (g.shell_prompt_ready(), g.prompt_epoch)
             };
             finish_repaint_wait(&shell.pane, &mut ai, trigger, ready, epoch, false, start);
             told |= screen(&shell.pane.grid.lock()).iter().any(|row| row.starts_with("Queued input was discarded"));
@@ -952,8 +959,8 @@ mod tests {
         (heard, told)
     }
 
-    const DIRECT: &str = "\x1b]778;init;direct\x07";
-    const MEDIATED: &str = "\x1b]778;init\x07";
+    const DIRECT: &str = "\x1b]778;t0k;init;direct\x07";
+    const MEDIATED: &str = "\x1b]778;t0k;init\x07";
 
     #[test]
     fn a_queued_yo_line_that_the_shell_would_run_is_not_entered() {
@@ -1033,7 +1040,7 @@ mod tests {
     /// queued line is on the prompt, not run, and the user's Enter takes it.
     fn queued_yo_line_is_not_run(shell: &str, program: &str, args: &[&str], home: &std::path::Path, env: &[(&str, &str)]) {
         let pty = Pty::spawn_program(program, args, env, (200, 24), (8, 16)).expect("spawn the shell");
-        let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(200, 24))), pty);
+        let pane = Pane::new(1, shell_grid(200, 24), pty);
         let (tx, rx) = std::sync::mpsc::channel();
         pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
         let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
@@ -1044,7 +1051,7 @@ mod tests {
                 let _ = rx.recv_timeout(Duration::from_millis(20));
             }
         };
-        wait_for("first prompt", &|g| g.ai.available && g.prompt_ready());
+        wait_for("first prompt", &|g| g.ai.available && g.shell_prompt_ready());
         assert!(pane.grid.lock().ai.direct, "{shell}");
 
         let (ran, done) = (home.join("RAN"), home.join("DONE"));
@@ -1060,7 +1067,7 @@ mod tests {
             draw_answer_or_status(&pane, &mut ai, true, epoch, Instant::now());
             while ai.busy {
                 let asked = ai.repaint_epoch.expect("a wait for the repaint");
-                wait_for("repainted prompt", &|g| g.prompt_ready() && g.prompt_epoch != asked);
+                wait_for("repainted prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != asked);
                 let epoch = pane.grid.lock().prompt_epoch;
                 finish_repaint_wait(&pane, &mut ai, "yo", true, epoch, false, Instant::now());
             }
@@ -1073,7 +1080,7 @@ mod tests {
             let decision = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), false, "yo");
             let epoch = pane.grid.lock().prompt_epoch;
             pane.pty.write(ai::abort_keys::abort_line(false)).expect("throw the line away");
-            wait_for("new prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            wait_for("new prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
             // Whatever the shell was sent before has run by now.
             pane.pty.write(format!("touch {}\r", done.display()).as_bytes()).expect("type a command");
             wait_for("the next command", &|_| done.exists());
@@ -1082,7 +1089,7 @@ mod tests {
             assert_eq!(intercept.query, line["yo ".len()..], "{shell}");
             assert!(intercept.direct, "{shell}");
             std::fs::remove_file(&done).expect("remove marker");
-            wait_for("its prompt", &|g| g.prompt_ready() && screen(g).last().is_some_and(|row| row.ends_with('>')));
+            wait_for("its prompt", &|g| g.shell_prompt_ready() && screen(g).last().is_some_and(|row| row.ends_with('>')));
         }
     }
 
@@ -1106,7 +1113,7 @@ mod tests {
         std::fs::write(home.join("rc"), "PS1='P> '\nsource \"$HOME/litty.bash\"\n").expect("write rc");
         let (own, rc) = (home.to_str().expect("utf-8").to_owned(), home.join("rc").to_str().expect("utf-8").to_owned());
         let args = ["bash", "--noprofile", "--rcfile", rc.as_str(), "-i"];
-        queued_yo_line_is_not_run("bash 3", bash.to_str().expect("utf-8"), &args, &home, &[("HOME", &own), ("TERM", "xterm-256color")]);
+        queued_yo_line_is_not_run("bash 3", bash.to_str().expect("utf-8"), &args, &home, &[("HOME", &own), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k")]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1129,6 +1136,7 @@ mod tests {
             ("XDG_DATA_DIRS", dir("data")),
             ("XDG_CACHE_HOME", dir("cache")),
             ("TERM", "xterm-256color".into()),
+            ("LITTY_PANE_TOKEN", "t0k".into()),
         ]
     }
 
@@ -1167,7 +1175,7 @@ mod tests {
             let env = nushell_home(&home, &settings);
             let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let pty = Pty::spawn_program(nu, &["nu"], &env, (60, 24), (8, 16)).expect("spawn nu");
-            let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(60, 24))), pty);
+            let pane = Pane::new(1, shell_grid(60, 24), pty);
             let (tx, rx) = std::sync::mpsc::channel();
             pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
             let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
@@ -1180,25 +1188,25 @@ mod tests {
             };
             let quiet = || while rx.recv_timeout(Duration::from_millis(300)).is_ok() {};
             let write = |bytes: &[u8]| pane.pty.write(bytes).expect("write to nu");
-            wait_for("first prompt", &|g| g.ai.available && g.prompt_ready());
+            wait_for("first prompt", &|g| g.ai.available && g.shell_prompt_ready());
             quiet();
             // A short relative name keeps the line on one row.
             let epoch = pane.grid.lock().prompt_epoch;
             write(b"cd ~\r");
-            wait_for("prompt at home", &|g| g.prompt_ready() && g.prompt_epoch != epoch && g.last_exit.is_some());
+            wait_for("prompt at home", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.last_exit.is_some());
             quiet();
             if *before == Before::Resize {
                 let epoch = pane.grid.lock().prompt_epoch;
                 pane.grid.lock().resize(50, 24);
                 pane.pty.resize(50, 24, 8, 16);
-                wait_for("redraw", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+                wait_for("redraw", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
             }
             if *before == Before::Answer {
                 let mut ai = ai::PaneState::default();
                 clear_for_answer(&pane.grid, &mut ai);
                 let epoch = pane.grid.lock().prompt_epoch;
                 show_answer(&pane, &ai, "\r\x1b[2KANSWER\r\n".into());
-                wait_for("repainted prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+                wait_for("repainted prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
                 quiet();
             }
             let line = format!("yo why; touch RAN{}{tail}", if tail.is_empty() { "" } else { " " });
@@ -1212,7 +1220,7 @@ mod tests {
             let query = decision.intercept.map(|i| i.query);
             let epoch = pane.grid.lock().prompt_epoch;
             write(if query.is_some() { ai::abort_keys::abort_line(false) } else { b"\r" });
-            wait_for("the next prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            wait_for("the next prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
             quiet();
             let ran = home.join("RAN").exists();
             if ran || query.as_deref() != Some(&line["yo ".len()..]) {

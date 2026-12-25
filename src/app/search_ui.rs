@@ -110,7 +110,7 @@ fn history_chord(platform: keymap::Platform, keybinds: &[(keymap::Trigger, keyma
 /// the user presses is intercepted, and the shell would take the question for a
 /// command.
 pub(super) fn history_payload(cmd: &str, run: bool, trigger: &str, g: &Grid) -> Vec<u8> {
-    let held = g.prompt_ready() && g.ai.available && ai::query(cmd, trigger).is_some();
+    let held = g.shell_prompt_ready() && g.ai.available && ai::query(cmd, trigger).is_some();
     history_insert_payload(cmd, run && !held, g.modes.bracketed_paste)
 }
 

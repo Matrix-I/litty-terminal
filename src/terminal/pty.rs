@@ -214,9 +214,10 @@ fn cstr(s: impl Into<Vec<u8>>) -> CString {
 /// Shell integration for `shell_name`, unless disabled (`None`).
 fn shell_integration_for(
     shell_name: &str,
-    kind: Option<crate::terminal::shell_integration::ShellIntegration>,
+    setup: Option<&crate::terminal::shell_integration::ShellSetup>,
 ) -> Option<crate::terminal::shell_integration::Injection> {
-    crate::terminal::shell_integration::prepare(shell_name, kind?, |k| std::env::var(k).ok())
+    let (kind, _, _, token) = setup?;
+    crate::terminal::shell_integration::prepare(shell_name, *kind, token, |k| std::env::var(k).ok())
 }
 
 /// Keep setup/PTY descriptors out of the dup2 destinations even when 0 to 2
@@ -1148,7 +1149,7 @@ impl Pty {
         // Everything the child needs is prepared before fork(): after fork only
         // async-signal-safe calls are allowed.
         let path = cstr(shell.as_bytes());
-        let injection = shell_integration_for(&shell_name, integration.as_ref().map(|(kind, _, _)| *kind));
+        let injection = shell_integration_for(&shell_name, integration.as_ref());
         // A leading '-' in argv[0] makes a login shell; injected bash emulates one.
         let args: Vec<CString> = match (argv_override, injection.as_ref().and_then(|i| i.argv.as_ref())) {
             (Some(a), _) => a.iter().map(|s| cstr(s.as_bytes())).collect(),
@@ -1202,7 +1203,7 @@ impl Pty {
         for (k, v) in &injected_env {
             env.push(cstr(format!("{k}={v}")));
         }
-        if let Some((_, feats, ai_trigger)) = &integration {
+        if let Some((_, feats, ai_trigger, _)) = &integration {
             env.push(cstr("LITTY_SHELL_INTEGRATION=1"));
             env.push(cstr(format!("LITTY_AI_TRIGGER={ai_trigger}")));
             let mut list = Vec::new();
