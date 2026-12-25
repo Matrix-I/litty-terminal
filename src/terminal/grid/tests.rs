@@ -399,6 +399,35 @@ fn prompt_input_keeps_the_blanks_of_skipped_cells() {
     assert_eq!(g.current_prompt_input(), "ls     \u{65e5}     x");
 }
 
+#[test]
+fn delete_before_cursor_reaches_over_the_rows_of_a_wrapped_command() {
+    let command = "echo abcdefghijklmnopqrstuvwxyz"; // 31 characters on 4 rows
+    for marks in [true, false] {
+        let mut g = Grid::new(10, 3);
+        if marks {
+            feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07");
+        } else {
+            feed(&mut g, "$ ");
+        }
+        feed(&mut g, command);
+        // The prompt's row is in the scrollback by now.
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 31]), "marks {marks}");
+        // The first column of a continuation row has text before it too.
+        feed(&mut g, "\r");
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 28]), "marks {marks}");
+    }
+}
+
+#[test]
+fn delete_before_cursor_counts_wide_characters_once_and_a_filled_last_column() {
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07\u{65e5}x\u{672c}");
+    assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07abc");
+    assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
+}
+
 /// Feed 30 lines of output, then scroll the view 5 lines back.
 fn scrolled_back_grid() -> Grid {
     let mut g = Grid::new(20, 5);

@@ -31,6 +31,9 @@ pub struct AiTrack {
 
 const MAX_INDICATOR_BASE64: usize = 512;
 
+/// Longest prompt input read or deleted as a whole.
+const MAX_INPUT: usize = 65536;
+
 /// Longest scrollback text copied for the AI bridge, in bytes.
 const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
 
@@ -172,7 +175,7 @@ impl Grid {
                 text.push('\n');
             }
             line += 1;
-            if line >= self.lines_pushed + self.rows || text.len() > 65536 {
+            if line >= self.lines_pushed + self.rows || text.len() > MAX_INPUT {
                 break;
             }
         }
@@ -426,7 +429,8 @@ impl Grid {
 
     /// Calculate bytes to delete all text on the command line before the cursor.
     /// If at a shell prompt, returns the exact number of backspaces needed to clear
-    /// from the prompt end up to the cursor without affecting the prompt.
+    /// from the prompt end up to the cursor, over the rows a long command wraps
+    /// to, without affecting the prompt.
     /// In alternate screen mode, returns `Ctrl+U` (`\x15`).
     pub fn calculate_delete_before_cursor(&self) -> Option<Vec<u8>> {
         if self.alt_active {
@@ -435,22 +439,28 @@ impl Grid {
         if self.cur.row >= self.rows || self.cols == 0 {
             return None;
         }
-        let (cmd_start, _) = self.prompt_command_range();
-        let cur_col = self.cur.col.min(self.cols);
-        if cur_col <= cmd_start {
-            return None;
+        let last = self.cursor_line();
+        // With a wrap pending, the cursor is past the character it sits on.
+        let cur_col = if self.wrap_pending { self.cols } else { self.cur.col.min(self.cols) };
+        let mut first = last;
+        while first > self.first_line() && self.line_wrapped(first - 1) {
+            first -= 1;
         }
-        let r = self.display_row(self.cur.row);
-        let mut count = 0;
-        for c in &r[cmd_start..cur_col] {
-            if c.codepoint != 0 {
-                count += 1;
+        let (first, start) = match self.input_start() {
+            Some((line, col)) if (first..last).contains(&line) || line == last && col <= cur_col => (line, col),
+            _ => {
+                let end = if first == last { cur_col } else { self.cols };
+                (first, self.guess_command_start(self.line_cells(first)?, end))
             }
+        };
+        let mut count = 0;
+        for line in first..=last {
+            let cells = self.line_cells(line)?;
+            let to = if line == last { cur_col } else { cells.len() };
+            let from = if line == first { start.min(to) } else { 0 };
+            count += cells[from..to].iter().filter(|c| c.codepoint != 0).count();
         }
-        if count == 0 {
-            return None;
-        }
-        Some(vec![0x7f; count])
+        (count > 0).then(|| vec![0x7f; count.min(MAX_INPUT)])
     }
 
     /// Calculate bytes to delete all text on the command line after the cursor.
