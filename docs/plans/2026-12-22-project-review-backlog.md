@@ -379,7 +379,8 @@ was not checked.
   - odd shapes, about 21 of 40 million generated cases in the review, such as
     `tokens: [\n  FK11ab12]FK14a1b2c3=FK15ab12` with a literal `\n`: a compaction
     sends a value that it hid before this change. In the cases that were read, the
-    live turn had already sent it
+    live turn had already sent it. The same for a block value in tool-call arguments
+    that ends in `=` and also holds a `]`, with a quoted string behind the block
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
