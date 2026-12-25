@@ -1669,6 +1669,37 @@ mod custom_shader_pixels {
             }
         }
 
+        /// The row below an upper split scrolled by part of a row comes from the
+        /// upper split: the cursor and the progress bar of the lower one, on the
+        /// same window row, stay out of it.
+        #[test]
+        fn the_cursor_and_progress_of_a_split_stay_out_of_the_scrolled_split_above() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let half = stage.rows / 2;
+            let text: String = (0..stage.rows * 2).map(|i| format!("line {i}\r\n")).collect();
+            let panes = [(1, 0, half, text.as_str()), (2, half, stage.rows - half, "")].map(|(id, row, rows, text)| {
+                let mut grid = Grid::new(stage.cols, rows);
+                feed(&mut grid, text);
+                let rect = PaneRect { id, col: 0, row, cols: stage.cols, rows, has_border_right: false, has_border_bottom: id == 1 };
+                RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 2 }
+            });
+            let cell_height = f64::from(stage.renderer.cell_size().1);
+            panes[0].grid.lock().scroll_display(5);
+            assert!(panes[0].grid.lock().scroll_pixels(-cell_height / 2.0, cell_height));
+            let between = stage.renderer.cell_origin_px(half, 0, 0).1 as usize * WIDTH * 4;
+            for style in [2, 4, 6] {
+                feed(&mut panes[1].grid.lock(), &format!("\x1b[{style} q\x1b[?25l\x1b]9;4;0\x07"));
+                let without = stage.draw(&panes, Shown::default());
+                for (what, on) in [("cursor", "\x1b[?25h"), ("progress bar", "\x1b[?25l\x1b]9;4;1;100\x07")] {
+                    feed(&mut panes[1].grid.lock(), on);
+                    let with = stage.draw(&panes, Shown::default());
+                    assert!(with[between..] != without[between..], "{what} is drawn, cursor style {style}");
+                    assert!(with[..between] == without[..between], "{what} is drawn in the split above, cursor style {style}");
+                }
+            }
+        }
+
         /// The find box draws a glyph a full atlas has no room for, while the
         /// rows are not rebuilt: the slot it takes may be one a row shows.
         #[test]

@@ -72,7 +72,7 @@ struct VsOut {
     @location(3) @interpolate(flat) bg: vec3<f32>,
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
     @location(4) @interpolate(flat) flags: u32,
     @location(5) @interpolate(flat) col: u32,
     @location(6) @interpolate(flat) ul: vec3<f32>,
@@ -252,6 +252,9 @@ fn vs_main(
     var shift = 0.0;
     var clip_y = vec2<f32>(0.0, u.screen.y);
     var divider = 0u;
+    // The row below a pane scrolled by part of a row. It shares its window row with the pane
+    // below, whose cursor and progress bar are not drawn in it.
+    var below_pane = false;
     let is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (var i = 0u; i < u.pane_count; i++) {
@@ -265,6 +268,7 @@ fn vs_main(
                 }
                 col = pane.col + ii - pane.extra_start;
                 row = pane.row + pane.rows;
+                below_pane = true;
             }
             if (extra | ((col >= pane.col) & (col < pane.col + pane.cols) & (row >= pane.row) & (row < pane.row + pane.rows))) {
                 shift = pane.shift;
@@ -337,7 +341,7 @@ fn vs_main(
     // bit 2 = color glyph.
     var f = select(unpack(fg), unpack(u.default_fg), (fg & 0x80u) == 0u);
     var b = select(unpack(bg), unpack(u.default_bg), (bg & 0x80u) == 0u);
-    let is_cursor = !is_tab_row & !is_preview & (u.cursor_visible != 0u) & (col == u.cursor.x) & (row == u.cursor.y);
+    let is_cursor = !is_tab_row & !is_preview & !below_pane & (u.cursor_visible != 0u) & (col == u.cursor.x) & (row == u.cursor.y);
     if (is_cursor & (u.cursor_style == 0u)) {
         f = unpack(u.default_bg);
         b = cursor_rgb();
@@ -352,7 +356,7 @@ fn vs_main(
     out.ul = select(f, vec3<f32>(f32(ul >> 8u), f32((ul >> 4u) & 15u), f32(ul & 15u)) / 15.0, (glyph >> 31u) != 0u);
     let cursor_flag = select(0u, (u.cursor_style + 1u) << 8u, is_cursor);
     let divider_flags = (glyph >> 16u) & 7u;
-    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
+    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (select(0u, 32768u, below_pane)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
     out.col = col;
     out.row = row;
     return out;
@@ -691,7 +695,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
     // OSC 9;4 progress: a thin bar along the top of the active pane.
     let p_state = u.progress >> 8u;
-    if ((p_state != 0u) & ((v.flags & 128u) == 0u) & (v.row == u.progress_row)
+    if ((p_state != 0u) & ((v.flags & (128u | 32768u)) == 0u) & (v.row == u.progress_row)
         & (u.progress_cols > 0u)
         & (v.col >= u.progress_col) & (v.col < u.progress_col + u.progress_cols)
         & (local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0)))) {
