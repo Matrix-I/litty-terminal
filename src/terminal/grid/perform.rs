@@ -15,6 +15,24 @@ const MAX_OSC_PARAMS: usize = 16;
 /// text holds this byte.
 const OSC_SEPARATOR: u8 = 0xFF;
 
+/// Whether `action` with these intermediates (vte files the private markers
+/// `< = > ?` among them) is a CSI sequence that is implemented here. With any
+/// other it is another command, such as `CSI > Ps T` (xterm's title modes),
+/// which must not run as the one without. SGR checks its own.
+fn is_known_csi(intermediates: &[u8], action: char) -> bool {
+    match intermediates {
+        [] => true,
+        // DECSED and DECSEL erase like ED and EL: no cell is protected.
+        b"?" => matches!(action, 'J' | 'K' | 'h' | 'l' | 'n' | 'u'),
+        b">" => matches!(action, 'c' | 'n' | 'u'),
+        b"=" => matches!(action, 'c' | 'u'),
+        b"<" => action == 'u',
+        b" " => action == 'q',
+        b"?$" => action == 'p',
+        _ => false,
+    }
+}
+
 impl Grid {
     /// The byte of an OSC string to hand to vte for `b`. vte drops the fields
     /// after its last parameter, so later separators are marked: everything
@@ -97,6 +115,9 @@ impl Perform for Grid {
                 }
                 _ => {}
             }
+            return;
+        }
+        if !is_known_csi(intermediates, action) {
             return;
         }
 
@@ -235,9 +256,9 @@ impl Perform for Grid {
                 let (r, c) = (self.cur.row, self.cur.col);
                 self.clear_cols(r, c, c + arg(0, 1));
             }
-            'S' if !private => self.scroll_up_in(self.scroll_top, self.scroll_bot, arg(0, 1), true),
-            'T' if !private => self.scroll_down_in(self.scroll_top, self.scroll_bot, arg(0, 1)),
-            'r' if !private => {
+            'S' => self.scroll_up_in(self.scroll_top, self.scroll_bot, arg(0, 1), true),
+            'T' => self.scroll_down_in(self.scroll_top, self.scroll_bot, arg(0, 1)),
+            'r' => {
                 let t = arg(0, 1) - 1;
                 let b = arg(1, rows).min(rows) - 1;
                 if t < b {
@@ -247,7 +268,7 @@ impl Perform for Grid {
                     self.cur.col = 0;
                 }
             }
-            's' if !private => self.save_cursor(),
+            's' => self.save_cursor(),
             'u' if intermediates.is_empty() => self.restore_cursor(),
             // Kitty keyboard protocol: query, push, pop and set the flags.
             'u' => {

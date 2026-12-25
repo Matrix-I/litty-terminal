@@ -571,6 +571,65 @@ fn a_wrap_saved_at_a_narrower_width_is_not_pending_after_a_resize() {
     assert_eq!((line(&g, 0), line(&g, 1)), ("abcdZ".to_string(), String::new()));
 }
 
+/// A private marker or an intermediate makes another command of a CSI final
+/// byte: an unknown one must do nothing.
+#[test]
+fn csi_with_an_unknown_marker_or_intermediate_does_nothing() {
+    const FINALS: &str = "@ABCDEFGHIJKLMPSTXZ`abcdefghlnpqrstu";
+    // What each marker is known with, besides `m` which has its own parser.
+    let known: [(&str, &str, &str); 10] = [
+        ("?", "", "JKhlnu"),
+        (">", "", "cnu"),
+        ("=", "", "cu"),
+        ("<", "", "u"),
+        ("", " ", "q"),
+        ("", "!", ""),
+        ("", "$", ""),
+        ("", "'", ""),
+        ("", "\"", ""),
+        ("", "*", ""),
+    ];
+    let state = |g: &Grid| {
+        let rows: Vec<String> = (0..g.rows).map(|r| line(g, r)).collect();
+        (rows, g.cur.row, g.cur.col, g.saved.row, g.saved.col, g.scroll_top, g.scroll_bot, g.response.clone(), g.modes.cursor_shape, g.modes.cursor_visible, g.modes.insert_mode, g.history)
+    };
+    let prepared = || {
+        let mut g = Grid::new(20, 5);
+        // A region, a saved cursor and the cursor inside the text.
+        feed(&mut g, "one two three\r\nfour five\r\nsix\x1b[2;4r\x1b[1;3H\x1b7\x1b[2;5H");
+        g
+    };
+    let before = state(&prepared());
+    for (marker, intermediate, finals) in known {
+        for action in FINALS.chars().filter(|&c| !finals.contains(c)) {
+            for params in ["", "4", "1;2"] {
+                let sequence = format!("\x1b[{marker}{params}{intermediate}{action}");
+                let mut g = prepared();
+                feed(&mut g, &sequence);
+                assert_eq!(state(&g), before, "{sequence:?}");
+                assert_eq!(g.kitty_keyboard_flags(), 0, "{sequence:?}");
+            }
+        }
+    }
+}
+
+/// The private and intermediate forms that are supported still run.
+#[test]
+fn csi_with_a_known_marker_or_intermediate_still_runs() {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "abc\x1b[?1;2H\x1b[1G\x1b[?K");
+    assert_eq!(line(&g, 0), "", "DECSEL");
+    feed(&mut g, "abc\x1b[?2J");
+    assert_eq!(line(&g, 0), "", "DECSED");
+    feed(&mut g, "\x1b[2 q\x1b[?25l\x1b[>5u");
+    assert_eq!((g.modes.cursor_shape, g.modes.cursor_visible, g.kitty_keyboard_flags()), (2, false, 5));
+    feed(&mut g, "\x1b[=1;1u\x1b[?u\x1b[<u\x1b[>c\x1b[=c\x1b[?6n\x1b[?25$p\x1b[>4;2m\x1b[>4n");
+    assert_eq!(g.kitty_keyboard_flags(), 0);
+    assert_eq!(g.modes.modify_other_keys, 0);
+    let reply = String::from_utf8(g.response.clone()).unwrap();
+    assert_eq!(reply, "\x1b[?1u\x1b[>0;0;0c\x1bP!|00000000\x1b\\\x1b[?1;4R\x1b[?25;2$y");
+}
+
 #[test]
 fn print_and_wrap() {
     let mut g = Grid::new(5, 3);
