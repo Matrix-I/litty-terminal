@@ -12,6 +12,7 @@
 //! heap tables are needed in the binary.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::terminal::regex_lite::find_literal_cs;
 
@@ -23,6 +24,9 @@ type Replacement = (usize, usize, Option<NameSpan>);
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
 const SECRET_MARKER: &str = "[REDACTED:secret]";
+/// Rule 9 leaves this for a value that looks like a line of a private key, so that
+/// [`holds_key_line`] still knows its text by it.
+const LONG_MARKER: &str = "[REDACTED:long-secret]";
 const AWS_MARKER: &str = "[REDACTED:aws-key]";
 const GITHUB_MARKER: &str = "[REDACTED:github-token]";
 
@@ -37,9 +41,11 @@ const MAX_PAIR_NAME: usize = 64;
 pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
     let unmarked = break_code_markers(text);
     let (out, count) = redact_most(&unmarked);
-    match run_passes(out, count, &[redact_annotated_and_emphasized]) {
-        (_, 0) => (Cow::Borrowed(text), 0),
-        (out, count) => (Cow::Owned(restore_code(out).into_owned()), count),
+    let (out, count) = run_passes(out, count, &[redact_annotated_and_emphasized]);
+    match redact_members(&out, &unmarked) {
+        Some((out, hits)) => (Cow::Owned(restore_code(out.into()).into_owned()), count + hits),
+        None if count == 0 => (Cow::Borrowed(text), 0),
+        None => (Cow::Owned(restore_code(out).into_owned()), count),
     }
 }
 
@@ -195,14 +201,15 @@ pub fn private_key_start(text: &str) -> Option<usize> {
     find_key_marker(text.as_bytes(), 0, KEY_BEGIN).map(|(start, _)| start)
 }
 
-/// Whether `text` holds a line that looks like the body of a private key: a long run
-/// of base64 with upper case, lower case and a digit. Few slashes tell it from a path.
+/// Whether `text` holds a line that looks like the body of a private key, or held one that rule
+/// 9 has hidden: a long run of base64 with upper case, lower case and a digit. Few slashes tell
+/// it from a path.
 pub fn holds_key_line(text: &str) -> bool {
     // PEM has 64 characters on a line and OpenSSH 70, some of which can be cut off.
     const MIN_LEN: usize = 40;
     // One character in 64 of base64 is a slash.
     const MIN_CHARS_PER_SLASH: usize = 8;
-    text.as_bytes().split(|&b| !is_aws_secret_byte(b)).any(|run| {
+    text.contains(LONG_MARKER) || text.as_bytes().split(|&b| !is_aws_secret_byte(b)).any(|run| {
         run.len() >= MIN_LEN
             && has_mixed_characters(run)
             && run.iter().filter(|&&b| b == b'/').count() <= run.len() / MIN_CHARS_PER_SLASH
@@ -902,6 +909,325 @@ fn annotated_or_emphasized_value(
     // Another name in the value stays readable if its own value is gone.
     let end = if is_bare(bytes, start) { replaced_name_start(text, start, end).unwrap_or(end) } else { end };
     (end > start).then_some((start, end))
+}
+
+/// Rule 9: what the others leave below a line that holds only a secret name and `:`, as in the
+/// YAML of Helm: the value of each member, whatever its name, and list items that look
+/// generated. Also the strings of a list that starts with a comment.
+///
+/// It runs last and only adds to what they remove: it keeps quotes and skips a value in which
+/// another rule finds something (`is_inert`). Rule 5 takes the name of the first member for the
+/// value of the heading. Whether the value of the member is a secret depends on its name, which
+/// only `original` still has: the text before any rule.
+fn redact_members(text: &str, original: &str) -> Option<(String, usize)> {
+    let mut spans: Vec<Replacement> = Vec::new();
+    // Read once, when a first member needs it.
+    let mut names = None;
+    // Column of the name that the lines are below.
+    let mut heading = None;
+    // End of the last string in a list. A list or a member that starts in one is none.
+    let mut list_end = 0;
+    // How far the strings of lists have been looked for. No text is read twice, which keeps
+    // the scan linear.
+    let mut read_end = 0;
+    // Whether the line above ends in a value that rule 5 takes for a name when a chat is
+    // compacted: `name: my-token:`. It removes that one only if it finds no marker below.
+    let mut is_below_name = false;
+    let mut next_line = 0;
+    for line in text.split_inclusive('\n') {
+        #[cfg(test)]
+        crate::test_cost::charge(line.len());
+        let line_start = next_line;
+        next_line += line.len();
+        let content = line.trim_ascii();
+        if line_start < list_end || content.is_empty() || content.starts_with('#') || content.starts_with("//") {
+            continue;
+        }
+        let mut entry = content;
+        while let Some(item) = entry.strip_prefix('-').filter(|item| item.is_empty() || starts_with_blank(item)) {
+            entry = item.trim_ascii_start();
+        }
+        let is_item = entry.len() < content.len();
+        let indent = line.len() - line.trim_ascii_start().len();
+        let column = indent + content.len() - entry.len();
+        // YAML allows the items of a list at the indent of its name.
+        if heading.is_some_and(|heading| indent > heading || is_item && indent == heading) {
+            let member = match after_name_marker(entry) {
+                Some(rest) => {
+                    let names = names.get_or_insert_with(|| names_before_values(original));
+                    Some((names.get(rest.trim_ascii()).copied().unwrap_or(HIDDEN_NAME), rest))
+                }
+                None => split_member(entry).or(is_item.then_some(("", entry))),
+            };
+            if let Some((name, rest)) = member
+                && !is_below_name
+                && !is_judged_by_rule_5(entry, name)
+                && let Some((start, end)) = member_value(name, rest)
+            {
+                let rest_start = line_start + column + entry.len() - rest.len();
+                spans.push((rest_start + start, rest_start + end, None));
+            }
+        } else {
+            heading = is_secret_heading(entry).then_some(column);
+        }
+        is_below_name = ends_in_named_value(entry);
+        if opens_commented_list(content) && next_line >= read_end {
+            (list_end, read_end) = add_strings(text, next_line, &mut spans);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last_copy = 0;
+    for &(start, end, _) in &spans {
+        out.push_str(&text[last_copy..start]);
+        out.push_str(if holds_key_line(&text[start..end]) { LONG_MARKER } else { SECRET_MARKER });
+        last_copy = end;
+    }
+    out.push_str(&text[last_copy..]);
+    (!spans.is_empty()).then_some((out, spans.len()))
+}
+
+/// Stands for the name of a member that says nothing about its value.
+const HIDDEN_NAME: &str = "member";
+
+/// What follows the marker that `entry` starts with, if that stands for a name: `[REDACTED:secret]`
+/// for `name:`, `[REDACTED:secret]:` for `"name":`, and `[REDACTED:secret] :` for `name :`.
+fn after_name_marker(entry: &str) -> Option<&str> {
+    let rest = entry.strip_prefix(SECRET_MARKER)?;
+    let is_end = |rest: &&str| rest.is_empty() || starts_with_blank(rest);
+    rest.trim_ascii_start().strip_prefix(':').filter(is_end).or(Some(rest).filter(is_end))
+}
+
+/// The name of the member before each value in `original`, in which no rule has replaced one.
+/// Nothing tells which of several lines with the same value a member came from, so a name that
+/// can keep the value readable only counts if all of them have one: else it is [`HIDDEN_NAME`].
+fn names_before_values<'a>(original: &'a str) -> HashMap<&'a str, &'a str> {
+    // Words behind a word that is no name. They are kept like those of a description.
+    const PROSE: &str = "description";
+    let mut names = HashMap::new();
+    let mut add = |name: &'a str, value: &'a str| {
+        #[cfg(test)]
+        crate::test_cost::charge(value.len());
+        names.entry(value.trim_ascii()).and_modify(|known| if *known != name { *known = HIDDEN_NAME }).or_insert(name);
+    };
+    for line in original.lines() {
+        let entry = line.trim_ascii_start().trim_start_matches(['-', ' ', '\t']);
+        if let Some((name, rest)) = split_member(entry) {
+            let is_known = names_a_reference(name) || name.eq_ignore_ascii_case("key");
+            add(if is_known { name } else { HIDDEN_NAME }, rest);
+        } else if let Some((word, rest)) = entry.split_once([' ', '\t']) {
+            let rest = rest.trim_ascii();
+            let is_prose = without_comment(rest).contains([' ', '\t']) && !rest.starts_with(['"', '\'']);
+            if word.contains(['\\', '"', '\'', '(', '`']) {
+                // Rule 5 can take more than this word for one: all of `my\ name:`.
+                let after = [rest.rsplit_once(": "), rest.rsplit_once([' ', '\t'])];
+                after.into_iter().flatten().for_each(|(_, value)| add(HIDDEN_NAME, value));
+            }
+            add(if is_prose { PROSE } else { HIDDEN_NAME }, rest);
+        }
+    }
+    names
+}
+
+fn starts_with_blank(text: &str) -> bool {
+    text.starts_with([' ', '\t'])
+}
+
+/// The name of a YAML member, without quotes, and what follows its `:`.
+fn split_member(entry: &str) -> Option<(&str, &str)> {
+    let (name, rest) = match entry.strip_prefix(['"', '\'']) {
+        Some(quoted) => quoted.split_once(&entry[..1])?,
+        None => {
+            let (word, rest) = entry.split_at(entry.find([' ', '\t']).unwrap_or(entry.len()));
+            match word.strip_suffix(':') {
+                Some(name) => return Some((name, rest)),
+                None => (word, rest),
+            }
+        }
+    };
+    let rest = rest.trim_ascii_start().strip_prefix(':')?;
+    (rest.is_empty() || starts_with_blank(rest)).then_some((name, rest))
+}
+
+/// Whether rule 5 has judged the value of the member `name` that `entry` starts with: the last
+/// word of the name holds a secret word, and no quote stands behind it. A marker that rule 5 did
+/// not put there would make it take the name on the next line for a part of the value when a chat
+/// is compacted.
+fn is_judged_by_rule_5(entry: &str, name: &str) -> bool {
+    let word = name.rsplit(|c: char| !c.is_ascii() || !is_ident_char(c as u8)).next().unwrap_or(name);
+    !entry.starts_with(['"', '\'', '[']) && has_secret_keyword(word.as_bytes())
+}
+
+/// Whether a secret name and `:` or `=` end the value of `entry`, or an `entry` that is no member.
+/// A name with a space alone (`API key:`) is no value.
+fn ends_in_named_value(entry: &str) -> bool {
+    const MARKS: [char; 6] = ['"', '\'', '`', '\\', ':', '='];
+    if is_one_of(entry.as_bytes(), &["api key:", "access key:", "secret key:"]) {
+        return false;
+    }
+    let value = split_member(entry).map_or(entry, |(_, rest)| rest);
+    let name = value.trim_end_matches(MARKS);
+    let word = name.rsplit(|c: char| !c.is_ascii() || !is_ident_char(c as u8)).next().unwrap_or(name);
+    value[name.len()..].contains([':', '=']) && (has_secret_keyword(word.as_bytes()) || word.eq_ignore_ascii_case("key"))
+}
+
+/// Whether `entry` is only a name that ends in a secret word, and `:`. Not `tokenizer:` or
+/// `max_tokens:`. Below another name rule 5 has replaced it.
+fn is_secret_heading(entry: &str) -> bool {
+    let opens = |rest: &str| {
+        let rest = rest.trim_ascii_start();
+        rest.is_empty() || rest.starts_with('#')
+    };
+    after_name_marker(entry).is_some_and(opens)
+        || split_member(entry).is_some_and(|(name, rest)| opens(rest) && ends_in_secret_word(name))
+}
+
+fn ends_in_secret_word(name: &str) -> bool {
+    const MORE_KEYS: [&[u8]; 6] = [b"secretkey", b"secret_key", b"secret-key", b"secret.key", b"access.key", b"api.key"];
+    let name = name.as_bytes();
+    let singular = name.strip_suffix(b"s").or(name.strip_suffix(b"S")).unwrap_or(name);
+    let ends_in = |word: &&[u8]| {
+        singular.len().checked_sub(word.len()).is_some_and(|start| singular[start..].eq_ignore_ascii_case(word))
+    };
+    name.iter().all(|&b| is_ident_char(b))
+        && !names_an_amount(name)
+        && SECRET_KEYWORDS.iter().chain(&MORE_KEYS).any(ends_in)
+}
+
+/// Start and end of the value to hide in `rest`, what follows the `:` of the member `name`
+/// below a secret name. An item that is no member has an empty name.
+fn member_value(name: &str, rest: &str) -> Option<(usize, usize)> {
+    const MIN_CHARS: usize = 4;
+    let mut value = rest.trim_ascii_start();
+    if value.starts_with('&') {
+        value = value.split_once([' ', '\t'])?.1.trim_ascii_start();
+    }
+    let quoted = value.strip_prefix(['"', '\'']);
+    let start = rest.len() - quoted.unwrap_or(value).len();
+    let value = match quoted {
+        Some(quoted) => quoted.split_once(&value[..1])?.0,
+        None => without_comment(value),
+    };
+    let generated_end = generated_value_end(value, 0)
+        .filter(|&end| value[end..].bytes().all(|b| matches!(b, b'\\' | b',' | b';' | b')' | b']' | b'}')));
+    let value = if name.is_empty() { &value[..generated_end?] } else { value };
+    let is_kept = !is_inert(value)
+        || value.chars().count() < MIN_CHARS
+        || names_a_reference(name)
+        || name.eq_ignore_ascii_case("key") && generated_end.is_none()
+        || quoted.is_none() && (is_plain_constant(value) || opens_lines(value))
+        || is_reference(value, generated_end.is_some());
+    (!is_kept).then_some((start, start + value.len()))
+}
+
+/// Whether `value` only opens a map or a list, with a comment behind the bracket.
+fn opens_lines(value: &str) -> bool {
+    value.strip_prefix(['[', '{']).is_some_and(|rest| {
+        let rest = rest.trim_ascii_start();
+        rest.starts_with('#') || rest.starts_with("//")
+    })
+}
+
+/// Whether no rule can start in `value` or pair a quote in it with one outside. When a chat
+/// is compacted, the other rules read the text again, and what they remove there can hang on
+/// such a quote or name: without it, text that they removed before would be sent.
+fn is_inert(value: &str) -> bool {
+    !value.contains(['"', '\'', '\\', '`']) && !value.contains("[REDACTED:") && !names_a_value(value.as_bytes())
+}
+
+/// `value`, the rest of a line, up to a YAML comment.
+fn without_comment(value: &str) -> &str {
+    let is_comment = |&(at, _): &(usize, &str)| at == 0 || value.as_bytes()[at - 1].is_ascii_whitespace();
+    let end = value.match_indices('#').find(is_comment).map_or(value.len(), |(at, _)| at);
+    value[..end].trim_ascii_end()
+}
+
+/// Whether the member `name` holds the name, the place or the kind of a secret, not the secret:
+/// - `name`: Kubernetes (`imagePullSecrets`), and lists of named values
+/// - `file`, `environment`, `source`, `target`: docker compose
+/// - `path`: Kubernetes volumes
+/// - `repository`, `tag`: the image in the values of Helm
+/// - `type`, `format`, `title`, `description`, `in`, `$ref`: OpenAPI and the inputs of GitHub Actions
+///
+/// `key` is no such name: it can hold the name of a secret (`secretKeyRef`) or the secret.
+fn names_a_reference(name: &str) -> bool {
+    const NAMES: [&str; 14] = [
+        "name", "file", "environment", "source", "target", "path", "repository", "tag", "type", "format", "title", "description",
+        "in", "$ref",
+    ];
+    is_one_of(name.as_bytes(), &NAMES)
+}
+
+/// Whether `value`, which has no quotes, is a number, a quantity (`128Mi`, `100m`), a boolean,
+/// `null`, an alias or a type.
+fn is_plain_constant(value: &str) -> bool {
+    const UNITS: [&str; 9] = ["Ki", "Mi", "Gi", "Ti", "ms", "m", "s", "h", "d"];
+    is_number(value)
+        || UNITS.iter().any(|unit| value.strip_suffix(unit).is_some_and(is_number))
+        || is_one_of(value.as_bytes(), &["true", "false", "null"])
+        || value.starts_with('*') && !value.contains(' ')
+        || is_type_name(value)
+}
+
+/// Whether `value` is an address, a path, a reference of OpenAPI or CloudFormation, or a
+/// template or variable that is filled in later. The default in `${NAME:-default}` can be the
+/// secret, and base64 can start with a `/`.
+fn is_reference(value: &str, looks_generated: bool) -> bool {
+    let after_dollar = value.strip_prefix('$');
+    let is_template = after_dollar.unwrap_or(value).starts_with("{{") && value.ends_with("}}");
+    let is_variable = after_dollar.is_some_and(|name| match name.strip_prefix('{') {
+        Some(name) => name.strip_suffix('}').is_some_and(|name| name.bytes().all(is_ident_char)),
+        None => name.bytes().all(|b| is_word_byte(b) && !b.is_ascii_lowercase()),
+    });
+    let is_base64 = |rest: &str| looks_generated && !rest.contains(['/', '.']);
+    let is_path = value.strip_prefix('/').is_some_and(|rest| !is_base64(rest))
+        || ["./", "../", "~/", "#/"].iter().any(|start| value.starts_with(start));
+    let is_named = ["!Ref ", "!Sub "].iter().any(|start| value.starts_with(start));
+    is_template || is_variable || is_named || is_address(value) || is_path && !starts_with_aws_secret(value.as_bytes())
+}
+
+/// Whether `line` ends in a secret name, `:` or `=`, `[` and a comment.
+fn opens_commented_list(line: &str) -> bool {
+    let is_comment = |rest: &str| rest.starts_with('#') || rest.starts_with("//");
+    let bracket = line.match_indices('[').find(|(at, _)| is_comment(line[at + 1..].trim_ascii_start()));
+    bracket.is_some_and(|(at, _)| {
+        let before = line[..at].trim_ascii_end();
+        let name = before.trim_end_matches([':', '=']);
+        let quoted = name.trim_ascii_end().trim_end_matches(['"', '\'']);
+        let is_name_char = |c: char| c.is_ascii() && is_ident_char(c as u8);
+        name.len() < before.len() && ends_in_secret_word(&quoted[quoted.trim_end_matches(is_name_char).len()..])
+    })
+}
+
+/// Adds the strings of a list from `at` on, with commas and comments between them, and returns
+/// the end of the last one and where the list stops.
+fn add_strings(text: &str, mut at: usize, spans: &mut Vec<Replacement>) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut end = at;
+    loop {
+        #[cfg(test)]
+        let step_start = at;
+        at = skip_whitespace(bytes, at);
+        match bytes[at..] {
+            [b',', ..] => at += 1,
+            [b'#', ..] | [b'/', b'/', ..] => at += text[at..].find('\n').unwrap_or(text.len() - at),
+            [b'"' | b'\'', ..] => {
+                let value_end = quoted_value_end(text, at, false);
+                if let Some(value_end) = value_end
+                    && is_inert(&text[at + 1..value_end - 1])
+                {
+                    spans.push((at + 1, value_end - 1, None));
+                }
+                // A short string is no value.
+                let Some(string_end) = value_end.or_else(|| closing_quote(bytes, at + 1, at + 1)) else { break };
+                at = string_end;
+                end = string_end;
+            }
+            _ => break,
+        }
+        #[cfg(test)]
+        crate::test_cost::charge(at - step_start);
+    }
+    (end, at)
 }
 
 /// Replaces the value that `find` returns for the start and end of a name.
@@ -2904,6 +3230,301 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn a_value_in_a_yaml_map_below_a_secret_name_is_covered() {
+        check(&[
+            ("secrets:\n  db: FAKE1234", "secrets:\n  db: [REDACTED:secret]", 1),
+            (
+                "secrets:\n  db: FAKE1234\n  database: FAKE5678\nend: here",
+                "secrets:\n  db: [REDACTED:secret]\n  database: [REDACTED:secret]\nend: here",
+                2,
+            ),
+            // Rule 5 takes the name of the first member. One word or a string behind it is its value.
+            ("secrets:\n  database: FAKE one two", "secrets:\n  [REDACTED:secret] [REDACTED:secret]", 2),
+            ("secrets:\n  database: FAKE5678", "secrets:\n  [REDACTED:secret] [REDACTED:secret]", 2),
+            ("secrets:\n  database: 'FAKE 5678'", "secrets:\n  [REDACTED:secret] '[REDACTED:secret]'", 2),
+            // It also takes the second of two headings.
+            ("tokens:\nsecrets:\n  db: FAKE1234", "tokens:\n[REDACTED:secret]\n  db: [REDACTED:secret]", 2),
+            // Nested maps, blank lines and comments, which can stand at any indent.
+            (
+                "a:\n  tokens:\n    db:\n      user: FAKE1234\n\n# note\n    ci: FAKE5678\n  other: value",
+                "a:\n  tokens:\n    db:\n      user: [REDACTED:secret]\n\n# note\n    ci: [REDACTED:secret]\n  other: value",
+                2,
+            ),
+            // Quotes stay, and comments.
+            (
+                "\"api-keys\": # note\n  \"d b\": \"FAKE #12\" # one\n  'ci': 'FAKE' # two\n  web: FAKE#12 # three",
+                "\"api-keys\": # note\n  \"d b\": \"[REDACTED:secret]\" # one\n  'ci': '[REDACTED:secret]' # two\n  web: [REDACTED:secret] # three",
+                3,
+            ),
+            ("secrets:\n  db: &main FAKE1234", "secrets:\n  db: &main [REDACTED:secret]", 1),
+            ("secrets:\n  db: FAKE horse é", "secrets:\n  db: [REDACTED:secret]", 1),
+            // `key` can name a secret or be one.
+            (
+                "apiKeys:\n  - name: prod\n    key: FAKE4f9a8b7c6d5e\n  - key: 'FAKE5678'",
+                "apiKeys:\n  - name: prod\n    key: [REDACTED:secret]\n  - key: '[REDACTED:secret]'",
+                2,
+            ),
+            // A blank before the colon.
+            ("secrets :\n  db : FAKE1234\n  \"ci\" : FAKE5678", "secrets :\n  db : [REDACTED:secret]\n  \"ci\" : [REDACTED:secret]", 2),
+            ("secrets:\n  database : FAKE1234", "secrets:\n  [REDACTED:secret] : [REDACTED:secret]", 2),
+            // Base64 can start with a `/`.
+            ("secrets:\n  db: /FAKEZm9vYmFy123=", "secrets:\n  db: [REDACTED:secret]", 1),
+            // CRLF and tabs.
+            ("secrets:\r\n  db: FAKE1234\r\nend: here\r\n", "secrets:\r\n  db: [REDACTED:secret]\r\nend: here\r\n", 1),
+            ("secrets:\n\tdb:\tFAKE1234", "secrets:\n\tdb:\t[REDACTED:secret]", 1),
+            // A list, at the indent of the heading or deeper.
+            (
+                "secrets:\n- name: main\n  value: FAKE1234\nend: here",
+                "secrets:\n- name: main\n  value: [REDACTED:secret]\nend: here",
+                1,
+            ),
+            (
+                "- myApiKeys:\n    db: FAKE1234\n  other: value\n- db: value",
+                "- myApiKeys:\n    db: [REDACTED:secret]\n  other: value\n- db: value",
+                1,
+            ),
+            // Two blocks in prompt text.
+            (
+                "Why does this fail?\npasswords:\n  db: FAKE1234\nand this\nDB_SECRET:\n  ci: FAKE5678\nThanks: a lot",
+                "Why does this fail?\npasswords:\n  db: [REDACTED:secret]\nand this\nDB_SECRET:\n  ci: [REDACTED:secret]\nThanks: a lot",
+                2,
+            ),
+        ]);
+    }
+
+    /// Rule 5 has replaced the name of the first member. Another line with the same value says
+    /// nothing about it.
+    #[test]
+    fn the_first_member_is_hidden_whatever_stands_before_its_value_elsewhere() {
+        for before in [
+            "db:\n  password: FAKE1234\n",
+            "env:\n  API_TOKEN: FAKE1234\n",
+            "a:\n  # password: FAKE1234\n",
+            "a:\n  token: abcdFAKE1234\n",
+            "a:\n  name: FAKE1234\n",
+            "a:\n  name: FAKE1234 # note\n",
+            "password_x:\n  name: FAKE1234\n",
+            "token:\n  name: FAKE1234\n",
+        ] {
+            for member in [
+                "database: FAKE1234",
+                "database : FAKE1234",
+                "database: 'FAKE1234'",
+                "\"database\": \"FAKE1234\"",
+                "\"database\": FAKE1234",
+                "'database': 'FAKE1234'",
+                "\"my name\" : FAKE1234 # note",
+                "data\\ base: FAKE1234",
+                "\"data\\ base\" FAKE1234",
+                "'database' FAKE1234 # note",
+                "\"db\": \"FAKE1234\"",
+                "- \"database\": FAKE1234",
+                "password: ab FAKE1234",
+                "Enter FAKE1234",
+                "Enter FAKE1234 # note",
+            ] {
+                for text in [format!("{before}secrets:\n  {member}\nend"), format!("secrets:\n  {member}\n{before}end")] {
+                    let (out, _) = clean(&text);
+                    let (start, end) = if text.starts_with("secrets") { (0, out.find(&before[..3]).unwrap()) } else { (out.find("secrets:").unwrap(), out.len()) };
+                    assert!(!out[start..end].contains("FAKE"), "{text}\n-> {out}");
+                }
+            }
+        }
+        // All names before this value say that it is no secret.
+        let text = "a:\n  name: my-db\ntoken:\n  name: my-db\n";
+        assert_eq!(clean(text).0, "a:\n  name: my-db\ntoken:\n  [REDACTED:secret] my-db\n");
+    }
+
+    #[test]
+    fn a_later_member_with_a_quoted_name_is_covered() {
+        check(&[
+            (
+                "secrets:\n  a: 1\n  \"db\": \"FAKE1234\"\n  'database': FAKE5678",
+                "secrets:\n  a: 1\n  \"db\": \"[REDACTED:secret]\"\n  'database': [REDACTED:secret]",
+                2,
+            ),
+            // Rule 5 does not judge the members of these names, although they hold a secret word.
+            (
+                "secrets:\n  a: 1\n  \"vault/password\": FAKE1234\n  ``token``: FAKE5678\n  \"password\": FAKEhorse",
+                "secrets:\n  a: 1\n  \"vault/password\": [REDACTED:secret]\n  ``token``: [REDACTED:secret]\n  \"password\": [REDACTED:secret]",
+                3,
+            ),
+            ("secrets:\n  a: 1\n  API key:\n    db: FAKE1234", "secrets:\n  a: 1\n  API key:\n    db: [REDACTED:secret]", 1),
+            // Base64 can end in a `=` too.
+            (
+                "secrets:\n  a: 1\n  API key: a FAKEhorse=\n  db: FAKE1234",
+                "secrets:\n  a: 1\n  API key: a FAKEhorse=\n  db: [REDACTED:secret]",
+                1,
+            ),
+            // Rule 5 takes a quoted heading below another one.
+            ("tokens:\n\"secrets\": # a\n  db: FAKE1234", "tokens:\n[REDACTED:secret]: # a\n  db: [REDACTED:secret]", 2),
+        ]);
+    }
+
+    #[test]
+    fn a_heading_can_end_in_a_secret_word_in_any_case() {
+        for heading in ["APITokens:", "AWSSecrets:", "DBPasswords:", "dbpasswords:", "mysecrets:", "API_KEYS:", "api.key:", "access.keys:", "secret.key:", "AccessKey:", "'secret-key':", "secretkeys:"] {
+            let (out, hits) = clean(&format!("{heading}\n  a: 1\n  db: FAKE1234\nend"));
+            assert_eq!((out, hits), (format!("{heading}\n  a: 1\n  db: [REDACTED:secret]\nend"), 1));
+        }
+    }
+
+    #[test]
+    fn items_below_a_secret_name_that_look_generated_are_covered() {
+        check(&[
+            (
+                "tokens:\n  - FAKE1234abcd\n  - \"FAKE5678abcd\" # two\nend: here",
+                "tokens:\n  - [REDACTED:secret]\n  - \"[REDACTED:secret]\" # two\nend: here",
+                2,
+            ),
+            ("tokens:\n- FAKE1234abcd,\n- FAKE5678abcd)", "tokens:\n- [REDACTED:secret],\n- [REDACTED:secret])", 2),
+            ("tokens:\n- FAKE1234abcd\n- FAKEhorse", "tokens:\n- [REDACTED:secret]\n- FAKEhorse", 1),
+            ("secrets:\n  - db_password\n  - fake 1234 abcd\n  - ab12", "secrets:\n  - db_password\n  - fake 1234 abcd\n  - ab12", 0),
+        ]);
+    }
+
+    #[test]
+    fn a_list_with_a_comment_before_its_first_string_is_covered() {
+        check(&[
+            (
+                "tokens: [ # list\n  \"FAKE1234\",\n  \"FAKE5678\"\n]\nend",
+                "tokens: [ # list\n  \"[REDACTED:secret]\",\n  \"[REDACTED:secret]\"\n]\nend",
+                2,
+            ),
+            (
+                "const apiKeys = [ // list\r\n  'FAKE1234', // one\r\n  # two\r\n  'ab', 'FAKE5678'];",
+                "const apiKeys = [ // list\r\n  '[REDACTED:secret]', // one\r\n  # two\r\n  'ab', '[REDACTED:secret]'];",
+                2,
+            ),
+            ("\"tokens\": [// list\n\"FAKE1234\"]", "\"tokens\": [// list\n\"[REDACTED:secret]\"]", 1),
+            // A string that opens a list. The scan does not start again in it.
+            (
+                "tokens: [ # a\n\"secret: [ # b\",\n\"FAKE1234\"\n]",
+                "tokens: [ # a\n\"secret: [ # b\",\n\"[REDACTED:secret]\"\n]",
+                1,
+            ),
+            // A string that reads as a member with a comment, below a name, is replaced once.
+            ("secrets:\n  a: 1\n  tokens: [ # a\n  ,\"ab: FAKE1234 # b\"]", "secrets:\n  a: 1\n  tokens: [ # a\n  ,\"[REDACTED:secret]\"]", 1),
+            // The line where a scan stops can open the next list.
+            (
+                "tokens: [ # a\n\"FAKE1234\"\n# b\n],\nkeys: 1, tokens: [ # c\n'FAKE5678']",
+                "tokens: [ # a\n\"[REDACTED:secret]\"\n# b\n],\nkeys: 1, tokens: [ # c\n'[REDACTED:secret]']",
+                2,
+            ),
+            ("tokens: [ # a\n, tokens: [ # b\n\"FAKE1234\"]", "tokens: [ # a\n, tokens: [ # b\n\"[REDACTED:secret]\"]", 1),
+            ("names: [ # list\n  \"abcd1234\"\n]", "names: [ # list\n  \"abcd1234\"\n]", 0),
+            ("max_tokens: [ # list\n  \"abcd1234\"\n]", "max_tokens: [ # list\n  \"abcd1234\"\n]", 0),
+        ]);
+    }
+
+    /// Without its quote or name, another rule would show more when a chat is compacted.
+    #[test]
+    fn a_member_that_another_rule_can_start_in_is_kept() {
+        for value in [r#""FAKE\"12""#, "\"FAKE1234", "O'FAKE1234", "`FAKE1234`", "FAKE1234\\", "FAKEtoken="] {
+            let text = format!("secrets:\n  db: {value}\nend");
+            assert_eq!(clean(&text), (text.clone(), 0));
+        }
+    }
+
+    #[test]
+    fn what_is_no_secret_below_a_secret_name_is_kept() {
+        for member in [
+            "db: 5432",
+            "db: 12.5",
+            "on: true",
+            "on: False",
+            "db: null",
+            "db: {}",
+            "db: [ ]",
+            "db: abc",
+            "db: \"abc\"",
+            "db: |",
+            "db: >-",
+            "db: # FAKE1234",
+            "db: &main",
+            "<<: *main",
+            "db: {{ .Values.db }}",
+            "db: \"{{ .Values.db | quote }}\"",
+            "db: ${{ vars.DB }}",
+            "db: ${DB_PASS}",
+            "db: $DB_PASS",
+            "db: string",
+            "db: https://vault.example.com/db",
+            "db: arn:aws:iam::1234:role/db",
+            "db: ./db.txt",
+            "db: ~/db.txt",
+            "db: /run/db.txt",
+            // They name or describe a secret.
+            "name: regcred",
+            "- name: regcred",
+            "\"key\": tls.key",
+            "file: my-db.txt",
+            "path: certs/db",
+            "environment: DB_PASS",
+            "source: db_pass",
+            "target: db_pass",
+            "type: Opaque",
+            "format: base64",
+            "description: The login",
+            "description: 'GitHub token used to push'",
+            "name: my-db-credentials",
+            "\"name\": my-db-credentials",
+            "'description': 'The login'",
+            "$ref: common.yml",
+            "in: header",
+            "title: The login",
+            "repository: org/app",
+            "tag: v1.2.3-rc1",
+            "db: \"#/components/db\"",
+            "db: !Ref MyDbResource",
+            "db: !Sub my-db-login",
+            "db: 128Mi",
+            "db: 100m",
+            "db: 1.5Gi",
+            // Rule 5 has judged it, and what it kept has to stay (see `is_judged_by_rule_5`), unless it
+            // took the name, as that of a first member.
+            "password: ab horse",
+            // The start of a map or a list.
+            "db: [ // note",
+            "db: { // note",
+            "db: [#note",
+            // No members.
+            "see http://example.com",
+            "a word: here",
+            "at parse(a.js:1:2)",
+        ] {
+            let text = format!("secrets:\n  a: 1\n  {member}\nend");
+            assert_eq!(clean(&text), (text.clone(), 0));
+            // Rule 5 takes the name of the first member, and nothing else goes.
+            if member.starts_with("password") {
+                continue;
+            }
+            for heading in ["secrets:", "token: # note", "a: 1\r\ndb_password:", "\"api-key\":"] {
+                let text = format!("{heading}\n  {member}\nend");
+                let (most, count) = redact_most(&text);
+                let (expected, count) = run_passes(most, count, &[redact_annotated_and_emphasized]);
+                assert_eq!(clean(&text), (restore_code(expected).into_owned(), count));
+            }
+        }
+        for heading in ["tokenizer:", "max_tokens:", "secretName:", "secretsManager:", "Enter password:", "key:", "monkey:", "secrets: x", "secrets", "# secrets:"] {
+            let text = format!("{heading}\n  a: 1\n  db: abcd1234\nend");
+            assert_eq!(clean(&text), (text.clone(), 0));
+        }
+        for text in [
+            "secrets:\n  a: 1\nother:\n  db: abcd1234",
+            "  secrets:\n    a: 1\n  db: abcd1234",
+            "  secrets:\n    a: 1\n- db: abcd1234",
+        ] {
+            assert_eq!(clean(text), (text.into(), 0));
+        }
+        // Prose behind a word that rule 5 took below a heading.
+        check(&[
+            ("secrets:\n  These are read from the vault", "secrets:\n  [REDACTED:secret] are read from the vault", 1),
+            ("secrets:\n  `user_x` = >-\n  ab", "secrets:\n  [REDACTED:secret] = >-\n  ab", 1),
+        ]);
+    }
+
     /// Hidden before names below a heading were looked for. A value found there must not take
     /// the quote or the end that another rule needs.
     #[test]
@@ -4018,6 +4639,21 @@ mod tests {
             "secrets:\n access key: ",
             "secrets:\ntoken=**token**: ",
             r"token:\\n\\n**token**: ",
+            "secrets:\n  db: abcd1234\n",
+            "secrets:\n  - db: 'abcd",
+            "tokens: [ # a\n",
+            "tokens: [ # a\n\"abcd1234\", ",
+            "tokens: [ # a\n'",
+            "tokens: [ # a\n\"\\",
+            "[ [ // a",
+            ",# tokens: [ #\n",
+            ",# tokens: [ #\r\n",
+            ", # tokens: [ // a\n",
+            "tokens: [ # a\n\"secret: [ # b\",\n",
+            "\"secret: [ # b\",\n",
+            "secrets:\n  database: abcd1234\n",
+            "secrets:\n  [REDACTED:secret] abcd1234\n",
+            "secrets:\n  \"database\": \"abcd1234\"\n",
         ];
         for unit in unit_costs {
             let cost = |repeats: usize| {
@@ -4030,7 +4666,7 @@ mod tests {
         }
         // One heading, and a long run or a long line below it.
         for heading in ["secrets:\n", "secrets:\n  ", "secrets:\n  a: ", "secrets:\n**token**: ", "secrets:\ntoken: str = "] {
-            for unit in ["-", " ", "- ", "\n ", "a", "a ", "token:", "a: ", " a:\n ", "\\", "**token**: ", "'", "\"\"\"a "] {
+            for unit in ["-", " ", "- ", "\n ", "a", "a ", "token:", "a: ", " a:\n ", "\\", "**token**: ", "'", "\"\"\"a ", "- a: abcd1234\n  ", "# ", "[ "] {
                 let cost = |repeats: usize| {
                     let text = format!("{heading}{}", unit.repeat(repeats));
                     crate::test_cost::measure(|| redact(&text).1).1
@@ -4039,6 +4675,13 @@ mod tests {
                 assert!(twice <= 2 * once + 400, "{heading:?} {unit:?}: {once}, then {twice}");
             }
         }
+        // Lines above the headings, which are not read again for each first member.
+        let cost = |repeats: usize| {
+            let text = "a: b\n".repeat(repeats) + &"secrets:\n  database: abcd1234\n".repeat(repeats);
+            crate::test_cost::measure(|| redact(&text).1).1
+        };
+        let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+        assert!(twice <= 2 * once + 400, "{once}, then {twice}");
         // Many names in one word, alone and below a heading.
         for unit in [
             "token:str=",

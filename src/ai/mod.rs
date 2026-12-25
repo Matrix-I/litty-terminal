@@ -1197,6 +1197,26 @@ mod integration_tests {
         }
     }
 
+    /// A value that was hidden live can have been the only line that looks like a key.
+    #[test]
+    fn a_hidden_value_that_looks_like_a_key_line_still_hides_its_message() {
+        let line = "FAKEbod1".repeat(8);
+        let start = format!("-----BEGIN PRIVATE KEY-----\n{line}");
+        for value in [format!("{line}\nFAKEtail=="), format!("\"{line}\"\nFAKEtail=="), format!("abcd1234\n  ci: {line}\nFAKEtail==")] {
+            for before in ["secrets:\n  db: ", "secrets:\n  database: "] {
+                let text = format!("{before}{value}");
+                for message in redacted_live(&text) {
+                    let sent = compacted_texts(vec![provider::message("assistant", &redact::redact(&start).0), message]);
+                    assert!(!sent.contains("FAKE"), "{text}: {}", &sent[..300]);
+                }
+            }
+        }
+        // Other values that were hidden do not.
+        let live = redact::redact("secrets:\n  db: abcd1234\nLATER_TURN").0;
+        let sent = compacted_texts(vec![provider::message("assistant", &redact::redact(&start).0), provider::message("user", &live)]);
+        assert!(sent.contains("db: [REDACTED:secret]\nLATER_TURN"), "{}", &sent[..300]);
+    }
+
     #[test]
     fn key_lines_before_another_key_start_are_hidden_too() {
         let line = "FAKEbod1".repeat(8);
@@ -1549,6 +1569,26 @@ mod integration_tests {
                 let sent = compacted_text(message);
                 let first = &sent[..sent.find("turn 0").unwrap()];
                 assert!(!first.contains("FAKE") && first.contains("ls end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// The live turn sends these values, and in the arguments of a tool call rule 5 removes them.
+    /// It must not find a marker instead, behind `password:` or on the line below `token-1:`.
+    #[test]
+    fn compaction_removes_the_value_beside_a_member_below_a_secret_name() {
+        for text in [
+            "secrets:\n  a: 1\n  password: my horse\ntoken: \\\"FAKE1234\\\"\nls end",
+            "secrets:\n  a: 1\n  password: my horse\n`token`: FAKEa-token-1:\"\nls end",
+            "Secret:\n- apikey: [/ c\ntoken`: FAKEtoken1:\"\nls end",
+            "token:\n- passwd: a cd\ntoken: \nr =FAKEgi25\nls end",
+            "Secrets:\n\nsecrets:\r\n\t\tnote = >-\r\n    name: FAKEa-token-1:\r\n\t  - \"abcd254x\",\r\nls end",
+        ] {
+            let [_, _, arguments, plain_arguments] = redacted_live(text);
+            for message in [arguments, plain_arguments] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains(" end"), "{text}: {first}");
             }
         }
     }
