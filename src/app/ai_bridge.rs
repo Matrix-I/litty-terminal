@@ -1393,7 +1393,18 @@ mod tests {
             std::fs::write(home.join(file), format!("{prompt}\n{rc}\nsource \"$HOME/script\"\n")).expect("write the startup file");
             let rc_path = home.join("rc").to_str().expect("utf-8").to_owned();
             let args: Vec<&str> = args.into_iter().map(|arg| if arg == "rc" { rc_path.as_str() } else { arg }).collect();
-            let env = [("HOME", own.as_str()), ("ZDOTDIR", own.as_str()), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k")];
+            // Inherited ones would lead fish to the host's files.
+            let (config, data) = (format!("{own}/.config"), format!("{own}/.local/share"));
+            let (cache, state) = (format!("{own}/.cache"), format!("{own}/.local/state"));
+            let env = [
+                ("HOME", own.as_str()), ("ZDOTDIR", own.as_str()), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k"),
+                ("XDG_CONFIG_HOME", config.as_str()), ("XDG_DATA_HOME", data.as_str()),
+                ("XDG_CACHE_HOME", cache.as_str()), ("XDG_STATE_HOME", state.as_str()),
+                // Ubuntu's /etc/zsh/zshrc runs `compinit` unless this is set, and
+                // that asks a question where a completion directory is writable
+                // by others, as on CI's runners: no prompt comes.
+                ("skip_global_compinit", "1"),
+            ];
             let pty = Pty::spawn_program(program.to_str().expect("utf-8"), &args, &env, (40, 24), (8, 16)).expect("spawn the shell");
             let pane = Pane::new(1, shell_grid(40, 24), pty);
             let (tx, output) = std::sync::mpsc::channel();

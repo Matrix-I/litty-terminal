@@ -64,6 +64,10 @@ impl Session {
             .current_dir(home)
             .env("HOME", home)
             .env("ZDOTDIR", home)
+            // Ubuntu's /etc/zsh/zshrc runs `compinit` unless this is set, and
+            // that asks a question where a completion directory is writable by
+            // others, as on CI's runners: no prompt comes.
+            .env("skip_global_compinit", "1")
             // Inherited ones would lead fish and nushell to the host's files.
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
