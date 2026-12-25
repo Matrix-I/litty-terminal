@@ -5205,3 +5205,38 @@ fn the_limits_of_a_string_hold_after_local_text() {
         }
     }
 }
+
+/// What nushell up to 0.117 reports and prints: `133;B` ends the prompt command,
+/// and the indicator follows the mark.
+#[test]
+fn a_prompt_indicator_after_the_input_mark_is_not_input() {
+    // "> " and "NOR❯ " in base64, as for the two modes of vi.
+    const INDICATORS: &str = "\x1b]778;init;direct;winch\x07\x1b]778;indicator;PiA=;Tk9S4p2vIA==\x07";
+    let read = |prompt: &str| {
+        let mut g = Grid::new(20, 8);
+        g.feed_local(&format!("{INDICATORS}{prompt}"));
+        (g.full_prompt_input(), g.current_prompt_input())
+    };
+    let mark = "\x1b]133;A\x07CMD\x1b]133;B\x07";
+    let both = |input: &str| (input.to_owned(), input.to_owned());
+    assert_eq!(read(&format!("{mark}> yo why")), both("yo why"));
+    assert_eq!(read(&format!("{mark}> ")), both(""));
+    // Coloured, another mode, the second row of a prompt and a wrapped line.
+    assert_eq!(read(&format!("{mark}\x1b[36m> \x1b[0myo why")), both("yo why"));
+    assert_eq!(read(&format!("{mark}NOR❯ yo why")), both("yo why"));
+    assert_eq!(read("\x1b]133;A\x07TOP\r\n\x1b]133;B\x07> yo why"), both("yo why"));
+    assert_eq!(read(&format!("{mark}> yo {}", "w".repeat(30))).0, format!("yo {}", "w".repeat(30)));
+    // What the user typed is not an indicator: not a second one, and none where
+    // the shell printed it before the mark (nushell 0.118).
+    assert_eq!(read(&format!("{mark}> > yo why")), both("> yo why"));
+    assert_eq!(read("\x1b]133;A\x07CMD> \x1b]133;B\x07> yo why"), both("> yo why"));
+    assert_eq!(read("\x1b]133;A\x07CMD NOR❯ \x1b]133;B\x07> yo why"), both("> yo why"));
+    // A command takes them away: the next prompt may be another program's.
+    let mut g = Grid::new(20, 8);
+    g.feed_local(&format!("{INDICATORS}\x1b]133;C\x07{mark}> yo why"));
+    assert_eq!(g.full_prompt_input(), "> yo why");
+    // Another shell that starts reports none.
+    let mut g = Grid::new(20, 8);
+    g.feed_local(&format!("{INDICATORS}\x1b]778;init\x07{mark}> yo why"));
+    assert_eq!(g.full_prompt_input(), "> yo why");
+}

@@ -24,7 +24,12 @@ pub struct AiTrack {
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
+    /// The prompt indicators of a shell that prints them after `133;B` (nushell
+    /// up to 0.117), as they show on screen.
+    pub(super) indicators: Vec<String>,
 }
+
+const MAX_INDICATOR_BASE64: usize = 512;
 
 /// One shell prompt from OSC 133 marks, as absolute lines.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,6 +46,17 @@ impl AiTrack {
     pub fn by_chord(&self) -> bool {
         self.abort_by_chord && self.line_dropped
     }
+
+    /// The base64 texts of `778;indicator`: emacs has one, vi mode two.
+    pub(super) fn set_indicators(&mut self, encoded: &[&[u8]]) {
+        self.indicators = encoded
+            .iter()
+            .take(2)
+            .filter(|text| text.len() <= MAX_INDICATOR_BASE64)
+            .filter_map(|text| String::from_utf8(super::control::decode_base64(text)?).ok())
+            .filter(|text| !text.is_empty())
+            .collect();
+    }
 }
 
 impl Grid {
@@ -51,6 +67,45 @@ impl Grid {
     /// For a redraw that never came: what follows the old mark is not input.
     pub fn forget_prompt_input(&mut self) {
         self.prompt_input_mark = None;
+    }
+
+    /// Where the typed text starts: at the `133;B` mark, or after the indicator
+    /// that the shell printed behind it.
+    fn input_start(&self) -> Option<(usize, usize)> {
+        let (line, col) = self.prompt_input_mark?;
+        // Most shells report no indicator: nothing is read or allocated.
+        if self.ai.indicators.is_empty() {
+            return Some((line, col));
+        }
+        let mut before = String::new();
+        for cell in self.line_cells(line)?.iter().take(col).filter(|c| c.codepoint != 0) {
+            self.push_cell_text(cell, &mut before);
+        }
+        // An indicator in front of the mark: it is not behind it as well.
+        if self.ai.indicators.iter().any(|shown| before.ends_with(shown.as_str())) {
+            return Some((line, col));
+        }
+        let longest = self.ai.indicators.iter().filter_map(|shown| Some((shown.len(), self.end_of(shown, line, col)?))).max_by_key(|&(len, _)| len);
+        Some(longest.map_or((line, col), |(_, end)| end))
+    }
+
+    /// The cell behind `text`, if the screen shows it from `line` and `col` on.
+    fn end_of(&self, text: &str, mut line: usize, mut col: usize) -> Option<(usize, usize)> {
+        let mut shown = String::new();
+        while shown.len() < text.len() {
+            let cells = self.line_cells(line)?;
+            if let Some(cell) = cells.get(col) {
+                if cell.codepoint != 0 {
+                    self.push_cell_text(cell, &mut shown);
+                }
+                col += 1;
+            } else if self.line_wrapped(line) {
+                (line, col) = (line + 1, 0);
+            } else {
+                return None;
+            }
+        }
+        (shown == text).then_some((line, col))
     }
 
     /// Rows between the start of the current prompt (`133;A`) and the cursor, so a
@@ -64,7 +119,7 @@ impl Grid {
 
     /// Whole editable input, including text after the cursor and soft-wrapped rows.
     pub fn full_prompt_input(&self) -> String {
-        let Some((start, col)) = self.prompt_input_mark else {
+        let Some((start, col)) = self.input_start() else {
             return String::new();
         };
         let mut text = String::new();
@@ -163,7 +218,7 @@ impl Grid {
         }
         let r = self.display_row(self.cur.row);
         let cur_col = self.cur.col.min(self.cols);
-        let cmd_start = match self.prompt_input_mark {
+        let cmd_start = match self.input_start() {
             // Shell integration (OSC 133;B) marked exactly where the input begins.
             Some((line, col)) if line == self.abs_line(self.cur.row) && col <= cur_col => col,
             _ => self.guess_command_start(r, cur_col),
@@ -266,7 +321,8 @@ impl Grid {
         }
         // OSC 133;B identifies editable input even across hard line breaks.
         // Without integration, only soft wraps reliably belong to the same input.
-        let input_start = self.prompt_input_mark.and_then(|(line, col)| {
+        let marked = self.input_start();
+        let input_start = marked.and_then(|(line, col)| {
             line.checked_sub(self.lines_pushed)
                 .filter(|&row| row <= self.cur.row && row < self.rows)
                 .map(|row| (row, col))
@@ -288,7 +344,7 @@ impl Grid {
         if pane_row < first || pane_row > last {
             return None;
         }
-        let start = match self.prompt_input_mark {
+        let start = match marked {
             Some((line, col)) if line == self.abs_line(first) => col.min(self.cols),
             _ => self.guess_command_start(self.display_row(first),
                 if first == self.cur.row { self.cur.col.min(self.cols) } else { self.cols }),
