@@ -1553,6 +1553,26 @@ mod integration_tests {
         }
     }
 
+    /// The live turn sends these values, and in the arguments of a tool call rule 5 removes them.
+    /// It must not find a marker instead, behind `password:` or on the line below `token-1:`.
+    #[test]
+    fn compaction_removes_the_value_beside_a_member_below_a_secret_name() {
+        for text in [
+            "secrets:\n  a: 1\n  password: my horse\ntoken: \\\"FAKE1234\\\"\nls end",
+            "secrets:\n  a: 1\n  password: my horse\n`token`: FAKEa-token-1:\"\nls end",
+            "Secret:\n- apikey: [/ c\ntoken`: FAKEtoken1:\"\nls end",
+            "token:\n- passwd: a cd\ntoken: \nr =FAKEgi25\nls end",
+            "Secrets:\n\nsecrets:\r\n\t\tnote = >-\r\n    name: FAKEa-token-1:\r\n\t  - \"abcd254x\",\r\nls end",
+        ] {
+            let [_, _, arguments, plain_arguments] = redacted_live(text);
+            for message in [arguments, plain_arguments] {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && first.contains(" end"), "{text}: {first}");
+            }
+        }
+    }
+
     /// The name below the first one stays readable, so that its value goes with the next form.
     /// The live turn sends that value, since no blank stands before it.
     #[test]

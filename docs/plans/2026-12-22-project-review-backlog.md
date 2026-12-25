@@ -353,8 +353,8 @@ was not checked.
   lists and blocks written with a literal `\n` in a string (`printf`,
   `curl -d`); text that a comma joins behind an AWS secret; a block inside a
   quoted value (`SECRET_YAML="password: |`); a list of words without quotes and
-  a bash array, each over several lines; a YAML sequence below its name; a value
-  after a shell line continuation (`--token=\`). A made-up case:
+  a bash array, each over several lines; items of plain
+  words in a YAML sequence below its name; a value after a shell line continuation (`--token=\`). A made-up case:
   after an AWS key id, text between two `[REDACTED:...]` markers in one word
   is kept (`src/ai/redact.rs`).
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
@@ -383,8 +383,9 @@ was not checked.
   what the other rules hide: it keeps quotes and skips a value in which another
   rule could start, since a chat that is compacted is read again. The strings of
   a list that starts with a comment (from RV-133) are hidden too. Left, in the
-  guide: values with a quote, a backtick, a backslash or a name in them, a value
-  on the line below its member, and items of plain words.
+  guide: values with a quote, a backtick, a backslash or a name in them, several
+  words after a member with a secret name, a value on the line below its member,
+  items of plain words, and headings with an anchor or in a diff.
 - [x] **RV-144** (Medium, S-M, run) — a name only in backticks is not known, with
   or without a heading: ``- `API_TOKEN`: FAKE1234`` is sent. This is common in
   READMEs. The same for `<b>API_TOKEN</b>: x` and `[API_TOKEN]: x`
