@@ -1373,13 +1373,25 @@ mod tests {
         }
         let epoch = {
             let mut g = shell.pane.grid.lock();
-            g.ai.record_entered = g.prompt_ready();
+            g.note_entered_line();
             g.prompt_epoch
         };
         write_pty(&shell.pane, b"\r");
-        shell.wait_for("next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch && !g.ai.record_entered);
+        shell.wait_for("next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.ai.entered_line.is_none());
         let entered = shell.pane.grid.lock().ai.entered.take();
         Some(entered)
+    }
+
+    /// A widget that shortens the prompt of an entered line has drawn the row
+    /// anew by the time the command starts.
+    #[test]
+    fn the_history_gets_no_part_of_a_line_whose_prompt_was_shortened() {
+        let rc = "setopt prompt_subst\nprecmd() { PS1='a long prompt> ' }\n\
+                  zle-line-finish() { PS1='> '; zle reset-prompt }\nzle -N zle-line-finish";
+        for line in ["true a && true rm -rf old", "true true true true true"] {
+            let Some(entered) = entered_in("zsh", rc, &[line.as_bytes()]) else { return };
+            assert!(entered.as_deref().is_none_or(|entered| entered == line), "{entered:?}");
+        }
     }
 
     /// The integration adds nothing to the user's `psvar`, which prompts test

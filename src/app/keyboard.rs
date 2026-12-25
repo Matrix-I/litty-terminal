@@ -318,9 +318,7 @@ pub(super) fn handle_key(
                 }
             }
             Key::Named(NamedKey::Enter) => {
-                // Recorded once the shell starts it: until then the row can show
-                // more than was typed, and at a program's question it never does.
-                g.ai.record_entered = g.prompt_ready();
+                g.note_entered_line();
                 None
             }
             _ => None,

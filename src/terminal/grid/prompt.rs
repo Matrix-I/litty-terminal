@@ -24,9 +24,9 @@ pub struct AiTrack {
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
-    /// Enter was pressed at a prompt: the command the shell starts next is one
-    /// for the history, and `entered` gets it.
-    pub record_entered: bool,
+    /// The line that Enter was pressed on at a prompt: the command the shell
+    /// starts next is one for the history, and `entered` gets it.
+    pub entered_line: Option<EnteredLine>,
     pub entered: Option<String>,
     /// The pane's token, known to its shell alone: what it does not mark with
     /// it is no word of the shell for the AI bridge. `None` trusts nothing.
@@ -46,6 +46,25 @@ pub struct AiTrack {
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
     /// up to 0.117), as they show on screen.
     pub(super) indicators: Vec<String>,
+}
+
+/// The input at a prompt when Enter was pressed.
+pub struct EnteredLine {
+    text: String,
+    /// The length of what is in front of the cursor. Behind it can be the rest
+    /// of an older line that the shell proposes.
+    before_cursor: usize,
+}
+
+impl EnteredLine {
+    /// Whether the shell can have started `command` for this line. If the row
+    /// was drawn anew since, with a shorter prompt for one, `command` was read
+    /// from the wrong column. The echo of the last keys may come after the Enter.
+    fn can_start(&self, command: &str) -> bool {
+        !self.text.is_empty()
+            && command.starts_with(&self.text[..self.before_cursor])
+            && (self.text.starts_with(command) || command.starts_with(&self.text))
+    }
 }
 
 const MAX_INDICATOR_BASE64: usize = 512;
@@ -114,6 +133,15 @@ impl AiTrack {
             .filter(|text| !text.is_empty())
             .collect();
     }
+}
+
+/// What the screen shows behind the input mark.
+struct PromptInput {
+    text: String,
+    /// Whether that is certain to be what was typed.
+    certain: bool,
+    /// The length of what is in front of the cursor.
+    before_cursor: usize,
 }
 
 impl Grid {
@@ -280,7 +308,7 @@ impl Grid {
 
     /// Whole editable input, including text after the cursor and soft-wrapped rows.
     pub fn full_prompt_input(&self) -> String {
-        self.read_prompt_input().0
+        self.read_prompt_input().text
     }
 
     /// The command that was entered, as the shell starts it. `None` when the
@@ -288,17 +316,18 @@ impl Grid {
     /// line break and the prompt of the next line look like input, or with a gap
     /// that is no blank. A wrong entry could be run from the history.
     fn entered_command(&self) -> Option<String> {
-        let (text, certain) = self.read_prompt_input();
+        let PromptInput { text, certain, .. } = self.read_prompt_input();
         (certain && !text.is_empty() && !text.contains('\n') && !text.ends_with('\\')).then_some(text)
     }
 
-    /// `full_prompt_input`, and whether it is certain to be what was typed.
-    fn read_prompt_input(&self) -> (String, bool) {
+    /// `full_prompt_input`, and what is known of it.
+    fn read_prompt_input(&self) -> PromptInput {
+        let mut text = String::new();
+        let mut before_cursor = 0;
         let Some((start, col)) = self.input_start() else {
-            return (String::new(), false);
+            return PromptInput { text, certain: false, before_cursor };
         };
         let mut certain = true;
-        let mut text = String::new();
         let mut line = start;
         let cursor = self.lines_pushed + self.cur.row;
         while let Some(cells) = self.line_cells(line) {
@@ -306,7 +335,14 @@ impl Grid {
             let wrapped = self.line_wrapped(line);
             let (end, sure) = if wrapped { (cells.len(), true) } else { self.input_end(line, cells, first) };
             certain &= sure;
-            self.push_line_text(line, cells, first, end, &mut text);
+            if line == cursor {
+                let at = (self.cur.col + usize::from(self.wrap_pending)).clamp(first, end.max(first));
+                self.push_line_text(line, cells, first, at, &mut text);
+                before_cursor = text.len();
+                self.push_line_text(line, cells, at, end, &mut text);
+            } else {
+                self.push_line_text(line, cells, first, end, &mut text);
+            }
             if !wrapped {
                 if line >= cursor {
                     break;
@@ -321,14 +357,26 @@ impl Grid {
                 break;
             }
         }
-        (text.trim_end().to_owned(), certain)
+        text.truncate(text.trim_end().len());
+        before_cursor = before_cursor.min(text.len());
+        PromptInput { text, certain, before_cursor }
+    }
+
+    /// Enter was pressed. At a prompt its line is one for the history, once the
+    /// shell starts it: until then the row can show more than was typed, and at
+    /// a program's question it never does.
+    pub fn note_entered_line(&mut self) {
+        self.ai.entered_line = self.prompt_ready().then(|| {
+            let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
+            EnteredLine { text, before_cursor }
+        });
     }
 
     /// Notes the input of the command that the shell starts (`133;C`), when an
     /// Enter at its prompt asked for that.
     pub(super) fn record_entered_command(&mut self) {
-        if std::mem::take(&mut self.ai.record_entered) && !self.alt_active {
-            self.ai.entered = self.entered_command();
+        if let Some(line) = self.ai.entered_line.take().filter(|_| !self.alt_active) {
+            self.ai.entered = self.entered_command().filter(|command| line.can_start(command));
         }
     }
 

@@ -550,7 +550,7 @@ fn prompt_input_keeps_the_blanks_of_skipped_cells() {
 fn entered(typed: &str) -> Option<String> {
     let mut g = Grid::new(30, 8);
     feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07{typed}"));
-    g.ai.record_entered = g.prompt_ready();
+    g.note_entered_line();
     // The shell goes to the end of the line first.
     feed(&mut g, "\x1b[8;1H\r\n\x1b]133;C\x07");
     g.ai.entered.take()
@@ -586,11 +586,34 @@ fn a_command_the_screen_does_not_show_for_certain_is_not_recorded() {
     }
 }
 
+/// What the history gets when the row shows `typed` at the Enter and `started`
+/// when the shell starts the command.
+fn entered_then_started(typed: &str, started: &str) -> Option<String> {
+    let mut g = Grid::new(60, 8);
+    feed(&mut g, &format!("\x1b]133;A\x07prompt $ \x1b]133;B\x07{typed}"));
+    g.note_entered_line();
+    feed(&mut g, &format!("{started}\r\n\x1b]133;C\x07"));
+    g.ai.entered.take()
+}
+
+#[test]
+fn a_command_read_from_another_column_is_not_recorded() {
+    // The prompt of the entered line was shortened, or made longer.
+    assert_eq!(entered_then_started("true a && true rm -rf old", "\r$ true a && true rm -rf old\x1b[K"), None);
+    assert_eq!(entered_then_started("aaaa aaaa aaaa aaaa", "\r$ aaaa aaaa aaaa aaaa\x1b[K"), None);
+    assert_eq!(entered_then_started("ls", "\r~/some/where $ ls\x1b[K"), None);
+    // A proposed rest behind the cursor is taken off, and a late echo is added.
+    assert_eq!(entered_then_started("git\x1b7 push\x1b8", "\x1b[K").as_deref(), Some("git"));
+    assert_eq!(entered_then_started("git pu", "sh").as_deref(), Some("git push"));
+    // The cursor may be anywhere in the line.
+    assert_eq!(entered_then_started("git push\r", "\x1b[17C").as_deref(), Some("git push"));
+}
+
 #[test]
 fn only_an_enter_at_a_prompt_is_recorded() {
     let mut g = Grid::new(30, 8);
     feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07login\r\n\x1b]133;C\x07API key: hunter2");
-    g.ai.record_entered = g.prompt_ready();
+    g.note_entered_line();
     feed(&mut g, "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07");
     assert_eq!(g.ai.entered, None);
 }
