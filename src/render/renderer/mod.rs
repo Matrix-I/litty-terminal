@@ -635,8 +635,8 @@ impl Renderer {
     /// popup is open, fits, and the inspector is not over that line.
     pub fn history_notice_seen(&self, search: &HistoryView<'_>, bands: usize, inspector: Option<&[String]>) -> bool {
         let (cols, rows) = self.grid_size_for_tabs(bands);
-        self.history_popup_geometry(search, bands).is_some_and(|popup| {
-            ui::history_popup::notice_seen(popup, inspector.and_then(|lines| ui::inspector::geometry(lines, cols, bands, rows + bands)))
+        self.history_popup_geometry(search, bands).zip(search.notice).is_some_and(|(popup, notice)| {
+            ui::history_popup::notice_seen(popup, notice, inspector.and_then(|lines| ui::inspector::geometry(lines, cols, bands, rows + bands)))
         })
     }
 

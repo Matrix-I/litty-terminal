@@ -177,6 +177,27 @@ impl App {
                 }
                 platform::release_free_memory();
             }
+            bench::BenchCommand::ShowWindow => {
+                if let Some(s) = self.windows.last() {
+                    s.window.focus_window();
+                    platform::activate_app();
+                    // Activation is refused while the user is in another app,
+                    // whose window then covers this one.
+                    s.window.float_above();
+                }
+            }
+            bench::BenchCommand::ReportWindowShown(reply) => {
+                let shown = matches!(self.windows.as_slice(), [s] if s.tabs.len() == 1 && !s.occluded);
+                let _ = reply.send(shown);
+            }
+            // The close a user's click asks for, so what stays is what the
+            // app keeps.
+            bench::BenchCommand::CloseAllWindows => {
+                for s in &mut self.windows {
+                    s.requests.close = true;
+                }
+                self.process_window_requests(event_loop);
+            }
             bench::BenchCommand::Exit => {
                 event_loop.exit();
             }

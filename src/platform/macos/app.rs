@@ -57,6 +57,7 @@ pub fn register_reopen_handler(sink: crate::platform::EventSink) {
     extern "C" fn on_will_terminate(_this: Id, _cmd: Id, _notification: Id) {
         // A quit Apple event (Dock Quit, logout, `terminate`) exits inside
         // `terminate:` and never returns to the event loop's own shutdown.
+        super::native::app::run_terminate_hook();
         // Withdrawal is idempotent, so the Cmd+Q path may run it again.
         crate::platform::shutdown_notifications();
         // `terminate:` would exit with 0 and lose the status of an `-e` program.
@@ -374,6 +375,17 @@ pub(crate) fn terminate_for_test() {
     unsafe {
         let app = shared_application().expect("NSApplication");
         msg_send!(app, c"terminate:", std::ptr::null_mut::<c_void>() => Id);
+    }
+}
+
+/// `terminate_for_test` from the run loop's next turn, outside any handler
+/// call, as a quit Apple event arrives.
+#[cfg(test)]
+pub(crate) fn terminate_soon_for_test() {
+    // SAFETY: NSApp is live; `terminate:` takes a nullable sender.
+    unsafe {
+        let app = shared_application().expect("NSApplication");
+        msg_send!(app, c"performSelector:withObject:afterDelay:", sel(c"terminate:") => Id, std::ptr::null_mut::<c_void>() => Id, 0.0 => f64);
     }
 }
 

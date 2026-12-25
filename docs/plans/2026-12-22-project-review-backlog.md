@@ -5,10 +5,9 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-25 (a `+bench-ram` step is on branch `chore/idle-check` and waits
-for a run on a real screen), then the low items RV-132, RV-133, RV-134, RV-143
-and RV-147. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89
-is dropped: the maintainer judged it not worth the effort.
+**Next up:** the low items RV-132, RV-133, RV-134, RV-143 and RV-147. RV-38,
+RV-40 and RV-42 only when working nearby. RV-89 is dropped: the maintainer
+judged it not worth the effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
 #319: the items up to RV-142, RV-145 and RV-146, except those still open above
 and RV-44 to RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
@@ -42,7 +41,7 @@ was not checked.
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
 | 8 | Privacy: history and AI | Medium | S–M | 25 | 20 |
-| 9 | Performance guards | Medium | S–M | 5 | 4 |
+| 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
 | 11 | Low priority | Low | S–M | 78 | 73 |
 | 13 | Improvements | — | S–M | 5 | 5 |
@@ -480,8 +479,18 @@ was not checked.
 - [x] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22 (PTY
   spawn 6.77 and 6.57 ms, limit 6; DSR in one run) at load 22–33. Closed, not
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
-- [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
+- [x] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
+  Fixed 2026-12-24 (`chore/idle-check`): `+bench-ram`, and so the pre-release
+  script, checks both with every window closed. Two runs on macOS (release, load
+  about 30): 29 and 32 MB, 0.001 s of CPU time in 30 s; `footprint` from outside
+  showed 27 and 28 MB. Review follow-up: CPU time is also checked with one idle
+  window, at most 0.002 s in the quietest of five 2 s slices (bursts from the
+  pointer and keys reached 0.18 s in a 10 s total). Nine runs at load 3–16:
+  quietest slice 0.000 s. With a temporary 60 Hz wake-up, four runs (with and
+  without a redraw, load up to 137): 0.006–0.022 s, all failed. Left: not run in
+  CI or on Linux (not tried; the Linux job has Xvfb and lavapipe, but the
+  budgets are unproven there).
 - [x] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
   lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
   while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment
@@ -870,7 +879,7 @@ Found while fixing RV-67, RV-68 and RV-84:
   judged as well, also for the default files, and refused when it names only
   another shell, whatever the link is called. Left: a file whose path names no
   shell counts as the running shell's own. The unreadable `$HISTFILE` is RV-121.
-- [ ] **RV-93** (unknown, run) — with a read-only home directory, a few runs
+- [x] **RV-93** (unknown, run) — with a read-only home directory, a few runs
   showed no error after a history deletion failed; the last 8 all did. The
   file never changed. The cause was not investigated.
   Investigated 2026-12-24 (`fix/history-leftovers`), still open: the runs could
@@ -881,11 +890,14 @@ Found while fixing RV-67, RV-68 and RV-84:
   clears it; a later result does not replace it; the wake-up is sent after the
   result. Not a lost error, but it looks like one: deleting before the list has
   loaded does nothing, and an entry the shell could not save gives only the "Not
-  found" notice. Left: quitting does not wait for a pending deletion. Closing
-  the last window on Linux, or with `-e` anywhere, counts as quitting and still
-  loses the report, also a notice that had already come. A notice counts as seen
-  when a single character of it shows beside the inspector (80 columns by 15
-  rows).
+  found" notice.
+  Fixed (`fix/history-quit-report`): quitting, also a Dock Quit or logout,
+  waits up to 1 s for pending deletions and reports a failure, an unseen notice,
+  or that a deletion had not finished. A notice counts as seen only when the
+  inspector covers none of the text the popup shows. Left: SIGTERM, SIGHUP,
+  SIGINT and a lost Wayland connection end the process without a report; an
+  alert during logout waits for a click and may hold up the logout; no test
+  covers the Linux call of `exiting`; no real dialog was seen at quit.
 - [x] **RV-120** (High, S, run) — a reload that arrives in the open history popup
   changes what is selected: the selection was an index, so Shift+Delete,
   Ctrl+D, Enter or Tab acted on another entry (`HistorySearch::poll`,
