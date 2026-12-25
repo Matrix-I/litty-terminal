@@ -643,7 +643,11 @@ impl App {
             // Before the focus report: the word was typed while the pane had it.
             finish_composition(s);
             // Linux has no composition to end; its input method commits or drops it.
-            s.ime.preedit.clear();
+            // On macOS a word still here was ended by the input method itself, and
+            // the event that takes or cancels it is on its way.
+            if cfg!(target_os = "linux") {
+                s.ime.preedit.clear();
+            }
             // The new window of a torn-off tab takes focus, but the button is still
             // down here and this window keeps receiving the drag.
             if !holds_forwarded_drag && !s.pointer.tab_drag.as_ref().is_some_and(|drag| drag.is_detached()) {

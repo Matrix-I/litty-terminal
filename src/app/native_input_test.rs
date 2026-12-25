@@ -210,6 +210,16 @@ impl ConfigBox {
         });
         assert_eq!(sent, WORD, "a commit after the focus loss");
 
+        // `unmarkText` leaves the word to the app.
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.input_method_ends_the_composition();
+            test.send(ctx, WindowEvent::Focused(false));
+            test.send(ctx, WindowEvent::Ime(Ime::Accept));
+            test.send(ctx, WindowEvent::Focused(true));
+        });
+        assert_eq!(sent, WORD, "a word accepted after the focus loss");
+
         // Escape empties the marked text.
         let sent = self.bytes_sent(|test| {
             test.compose(ctx);
