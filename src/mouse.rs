@@ -9,6 +9,8 @@ pub enum Button {
     Right,
     WheelUp,
     WheelDown,
+    /// A side button by its X11 number: 8 (back), 9 (forward), 10 or 11.
+    Side(u8),
     /// Motion with no button held (any-event tracking).
     None,
 }
@@ -59,6 +61,7 @@ pub fn encode(button: Button, action: Action, mods: Mods, row: usize, col: usize
         Button::None => 3,
         Button::WheelUp => 64,
         Button::WheelDown => 65,
+        Button::Side(number) => 128 + (u32::from(number) & 3),
     };
     if action == Action::Motion {
         code += 32;
@@ -93,7 +96,7 @@ pub fn encode(button: Button, action: Action, mods: Mods, row: usize, col: usize
 
     // Legacy encoding reports every release as button 3.
     if action == Action::Release {
-        code = (code & !3) | 3;
+        code = (code & !(3 | 64 | 128)) | 3;
     }
     let (cx, cy) = (col + 1 + 32, row + 1 + 32);
     if cx > 255 || cy > 255 {
@@ -128,6 +131,21 @@ mod tests {
         assert_eq!(&buf[..len], b"\x1b[<32;3;1M");
         let (buf, len) = encode(Button::None, Action::Motion, none, 0, 0, true).unwrap();
         assert_eq!(&buf[..len], b"\x1b[<35;1;1M");
+    }
+
+    #[test]
+    fn side_buttons_are_reported_from_code_128() {
+        let none = Mods::default();
+        let sent = |button, action, sgr| {
+            let (buf, len) = encode(button, action, none, 0, 0, sgr).unwrap();
+            buf[..len].to_vec()
+        };
+        assert_eq!(sent(Button::Side(8), Action::Press, true), b"\x1b[<128;1;1M");
+        assert_eq!(sent(Button::Side(9), Action::Release, true), b"\x1b[<129;1;1m");
+        assert_eq!(sent(Button::Side(11), Action::Motion, true), b"\x1b[<163;1;1M");
+        assert_eq!(sent(Button::Side(8), Action::Press, false), [0x1b, b'[', b'M', 128 + 32, 33, 33]);
+        // As for every button, the legacy release does not name it.
+        assert_eq!(sent(Button::Side(9), Action::Release, false), [0x1b, b'[', b'M', 3 + 32, 33, 33]);
     }
 
     #[test]

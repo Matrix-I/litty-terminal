@@ -42,6 +42,10 @@ pub fn convert_raw_event(ev: LinuxRawEvent, scale: f64) -> Option<WindowEvent> {
                 1 | 0x110 => MouseButton::Left,    // BTN_LEFT
                 2 | 0x112 => MouseButton::Middle,  // BTN_MIDDLE
                 3 | 0x111 => MouseButton::Right,   // BTN_RIGHT
+                0x113 => MouseButton::Side(8),     // BTN_SIDE, numbered as X11 does
+                0x114 => MouseButton::Side(9),     // BTN_EXTRA
+                0x115 => MouseButton::Side(10),    // BTN_FORWARD
+                0x116 => MouseButton::Side(11),    // BTN_BACK
                 _ => MouseButton::Other,
             };
             Some(WindowEvent::MouseInput { state, button: mouse_button })
@@ -418,6 +422,7 @@ pub fn x11_button_event(button: u32, pressed: bool) -> Option<WindowEvent> {
                 1 => MouseButton::Left,
                 2 => MouseButton::Middle,
                 3 => MouseButton::Right,
+                8..=11 => MouseButton::Side(button as u8),
                 _ => MouseButton::Other,
             };
             return Some(WindowEvent::MouseInput { state, button });
@@ -586,6 +591,20 @@ mod tests {
         assert_eq!(mods_after_key(CTRL, 42, true), Mods { ctrl: true, shift: true, ..Mods::default() }); // LShift down
         assert_eq!(mods_after_key(CTRL | SHIFT, 97, false), Mods { shift: true, ..Mods::default() }); // RCtrl up
         assert_eq!(mods_after_key(SHIFT, 54, false), Mods::default()); // RShift up
+    }
+
+    #[test]
+    fn side_buttons_keep_their_x11_number_on_both_backends() {
+        let side = |event| match event {
+            Some(WindowEvent::MouseInput { button: MouseButton::Side(number), .. }) => Some(number),
+            _ => None,
+        };
+        for (evdev, number) in (0x113..=0x116).zip(8..=11) {
+            assert_eq!(side(x11_button_event(u32::from(number), true)), Some(number));
+            let raw = LinuxRawEvent::Button { button: evdev, pressed: true };
+            assert_eq!(side(convert_raw_event(raw, 1.0)), Some(number), "evdev {evdev:#x}");
+        }
+        assert_eq!(side(x11_button_event(12, true)), None);
     }
 
     #[test]

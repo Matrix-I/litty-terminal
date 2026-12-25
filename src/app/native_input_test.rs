@@ -178,6 +178,12 @@ impl ConfigBox {
         });
         assert_eq!(seen, ["[<0;3;2M", "[<2;3;2M", "[<0;3;2m", "[<2;3;2m"]);
 
+        let seen = self.reports(left, |test| {
+            test.mouse(ctx, ButtonState::Pressed, MouseButton::Side(8));
+            test.mouse(ctx, ButtonState::Released, MouseButton::Side(8));
+        });
+        assert_eq!(seen, ["[<128;3;2M", "[<128;3;2m"], "a side button");
+
         // The tab bar takes the next press although a release never came.
         self.run(ctx, Action::NewTab);
         self.app.windows[0].active = 0;

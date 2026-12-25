@@ -269,7 +269,8 @@ impl App {
             MouseButton::Left => Some(mouse::Button::Left),
             MouseButton::Middle => Some(mouse::Button::Middle),
             MouseButton::Right => Some(mouse::Button::Right),
-            _ => None,
+            MouseButton::Side(number) => Some(mouse::Button::Side(number)),
+            MouseButton::Other => None,
         };
         // A release belongs to the pane that got the press, even one closed since:
         // the pane now under the pointer never saw that press. A press forgets one

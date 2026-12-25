@@ -34,6 +34,21 @@ unsafe fn location_in_view(event: Id, win: Id, view: Id) -> NSPoint {
     }
 }
 
+/// The button an `NSEvent` names by its `buttonNumber`. AppKit counts the side
+/// buttons on from 3 (back), X11, whose numbers applications know, from 8.
+fn mouse_button(number: isize) -> MouseButton {
+    match number {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Side(8),
+        4 => MouseButton::Side(9),
+        5 => MouseButton::Side(10),
+        6 => MouseButton::Side(11),
+        _ => MouseButton::Other,
+    }
+}
+
 /// Buttons whose last press was outside the content view, one bit per
 /// `buttonNumber`. There is one pointer, so one set for all windows.
 ///
@@ -105,8 +120,9 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
             // NSLeftMouseDown = 1, NSRightMouseDown = 3, NSOtherMouseDown = 25
             1 | 3 | 25 => {
                 let pt = location_in_view(event, win, view);
+                let number = msg_send!(event, c"buttonNumber"; -> isize);
                 let mut presses = OUTSIDE_PRESSES.get();
-                let deliver = presses.press(msg_send!(event, c"buttonNumber"; -> isize), is_in_view(pt, view));
+                let deliver = presses.press(number, is_in_view(pt, view));
                 OUTSIDE_PRESSES.set(presses);
                 if !deliver {
                     return;
@@ -114,17 +130,14 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
                 let pos = PhysicalPosition::new(pt.x * scale, pt.y * scale);
                 emit(WindowEvent::CursorMoved(pos));
 
-                let button = match event_type {
-                    1 => MouseButton::Left,
-                    3 => MouseButton::Right,
-                    _ => MouseButton::Middle,
-                };
+                let button = mouse_button(number);
                 emit(WindowEvent::MouseInput { state: ButtonState::Pressed, button });
             }
             // NSLeftMouseUp = 2, NSRightMouseUp = 4, NSOtherMouseUp = 26
             2 | 4 | 26 => {
+                let number = msg_send!(event, c"buttonNumber"; -> isize);
                 let mut presses = OUTSIDE_PRESSES.get();
-                let deliver = presses.release(msg_send!(event, c"buttonNumber"; -> isize));
+                let deliver = presses.release(number);
                 OUTSIDE_PRESSES.set(presses);
                 if !deliver {
                     return;
@@ -133,11 +146,7 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
                 let pos = PhysicalPosition::new(pt.x * scale, pt.y * scale);
                 emit(WindowEvent::CursorMoved(pos));
 
-                let button = match event_type {
-                    2 => MouseButton::Left,
-                    4 => MouseButton::Right,
-                    _ => MouseButton::Middle,
-                };
+                let button = mouse_button(number);
                 emit(WindowEvent::MouseInput { state: ButtonState::Released, button });
             }
             // NSMouseMoved = 5, NSLeftMouseDragged = 6, NSRightMouseDragged = 7, NSOtherMouseDragged = 27
@@ -565,6 +574,13 @@ pub(crate) fn assert_a_press_outside_the_content_view_is_not_delivered() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_buttons_are_not_the_middle_button() {
+        use MouseButton::{Left, Middle, Other, Right, Side};
+        let buttons = [0, 1, 2, 3, 4, 5, 6, 7].map(mouse_button);
+        assert_eq!(buttons, [Left, Right, Middle, Side(8), Side(9), Side(10), Side(11), Other]);
+    }
 
     #[test]
     fn a_release_follows_the_press_of_its_own_button() {

@@ -650,6 +650,8 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    /// A side button by its X11 number: 8 (back), 9 (forward), 10 or 11.
+    Side(u8),
     Other,
 }
 
