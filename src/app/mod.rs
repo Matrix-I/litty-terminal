@@ -104,7 +104,7 @@ impl App {
         let focused: Vec<bool> = self.windows.iter().map(|s| s.focused).collect();
         let target = config_notice::window_to_show(&focused);
         for (i, s) in self.windows.iter_mut().enumerate() {
-            let closed = s.config_notice.clear();
+            let closed = s.config_notice.clear_problems();
             if Some(i) == target {
                 s.config_notice.show(&problems);
             } else if !closed {
