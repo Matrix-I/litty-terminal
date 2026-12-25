@@ -1295,6 +1295,16 @@ mod integration_tests {
         }
     }
 
+    /// Rule 7 must not see the encoded form of the arguments before rule 5 has seen the decoded one:
+    /// it takes the end of the first value here, and with it the line break before the next name.
+    #[test]
+    fn compaction_leaves_rule_7_to_the_second_pass_of_the_arguments() {
+        let command = "`API key=\"FAKEsecret=\"` # note\\nAPI key: FAKE1254x\\nls end";
+        let sent = compacted_text(tool_call(&json::obj([("command", command.into())]).encode()));
+        let first = &sent[..sent.find("turn 0").unwrap()];
+        assert!(!first.contains("FAKE") && first.contains("ls end"), "{first}");
+    }
+
     #[test]
     fn a_secret_in_a_summary_is_not_sent_again() {
         let (url, requests, server) = mock(vec![
@@ -1597,6 +1607,109 @@ mod integration_tests {
                 let sent = compacted_text(message);
                 let first = &sent[..sent.find("turn 0").unwrap()];
                 assert!(!first.contains("FAKE") && first.contains(" end"), "{text}: {first}");
+            }
+        }
+    }
+
+    /// The history of a chat in which the model called a tool with `command`, as the app stores it.
+    fn history_after_call(arguments: &str) -> Vec<Json> {
+        let call = json::obj([("id", "1".into()), ("function", json::obj([("name", "command".into()), ("arguments", arguments.into())]))]);
+        let message = json::obj([("role", "assistant".into()), ("tool_calls", Json::Arr(vec![call]))]);
+        let reply = json::obj([("choices", Json::Arr(vec![json::obj([("message", message)])]))]).encode();
+        let (url, _, server) = mock(vec![Box::leak(reply.into_boxed_str())]);
+        let c = config(url);
+        let out = run(
+            || Ok(c),
+            Session::default(),
+            "help",
+            &("zsh".into(), "/tmp".into()),
+            &Arc::new(Mutex::new(Grid::new(80, 12))),
+            &Arc::new(AtomicBool::new(false)),
+            &|_| {},
+        );
+        assert!(!out.error, "{}", out.text);
+        server.join().unwrap();
+        out.session.history
+    }
+
+    /// Compaction alone sends the values in some of these. It never gets them as they came: a
+    /// reply is redacted before it is stored.
+    #[test]
+    fn values_below_a_heading_in_a_tool_call_never_reach_the_provider() {
+        for command in [
+            "Secrets:\nTOKEN=\"FAKEaa a1\"\nls end",
+            "Secrets:\n\nTOKEN: \"FAKEaa a1\"\nls end",
+            "Secrets:\n\"token\": \"FAKEaa a1\"\nls end",
+            "Secrets:\n\n**API_TOKEN**: \"FAKEaa a1\"\nls end",
+            "Secrets:\n`API_TOKEN`: \"FAKEaa a1\"\nls end",
+            "Secrets:\ntoken := \"FAKEaa a1\"\nls end",
+            "Secrets:\n\nsecret key = 'FAKEaa a1'\nls end",
+            "Secrets:\ndefine('DB_PASSWORD', 'FAKEaa a1')\nls end",
+            "Secrets:\nsetenv(\"token\", FAKE12345)\nls end",
+            "Secrets:\n\naccess key: FAKE12345\nls end",
+            "Secrets:\nPasswords:\n  token: \"FAKEaa a1\"\nls end",
+            "Secrets:\nos.environ[\"TOKEN\"] = \"FAKEaa a1\"\nls end",
+            "Secrets:\n**password:** \\\"FAKEaa a1\\\"\nls end",
+            "password:\n\n  FAKE1234 token=abcd1\nls end",
+            "password:\r\n  FAKE1234 token=abcd1\r\nls end",
+        ] {
+            let encoded = json::obj([("command", command.into()), ("explanation", "x".into()), ("pending", Json::Bool(false))]).encode();
+            // A provider can write a line break in both ways.
+            for arguments in [encoded.replace(r"\u000a", r"\n").replace(r"\u000d", r"\r"), encoded] {
+                let history = history_after_call(&arguments);
+                let stored: String = history.iter().map(Json::encode).collect();
+                assert!(!stored.contains("FAKE") && stored.contains("ls end"), "{command}: {stored}");
+                let sent = compacted_texts(history);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                // The rest of a line break can take the `ls` with it.
+                assert!(!first.contains("FAKE") && first.contains(" end"), "{command}: {first}");
+            }
+        }
+    }
+
+    /// What the last rules replaced live must not make a compaction show more: not the value of
+    /// the name on the next line, and not a message that goes since it can hold a part of a key.
+    #[test]
+    fn compaction_shows_nothing_more_after_the_last_rules() {
+        let key = "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----";
+        // Main hides these too when the chat is compacted. The live turn sends them.
+        for text in [
+            "`tokens`:\n**tokens**=\n`secret key`:`FAKE1234`\nls end",
+            "Token=]\ntoken:|\n\te 7k\ntoken:\ng =FAKEmZm9\nls end",
+            "db_password: |\n\tab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
+            "x 'db_password: |\n  ab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
+            ";\"db_password: >-\n \rTOKEN=\\\nFK13FAKE\nls end",
+        ] {
+            for (form, message) in redacted_live(text).into_iter().enumerate() {
+                let sent = compacted_text(message);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                // Only the arguments of a tool call hide the last ones.
+                assert!(form < 2 && !text.starts_with('`') || !first.contains("FAKE"), "{text}: {first}");
+            }
+        }
+        for form in [
+            "x 'token: |\n  VALUE\n",
+            "tokens: [\n  VALUE\n]\n",
+            "TOKENS=(\n  VALUE\n)\n",
+            "curl --token=\\\nVALUE\n",
+            "password!: string = 'VALUE'\n",
+            "API key: str = \"VALUE\"\n",
+            "password: str = (b\"VALUE\")\n",
+            "printf 'token: |\\n  VALUE\\n'\n",
+        ] {
+            for next in ["token: FAKE5678", "password=\"FAKE one\"", "cfg['token'] = 'FAKE one'", "`token`: `FAKE one`"] {
+                let text = format!("{}{next}\nls end", form.replace("VALUE", "FAKE1234ab"));
+                for message in redacted_live(&text) {
+                    let sent = compacted_text(message);
+                    let first = &sent[..sent.find("turn 0").unwrap()];
+                    assert!(!first.contains("FAKE") && first.contains(" end"), "{text}: {first}");
+                }
+            }
+            let text = format!("{}user: bob", form.replace("VALUE", &"FAKEbod1".repeat(6)));
+            for message in redacted_live(&text) {
+                let sent = compacted_texts(vec![provider::message("user", &redact::redact(key).0), message]);
+                let first = &sent[..sent.find("turn 0").unwrap()];
+                assert!(!first.contains("FAKE") && !first.contains("bob"), "{text}: {first}");
             }
         }
     }

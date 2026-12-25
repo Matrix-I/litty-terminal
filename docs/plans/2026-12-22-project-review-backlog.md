@@ -5,12 +5,11 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** the low items RV-132, RV-133, RV-134 and RV-147. RV-38,
-RV-40 and RV-42 only when working nearby. RV-89 is dropped: the maintainer
-judged it not worth the effort.
+**Next up:** RV-154. RV-89 is dropped: the maintainer judged it not worth the
+effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#319: the items up to RV-142, RV-145 and RV-146, except those still open above
-and RV-44 to RV-49, which were removed. RV-24, RV-55 and RV-56 are closed as not a fault.
+#330: all items up to RV-153, except those above and RV-44 to RV-49, which were
+removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
 
@@ -40,10 +39,10 @@ was not checked.
 | 5 | Terminal protocol gaps | Medium | S | 2 | 2 |
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
-| 8 | Privacy: history and AI | Medium | S–M | 25 | 20 |
+| 8 | Privacy: history and AI | Medium | S–M | 25 | 24 |
 | 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 78 | 73 |
+| 11 | Low priority | Low | S–M | 85 | 84 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -341,13 +340,19 @@ was not checked.
   Fixed 2026-12-24 (`fix/history-small`): records are read whole, and the command
   numbers between them are skipped. The format was checked against what macOS'
   `/bin/ksh` (93u+) writes. Left: mksh files are still read line by line.
-- [ ] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
+- [x] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
   These are sent: `API key: str = "..."` (spaced name with a type),
   `password!: string = '...'` (TypeScript), `password: str = (b"...")` and
   `= *b"..."`, and the value in `password=[REDACTED:secret]"..."`, which was
   sent before RV-104 too (`src/ai/redact.rs`). No test tells `redact_first`
   from the next step in `redact_texts` (`src/ai/mod.rs`).
-- [ ] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
+  Fixed 2026-12-25 (`fix/redact-older-forms`): a last rule hides the string in
+  the first four forms, also after `password?:`. It only adds to what the others
+  hide. A test tells `redact_first` from the next step. Left, in the guide: the
+  string behind a marker, which looks like the argument of a call whose name was
+  hidden (`token = [REDACTED:secret]"NAME")`). Hiding it took harmless strings of
+  code, and values that a compaction hides were sent.
+- [x] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
   outside compaction, found in the reviews of RV-125 and RV-126: a YAML block indented
   with a tab; a block whose name is not first on its line (`-p 'token: |`);
   lists and blocks written with a literal `\n` in a string (`printf`,
@@ -357,6 +362,25 @@ was not checked.
   words in a YAML sequence below its name; a value after a shell line continuation (`--token=\`). A made-up case:
   after an AWS key id, text between two `[REDACTED:...]` markers in one word
   is kept (`src/ai/redact.rs`).
+  Fixed 2026-12-25 (`fix/redact-older-forms`): one last rule for the lines below a
+  name covers blocks whose name stands behind a quote (`-p 'token: |`), closed lists
+  and bash arrays over several lines, line continuations, and the same with a
+  literal `\n`. Left, in the guide:
+  - blocks indented with tabs, which YAML does not allow: with a marker for a line
+    of several words, a compaction sent the value of the name below, which main
+    hides there
+  - a block inside the quoted value of a secret name: that value is replaced to
+    the end of its line, and the name in it goes too
+  - items of plain words in lists, arrays and sequences, which can be names of
+    secrets; those that look generated are hidden (RV-143)
+  - text that a comma joins behind an AWS secret: it can be the next column of a
+    CSV file
+  - text between two markers after a key id, which needs typed markers
+  - odd shapes, about 21 of 40 million generated cases in the review, such as
+    `tokens: [\n  FK11ab12]FK14a1b2c3=FK15ab12` with a literal `\n`: a compaction
+    sends a value that it hid before this change. In the cases that were read, the
+    live turn had already sent it. The same for a block value in tool-call arguments
+    that ends in `=` and also holds a `]`, with a quoted string behind the block
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
@@ -417,7 +441,7 @@ was not checked.
   arguments: `redact_replay` cleans each reply before it is stored, arguments
   that are no valid JSON end the turn, and a session is only kept in memory.
   Three attempts to cover it each made live text be sent that main hides.
-- [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
+- [x] **RV-134** (Low, S-M, closed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of
   its own, and an empty line, a carriage return or a line break written as
@@ -432,6 +456,17 @@ was not checked.
   indented with spaces itself, and hidden when it is not. In replies and input
   objects too: `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with
   escaped quotes.
+  Closed 2026-12-25, not reachable in the app, no code changed: each form leaks
+  only from text that was never redacted, and `compact` gets none of a tool call.
+  Replies and tool calls are redacted by `redact_replay` before they are stored
+  (`src/ai/mod.rs`), the query, scrollback, recorded commands and summaries by
+  `redact`. The exception is the provider's own reasoning (`thinking` of Anthropic,
+  `reasoning_content` of Chat): `redact_replay` leaves it as it came, so it reaches
+  `compact` raw. It came from that provider. Live, all of the forms are hidden, and
+  they stay hidden when the chat is compacted:
+  `values_below_a_heading_in_a_tool_call_never_reach_the_provider`
+  sends them through a mocked provider, the history and a compaction, and fails
+  when `redact_replay` leaves the arguments as they came.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
@@ -657,8 +692,13 @@ Take these when working nearby.
   report. After a `cd` without a report on a slow mount the title or the
   inspector may show the old directory for those 2 s. Not tried on a real
   dead mount.
-- [ ] **RV-40** (M, unconfirmed) — rendering waits for vsync on the main
+- [x] **RV-40** (M, closed) — rendering waits for vsync on the main
   thread on macOS and X11, up to one refresh. Overlaps ISSUE-003 / D8.
+  Closed 2026-12-25 (maintainer), a deliberate trade-off, no code changed: under
+  steady output the main thread can wait in `nextDrawable`
+  (`src/render/backend/metal/surface.rs`), since a window has two drawables to
+  save 8-15 MB (`docs/plans/0.10.0.md`). The grid lock is not held meanwhile.
+  Not measured: the delay of a key while output streams. ISSUE-003 stays open.
 - [x] **RV-41** (S) — two base64 decoders (`src/terminal/grid/control.rs:165`,
   `src/terminal/graphics/kitty.rs:336`).
   Fixed 2026-12-24 (#266): one decoder in `src/terminal/base64.rs`; OSC
@@ -1315,3 +1355,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
 | 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |
 | 2026-12-24 | Merged RV-141 (#316), RV-76 (#317), RV-145 (#318) and RV-146 (#319); RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 to RV-147 | `cargo test` on macOS for #318: 1,547 passed, 0 failed, 24 ignored; CI passed on Linux for all four; two independent reviews of #316, none of #318 and #319 |
+| 2026-12-25 | Merged RV-147 (#320), RV-144 (#322), RV-148, -149 (#324), RV-38, -151 (#325), RV-42 (#326), RV-143 (#327), RV-150, -152, -153 (#330) and RV-132, -133 (#329); RV-134 closed, not reachable; RV-40 closed as a trade-off; added RV-154 | `cargo test` on macOS and independent reviews for #329 and #330; Linux compiled and linted, the macOS CI job got no runner |
