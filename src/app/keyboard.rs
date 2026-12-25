@@ -330,9 +330,7 @@ pub(super) fn handle_key(
         (app_cursor, kitty_flags, modify_other_keys, ctrl_u_bytes)
     };
 
-    // Unbound Cmd/Super combinations only reach applications that speak the Kitty
-    // protocol (which can encode Super); a shell would just see the bare key.
-    if m.sup && !is_modifier && kitty_flags == 0 {
+    if !is_modifier && drops_super_chord(m, kitty_flags) {
         consume_key(s, ev);
         return;
     }
@@ -429,6 +427,13 @@ fn encoded_key(ev: &KeyInput, m: keymap::Mods, kitty_flags: u8) -> Cow<'_, KeyIn
     latin.map_or(Cow::Borrowed(ev), Cow::Owned)
 }
 
+/// Whether a Cmd/Super chord without a binding is Litty's to drop: only programs
+/// that speak the Kitty protocol can be told of the modifier, and a shell would
+/// just see the bare key.
+fn drops_super_chord(m: keymap::Mods, kitty_flags: u8) -> bool {
+    m.sup && kitty_flags == 0
+}
+
 /// Encode queued input with the same protocol and modifiers as immediate input.
 pub(super) fn encode_terminal_key(
     ev: &KeyInput,
@@ -438,6 +443,9 @@ pub(super) fn encode_terminal_key(
     kitty_flags: u8,
     modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
+    if drops_super_chord(m, kitty_flags) {
+        return None;
+    }
     let m = keymap::typed_mods(ev, m);
     let key = encoded_key(ev, m, kitty_flags);
     let ev = key.as_ref();
@@ -865,6 +873,22 @@ mod tests {
         let ev = press(crate::input::KeyCode::KeyC, "\u{441}", "\u{441}");
         assert_eq!(shortcut_key(&bind, &ev, ctrl).0.logical, Key::Character("\u{441}".into()));
         assert_eq!(shortcut_key(&[], &ev, ctrl).0.logical, Key::Character("c".into()));
+    }
+
+    /// A shell would only see the bare key, so an unbound Cmd chord is no input,
+    /// neither at once nor in the queue of a pane whose assistant works.
+    #[test]
+    fn an_unbound_super_chord_types_nothing_in_a_shell() {
+        let cmd = keymap::Mods { sup: true, ..Default::default() };
+        let s = press(crate::input::KeyCode::KeyS, "s", "s");
+        for mods in [cmd, keymap::Mods { shift: true, ..cmd }, keymap::Mods { ctrl: true, ..cmd }] {
+            assert_eq!(legacy_bytes(&s, mods), None, "{mods:?}");
+            assert_eq!(encode_terminal_key(&s, mods, 0, false, 0, 2), None, "modifyOtherKeys, {mods:?}");
+        }
+        assert_eq!(legacy_bytes(&s, Default::default()).as_deref(), Some(&b"s"[..]));
+        // A program that can be told of the modifier is.
+        let kitty = encode_terminal_key(&s, cmd, 0, false, keymap::KITTY_DISAMBIGUATE, 0);
+        assert_eq!(kitty.as_deref(), Some(&b"\x1b[115;9u"[..]));
     }
 
     fn option_press(physical: crate::input::KeyCode, ch: &str, unshifted: &str) -> KeyInput {
