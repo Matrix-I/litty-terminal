@@ -468,6 +468,19 @@ fn draw_braille(buf: &mut [u8], cw: u32, ch: u32, bits: u8) {
     });
 }
 
+/// The `count` dashes of a line `length` pixels long, as pixel ranges. Half a
+/// gap is left at both ends, so the pattern goes on evenly in the next cell.
+fn dash_spans(length: u32, count: u32) -> impl Iterator<Item = (u32, u32)> {
+    // A third of each period, at least one pixel.
+    let gap = (length / (3 * count)).max(1);
+    (0..count).map(move |i| {
+        let (start, end) = (i * length / count, (i + 1) * length / count);
+        let from = start + gap / 2;
+        // A dash keeps a pixel where a period has no room for the gap.
+        (from, (from + 1).max(end.saturating_sub(gap - gap / 2)))
+    })
+}
+
 fn draw_box_drawing(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool {
     let w = cw as f32;
     let h = ch as f32;
@@ -528,13 +541,22 @@ fn draw_box_drawing(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool {
         _ => {}
     }
 
+    // Dashed lines: dashes per cell, whether vertical, weight as below.
+    let dashed: Option<(u32, bool, u8)> = match cp {
+        0x2504..=0x2507 => Some(3),
+        0x2508..=0x250B => Some(4),
+        0x254C..=0x254F => Some(2),
+        _ => None,
+    }
+    .map(|dashes| (dashes, cp & 2 != 0, 1 + (cp & 1) as u8));
+
     // Arm weights: (left, right, up, down) where 0=none, 1=light, 2=heavy, 3=double
     let arms: (u8, u8, u8, u8) = match cp {
-        // Horizontal & Vertical lines (including dashed variants)
-        0x2500 | 0x2504 | 0x2508 | 0x254C => (1, 1, 0, 0),
-        0x2501 | 0x2505 | 0x2509 | 0x254D => (2, 2, 0, 0),
-        0x2502 | 0x2506 | 0x250A | 0x254E => (0, 0, 1, 1),
-        0x2503 | 0x2507 | 0x250B | 0x254F => (0, 0, 2, 2),
+        // Horizontal & Vertical lines
+        0x2500 => (1, 1, 0, 0),
+        0x2501 => (2, 2, 0, 0),
+        0x2502 => (0, 0, 1, 1),
+        0x2503 => (0, 0, 2, 2),
         // Corners ┌ ┍ ┎ ┏ ┐ ┑ ┒ ㄱ └ ┕ ┖ ┗ ┘ ┙ ┚ ┛
         0x250C => (0, 1, 0, 1),
         0x250D => (0, 2, 0, 1),
@@ -645,6 +667,7 @@ fn draw_box_drawing(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool {
         0x257D => (0, 0, 1, 2),
         0x257E => (2, 1, 0, 0),
         0x257F => (0, 0, 2, 1),
+        _ if dashed.is_some() => (0, 0, 0, 0),
         _ => return false,
     };
 
@@ -695,6 +718,17 @@ fn draw_box_drawing(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool {
     };
 
     let pad_c = (t_heavy / 2).max(1);
+    if let Some((dashes, vertical, style)) = dashed {
+        let length = if vertical { ch } else { cw };
+        for (from, to) in dash_spans(length, dashes) {
+            if vertical {
+                draw_v(buf, from, to, style);
+            } else {
+                draw_h(buf, from, to, style);
+            }
+        }
+        return true;
+    }
     if l != 0 {
         draw_h(buf, 0, (cx + pad_c).min(cw), l);
     }

@@ -247,6 +247,46 @@ fn powerline_and_sprites_render_non_empty() {
     }
 }
 
+/// Dashed box lines have the dashes of their name (two, three or four to a
+/// cell) on the solid line of their weight, also from cell to cell.
+#[test]
+fn dashed_box_lines_have_gaps() {
+    let lines = [(0x2504, 3, 0x2500), (0x2508, 4, 0x2500), (0x254C, 2, 0x2500)];
+    for (cw, ch) in [(8u32, 16u32), (9, 19), (16, 32), (17, 35), (40, 90)] {
+        for (first, dashes, solid) in lines {
+            // Light and heavy, across and down.
+            for i in 0..4 {
+                let (dashed_cp, solid_cp) = (first + i, solid + i);
+                let draw = |cp| {
+                    let mut buf = vec![0u8; (cw * ch) as usize];
+                    assert!(draw_builtin_sprite(&mut buf, cw, ch, cp));
+                    buf
+                };
+                let (dashed, solid) = (draw(dashed_cp), draw(solid_cp));
+                let name = format!("{dashed_cp:#X} at {cw}x{ch}");
+                assert!(dashed.iter().zip(&solid).all(|(d, s)| d == s || *d == 0), "{name}: ink off the solid line");
+                let (cx, cy) = (cw / 2, ch / 2);
+                let along: Vec<bool> = if i < 2 {
+                    (0..cw).map(|x| dashed[(cy * cw + x) as usize] > 0).collect()
+                } else {
+                    (0..ch).map(|y| dashed[(y * cw + cx) as usize] > 0).collect()
+                };
+                // The cell before this one ends as this one does.
+                let starts = (0..along.len()).filter(|&at| along[at] && !along[(at + along.len() - 1) % along.len()]).count();
+                assert_eq!(starts, dashes, "{name}: {along:?}");
+                let ink = along.iter().filter(|&&on| on).count();
+                assert!(ink * 2 >= along.len(), "{name}: more gap than line");
+            }
+        }
+    }
+    // A cell too narrow for four dashes and gaps still shows a line.
+    for cw in 1..8 {
+        let mut buf = vec![0u8; (cw * 16) as usize];
+        assert!(draw_builtin_sprite(&mut buf, cw, 16, 0x2508));
+        assert!(buf.iter().any(|&b| b > 0), "blank at {cw} pixels");
+    }
+}
+
 #[test]
 fn powerline_right_arrow_touches_left_edge_seamlessly() {
     let (cw, ch) = (16u32, 32u32);
