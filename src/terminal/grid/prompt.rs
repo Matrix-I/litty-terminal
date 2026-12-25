@@ -31,6 +31,25 @@ pub struct AiTrack {
 
 const MAX_INDICATOR_BASE64: usize = 512;
 
+/// Longest scrollback text copied for the AI bridge, in bytes.
+const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
+
+/// Drop the oldest text of `out` until at most `max` bytes remain: whole lines,
+/// or, when the newest line alone is longer, its start up to a blank, so that no
+/// word (a token, say) is left half.
+fn keep_newest(out: &mut String, max: usize) {
+    let Some(excess) = out.len().checked_sub(max).filter(|&n| n > 0) else { return };
+    // From `excess - 1`: a line that ends right there leaves exactly `max`. Not
+    // the last byte: cutting after it would leave nothing.
+    let searched = &out.as_bytes()[excess - 1..out.len() - 1];
+    let after = |mark: u8| searched.iter().position(|&b| b == mark).map(|i| excess + i);
+    let mut cut = after(b'\n').or_else(|| after(b' ')).unwrap_or(excess);
+    while !out.is_char_boundary(cut) {
+        cut += 1;
+    }
+    out.drain(..cut);
+}
+
 /// One shell prompt from OSC 133 marks, as absolute lines.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PromptMark {
@@ -195,10 +214,13 @@ impl Grid {
                     out.push('\n');
                 }
             }
-            if out.len() > 256 * 1024 {
-                break;
+            // Cut in batches: at most twice the limit is held, and moving the
+            // text stays linear.
+            if out.len() > 2 * MAX_SCROLLBACK_BYTES {
+                keep_newest(&mut out, MAX_SCROLLBACK_BYTES);
             }
         }
+        keep_newest(&mut out, MAX_SCROLLBACK_BYTES);
         crate::terminal::text::strip_controls(&out)
     }
 

@@ -346,6 +346,33 @@ fn ai_execution_reads_full_edited_wrapped_input_and_exit() {
     assert_eq!(g.ai.command.as_deref(),Some("printf hello_world"));assert_eq!(g.last_exit,Some(7));assert_eq!(g.prompt_epoch,2);
 }
 
+#[test]
+fn scrollback_past_the_size_limit_keeps_the_newest_whole_lines() {
+    let mut g = Grid::new(400, 4);
+    // 900 lines of 396 bytes: past 256 KiB.
+    for i in 0..900 {
+        feed_fast(&mut g, format!("{i:04}{}\r\n", "x".repeat(392)).as_bytes());
+    }
+    let text = g.extract_scrollback_lines(1000);
+    assert!(text.len() <= 256 * 1024, "{}", text.len());
+    assert!(text.ends_with(&format!("0899{}\n", "x".repeat(392))), "newest line lost");
+    // Every line kept is whole, and no more are dropped than the limit asks.
+    assert_eq!(text.len() % 397, 0);
+    assert!(text.lines().all(|line| line.len() == 396));
+    assert_eq!(text.lines().count(), 256 * 1024 / 397);
+}
+
+/// One line longer than the limit keeps its end, from a blank on, so that no
+/// word, a token among them, is left half.
+#[test]
+fn a_single_line_past_the_size_limit_keeps_its_end_from_a_blank() {
+    let mut g = Grid::new(100, 4);
+    feed_fast(&mut g, format!("{}END\r\n", "word567 ".repeat(40_000)).as_bytes());
+    let text = g.extract_scrollback_lines(1);
+    assert!(text.len() <= 256 * 1024 && text.len() > 255 * 1024, "{}", text.len());
+    assert!(text.starts_with("word567 ") && text.ends_with("END\n"), "{:?}", &text[..16]);
+}
+
 /// Cells that a tab or a cursor jump went over hold nothing, but they are
 /// the blanks between two columns.
 #[test]
