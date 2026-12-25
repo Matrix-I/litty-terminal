@@ -8,8 +8,22 @@
 # The pane's token tells this shell's marks from those that a program prints.
 # Taken out of the environment before any program can start, and not exported.
 # Without one, in a shell that Litty did not start, the AI assistant stays off.
+# Under `set -x` it is not printed: what is on the screen can go to the assistant.
+_litty_flags=$-
+{ set +x; } 2>/dev/null
 _litty_token=${LITTY_PANE_TOKEN-${_litty_token-}}
 builtin unset LITTY_PANE_TOKEN
+[[ $_litty_flags != *x* ]] || set -x
+builtin unset _litty_flags
+
+# Sends Litty the message `$1`, with the token and untraced. Elsewhere the token
+# is only tested, as `${_litty_token:+x}`, which a trace shows as `x`.
+_litty_tell() {
+  local flags=$-
+  { set +x; } 2>/dev/null
+  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;%s\a' "$_litty_token" "$1"
+  [[ $flags != *x* ]] || set -x
+}
 
 if [ -n "${LITTY_BASH_INJECT-}" ]; then
   builtin unset LITTY_BASH_INJECT
@@ -93,14 +107,6 @@ _litty_unmark_prompt() {
   PS1="${PS1//"$_litty_mark_a"/}"
   PS1="${PS1//"$_litty_mark_b"/}"
 }
-# Tells Litty that the marks from here until the next command starts (`133;C`)
-# are this shell's. Under `set -x` the token is not printed.
-_litty_announce_prompt() {
-  local flags=$-
-  { set +x; } 2>/dev/null
-  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;prompt\a' "$_litty_token"
-  [[ $flags != *x* ]] || set -x
-}
 _litty_prompt_marks() {
   local ret=$?
   _litty_unmark_prompt
@@ -111,7 +117,8 @@ _litty_prompt_marks() {
   # A program can leave bracketed paste on. Readline turns it on again for its
   # prompt where it knows it; to Bash 3.2 the marks of a paste would be keys.
   builtin printf '\e[?2004l'
-  _litty_announce_prompt
+  # The marks from here until the next command starts (`133;C`) are this shell's.
+  _litty_tell prompt
   return $ret
 }
 
@@ -187,12 +194,12 @@ fi
 _litty_yo_emit() {
   local payload
   payload=$(builtin printf '%s' "$1" | command base64 | command tr -d '\r\n')
-  builtin printf '\e]778;%s;yo;%s\a' "$_litty_token" "$payload"
+  _litty_tell "yo;$payload"
 }
 # The trigger word comes from the `ai-trigger` config key; empty means off.
 _litty_trigger=${LITTY_AI_TRIGGER-yo}
 [[ $_litty_trigger =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || _litty_trigger=
-[[ -n $_litty_token ]] || _litty_trigger=
+[[ -n ${_litty_token:+x} ]] || _litty_trigger=
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
@@ -236,14 +243,12 @@ done
 builtin unset _litty_map
 # From vi command mode `i` comes first: what Litty types next is then text.
 bind -m vi-command '"\e[24;8~":"i\C-x\C-z"'
-if [[ -z $_litty_token ]]; then
-  :
-elif [[ -z $_litty_arm_last ]]; then
-  builtin printf '\e]778;%s;init\a' "$_litty_token"
+if [[ -z $_litty_arm_last ]]; then
+  _litty_tell init
 # The DEBUG trap misses commands, a subshell for one, and the user may replace
 # it: Litty takes the prompt to have ended when a line is entered.
 elif (( BASH_VERSINFO[0] >= 4 )); then
-  builtin printf '\e]778;%s;init;enter-ends-prompt\a' "$_litty_token"
+  _litty_tell 'init;enter-ends-prompt'
 else
-  builtin printf '\e]778;%s;init;direct;enter-ends-prompt\a' "$_litty_token"
+  _litty_tell 'init;direct;enter-ends-prompt'
 fi

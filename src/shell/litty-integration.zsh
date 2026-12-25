@@ -5,9 +5,13 @@
 # The pane's token tells this shell's marks from those that a program prints.
 # It is not exported and not shown by `typeset`. Without one, in a shell that
 # Litty did not start, the AI assistant stays off.
+# Under `set -x` it is not printed: what is on the screen can go to the assistant.
 if (( ${+LITTY_PANE_TOKEN} )); then
-  typeset -gH +x _litty_token=$LITTY_PANE_TOKEN
-  unset LITTY_PANE_TOKEN
+  () {
+    setopt local_options no_xtrace
+    typeset -gH +x _litty_token=$LITTY_PANE_TOKEN
+    unset LITTY_PANE_TOKEN
+  }
 fi
 (( ${+_litty_token} )) || typeset -gH +x _litty_token=
 [[ -o interactive ]] || return 0
@@ -19,11 +23,11 @@ _litty_feats="${LITTY_SHELL_INTEGRATION_FEATURES-}"
 _litty_has() { [[ ",${_litty_feats}," == *",$1,"* ]] }
 
 _litty_mark_b=$'%{\e]133;B\a%}'
-# Tells Litty that the marks from here until the next command starts (`133;C`)
-# are this shell's. Under `set -x` the token is not printed.
-_litty_announce_prompt() {
+# Sends Litty the message `$1`, with the token and untraced. Elsewhere the token
+# is only tested, as `${_litty_token:+x}`, which a trace shows as `x`.
+_litty_tell() {
   setopt local_options no_xtrace
-  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;prompt\a' "$_litty_token"
+  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;%s\a' "$_litty_token" "$1"
 }
 
 _litty_precmd() {
@@ -57,7 +61,8 @@ _litty_precmd() {
     typeset -ga preexec_functions
     preexec_functions+=(_litty_preexec)
   fi
-  _litty_announce_prompt
+  # The marks from here until the next command starts (`133;C`) are this shell's.
+  _litty_tell prompt
   # The chord that asks for a repaint. Bound here, after the .zshrc, which may
   # pick another main keymap or reset them all.
   local _litty_map
@@ -87,12 +92,12 @@ add-zsh-hook preexec _litty_preexec
 _litty_yo_emit() {
   local payload
   payload=$(builtin printf '%s' "$1" | command base64 | command tr -d '\r\n')
-  builtin printf '\e]778;%s;yo;%s\a' "$_litty_token" "$payload"
+  _litty_tell "yo;$payload"
 }
 # The trigger word comes from the `ai-trigger` config key; empty means off.
 _litty_trigger=${LITTY_AI_TRIGGER-yo}
 [[ $_litty_trigger =~ '^[A-Za-z_][A-Za-z0-9_-]*$' ]] || _litty_trigger=
-[[ -n $_litty_token ]] || _litty_trigger=
+[[ -n ${_litty_token:+x} ]] || _litty_trigger=
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
@@ -123,4 +128,4 @@ _litty_ai_repaint() {
 }
 zle -N _litty_ai_repaint
 
-[[ -z $_litty_token ]] || builtin printf '\e]778;%s;init\a' "$_litty_token"
+_litty_tell init

@@ -794,6 +794,39 @@ fn a_prompt_without_expansion_is_announced_bash() {
     assert!(has(&output, b"778;t0k;prompt\x07") && has(&output, b"133;B\x07"), "{}", text(&output));
 }
 
+/// The same from the start of the script on, and for the question itself.
+#[test]
+fn a_trace_from_the_start_does_not_show_the_token() {
+    for (shell, script) in [("zsh", "litty-integration.zsh"), ("bash", "litty.bash")] {
+        let script = shell_quote(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell").join(script));
+        // Loaded a second time in zsh, where the script comes before these lines.
+        let again = format!("export LITTY_PANE_TOKEN={TOKEN}\nunset _litty_loaded\nset -x\nsource {script}\n");
+        let rc = if shell == "zsh" { again.as_str() } else { "set -x\n" };
+        for typed in [false, true] {
+            let Some((mut session, initial)) = launch_with(shell, &[], if typed { "" } else { rc }) else { continue };
+            let mut output = initial;
+            let next_prompt = |data: &[u8]| {
+                find(data, b"\x1b]133;D").is_some_and(|done| has(&data[done..], b"\x1b]133;B"))
+            };
+            session.write(b"set -x\n");
+            output.extend(session.read_until("a traced prompt", next_prompt));
+            // Not each shell reports a status for a question.
+            session.write(b"yo hello\r");
+            output.extend(session.read_until("the question and a prompt", |data| {
+                find(data, b"\x1b]778;t0k;yo;").is_some_and(|asked| has(&data[asked..], b"\x1b]778;t0k;prompt\x07"))
+            }));
+            session.write(b"echo \"FLAGS=[$-]\"\n");
+            output.extend(session.read_until("a traced prompt", next_prompt));
+            assert!(has(&output, b"\x1b]778;t0k;yo;") && has(&output, b"\x1b]778;t0k;init"), "{shell}: {}", text(&output));
+            let shown = strip_ansi(&output);
+            assert!(!has(&shown, TOKEN.as_bytes()), "{shell} {typed}: {}", text(&shown));
+            let shown = text(&shown);
+            let mut flags = shown.split("FLAGS=[").skip(1).filter_map(|rest| rest.split(']').next());
+            assert!(flags.any(|flags| !flags.contains('$') && flags.contains('x')), "{shell}: the trace goes on: {shown}");
+        }
+    }
+}
+
 /// `set -x` prints each command that a prompt hook runs, but not the token.
 #[test]
 fn a_trace_does_not_show_the_token() {
