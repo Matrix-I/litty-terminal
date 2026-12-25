@@ -460,12 +460,9 @@ impl Grid {
         let placements = std::mem::take(&mut self.graphics.placements);
         self.scroll_up_in(top, bot, scroll, false);
         self.graphics.placements = placements;
-        if !self.alt_active {
-            return;
-        }
         let (first, last) = (self.lines_pushed + top, self.lines_pushed + bot);
         if !self.graphics.placements.is_empty() {
-            self.graphics.scroll_alt_by_rows(first, last, rows);
+            self.graphics.scroll_up_by_rows(first, last, rows, self.alt_active);
         }
     }
 

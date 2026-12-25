@@ -334,56 +334,76 @@ impl Store {
         self.prune_if_orphaned(self.placements.len() != before);
     }
 
-    /// Scroll alternate-screen placements in region `top_line..=bot_line` up by `n` lines.
-    /// Placements scrolled out of the region are pruned, and auto-id images are freed.
-    pub fn scroll_alt(&mut self, top_line: usize, bot_line: usize, n: usize) {
+    /// Cut the placements that reach above `top_line` in two there, before a
+    /// scroll of the region `top_line..=bot_line` on screen `alt`: their rows
+    /// above it stay where they are, as the text does. A full store keeps
+    /// only the part that scrolls.
+    fn split_above(&mut self, top_line: usize, bot_line: usize, alt: bool) {
+        for i in 0..self.placements.len() {
+            let p = &mut self.placements[i];
+            if p.line >= top_line || !scrolls_with(p, top_line, bot_line, alt) {
+                continue;
+            }
+            let mut above = p.clone();
+            above.rows = top_line - p.line;
+            above.src[3] = cut_top(p, above.rows);
+            if above.src[3] > 0 && self.placements.len() < MAX_PLACEMENTS {
+                self.placements.push(above);
+            }
+        }
+    }
+
+    /// Scroll the placements in region `top_line..=bot_line` of screen `alt` up
+    /// by `n` lines. Placements scrolled out of the region are pruned, and
+    /// auto-id images are freed.
+    pub fn scroll_up(&mut self, top_line: usize, bot_line: usize, n: usize, alt: bool) {
         if n == 0 {
             return;
         }
+        self.split_above(top_line, bot_line, alt);
         let before = self.placements.len();
         self.placements.retain_mut(|p| {
             #[cfg(test)]
             crate::test_cost::charge(1);
-            !scrolls_with(p, top_line, bot_line) || scroll_up(p, top_line, n)
+            !scrolls_with(p, top_line, bot_line, alt) || move_up(p, top_line, n)
         });
         self.prune_if_orphaned(self.placements.len() != before);
     }
 
-    /// The same as `rows` calls of [`Self::scroll_alt`] by one line, in one pass
+    /// The same as `rows` calls of [`Self::scroll_up`] by one line, in one pass
     /// over the placements: clipping rounds at each line, so those lines are
     /// still taken singly, but only by the placement being clipped.
-    pub fn scroll_alt_by_rows(&mut self, top_line: usize, bot_line: usize, rows: usize) {
+    pub fn scroll_up_by_rows(&mut self, top_line: usize, bot_line: usize, rows: usize, alt: bool) {
+        self.split_above(top_line, bot_line, alt);
         let before = self.placements.len();
         self.placements.retain_mut(|p| {
             #[cfg(test)]
             crate::test_cost::charge(1);
-            if !scrolls_with(p, top_line, bot_line) {
+            if !scrolls_with(p, top_line, bot_line, alt) {
                 return true;
             }
             // Nothing is clipped until it reaches the top of the region.
-            let unclipped = rows.min(p.line.saturating_sub(top_line));
+            let unclipped = rows.min(p.line - top_line);
             p.line -= unclipped;
             (unclipped..rows).all(|_| {
                 #[cfg(test)]
                 crate::test_cost::charge(1);
-                scroll_up(p, top_line, 1)
+                move_up(p, top_line, 1)
             })
         });
         self.prune_if_orphaned(self.placements.len() != before);
     }
 
-    /// Scroll alternate-screen placements in region `top_line..=bot_line` down by `n` lines.
-    pub fn scroll_alt_down(&mut self, top_line: usize, bot_line: usize, n: usize) {
+    /// Scroll the placements in region `top_line..=bot_line` of screen `alt`
+    /// down by `n` lines.
+    pub fn scroll_down(&mut self, top_line: usize, bot_line: usize, n: usize, alt: bool) {
         if n == 0 {
             return;
         }
+        self.split_above(top_line, bot_line, alt);
         let before = self.placements.len();
         self.placements.retain_mut(|p| {
-            if !p.alt {
-                return true;
-            }
-            let p_end = p.line + p.rows;
-            if p.line > bot_line || p_end <= top_line {
+            if !scrolls_with(p, top_line, bot_line, alt) {
                 return true;
             }
             if p.line + n > bot_line {
@@ -393,9 +413,7 @@ impl Store {
             p.line += n;
             if p.line + p.rows > bot_line + 1 {
                 let overflow = (p.line + p.rows) - (bot_line + 1);
-                let cell_h = p.src[3] as f32 / p.rows as f32;
-                let clipped_px = (overflow as f32 * cell_h).round() as u32;
-                p.src[3] = p.src[3].saturating_sub(clipped_px);
+                p.src[3] = p.src[3].saturating_sub(rows_px(p, overflow));
                 p.rows -= overflow;
             }
             p.rows > 0 && p.src[3] > 0
@@ -404,14 +422,30 @@ impl Store {
     }
 }
 
-/// Whether a scroll of the alternate-screen region `top_line..=bot_line` moves `p`.
-fn scrolls_with(p: &Placement, top_line: usize, bot_line: usize) -> bool {
-    p.alt && p.line <= bot_line && p.line + p.rows > top_line
+/// Whether a scroll of the region `top_line..=bot_line` of screen `alt` moves `p`.
+fn scrolls_with(p: &Placement, top_line: usize, bot_line: usize, alt: bool) -> bool {
+    p.alt == alt && p.line <= bot_line && p.line + p.rows > top_line
+}
+
+/// The image pixels that `rows` of the rows of `p` show.
+fn rows_px(p: &Placement, rows: usize) -> u32 {
+    let cell_h = p.src[3] as f32 / p.rows as f32;
+    (rows as f32 * cell_h).round() as u32
+}
+
+/// Take `rows` rows off the top of `p`, fewer than it has. Returns their pixels.
+fn cut_top(p: &mut Placement, rows: usize) -> u32 {
+    let px = rows_px(p, rows).min(p.src[3]);
+    p.src[1] += px;
+    p.src[3] -= px;
+    p.rows -= rows;
+    p.line += rows;
+    px
 }
 
 /// Move a placement of the region up by `n` lines, clipping what passes
 /// `top_line`. False once nothing of it is left.
-fn scroll_up(p: &mut Placement, top_line: usize, n: usize) -> bool {
+fn move_up(p: &mut Placement, top_line: usize, n: usize) -> bool {
     if p.line >= top_line + n {
         p.line -= n;
         return true;
@@ -419,12 +453,8 @@ fn scroll_up(p: &mut Placement, top_line: usize, n: usize) -> bool {
     if p.line + p.rows <= top_line + n {
         return false;
     }
-    let dy = (top_line + n) - p.line;
-    let cell_h = p.src[3] as f32 / p.rows as f32;
-    let clipped_px = (dy as f32 * cell_h).round() as u32;
-    p.src[1] += clipped_px;
-    p.src[3] = p.src[3].saturating_sub(clipped_px);
-    p.rows -= dy;
+    let rows = top_line + n - p.line;
+    cut_top(p, rows);
     p.line = top_line;
-    p.rows > 0 && p.src[3] > 0
+    p.src[3] > 0
 }

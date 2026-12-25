@@ -350,8 +350,8 @@ impl Grid {
                 }
                 self.clear_rows(b + 1 - n, b + 1);
             }
-            if self.alt_active && !self.graphics.placements.is_empty() {
-                self.graphics.scroll_alt(self.lines_pushed + t, self.lines_pushed + b, n);
+            if !self.graphics.placements.is_empty() {
+                self.graphics.scroll_up(self.lines_pushed + t, self.lines_pushed + b, n, self.alt_active);
             }
         }
     }
@@ -369,8 +369,8 @@ impl Grid {
             }
             self.clear_rows(t, t + n);
         }
-        if self.alt_active && !self.graphics.placements.is_empty() {
-            self.graphics.scroll_alt_down(self.lines_pushed + t, self.lines_pushed + b, n);
+        if !self.graphics.placements.is_empty() {
+            self.graphics.scroll_down(self.lines_pushed + t, self.lines_pushed + b, n, self.alt_active);
         }
     }
 

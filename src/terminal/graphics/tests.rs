@@ -972,8 +972,8 @@ fn warm_placement_scroll_and_visible_paths_do_not_allocate() {
     assert_eq!(allocations(|| store.visible(0, 24, true, now, &mut out)), 0, "visible");
     assert_eq!(out.len(), 2);
     out.clear();
-    assert_eq!(allocations(|| store.scroll_alt(0, 23, 1)), 0, "scroll_alt");
-    assert_eq!(allocations(|| store.scroll_alt_down(0, 23, 1)), 0, "scroll_alt_down");
+    assert_eq!(allocations(|| store.scroll_up(0, 23, 1, true)), 0, "scroll_up");
+    assert_eq!(allocations(|| store.scroll_down(0, 23, 1, true)), 0, "scroll_down");
     assert_eq!(allocations(|| store.prune(0)), 0, "prune");
     assert_eq!(allocations(|| store.delete_lines(100..101, true)), 0, "delete_lines");
 }

@@ -3120,6 +3120,54 @@ fn alt_screen_linefeed_scroll_prunes_stale_placements() {
     assert!(g.graphics.image(id).is_none(), "auto-id image freed after placement pruned");
 }
 
+/// Images go where their text rows go when a region scrolls or lines are
+/// inserted and deleted, on either screen.
+#[test]
+fn images_follow_their_rows_in_region_scrolls_and_line_edits() {
+    // A 1x8 pixel image, four rows tall, at screen row 2 of 8. Each case: the
+    // rows left as (screen row, rows, first pixel row, pixel rows).
+    type Parts = &'static [(isize, usize, u32, u32)];
+    let cases: [(&str, &str, Parts); 10] = [
+        ("region scrolls up", "\x1b[2;7r\x1b[7;1H\n", &[(1, 4, 0, 8)]),
+        ("clipped at its top", "\x1b[2;7r\x1b[7;1H\n\n\n", &[(1, 2, 4, 4)]),
+        ("gone past its top", "\x1b[2;7r\x1b[5S", &[]),
+        ("region scrolls down", "\x1b[2;7r\x1b[2;1H\x1bM", &[(3, 4, 0, 8)]),
+        ("clipped at its bottom", "\x1b[2;7r\x1b[3T", &[(5, 2, 0, 4)]),
+        ("lines inserted above", "\x1b[1;1H\x1b[2L", &[(4, 4, 0, 8)]),
+        ("lines deleted above", "\x1b[2;1H\x1b[M", &[(1, 4, 0, 8)]),
+        ("lines inserted in it", "\x1b[4;1H\x1b[2L", &[(5, 3, 2, 6), (2, 1, 0, 2)]),
+        ("lines deleted in it", "\x1b[4;1H\x1b[M", &[(3, 2, 4, 4), (2, 1, 0, 2)]),
+        ("lines edited below", "\x1b[7;1H\x1b[L\x1b[M\x1b[7;8r\x1b[8;1H\n\x1b[7;1H\x1bM", &[(2, 4, 0, 8)]),
+    ];
+    for (name, edit, want) in cases {
+        for screen in ["", "\x1b[?1049h"] {
+            let mut g = Grid::new(10, 8);
+            feed(&mut g, &format!("{screen}\x1b[3;1H"));
+            let id = g.graphics.insert(0, 1, 8, vec![0; 32]);
+            g.place_image(id, [0; 4], 1, 4, 0, 0, true, false);
+            feed(&mut g, edit);
+            let top = g.lines_pushed as isize;
+            let parts: Vec<_> = g.graphics.placements.iter().map(|p| (p.line as isize - top, p.rows, p.src[1], p.src[3])).collect();
+            assert_eq!(parts, want, "{name} {screen:?}");
+            assert_eq!(g.graphics.image(id).is_some(), !want.is_empty(), "{name} {screen:?}: image data");
+        }
+    }
+}
+
+/// The part of an image that is in the scrollback stays there.
+#[test]
+fn line_edits_on_the_screen_leave_the_scrollback_part_of_an_image() {
+    for (edit, want) in [("\x1b[1;1H\x1b[M", [(0, 1, 4, 2), (-1, 1, 0, 2)]), ("\x1b[1;1H\x1bM", [(1, 2, 2, 4), (-1, 1, 0, 2)])] {
+        let mut g = Grid::new(10, 4);
+        let id = g.graphics.insert(0, 1, 6, vec![0; 24]);
+        g.place_image(id, [0; 4], 1, 3, 0, 0, true, false);
+        feed(&mut g, &format!("\x1b[4;1H\n{edit}"));
+        let top = g.lines_pushed as isize;
+        let parts: Vec<_> = g.graphics.placements.iter().map(|p| (p.line as isize - top, p.rows, p.src[1], p.src[3])).collect();
+        assert_eq!(parts, want, "{edit:?}");
+    }
+}
+
 #[test]
 fn test_bidi_order_no_false_trigger_on_clusters_and_placeholders() {
     let mut g = Grid::new(30, 4);
@@ -4107,7 +4155,7 @@ fn image_is_freed_on_the_scroll_that_expires_its_placement() {
 
 #[test]
 fn image_is_freed_at_once_when_a_clear_or_reverse_scroll_removes_its_placement() {
-    for (name, alt, sequence) in [("delete_lines", false, "\x1b[2J"), ("scroll_alt_down", true, "\x1b[T")] {
+    for (name, alt, sequence) in [("delete_lines", false, "\x1b[2J"), ("scroll_down", true, "\x1b[T")] {
         let mut g = Grid::new(20, 5);
         if alt {
             feed(&mut g, "\x1b[?1049h");
