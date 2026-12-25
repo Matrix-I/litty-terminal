@@ -80,19 +80,41 @@ fn show_answer(pane: &Pane, ai: &ai::PaneState, mut text: String) {
     request_prompt_repaint(pane);
 }
 
-/// An Enter in queued input that must not reach the shell: the line it ends is,
-/// or could be, a `yo` line that the shell would run. `before` is the suggestion
-/// that Litty types in front of the queue. Returns how much of the queue may be sent, and
-/// whether more than that Enter is left out.
+/// Where queued input has to end behind a suggestion, and whether more than an
+/// Enter is left out; `None` if all of it can be sent.
 ///
-/// Behind a suggestion no line is entered at all: the user has not seen the
-/// command that it would run. The text of that line is left out with it, as it
-/// was not meant as a part of that command.
+/// No line is entered there: the user has not seen the command that it would
+/// run. So only text and whole bracketed pastes are sent. Of any other key it is
+/// not known what the shell does at it, and the queue ends there. At an Enter the
+/// text in front is left out too: it was not meant as a part of that command.
+fn end_behind_suggestion(queue: &[u8]) -> Option<(usize, bool)> {
+    let text = std::str::from_utf8(queue).unwrap_or_else(|error| {
+        std::str::from_utf8(&queue[..error.valid_up_to()]).unwrap_or_default()
+    });
+    let mut at = 0;
+    while at < queue.len() {
+        let rest = &queue[at..];
+        if let Some(pasted) = rest.strip_prefix(PASTE_START)
+            && let Some(end) = pasted.windows(PASTE_END.len()).position(|bytes| bytes == PASTE_END)
+        {
+            at += PASTE_START.len() + end + PASTE_END.len();
+        } else if let Some(typed) = text.get(at..).and_then(|text| text.chars().next()).filter(|typed| !typed.is_control()) {
+            at += typed.len_utf8();
+        } else {
+            let enter = enter_len(rest).or((rest[0] == CTRL_O).then_some(1));
+            return Some(enter.map_or((at, true), |len| (0, queue.len() > len)));
+        }
+    }
+    None
+}
+
+/// An Enter in queued input that must not reach the shell: the line it ends is,
+/// or could be, a `yo` line that the shell would run. Returns how much of the
+/// queue may be sent, and whether more than that Enter is left out.
 ///
 /// Only printable text tells what is on the line. After any other key, a paste
 /// for one, a shell whose lines Litty drops is not sent the Enter either.
-fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool) -> Option<(usize, bool)> {
-    let suggested = !before.is_empty();
+fn entered_yo_line(queue: &[u8], trigger: &str, shell_direct: bool) -> Option<(usize, bool)> {
     let (mut line, mut at) = (0, 0);
     while at < queue.len() {
         let rest = &queue[at..];
@@ -102,14 +124,10 @@ fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool
             at = end.map_or(queue.len(), |end| at + PASTE_START.len() + end + PASTE_END.len());
             continue;
         }
-        let ctrl_o = suggested && rest[0] == CTRL_O;
-        let Some(len) = enter_len(rest).or(ctrl_o.then_some(1)) else {
+        let Some(len) = enter_len(rest) else {
             at += 1;
             continue;
         };
-        if suggested {
-            return Some((0, queue.len() > len));
-        }
         let typed = std::str::from_utf8(&queue[line..at]).ok().filter(|typed| !typed.contains(char::is_control));
         let held = match typed {
             // The shell's binding takes a `\r`; another Enter may get past it.
@@ -164,11 +182,10 @@ fn enter_len(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-/// Takes the Enter off a queued `yo` line that the shell would run, or off what
-/// stands behind a suggestion, so that the line waits at the prompt for the
-/// user's own. What was
-/// queued behind it is dropped, and the return value tells whether anything but
-/// that Enter was.
+/// Takes the Enter off a queued `yo` line that the shell would run, so that the
+/// line waits at the prompt for the user's own, or cuts what stands behind a
+/// suggestion. What was queued behind that is dropped, and the return value tells
+/// whether anything but an Enter was.
 fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool {
     let (available, direct) = {
         let g = pane.grid.lock();
@@ -180,7 +197,8 @@ fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool
     if suggestion.is_empty() && (!available || trigger.is_empty()) || ai.overflow {
         return false;
     }
-    let Some((keep, dropped)) = entered_yo_line(suggestion, &ai.queue, trigger, direct) else { return false };
+    let end = if suggestion.is_empty() { entered_yo_line(&ai.queue, trigger, direct) } else { end_behind_suggestion(&ai.queue) };
+    let Some((keep, dropped)) = end else { return false };
     ai.queue.truncate(keep);
     dropped
 }
@@ -1151,7 +1169,7 @@ mod tests {
         for (length, held) in [(4096, false), (4097, true)] {
             let queue = format!("yo {}\r", "x".repeat(length));
             let sent = (queue.len() - 1, false);
-            assert_eq!(entered_yo_line("", queue.as_bytes(), "yo", false), held.then_some(sent), "{length}");
+            assert_eq!(entered_yo_line(queue.as_bytes(), "yo", false), held.then_some(sent), "{length}");
         }
     }
 
@@ -1181,6 +1199,16 @@ mod tests {
             let shown = String::from_utf8_lossy(queue);
             assert_eq!(sent, [CHORD, CHORD, b"\x05\x15echo hi"].concat(), "{shown:?}");
             assert!(told, "{shown:?}");
+        }
+        // Of other keys Litty cannot tell what the shell does at them: the text in
+        // front of the first one is added, and no more.
+        for key in [&b"\x1b[106;5u"[..], b"\x1b[27;5;106~", b"\x1ba", b"\x1bA", b"\x1b[A", b"\x7f", b"\t", b"\x18\x05", b"\x9b", b"\x1b[200~x"] {
+            for behind in [&b""[..], b"rm -rf x\r"] {
+                let (sent, told) = sent_after_answer(MEDIATED, "yo", Some("ls"), &[b" -h \xc3\xa9", key, behind].concat());
+                let shown = String::from_utf8_lossy(key);
+                assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls -h \xc3\xa9"].concat(), "{shown:?}");
+                assert!(told, "{shown:?}");
+            }
         }
         // Without an Enter it is added, for the user to see; a paste enters nothing.
         for queue in [&b" -h"[..], b"\x1b[200~a\rb\x1b[201~"] {
