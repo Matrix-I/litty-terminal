@@ -5,8 +5,7 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-144 (branch `fix/backtick-names`), RV-25 (a `+bench-ram` step is on
-branch `chore/idle-check` and waits for a run on a real screen), RV-76 (needs
+**Next up:** RV-144 (branch `fix/backtick-names`), RV-76 (needs
 the Linux container), then the low items RV-132, RV-133, RV-134, RV-139 and
 RV-143. RV-38, RV-40, RV-42 and RV-93 only when working nearby. RV-89 is
 dropped: the maintainer judged it not worth the effort.
@@ -43,7 +42,7 @@ was not checked.
 | 6 | macOS IME position | Medium | S–M | 1 | 1 |
 | 7 | Release gates | Medium | S | 2 | 2 |
 | 8 | Privacy: history and AI | Medium | S–M | 25 | 19 |
-| 9 | Performance guards | Medium | S–M | 5 | 4 |
+| 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
 | 11 | Low priority | Low | S–M | 75 | 69 |
 | 13 | Improvements | — | S–M | 5 | 5 |
@@ -446,8 +445,18 @@ was not checked.
 - [x] **RV-24** (Low, S) — `+bench-perf` failed 2 of 3 runs on 2026-12-22 (PTY
   spawn 6.77 and 6.57 ms, limit 6; DSR in one run) at load 22–33. Closed, not
   a regression: the same binary passed 3 of 3 at load 8 (spawn 3.84–4.42 ms).
-- [ ] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
+- [x] **RV-25** (Low, M) — idle CPU and closed-window RAM, both core
   invariants, have no automated check in CI or `scripts/pre-release-check.sh`.
+  Fixed 2026-12-24 (`chore/idle-check`): `+bench-ram`, and so the pre-release
+  script, checks both with every window closed. Two runs on macOS (release, load
+  about 30): 29 and 32 MB, 0.001 s of CPU time in 30 s; `footprint` from outside
+  showed 27 and 28 MB. Review follow-up: CPU time is also checked with one idle
+  window, at most 0.002 s in the quietest of five 2 s slices (bursts from the
+  pointer and keys reached 0.18 s in a 10 s total). Nine runs at load 3–16:
+  quietest slice 0.000 s. With a temporary 60 Hz wake-up, four runs (with and
+  without a redraw, load up to 137): 0.006–0.022 s, all failed. Left: not run in
+  CI or on Linux (not tried; the Linux job has Xvfb and lavapipe, but the
+  budgets are unproven there).
 - [x] **RV-105** (Low, S, run) — `+bench-pty-throughput` streams already end
   lines with `\r\n` and go through a PTY with ONLCR, so the app gets `\r\r\n`
   while the parser-only figure (`grid_only_mb_s`) is fed `\r\n`; the comment

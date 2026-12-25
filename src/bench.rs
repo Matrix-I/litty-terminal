@@ -3,6 +3,7 @@
 //! large-scale log rendering throughput, and critical features before release.
 
 use crate::cli::outln;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use crate::platform::gui::EventProxy;
@@ -244,6 +245,11 @@ pub enum BenchCommand {
     OpenWindow,
     CloseLastWindow,
     CloseExtraTabs,
+    /// Bring the window to the front.
+    ShowWindow,
+    /// Answer whether one window with one tab is open and not covered.
+    ReportWindowShown(Sender<bool>),
+    CloseAllWindows,
     Exit,
 }
 
@@ -258,6 +264,13 @@ pub struct RamMetrics {
     pub after_cleanup_rss_mb: f64,
     pub after_cleanup_footprint_mb: f64,
     pub leak_delta_footprint_mb: f64,
+    /// CPU time with one idle window. `None` when it could not be read, or the
+    /// window was covered and so not measured.
+    pub open_cpu_s: Option<f64>,
+    pub closed_rss_mb: f64,
+    pub closed_footprint_mb: f64,
+    /// `None` when the CPU time could not be read.
+    pub closed_cpu_s: Option<f64>,
     pub passed: bool,
 }
 
@@ -366,8 +379,121 @@ pub fn get_process_memory() -> (f64, f64) {
     (rss_mb, fp_mb)
 }
 
+/// Before the open-window sample: the window comes to the front and draws, and
+/// the closed window and tabs are freed.
+const OPEN_SETTLE: Duration = Duration::from_secs(3);
+/// The CPU time with one idle window is counted in [`OPEN_SLICES`] slices of
+/// this length, and the quietest one is judged: the pointer and keys of whoever
+/// is at the machine reach the focused window in bursts, while a wake-up loop
+/// with a period of up to one slice is in every slice. A slower timer passes,
+/// and so does one that stays under [`OPEN_CPU_BUDGET`] per slice. When
+/// activation is refused the window floats without focus, so timers that run
+/// only with focus (cursor blink, shader animation unless set to always) may go
+/// unmeasured.
+const OPEN_SLICE: Duration = Duration::from_secs(2);
+const OPEN_SLICES: usize = 5;
+/// "0% idle CPU" over one [`OPEN_SLICE`]: 0.1% of a core.
+const OPEN_CPU_BUDGET: Duration = Duration::from_millis(2);
+/// "< 50 MB footprint with the app idle and all windows closed" (CLAUDE.md).
+const CLOSED_FOOTPRINT_BUDGET_MB: f64 = 50.0;
+/// Before the closed-window sample: the shells are hung up and AppKit and
+/// Metal let go of the windows' surfaces after the close returns.
+const CLOSED_SETTLE: Duration = Duration::from_secs(5);
+/// How long the CPU time of the closed, idle app is counted.
+const CLOSED_QUIET: Duration = Duration::from_secs(30);
+/// "0% idle CPU" over [`CLOSED_QUIET`]: 0.1% of a core. An idle app used at
+/// most 10 ms by hand, so this is three times that; a 60 Hz wake-up loop
+/// exceeds it, and so fails, from about 17 us of work per wake-up. A slow,
+/// cheap timer stays under it.
+const CLOSED_CPU_BUDGET: Duration = Duration::from_millis(30);
+
+/// The closed-window verdict. `footprint` is `None` where the figure is only
+/// reported.
+#[derive(Debug, PartialEq)]
+struct ClosedIdleVerdict {
+    footprint: Option<bool>,
+    cpu: bool,
+}
+
+impl ClosedIdleVerdict {
+    fn passed(&self) -> bool {
+        self.footprint != Some(false) && self.cpu
+    }
+}
+
+/// Judge an idle CPU time. One that could not be read fails.
+fn cpu_within(used: Option<Duration>, budget: Duration) -> bool {
+    used.is_some_and(|used| used <= budget)
+}
+
+/// Judge the closed, idle app. No CPU time fails, and so does 0 MB, which is
+/// what neither a footprint nor an RSS gives. An unreadable footprint alone is
+/// not 0: [`get_process_memory`] puts the RSS there. `footprint_budgeted` is
+/// false on Linux, where the figure is
+/// RSS and the budget is one of the macOS footprint.
+fn judge_closed_idle(footprint_mb: f64, cpu: Option<Duration>, footprint_budgeted: bool) -> ClosedIdleVerdict {
+    ClosedIdleVerdict {
+        footprint: footprint_budgeted.then_some(footprint_mb > 0.0 && footprint_mb < CLOSED_FOOTPRINT_BUDGET_MB),
+        cpu: cpu_within(cpu, CLOSED_CPU_BUDGET),
+    }
+}
+
+/// CPU time this process (all its threads, not its children) has used, user
+/// plus system.
+fn process_cpu_time() -> Option<Duration> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `getrusage` fills the whole struct when it returns 0.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    let time = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
+    Some(time(usage.ru_utime) + time(usage.ru_stime))
+}
+
+/// CPU time the app uses while this thread sleeps for `quiet`.
+fn cpu_time_over(quiet: Duration) -> Option<Duration> {
+    let before = process_cpu_time();
+    std::thread::sleep(quiet);
+    before.zip(process_cpu_time()).map(|(before, after)| after.saturating_sub(before))
+}
+
+/// The least of the slices' CPU times; `None` when any could not be read.
+fn quietest(slices: &[Option<Duration>]) -> Option<Duration> {
+    slices.iter().copied().collect::<Option<Vec<_>>>()?.into_iter().min()
+}
+
+/// The open window's CPU time to judge, from the visibility answers taken
+/// before the first slice and after each one. A covered window uses next to
+/// nothing, so one "no" would let its slice pass as the quietest: none is
+/// judged then.
+fn open_cpu_judged(shown: &[bool], slices: &[Option<Duration>]) -> Option<Duration> {
+    quietest(slices).filter(|_| shown.iter().all(|&shown| shown))
+}
+
+/// The verdict of the whole run: the memory checks and both idle checks.
+fn ram_passed(memory: [bool; 4], open_cpu: bool, closed: &ClosedIdleVerdict) -> bool {
+    memory.iter().all(|&pass| pass) && open_cpu && closed.passed()
+}
+
+fn cpu_time_text(used: Option<Duration>) -> String {
+    used.map_or_else(|| "unreadable".to_owned(), |used| format!("{:.3} s", used.as_secs_f64()))
+}
+
+/// Ask the app whether its one window can be seen. A covered window arms none
+/// of its timers, so a quiet sample of it would prove nothing.
+fn window_shown(proxy: &EventProxy<AppEvent>) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::ReportWindowShown(tx)));
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+}
+
 /// Execute the RAM profiling sequence:
 /// 1 Window 1 Tab (Idle) -> 1 Window 3 Tabs -> 2 Windows 6 Tabs -> Cleanup
+/// -> one idle window (CPU time) -> every window closed (footprint and idle CPU
+/// time)
 pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
     std::thread::Builder::new()
         .name("litty-ram-bench".into())
@@ -386,7 +512,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             // Step 1: Baseline 1 Window, 1 Tab (Idle)
             std::thread::sleep(Duration::from_millis(600));
             let (rss_1w_1t, fp_1w_1t) = get_process_memory();
-            outln!("  [Step 1/4] 1 Window,  1 Tab  (Idle Baseline) : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_1t, fp_1w_1t);
+            outln!("  [Step 1/6] 1 Window,  1 Tab  (Idle Baseline) : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_1t, fp_1w_1t);
 
             // Step 2: 1 Window, 3 Tabs
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
@@ -394,7 +520,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
             std::thread::sleep(Duration::from_millis(600));
             let (rss_1w_3t, fp_1w_3t) = get_process_memory();
-            outln!("  [Step 2/4] 1 Window,  3 Tabs (Single Win)    : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_3t, fp_1w_3t);
+            outln!("  [Step 2/6] 1 Window,  3 Tabs (Single Win)    : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_1w_3t, fp_1w_3t);
 
             // Step 3: 2 Windows, each with 3 Tabs (Total 6 Tabs)
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenWindow));
@@ -404,7 +530,7 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::OpenTabInLastWindow));
             std::thread::sleep(Duration::from_millis(700));
             let (rss_2w_6t, fp_2w_6t) = get_process_memory();
-            outln!("  [Step 3/4] 2 Windows, 6 Tabs (3 tabs each)   : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_2w_6t, fp_2w_6t);
+            outln!("  [Step 3/6] 2 Windows, 6 Tabs (3 tabs each)   : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset}", rss_2w_6t, fp_2w_6t);
 
             // Step 4: Cleanup & GC
             let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::CloseLastWindow));
@@ -412,7 +538,36 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             std::thread::sleep(Duration::from_millis(600));
             let (rss_clean, fp_clean) = get_process_memory();
             let leak_delta = (fp_clean - fp_1w_1t).max(0.0);
-            outln!("  [Step 4/4] After Closed & Freed              : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset} (leak delta = {:+.2} MB)", rss_clean, fp_clean, fp_clean - fp_1w_1t);
+            outln!("  [Step 4/6] After Closed & Freed              : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset} (leak delta = {:+.2} MB)", rss_clean, fp_clean, fp_clean - fp_1w_1t);
+
+            // Steps 5 and 6: the app idle. This thread sleeps once per wait
+            // and the event loop is left in `ControlFlow::Wait`, so the CPU
+            // time counted is the app's own.
+            outln!("  [Step 5/6] 1 Window,  1 Tab  idle: {} s to settle, then {OPEN_SLICES} slices of {} s idle. Do not touch the machine.", OPEN_SETTLE.as_secs(), OPEN_SLICE.as_secs());
+            let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::ShowWindow));
+            std::thread::sleep(OPEN_SETTLE);
+            // Asked before the first slice and after each, outside the sampled time.
+            let mut shown = [false; OPEN_SLICES + 1];
+            shown[0] = window_shown(&proxy);
+            let slices: [Option<Duration>; OPEN_SLICES] = std::array::from_fn(|i| {
+                let used = cpu_time_over(OPEN_SLICE);
+                shown[i + 1] = window_shown(&proxy);
+                used
+            });
+            let open_cpu = open_cpu_judged(&shown, &slices);
+            let open_cpu_text = if shown.contains(&false) { "not measured, the window was covered".to_owned() } else { cpu_time_text(open_cpu) };
+            outln!("             Open and idle, per slice           : {}", slices.map(cpu_time_text).join(", "));
+            outln!("             Open and idle, quietest slice      : {bold}CPU time = {}{reset}", open_cpu_text);
+
+            outln!("  [Step 6/6] All windows closed: {} s to settle, then {} s idle. Do not touch the app.", CLOSED_SETTLE.as_secs(), CLOSED_QUIET.as_secs());
+            let _ = proxy.send_event(AppEvent::BenchAction(BenchCommand::CloseAllWindows));
+            std::thread::sleep(CLOSED_SETTLE);
+            let (rss_closed, fp_closed) = get_process_memory();
+            let closed_cpu = cpu_time_over(CLOSED_QUIET);
+            let closed_cpu_text = cpu_time_text(closed_cpu);
+            outln!("             Closed and idle                    : {bold}RSS = {:>6.2} MB{reset} | {bold}Footprint = {:>6.2} MB{reset} | {bold}CPU time = {}{reset}", rss_closed, fp_closed, closed_cpu_text);
+            // The budget is the macOS footprint; on Linux the figure is RSS.
+            let closed = judge_closed_idle(fp_closed, closed_cpu, cfg!(target_os = "macos"));
 
             // SLA Check (accounting for macOS Metal IOAccelerator & IOSurface framebuffers)
             // - Idle 1w/1t: footprint <= 85.0 MB (GPU context + Metal pipeline)
@@ -423,13 +578,25 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
             let pass_1w_3t = fp_1w_3t <= 95.0;
             let pass_2w_6t = fp_2w_6t <= 145.0;
             let pass_leak = leak_delta <= 10.0;
-            let passed = pass_1w_1t && pass_1w_3t && pass_2w_6t && pass_leak;
+            let pass_open_cpu = cpu_within(open_cpu, OPEN_CPU_BUDGET);
+            let passed = ram_passed([pass_1w_1t, pass_1w_3t, pass_2w_6t, pass_leak], pass_open_cpu, &closed);
 
             outln!("\n{bold}RAM SLA Evaluation:{reset}");
             outln!("  • 1 Window 1 Tab  <= 85 MB  : {}", if pass_1w_1t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_1t) } else { format!("{red}FAIL ({:.2} MB > 85 MB){reset}", fp_1w_1t) });
             outln!("  • 1 Window 3 Tabs <= 95 MB  : {}", if pass_1w_3t { format!("{green}PASS ({:.2} MB){reset}", fp_1w_3t) } else { format!("{red}FAIL ({:.2} MB > 95 MB){reset}", fp_1w_3t) });
             outln!("  • 2 Win 6 Tabs    <= 145 MB : {}", if pass_2w_6t { format!("{green}PASS ({:.2} MB){reset}", fp_2w_6t) } else { format!("{red}FAIL ({:.2} MB > 145 MB){reset}", fp_2w_6t) });
             outln!("  • Memory Leak     <= 10 MB  : {}", if pass_leak { format!("{green}PASS ({:.2} MB){reset}", leak_delta) } else { format!("{red}FAIL ({:.2} MB > 10 MB){reset}", leak_delta) });
+
+            let mark = |pass: bool| if pass { format!("{green}PASS{reset}") } else { format!("{red}FAIL{reset}") };
+            outln!("  • Open, idle CPU   <= {:.3} s per {} s : {} ({})", OPEN_CPU_BUDGET.as_secs_f64(), OPEN_SLICE.as_secs(), mark(pass_open_cpu), open_cpu_text);
+            match closed.footprint {
+                Some(pass) => outln!("  • Closed, idle    < {CLOSED_FOOTPRINT_BUDGET_MB} MB  : {} ({:.2} MB)", mark(pass), fp_closed),
+                None => outln!("  • Closed, idle    RSS       : {:.2} MB (not budgeted: the {CLOSED_FOOTPRINT_BUDGET_MB} MB budget is the macOS footprint)", fp_closed),
+            }
+            outln!("  • Closed, idle CPU <= {:.2} s per {} s : {} ({})", CLOSED_CPU_BUDGET.as_secs_f64(), CLOSED_QUIET.as_secs(), mark(closed.cpu), closed_cpu_text);
+            outln!("    (benchmark mode starts no activation service or notification router, idle threads in the app)");
+            #[cfg(target_os = "linux")]
+            outln!("    (the app exits with its last window on Linux; only the benchmark stays running)");
 
             outln!("\n{bold}RAM Verdict:{reset} {}", if passed {
                 format!("{green}✔ ALL RAM BUDGET CHECKS PASSED{reset}")
@@ -448,16 +615,24 @@ pub fn run_ram_benchmark_thread(proxy: EventProxy<AppEvent>) {
                 after_cleanup_rss_mb: rss_clean,
                 after_cleanup_footprint_mb: fp_clean,
                 leak_delta_footprint_mb: leak_delta,
+                open_cpu_s: open_cpu.map(|used| used.as_secs_f64()),
+                closed_rss_mb: rss_closed,
+                closed_footprint_mb: fp_closed,
+                closed_cpu_s: closed_cpu.map(|used| used.as_secs_f64()),
                 passed,
             };
 
             let json_str = format!(
-                r#"{{"window_1_tab_1_rss_mb":{:.2},"window_1_tab_1_fp_mb":{:.2},"window_1_tab_3_rss_mb":{:.2},"window_1_tab_3_fp_mb":{:.2},"window_2_tab_6_rss_mb":{:.2},"window_2_tab_6_fp_mb":{:.2},"cleanup_rss_mb":{:.2},"cleanup_fp_mb":{:.2},"leak_delta_mb":{:.2},"passed":{}}}"#,
+                r#"{{"window_1_tab_1_rss_mb":{:.2},"window_1_tab_1_fp_mb":{:.2},"window_1_tab_3_rss_mb":{:.2},"window_1_tab_3_fp_mb":{:.2},"window_2_tab_6_rss_mb":{:.2},"window_2_tab_6_fp_mb":{:.2},"cleanup_rss_mb":{:.2},"cleanup_fp_mb":{:.2},"leak_delta_mb":{:.2},"open_cpu_s":{},"closed_rss_mb":{:.2},"closed_fp_mb":{:.2},"closed_cpu_s":{},"passed":{}}}"#,
                 metrics.window_1_tab_1_rss_mb, metrics.window_1_tab_1_footprint_mb,
                 metrics.window_1_tab_3_rss_mb, metrics.window_1_tab_3_footprint_mb,
                 metrics.window_2_tab_6_rss_mb, metrics.window_2_tab_6_footprint_mb,
                 metrics.after_cleanup_rss_mb, metrics.after_cleanup_footprint_mb,
-                metrics.leak_delta_footprint_mb, metrics.passed
+                metrics.leak_delta_footprint_mb,
+                metrics.open_cpu_s.map_or_else(|| "null".to_owned(), |s| format!("{s:.3}")),
+                metrics.closed_rss_mb, metrics.closed_footprint_mb,
+                metrics.closed_cpu_s.map_or_else(|| "null".to_owned(), |s| format!("{s:.3}")),
+                metrics.passed
             );
             let _ = write_bench_report(std::path::Path::new("/tmp/litty_ram_bench.json"), &json_str);
 
@@ -1049,5 +1224,122 @@ mod tests {
     #[test]
     fn an_unknown_setting_prints_nothing() {
         assert_eq!(cpu_power_note(None), None);
+    }
+
+    #[test]
+    fn a_closed_idle_app_within_both_budgets_passes() {
+        let verdict = judge_closed_idle(30.0, Some(Duration::from_millis(10)), true);
+        assert_eq!(verdict, ClosedIdleVerdict { footprint: Some(true), cpu: true });
+        assert!(verdict.passed());
+    }
+
+    #[test]
+    fn a_closed_footprint_at_or_over_budget_fails() {
+        for footprint in [50.0, 68.0] {
+            let verdict = judge_closed_idle(footprint, Some(Duration::ZERO), true);
+            assert_eq!(verdict.footprint, Some(false), "{footprint} MB");
+            assert!(!verdict.passed());
+        }
+    }
+
+    #[test]
+    fn a_wake_up_loop_fails_the_cpu_budget() {
+        assert!(judge_closed_idle(30.0, Some(CLOSED_CPU_BUDGET), true).cpu);
+        let verdict = judge_closed_idle(30.0, Some(CLOSED_CPU_BUDGET + Duration::from_micros(1)), true);
+        assert!(!verdict.cpu);
+        assert!(!verdict.passed());
+    }
+
+    #[test]
+    fn an_unbudgeted_footprint_is_not_judged_but_the_cpu_still_is() {
+        let quiet = judge_closed_idle(68.0, Some(Duration::ZERO), false);
+        assert_eq!(quiet.footprint, None);
+        assert!(quiet.passed());
+        assert!(!judge_closed_idle(68.0, Some(Duration::from_secs(1)), false).passed());
+    }
+
+    #[test]
+    fn an_open_window_within_its_cpu_budget_passes() {
+        assert!(cpu_within(Some(Duration::from_millis(1)), OPEN_CPU_BUDGET));
+        assert!(cpu_within(Some(OPEN_CPU_BUDGET), OPEN_CPU_BUDGET));
+    }
+
+    #[test]
+    fn an_open_window_over_its_cpu_budget_fails() {
+        assert!(!cpu_within(Some(OPEN_CPU_BUDGET + Duration::from_micros(1)), OPEN_CPU_BUDGET));
+    }
+
+    #[test]
+    fn an_open_window_without_a_cpu_figure_fails() {
+        assert!(!cpu_within(None, OPEN_CPU_BUDGET));
+    }
+
+    #[test]
+    fn a_burst_in_some_slices_does_not_hide_a_quiet_one() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(quietest(&[ms(30), ms(1), ms(9)]), ms(1));
+        assert_eq!(quietest(&[ms(9), ms(8), ms(9)]), ms(8), "a steady load stays");
+    }
+
+    #[test]
+    fn a_slice_that_could_not_be_read_leaves_no_quietest_one() {
+        assert_eq!(quietest(&[Some(Duration::ZERO), None]), None);
+        assert_eq!(quietest(&[]), None);
+    }
+
+    fn slices_ms(values: [u64; 3]) -> [Option<Duration>; 3] {
+        values.map(|ms| Some(Duration::from_millis(ms)))
+    }
+
+    #[test]
+    fn a_window_covered_at_any_point_leaves_no_open_cpu_time() {
+        let slices = slices_ms([5, 0, 5]);
+        for covered in 0..4 {
+            let mut shown = [true; 4];
+            shown[covered] = false;
+            assert_eq!(open_cpu_judged(&shown, &slices), None, "answer {covered}");
+        }
+    }
+
+    #[test]
+    fn a_window_shown_throughout_is_judged_by_its_quietest_slice() {
+        assert_eq!(open_cpu_judged(&[true; 4], &slices_ms([9, 1, 5])), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn an_unreadable_slice_leaves_no_open_cpu_time() {
+        assert_eq!(open_cpu_judged(&[true; 3], &[Some(Duration::ZERO), None]), None);
+    }
+
+    #[test]
+    fn the_overall_verdict_needs_every_check() {
+        let closed = ClosedIdleVerdict { footprint: Some(true), cpu: true };
+        assert!(ram_passed([true; 4], true, &closed));
+        assert!(!ram_passed([true; 4], false, &closed), "open CPU");
+        for failed in [
+            ClosedIdleVerdict { footprint: Some(false), cpu: true },
+            ClosedIdleVerdict { footprint: Some(true), cpu: false },
+        ] {
+            assert!(!ram_passed([true; 4], true, &failed), "{failed:?}");
+        }
+        for failed in 0..4 {
+            let mut memory = [true; 4];
+            memory[failed] = false;
+            assert!(!ram_passed(memory, true, &closed), "memory check {failed}");
+        }
+    }
+
+    #[test]
+    fn the_cpu_time_is_readable_and_does_not_go_backwards() {
+        let before = process_cpu_time().expect("CPU time before");
+        let sum = (0..1_000_000u64).fold(0, |sum, n| sum ^ std::hint::black_box(n));
+        std::hint::black_box(sum);
+        assert!(process_cpu_time().expect("CPU time after") >= before);
+    }
+
+    #[test]
+    fn a_figure_that_could_not_be_read_fails() {
+        assert!(!judge_closed_idle(0.0, Some(Duration::ZERO), true).passed());
+        assert!(!judge_closed_idle(30.0, None, true).passed());
     }
 }

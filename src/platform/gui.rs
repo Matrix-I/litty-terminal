@@ -503,6 +503,19 @@ impl Window {
         }
     }
 
+    /// Keep the window above those of other apps and out of the pointer's
+    /// way, without taking the keyboard: `+bench-ram` samples a window that
+    /// must be neither covered nor woken by the mouse. On Linux only the
+    /// window manager decides, so this asks for the focus.
+    pub fn float_above(&self) {
+        match &self.0 {
+            #[cfg(target_os = "macos")]
+            WindowInner::Native(w) => w.float_above(),
+            #[cfg(target_os = "linux")]
+            WindowInner::NativeLinux(w) => w.focus_window(),
+        }
+    }
+
     /// Un-minimize, show and focus the window for an explicit request (a
     /// notification click): on macOS a minimized window waits for app
     /// activation so it comes back on its own Space.

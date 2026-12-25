@@ -350,7 +350,7 @@ impl App {
         self.end_forwarded_drags();
 
         while let Some(pos) = self.windows.iter().position(|s| s.requests.close) {
-            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos")) {
+            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos"), self.bench_ram_mode) {
                 event_loop.exit();
                 return;
             }
@@ -373,10 +373,11 @@ impl App {
 }
 
 /// Whether closing one of `open` windows ends the app: only the last one, and
-/// where the app would stay in the Dock without windows only for an `-e` run,
-/// whose caller waits for the program's status.
-fn exits_on_close(open: usize, exec_run: bool, stays_in_dock: bool) -> bool {
-    open == 1 && (exec_run || !stays_in_dock)
+/// where the app would stay without windows only for an `-e` run, whose caller
+/// waits for the program's status. It stays in the macOS Dock, and in
+/// `+bench-ram`, which measures the app with no window on Linux too.
+fn exits_on_close(open: usize, exec_run: bool, has_dock: bool, bench_ram: bool) -> bool {
+    open == 1 && (exec_run || !(has_dock || bench_ram))
 }
 
 impl EventHandler<AppEvent> for App {
@@ -876,14 +877,19 @@ mod last_window_tests {
 
     #[test]
     fn an_exec_run_ends_with_its_last_window_even_where_the_app_stays_in_the_dock() {
-        assert!(exits_on_close(1, true, true), "-e run, last window");
-        assert!(!exits_on_close(2, true, true), "-e run, another window still open");
+        assert!(exits_on_close(1, true, true, false), "-e run, last window");
+        assert!(!exits_on_close(2, true, true, false), "-e run, another window still open");
     }
 
     #[test]
     fn a_normal_run_waits_in_the_dock_where_there_is_one() {
-        assert!(!exits_on_close(1, false, true));
-        assert!(exits_on_close(1, false, false), "no Dock to wait in");
-        assert!(!exits_on_close(2, false, false));
+        assert!(!exits_on_close(1, false, true, false));
+        assert!(exits_on_close(1, false, false, false), "no Dock to wait in");
+        assert!(!exits_on_close(2, false, false, false));
+    }
+
+    #[test]
+    fn a_ram_benchmark_outlives_its_last_window_without_a_dock() {
+        assert!(!exits_on_close(1, false, false, true));
     }
 }
