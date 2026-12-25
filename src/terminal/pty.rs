@@ -1518,6 +1518,15 @@ impl Pty {
         }
     }
 
+    /// Columns, rows, width and height in pixels, as the program reads them.
+    #[cfg(test)]
+    pub(crate) fn size_for_test(&self) -> [u32; 4] {
+        let mut ws = winsize(0, 0, 0, 0);
+        // SAFETY: valid fd and pointer.
+        assert_eq!(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ as _, &mut ws) }, 0);
+        [ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel].map(u32::from)
+    }
+
     /// Queue bytes for the shell. Uses WritePayload to avoid heap allocation on keystrokes.
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
         try_write(&self.tx, data)

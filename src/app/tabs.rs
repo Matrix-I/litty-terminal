@@ -330,17 +330,20 @@ pub(super) fn navigate_split_directional(s: &mut State, dir: Direction) -> bool 
     if tab.panes.len() <= 1 {
         return false;
     }
-    if tab.zoomed_pane_id.is_some() {
-        tab.zoomed_pane_id = None;
-    }
+    // A zoomed pane covers its neighbors: look for one without the zoom.
+    let zoomed = tab.zoomed_pane_id.take();
     let rects = tab.compute_pane_rects(total_cols, total_rows);
     if let Some(next_id) = split::find_directional_neighbor(&rects, tab.active_pane_id, dir) {
         tab.active_pane_id = next_id;
+        if zoomed.is_some() {
+            sync_size(s);
+        }
         refresh_tab_titles(s);
         s.renderer.invalidate();
         s.window.request_redraw();
         true
     } else {
+        tab.zoomed_pane_id = zoomed;
         false
     }
 }
@@ -353,9 +356,7 @@ pub(super) fn cycle_split(s: &mut State, forward: bool) {
     if tab.panes.len() <= 1 {
         return;
     }
-    if tab.zoomed_pane_id.is_some() {
-        tab.zoomed_pane_id = None;
-    }
+    let zoomed = tab.zoomed_pane_id.take();
     let mut ids = Vec::new();
     tab.layout.all_pane_ids(&mut ids);
     if ids.is_empty() {
@@ -368,6 +369,9 @@ pub(super) fn cycle_split(s: &mut State, forward: bool) {
         (cur_pos + ids.len() - 1) % ids.len()
     };
     tab.active_pane_id = ids[next_pos];
+    if zoomed.is_some() {
+        sync_size(s);
+    }
     refresh_tab_titles(s);
     s.renderer.invalidate();
     s.window.request_redraw();
