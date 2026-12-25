@@ -515,6 +515,10 @@ impl Atlas {
         *self = Atlas::new(device, queue, self.fonts.clone(), px);
     }
 
+    pub fn fonts(&self) -> &Arc<FontSet> {
+        &self.fonts
+    }
+
     /// Rebuild the atlas with a different font set (config reload).
     pub fn set_fonts(
         &mut self,

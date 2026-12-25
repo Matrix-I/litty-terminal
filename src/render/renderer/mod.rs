@@ -605,6 +605,11 @@ impl Renderer {
         }
     }
 
+    /// The font set the glyphs are drawn from.
+    pub fn fonts(&self) -> &Arc<FontSet> {
+        self.atlas.fonts()
+    }
+
     pub fn set_fonts(&mut self, fonts: Arc<FontSet>, px: f32) {
         self.atlas.set_fonts(&self.device, &self.queue, fonts, px);
         self.force_full = true;

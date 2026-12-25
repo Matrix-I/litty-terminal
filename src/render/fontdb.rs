@@ -483,6 +483,13 @@ mod tests {
         assert!(db.find("Copied Mono").is_some());
 
         assert!(!db.scan.as_ref().unwrap().is_outdated());
+        // A lookup, also of a missing font, walks no unchanged directory again:
+        // the entry added to the list by hand is still in it.
+        let marker = root.join("marker.ttf");
+        db.scan.as_mut().unwrap().files.push(marker.clone());
+        assert_eq!(db.find("Missing Mono"), None);
+        assert!(db.find("Copied Mono").is_some());
+        assert_eq!(db.scan.as_ref().unwrap().files.last(), Some(&marker));
         std::fs::remove_file(&copied).unwrap();
         assert_eq!(db.find("Copied Mono"), None, "removed");
         std::fs::remove_dir_all(&root).unwrap();
