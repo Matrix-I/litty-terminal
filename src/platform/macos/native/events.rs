@@ -34,6 +34,55 @@ unsafe fn location_in_view(event: Id, win: Id, view: Id) -> NSPoint {
     }
 }
 
+/// Buttons whose last press was outside the content view, one bit per
+/// `buttonNumber`. There is one pointer, so one set for all windows.
+///
+/// The title bar and the frame around the content belong to AppKit, which may
+/// or may not pass on the release that follows (a window drag keeps it).
+#[derive(Clone, Copy, Default)]
+struct OutsidePresses(u32);
+
+impl OutsidePresses {
+    fn bit(button: isize) -> u32 {
+        u32::try_from(button).ok().and_then(|b| 1u32.checked_shl(b)).unwrap_or(0)
+    }
+
+    /// Whether the app gets this press.
+    fn press(&mut self, button: isize, inside: bool) -> bool {
+        self.0 &= !Self::bit(button);
+        if !inside {
+            self.0 |= Self::bit(button);
+        }
+        inside
+    }
+
+    /// Whether the app gets this release: wherever it is, unless it did not get
+    /// the press.
+    fn release(&mut self, button: isize) -> bool {
+        let outside = self.0 & Self::bit(button) != 0;
+        self.0 &= !Self::bit(button);
+        !outside
+    }
+}
+
+thread_local! {
+    /// Set and read on the main thread.
+    static OUTSIDE_PRESSES: Cell<OutsidePresses> = const { Cell::new(OutsidePresses(0)) };
+}
+
+/// Whether `pt`, in the coordinates of `view`, is in it. True for a nil view.
+///
+/// # Safety
+/// `view` is nil or a live, flipped `NSView`, on the main thread.
+unsafe fn is_in_view(pt: NSPoint, view: Id) -> bool {
+    if view.is_null() {
+        return true;
+    }
+    // SAFETY: view is live per this fn's contract; bounds takes no arguments and returns an NSRect.
+    let bounds = unsafe { msg_send!(view, c"bounds"; -> NSRect) };
+    (bounds.x..bounds.x + bounds.w).contains(&pt.x) && (bounds.y..bounds.y + bounds.h).contains(&pt.y)
+}
+
 /// Process a pointer or modifier `NSEvent` delivered to `win`, converting it to
 /// one or more `WindowEvent`s and invoking `emit`.
 ///
@@ -49,13 +98,19 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
     scale: f64,
     mut emit: F,
 ) {
-    // SAFETY: receivers live per this fn's contract; type-specific selectors (scrollingDeltaY, hasPreciseScrollingDeltas, phase, momentumPhase) are sent only for scroll events, and location_in_view is called only for mouse and scroll types, meeting its contract; hasPreciseScrollingDeltas's BOOL is read by msg_send! as a signed char, so any non-zero value is YES.
+    // SAFETY: receivers live per this fn's contract; type-specific selectors (scrollingDeltaY, hasPreciseScrollingDeltas, phase, momentumPhase) are sent only for scroll events and buttonNumber only for mouse buttons, is_in_view gets the view of this contract (LittyView is flipped), and location_in_view is called only for mouse and scroll types, meeting its contract; hasPreciseScrollingDeltas's BOOL is read by msg_send! as a signed char, so any non-zero value is YES.
     unsafe {
         let event_type = msg_send!(event, c"type"; -> usize);
         match event_type {
             // NSLeftMouseDown = 1, NSRightMouseDown = 3, NSOtherMouseDown = 25
             1 | 3 | 25 => {
                 let pt = location_in_view(event, win, view);
+                let mut presses = OUTSIDE_PRESSES.get();
+                let deliver = presses.press(msg_send!(event, c"buttonNumber"; -> isize), is_in_view(pt, view));
+                OUTSIDE_PRESSES.set(presses);
+                if !deliver {
+                    return;
+                }
                 let pos = PhysicalPosition::new(pt.x * scale, pt.y * scale);
                 emit(WindowEvent::CursorMoved(pos));
 
@@ -68,6 +123,12 @@ pub unsafe fn process_ns_event<F: FnMut(WindowEvent)>(
             }
             // NSLeftMouseUp = 2, NSRightMouseUp = 4, NSOtherMouseUp = 26
             2 | 4 | 26 => {
+                let mut presses = OUTSIDE_PRESSES.get();
+                let deliver = presses.release(msg_send!(event, c"buttonNumber"; -> isize));
+                OUTSIDE_PRESSES.set(presses);
+                if !deliver {
+                    return;
+                }
                 let pt = location_in_view(event, win, view);
                 let pos = PhysicalPosition::new(pt.x * scale, pt.y * scale);
                 emit(WindowEvent::CursorMoved(pos));
@@ -451,9 +512,70 @@ pub(super) unsafe fn convert_key_event(event: Id, pressed: bool) -> KeyInput {
     }
 }
 
+/// Run by the `native_activation` executable: `NSWindow` needs the main thread.
+/// The window is never shown, and AppKit does not see the events.
+#[cfg(test)]
+pub(crate) fn assert_a_press_outside_the_content_view_is_not_delivered() {
+    use crate::platform::gui::{LogicalSize, WindowSpec};
+    const DOWN: [usize; 2] = [1, 3];
+    const UP: [usize; 2] = [2, 4];
+    const HEIGHT: f64 = 400.0;
+    let window = super::window::NativeWindow::create(&WindowSpec {
+        title: "presses", decorations: true, visible: false, transparent: false,
+        inner_size: LogicalSize::new(600.0, HEIGHT), position: None,
+    })
+    .expect("window");
+    // Whether the app gets the `event_type` at `(x, y)` of the window, y up.
+    let delivered = |event_type: usize, x: f64, y: f64| {
+        let mut seen = Vec::new();
+        // SAFETY: main thread per the harness; the event's selector has the signature Apple documents and a nil context is allowed; the window and its view outlive the call.
+        unsafe {
+            let event = msg_send!(
+                class(c"NSEvent").unwrap(),
+                c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+                event_type => usize,
+                NSPoint { x, y } => NSPoint,
+                0usize => usize,
+                0.0f64 => f64,
+                msg_send!(window.ns_window(), c"windowNumber"; -> isize) => isize,
+                std::ptr::null_mut::<c_void>() => Id,
+                0isize => isize,
+                1isize => isize,
+                1.0f32 => f32
+                ; -> Id
+            );
+            process_ns_event(event, window.ns_window(), window.ns_view(), 1.0, |e| seen.push(e));
+        }
+        seen.iter().any(|e| matches!(e, WindowEvent::MouseInput { .. }))
+    };
+    let title_bar = HEIGHT + 10.0;
+    for (down, up) in DOWN.into_iter().zip(UP) {
+        assert!(!delivered(down, 200.0, title_bar), "a press on the title bar");
+        assert!(!delivered(up, 200.0, title_bar), "its release");
+        assert!(!delivered(down, 200.0, title_bar) && !delivered(up, 200.0, 200.0), "released inside");
+        assert!(!delivered(down, -2.0, 200.0) && !delivered(up, -2.0, 200.0), "the resize edge");
+        assert!(delivered(down, 200.0, HEIGHT - 1.0), "the first row, or the tab bar");
+        assert!(delivered(up, 200.0, title_bar), "a drag that ended outside");
+        // AppKit kept the release of a window drag.
+        assert!(!delivered(down, 200.0, title_bar));
+        assert!(delivered(down, 200.0, 200.0) && delivered(up, 200.0, 200.0), "the next click");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_follows_the_press_of_its_own_button() {
+        let mut presses = OutsidePresses::default();
+        assert!(!presses.press(0, false));
+        assert!(presses.press(1, true), "another button, in the content");
+        assert!(presses.release(1));
+        assert!(!presses.release(0));
+        assert!(presses.release(0), "forgotten once released");
+        assert!(!presses.press(40, false) && presses.release(40), "a number without a bit");
+    }
 
     #[test]
     fn function_keys_type_no_text() {
