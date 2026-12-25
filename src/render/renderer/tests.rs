@@ -1510,6 +1510,21 @@ mod custom_shader_pixels {
             }
         }
 
+        /// Every z of the Kitty protocol, a 32-bit number, is drawn, alone and
+        /// in a frame with an image under the text.
+        #[test]
+        fn images_at_both_ends_of_the_z_range_are_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            for z in [i32::MAX, i32::MIN] {
+                for under in ["", &unseen(9, 20, 1, 1, -1)] {
+                    let panes = stage.full_pane(&format!("\x1b[?25l{under}{}", image(1, 2, 3, 2, z)));
+                    let frame = stage.draw(&panes, Shown::default());
+                    assert_eq!(stage.middle(&frame, 3, 0), MAGENTA, "z={z}, layered {}", !under.is_empty());
+                }
+            }
+        }
+
         /// The line through struck text goes on over an emoji, also in the text
         /// layer of a frame with an image under the text.
         #[test]

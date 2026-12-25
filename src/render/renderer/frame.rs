@@ -746,7 +746,7 @@ impl Renderer {
             if layered {
                 // Kitty z order: below cell backgrounds, below the text, above it.
                 use crate::terminal::graphics::Z_BELOW_BG;
-                self.images.draw(&mut pass, &self.device, flip, target, i32::MIN..Z_BELOW_BG);
+                self.images.draw(&mut pass, &self.device, flip, target, ..Z_BELOW_BG);
                 pass.draw_cells(
                     &self.pipelines.cells,
                     &self.instances,
@@ -768,7 +768,7 @@ impl Renderer {
                     sampler,
                     instances,
                 );
-                self.images.draw(&mut pass, &self.device, flip, target, 0..i32::MAX);
+                self.images.draw(&mut pass, &self.device, flip, target, 0..);
             } else {
                 pass.draw_cells(
                     &self.pipelines.cells,
@@ -780,7 +780,7 @@ impl Renderer {
                     sampler,
                     instances,
                 );
-                self.images.draw(&mut pass, &self.device, flip, target, i32::MIN..i32::MAX);
+                self.images.draw(&mut pass, &self.device, flip, target, ..);
             }
         }
         if let Some(fx) = &mut self.postfx {

@@ -159,7 +159,7 @@ impl ImageLayer {
     }
 
     /// Draw the prepared quads whose z is in `z` (inside the cell render pass).
-    pub fn draw(&self, pass: &mut RenderPass, device: &Device, flip: bool, target: (u32, u32), z: std::ops::Range<i32>) {
+    pub fn draw(&self, pass: &mut RenderPass, device: &Device, flip: bool, target: (u32, u32), z: impl std::ops::RangeBounds<i32>) {
         if !self.batch.iter().any(|d| z.contains(&d.z)) {
             return;
         }
