@@ -247,6 +247,46 @@ fn powerline_and_sprites_render_non_empty() {
     }
 }
 
+/// Dashed box lines have the dashes of their name (two, three or four to a
+/// cell) on the solid line of their weight, also from cell to cell.
+#[test]
+fn dashed_box_lines_have_gaps() {
+    let lines = [(0x2504, 3, 0x2500), (0x2508, 4, 0x2500), (0x254C, 2, 0x2500)];
+    for (cw, ch) in [(8u32, 16u32), (9, 19), (16, 32), (17, 35), (40, 90)] {
+        for (first, dashes, solid) in lines {
+            // Light and heavy, across and down.
+            for i in 0..4 {
+                let (dashed_cp, solid_cp) = (first + i, solid + i);
+                let draw = |cp| {
+                    let mut buf = vec![0u8; (cw * ch) as usize];
+                    assert!(draw_builtin_sprite(&mut buf, cw, ch, cp));
+                    buf
+                };
+                let (dashed, solid) = (draw(dashed_cp), draw(solid_cp));
+                let name = format!("{dashed_cp:#X} at {cw}x{ch}");
+                assert!(dashed.iter().zip(&solid).all(|(d, s)| d == s || *d == 0), "{name}: ink off the solid line");
+                let (cx, cy) = (cw / 2, ch / 2);
+                let along: Vec<bool> = if i < 2 {
+                    (0..cw).map(|x| dashed[(cy * cw + x) as usize] > 0).collect()
+                } else {
+                    (0..ch).map(|y| dashed[(y * cw + cx) as usize] > 0).collect()
+                };
+                // The cell before this one ends as this one does.
+                let starts = (0..along.len()).filter(|&at| along[at] && !along[(at + along.len() - 1) % along.len()]).count();
+                assert_eq!(starts, dashes, "{name}: {along:?}");
+                let ink = along.iter().filter(|&&on| on).count();
+                assert!(ink * 2 >= along.len(), "{name}: more gap than line");
+            }
+        }
+    }
+    // A cell too narrow for four dashes and gaps still shows a line.
+    for cw in 1..8 {
+        let mut buf = vec![0u8; (cw * 16) as usize];
+        assert!(draw_builtin_sprite(&mut buf, cw, 16, 0x2508));
+        assert!(buf.iter().any(|&b| b > 0), "blank at {cw} pixels");
+    }
+}
+
 #[test]
 fn powerline_right_arrow_touches_left_edge_seamlessly() {
     let (cw, ch) = (16u32, 32u32);
@@ -270,6 +310,25 @@ fn macos_coretext_fallback_renders_missing_menlo_glyphs() {
     buf.fill(0);
     assert!(macos_coretext_rasterize(&mut buf, 16, 32, 24, 28.0, '中'));
     assert!(buf.iter().any(|&b| b > 0));
+}
+
+/// The font set of a missing family is loaded anew once the font is there, and
+/// kept as long as nothing changed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_font_installed_later_is_loaded() {
+    // Its settings drop the cached set.
+    let _features = FEATURES_LOCK.lock();
+    let path = std::env::temp_dir().join(format!("litty-later-{}.ttf", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let families = [path.to_string_lossy().into_owned()];
+    let advance = |set: &FontSet| set.primary.advance_width('M', 100.0);
+    let before = advance(&load_font(&families));
+    std::fs::copy("/System/Library/Fonts/Supplemental/Arial.ttf", &path).unwrap();
+    let after = advance(&load_font(&families));
+    std::fs::remove_file(&path).unwrap();
+    assert_ne!(after, before, "still the fallback font");
+    assert_eq!(advance(&load_font(&families)), before, "removed again");
 }
 
 #[cfg(target_os = "macos")]
@@ -446,6 +505,31 @@ const CODE_ROWS: [&str; 5] = [
     "plain words only here",
     "<!-- html --> |> :: ... ++ -- ** www ;;",
 ];
+
+/// An unbroken run of any length is shaped as its parts are: nothing after a
+/// buffer's worth of characters is lost, and a ligature there is still one.
+#[test]
+fn a_long_run_is_shaped_to_its_end() {
+    let _features = FEATURES_LOCK.lock();
+    for fonts in shaping_fonts() {
+        let mut shaper = Shaper::new(Vec::new());
+        let mut shape = |text: &str| {
+            let mut out = Vec::new();
+            shaper.shape_row(&fonts, 28.0, 17, &cells(text, false), &mut out);
+            resolved(&shaper, &out)
+        };
+        const TAIL: usize = 8;
+        let short = shape(&format!("{}->{}", "a".repeat(TAIL), "b".repeat(TAIL)));
+        for before in (250..260).chain(500..520) {
+            for after in [TAIL, 20, 40, 300] {
+                let long = shape(&format!("{}->{}", "a".repeat(before), "b".repeat(after)));
+                assert_eq!(long[before - TAIL..][..short.len()], short, "`->` at {before}, {after} characters after it");
+                let elsewhere = long[..before].iter().chain(&long[before + 2..]);
+                assert!(elsewhere.clone().all(|&cell| cell == (0, None)), "`->` at {before}, {after} characters after it: a letter is lost");
+            }
+        }
+    }
+}
 
 #[test]
 fn cached_shaping_matches_fresh_shaping() {

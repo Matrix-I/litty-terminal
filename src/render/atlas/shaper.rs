@@ -36,9 +36,10 @@ pub(super) struct GlyphPiece {
     pub(super) italic: bool,
 }
 
-/// Ligature shaping state: reusable shaped-glyph buffer, interned glyph pieces
+/// Ligature shaping state: reusable text and shaped-glyph buffers, interned glyph pieces
 /// and the outputs of recently shaped runs.
 pub(super) struct Shaper {
+    text_buf: Vec<super::system::TextUnit>,
     shaped_buf: Vec<ShapedGlyph>,
     pub(super) pieces: Vec<GlyphPiece>,
     pub(super) piece_ids: HashMap<GlyphPiece, u32>,
@@ -54,6 +55,7 @@ const MAX_PIECES: usize = 4096;
 impl Shaper {
     pub(super) fn new(_features: Vec<FontFeature>) -> Self {
         Shaper {
+            text_buf: Vec::with_capacity(64),
             shaped_buf: Vec::with_capacity(64),
             pieces: Vec::new(),
             piece_ids: HashMap::new(),
@@ -137,7 +139,7 @@ impl Shaper {
         {
             self.platform_shapes += 1;
         }
-        if !fonts.primary.shape_ascii_run(px, run, &mut self.shaped_buf) {
+        if !fonts.primary.shape_ascii_run(px, run, &mut self.text_buf, &mut self.shaped_buf) {
             return;
         }
         let n_shaped = self.shaped_buf.len();

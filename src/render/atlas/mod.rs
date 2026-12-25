@@ -126,6 +126,9 @@ const CODEPOINT_MASK: u32 = 0x001F_FFFF;
 /// Slot-map key tag for a grapheme cluster: the low bits index `Atlas::clusters`.
 const CLUSTER_KEY: u32 = 0x0400_0000;
 
+/// Clusters remembered before their ids start over, unless one frame shows more.
+const MAX_CLUSTERS: usize = 4096;
+
 /// Glyph style requested by a cell.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlyphStyle {
@@ -206,6 +209,11 @@ pub struct Atlas {
     full_frame: u64,
     evicted: bool,
     grow_needed: bool,
+    /// Whether a glyph may take the slot of one drawn in the same frame when the
+    /// atlas cannot grow (see [`Atlas::set_steal`]).
+    steal: bool,
+    /// A glyph was left out for want of a slot since every row was last begun.
+    starved: bool,
     scratch: Vec<u8>,
     shaper: Shaper,
 
@@ -225,6 +233,10 @@ pub struct Atlas {
     /// Grapheme clusters drawn so far, interned for their slot keys.
     clusters: Vec<Box<str>>,
     cluster_ids: HashMap<Box<str>, u32>,
+    /// `clusters` start over at this length.
+    cluster_limit: usize,
+    /// The last frame in which they did (0: none).
+    cluster_reset_frame: u64,
     /// Keys drawn while a system fallback lookup was deferred (a double-width
     /// key as `base | WIDE_LEFT | WIDE_RIGHT`); redrawn in place by
     /// [`Atlas::resolve_deferred`] once the grid lock is released.
@@ -327,6 +339,8 @@ impl Atlas {
             full_frame: 0,
             evicted: false,
             grow_needed: false,
+            steal: true,
+            starved: false,
             scratch: vec![0; (cell_w * cell_h) as usize],
             shaper: Shaper::new(FONT_FEATURES.lock().clone()),
             texture,
@@ -339,6 +353,8 @@ impl Atlas {
             wide_rgba_scratch: vec![0; (2 * cell_w * cell_h * 4) as usize],
             clusters: Vec::new(),
             cluster_ids: HashMap::new(),
+            cluster_limit: MAX_CLUSTERS,
+            cluster_reset_frame: 0,
             deferred: Vec::new(),
         };
         atlas.preload_ascii(queue);
@@ -355,15 +371,10 @@ impl Atlas {
         device: &crate::render::backend::Device,
         queue: &crate::render::backend::Queue,
     ) -> bool {
-        if !std::mem::take(&mut self.grow_needed) || self.size >= MAX_ATLAS_SIDE {
+        if !std::mem::take(&mut self.grow_needed) {
             return false;
         }
-        let new_size = (self.size * 2).min(MAX_ATLAS_SIDE);
-        let slots_per_row = new_size / self.cell_w;
-        let n_slots = (slots_per_row * (new_size / self.cell_h)).min(u16::MAX as u32);
-        if n_slots <= self.n_slots {
-            return false;
-        }
+        let Some((new_size, slots_per_row, n_slots)) = self.grown() else { return false };
 
         let texture = Self::make_texture(device, new_size, crate::render::backend::TextureFormat::R8Unorm);
 
@@ -392,6 +403,15 @@ impl Atlas {
         self.color_size = 1;
         self.preload_ascii(queue);
         true
+    }
+
+    /// Side, slots per row and slots of the next larger texture; `None` when
+    /// there is none or it holds no more.
+    fn grown(&self) -> Option<(u32, u32, u32)> {
+        let size = (self.size * 2).min(MAX_ATLAS_SIDE);
+        let slots_per_row = size / self.cell_w;
+        let n_slots = (slots_per_row * (size / self.cell_h)).min(u16::MAX as u32);
+        (n_slots > self.n_slots).then_some((size, slots_per_row, n_slots))
     }
 
     fn lru_push_tail(&mut self, s: u16) {
@@ -495,6 +515,10 @@ impl Atlas {
         *self = Atlas::new(device, queue, self.fonts.clone(), px);
     }
 
+    pub fn fonts(&self) -> &Arc<FontSet> {
+        &self.fonts
+    }
+
     /// Rebuild the atlas with a different font set (config reload).
     pub fn set_fonts(
         &mut self,
@@ -534,6 +558,38 @@ impl Atlas {
     /// Every row, the tab strip included, is built from here on in this frame.
     pub fn begin_all_rows(&mut self) {
         self.full_frame = self.frame;
+        self.starved = false;
+    }
+
+    /// With more glyphs on screen than the largest atlas holds, the rows leave
+    /// out those that find no slot (`false`): taking the slot of another row's
+    /// glyph would show a wrong one there, and draw both anew in each frame.
+    /// Overlays, drawn over the rows, take one (`true`).
+    pub fn set_steal(&mut self, on: bool) {
+        self.steal = on;
+    }
+
+    /// Whether the rows built last leave out a glyph, which any change on screen
+    /// may have made room for.
+    pub fn is_starved(&self) -> bool {
+        self.starved
+    }
+
+    /// Whether `count` more glyphs get a slot; notes it when they do not.
+    fn has_slots(&mut self, count: u32) -> bool {
+        if self.steal || self.next_free + count <= self.n_slots || self.grown().is_some() {
+            return true;
+        }
+        let mut oldest = self.lru_head;
+        let room = (self.next_free..self.n_slots).len() as u32;
+        for _ in room..count {
+            if oldest == 0 || self.slot_used[oldest as usize] == self.frame {
+                self.starved = true;
+                return false;
+            }
+            oldest = self.lru_next[oldest as usize];
+        }
+        true
     }
 
     /// Take the slots that unchanged rows show last, before those rows are
@@ -595,7 +651,11 @@ impl Atlas {
         }
     }
 
+    /// A slot for `cp`, or `BLANK_SLOT` when it is left out.
     fn alloc_slot(&mut self, cp: u32) -> u16 {
+        if !self.has_slots(1) {
+            return BLANK_SLOT;
+        }
         let s = if self.next_free < self.n_slots {
             let s = self.next_free as u16;
             self.next_free += 1;
@@ -652,6 +712,10 @@ impl Atlas {
             return (sl, sr);
         }
 
+        let missing = u32::from(cached_left.is_none()) + u32::from(cached_right.is_none());
+        if !self.has_slots(missing) {
+            return (BLANK_SLOT, BLANK_SLOT);
+        }
         let (wide_r8, wide_rgba, color) = self.rasterize_wide_tracked(base_key);
         let mut halves = [BLANK_SLOT; 2];
         for (half, (key, is_right)) in halves.iter_mut().zip([(k_left, false), (k_right, true)]) {
@@ -847,7 +911,13 @@ impl Atlas {
         width: usize,
         style: GlyphStyle,
     ) -> (u16, u16) {
-        if self.clusters.len() >= 4096 {
+        if self.clusters.len() >= self.cluster_limit && self.cluster_reset_frame == self.frame {
+            // All of them were drawn in this frame: starting over again would
+            // draw each anew, in this frame and the ones after it.
+            self.cluster_limit *= 4;
+        } else if self.clusters.len() >= self.cluster_limit {
+            self.cluster_limit = MAX_CLUSTERS;
+            self.cluster_reset_frame = self.frame;
             self.clusters.clear();
             self.cluster_ids.clear();
             self.map.retain(|&k, _| k & CLUSTER_KEY == 0);

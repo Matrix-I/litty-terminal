@@ -72,7 +72,7 @@ struct VsOut {
     @location(3) @interpolate(flat) bg: vec3<f32>,
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
     @location(4) @interpolate(flat) flags: u32,
     @location(5) @interpolate(flat) col: u32,
     @location(6) @interpolate(flat) ul: vec3<f32>,
@@ -124,6 +124,21 @@ fn unpack(c: u32) -> vec3<f32> {
 // Cursor color: set by OSC 12, else Ghostty's slate-lavender.
 fn cursor_rgb() -> vec3<f32> {
     return select(vec3<f32>(0.44, 0.47, 0.59), unpack(u.cursor_color), (u.cursor_color & 1u) != 0u);
+}
+
+// `base` under a glyph of the title bar or tab strip: `ink` is premultiplied
+// color for a color glyph, else coverage of `fg` in its red channel.
+fn bar_text(base: vec3<f32>, fg: vec3<f32>, ink: vec4<f32>, is_color: bool) -> vec3<f32> {
+    if (is_color) {
+        return ink.rgb + base * (1.0 - ink.a);
+    }
+    if (ink.r >= 1.0) {
+        return fg;
+    }
+    if (ink.r <= 0.0) {
+        return base;
+    }
+    return linear_to_srgb(mix(srgb_to_linear(base), srgb_to_linear(fg), ink.r));
 }
 
 // WCAG relative luminance and contrast ratio.
@@ -237,6 +252,9 @@ fn vs_main(
     var shift = 0.0;
     var clip_y = vec2<f32>(0.0, u.screen.y);
     var divider = 0u;
+    // The row below a pane scrolled by part of a row. It shares its window row with the pane
+    // below, whose cursor and progress bar are not drawn in it.
+    var below_pane = false;
     let is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (var i = 0u; i < u.pane_count; i++) {
@@ -250,6 +268,7 @@ fn vs_main(
                 }
                 col = pane.col + ii - pane.extra_start;
                 row = pane.row + pane.rows;
+                below_pane = true;
             }
             if (extra | ((col >= pane.col) & (col < pane.col + pane.cols) & (row >= pane.row) & (row < pane.row + pane.rows))) {
                 shift = pane.shift;
@@ -322,7 +341,7 @@ fn vs_main(
     // bit 2 = color glyph.
     var f = select(unpack(fg), unpack(u.default_fg), (fg & 0x80u) == 0u);
     var b = select(unpack(bg), unpack(u.default_bg), (bg & 0x80u) == 0u);
-    let is_cursor = !is_tab_row & !is_preview & (u.cursor_visible != 0u) & (col == u.cursor.x) & (row == u.cursor.y);
+    let is_cursor = !is_tab_row & !is_preview & !below_pane & (u.cursor_visible != 0u) & (col == u.cursor.x) & (row == u.cursor.y);
     if (is_cursor & (u.cursor_style == 0u)) {
         f = unpack(u.default_bg);
         b = cursor_rgb();
@@ -337,7 +356,7 @@ fn vs_main(
     out.ul = select(f, vec3<f32>(f32(ul >> 8u), f32((ul >> 4u) & 15u), f32(ul & 15u)) / 15.0, (glyph >> 31u) != 0u);
     let cursor_flag = select(0u, (u.cursor_style + 1u) << 8u, is_cursor);
     let divider_flags = (glyph >> 16u) & 7u;
-    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
+    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (select(0u, 32768u, below_pane)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
     out.col = col;
     out.row = row;
     return out;
@@ -452,12 +471,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                 let title_fg = select(v.fg, vec3<f32>(0.12, 0.12, 0.14), luma > 0.5);
                 let slot_y = f32(v.flags >> 16u);
                 let uv = vec2<f32>(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                let ga = textureSampleLevel(atlas, samp, uv, 0.0).r;
-                if (ga >= 1.0) {
-                    col_rgb = title_fg;
-                } else if (ga > 0.0) {
-                    col_rgb = linear_to_srgb(mix(srgb_to_linear(col_rgb), srgb_to_linear(title_fg), ga));
-                }
+                let is_color = (v.flags & 8192u) != 0u;
+                let ink = select(textureSampleLevel(atlas, samp, uv, 0.0), textureSampleLevel(color_atlas, samp, uv, 0.0), is_color);
+                col_rgb = bar_text(col_rgb, title_fg, ink, is_color);
             }
             return vec4<f32>(col_rgb, 1.0);
         }
@@ -562,14 +578,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             if ((gy >= 0.0) & (gy < u.cell.y) & (d_pill < -1.5)) {
                 let slot_y = f32(v.flags >> 16u);
                 let uv = vec2<f32>(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                let ga = textureSampleLevel(atlas, samp, uv, 0.0).r;
-                if (ga >= 1.0) {
-                    pill_col = v.fg;
-                } else if (ga > 0.0) {
-                    let pill_lin = srgb_to_linear(pill_col);
-                    let fg_lin = srgb_to_linear(v.fg);
-                    pill_col = linear_to_srgb(mix(pill_lin, fg_lin, ga));
-                }
+                let is_color = (v.flags & 8192u) != 0u;
+                let ink = select(textureSampleLevel(atlas, samp, uv, 0.0), textureSampleLevel(color_atlas, samp, uv, 0.0), is_color);
+                pill_col = bar_text(pill_col, v.fg, ink, is_color);
             }
 
             col_rgb = mix(bar_bg, pill_col, fill_a);
@@ -596,7 +607,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     }
     let px = local * u.cell;
     let thickness = max(1.0, floor(u.cell.y / 14.0));
-    if (((v.flags & 8u) != 0u) & (abs(px.y - u.strike_y) <= thickness * 0.5)) {
+    let struck = ((v.flags & 8u) != 0u) & (abs(px.y - u.strike_y) <= thickness * 0.5);
+    if (struck) {
         a = 1.0;
     }
     if (u.layer == 1u) {
@@ -617,7 +629,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let cell_lin = mix(bg_lin, fg_lin, a);
         cell_color = linear_to_srgb(cell_lin);
     }
-    if (is_color & (a > 0.0)) {
+    if (is_color & !struck & (a > 0.0)) {
         // Premultiplied over the background; the text layer blends it itself.
         cell_color = select(emoji.rgb + base_bg * (1.0 - a), emoji.rgb / a, u.layer == 2u);
     }
@@ -684,7 +696,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
 
     // OSC 9;4 progress: a thin bar along the top of the active pane.
     let p_state = u.progress >> 8u;
-    if ((p_state != 0u) & ((v.flags & 128u) == 0u) & (v.row == u.progress_row)
+    if ((p_state != 0u) & ((v.flags & (128u | 32768u)) == 0u) & (v.row == u.progress_row)
         & (u.progress_cols > 0u)
         & (v.col >= u.progress_col) & (v.col < u.progress_col + u.progress_cols)
         & (local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0)))) {

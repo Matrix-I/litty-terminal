@@ -76,7 +76,7 @@ struct VsOut {
     float3 bg [[flat]];
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
     uint flags [[flat]];
     uint col [[flat]];
     float3 ul [[flat]];
@@ -144,6 +144,21 @@ static inline float3 linear_to_srgb(float3 c) {
     float3 higher = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;
     float3 lower = c * 12.92f;
     return select(higher, lower, cutoff);
+}
+
+// `base` under a glyph of the title bar or tab strip: `ink` is premultiplied
+// color for a color glyph, else coverage of `fg` in its red channel.
+static inline float3 bar_text(float3 base, float3 fg, float4 ink, bool is_color) {
+    if (is_color) {
+        return ink.rgb + base * (1.0f - ink.a);
+    }
+    if (ink.r >= 1.0f) {
+        return fg;
+    }
+    if (ink.r <= 0.0f) {
+        return base;
+    }
+    return linear_to_srgb(mix(srgb_to_linear(base), srgb_to_linear(fg), ink.r));
 }
 
 // WCAG relative luminance and contrast ratio.
@@ -241,6 +256,9 @@ vertex VsOut vs_main(
     float shift = 0.0f;
     float2 clip_y = float2(0.0f, u.screen.y);
     uint divider = 0u;
+    // The row below a pane scrolled by part of a row. It shares its window row with the pane
+    // below, whose cursor and progress bar are not drawn in it.
+    bool below_pane = false;
     bool is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (uint i = 0u; i < u.pane_count; i++) {
@@ -254,6 +272,7 @@ vertex VsOut vs_main(
                 }
                 col = pane.col + ii - pane.extra_start;
                 row = pane.row + pane.rows;
+                below_pane = true;
             }
             if (extra || (col >= pane.col && col < pane.col + pane.cols && row >= pane.row && row < pane.row + pane.rows)) {
                 shift = pane.shift;
@@ -323,7 +342,7 @@ vertex VsOut vs_main(
 
     float3 f = ((fg & 0x80u) == 0u) ? unpack(u.default_fg) : unpack(fg);
     float3 b = ((bg & 0x80u) == 0u) ? unpack(u.default_bg) : unpack(bg);
-    bool is_cursor = !is_tab_row && !is_preview && u.cursor_visible != 0u && col == u.cursor.x && row == u.cursor.y;
+    bool is_cursor = !is_tab_row && !is_preview && !below_pane && u.cursor_visible != 0u && col == u.cursor.x && row == u.cursor.y;
     if (is_cursor && u.cursor_style == 0u) {
         f = unpack(u.default_bg);
         b = cursor_rgb(u);
@@ -343,6 +362,7 @@ vertex VsOut vs_main(
         | (((bg & 64u) != 0u) ? 4096u : 0u)
         | (((fg & 4u) != 0u) ? 8192u : 0u)
         | (is_tab_row ? 128u : 0u)
+        | (below_pane ? 32768u : 0u)
         | (divider_flags << 4u)
         | cursor_flag
         | divider
@@ -467,12 +487,9 @@ fragment float4 fs_main(
                 float3 title_fg = (luma > 0.5f) ? float3(0.12f, 0.12f, 0.14f) : v.fg;
                 float slot_y = float(v.flags >> 16u);
                 float2 uv = float2(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                float ga = atlas.sample(samp, uv, level(0.0f)).r;
-                if (ga >= 1.0f) {
-                    col_rgb = title_fg;
-                } else if (ga > 0.0f) {
-                    col_rgb = linear_to_srgb(mix(srgb_to_linear(col_rgb), srgb_to_linear(title_fg), ga));
-                }
+                bool is_color = (v.flags & 8192u) != 0u;
+                float4 ink = is_color ? color_atlas.sample(samp, uv, level(0.0f)) : atlas.sample(samp, uv, level(0.0f));
+                col_rgb = bar_text(col_rgb, title_fg, ink, is_color);
             }
             return float4(col_rgb, 1.0f);
         }
@@ -563,14 +580,9 @@ fragment float4 fs_main(
             if (gy >= 0.0f && gy < u.cell.y && d_pill < -1.5f) {
                 float slot_y = float(v.flags >> 16u);
                 float2 uv = float2(v.uv.x, (slot_y * u.cell.y + gy) / u.atlas_size.y);
-                float ga = atlas.sample(samp, uv, level(0.0f)).r;
-                if (ga >= 1.0f) {
-                    pill_col = v.fg;
-                } else if (ga > 0.0f) {
-                    float3 pill_lin = srgb_to_linear(pill_col);
-                    float3 fg_lin = srgb_to_linear(v.fg);
-                    pill_col = linear_to_srgb(mix(pill_lin, fg_lin, ga));
-                }
+                bool is_color = (v.flags & 8192u) != 0u;
+                float4 ink = is_color ? color_atlas.sample(samp, uv, level(0.0f)) : atlas.sample(samp, uv, level(0.0f));
+                pill_col = bar_text(pill_col, v.fg, ink, is_color);
             }
 
             col_rgb = mix(bar_bg, pill_col, fill_a);
@@ -595,7 +607,8 @@ fragment float4 fs_main(
     }
     float2 px = local * u.cell;
     float thickness = max(1.0f, floor(u.cell.y / 14.0f));
-    if ((v.flags & 8u) != 0u && abs(px.y - u.strike_y) <= thickness * 0.5f) {
+    bool struck = (v.flags & 8u) != 0u && abs(px.y - u.strike_y) <= thickness * 0.5f;
+    if (struck) {
         a = 1.0f;
     }
     if (u.layer == 1u) {
@@ -614,7 +627,7 @@ fragment float4 fs_main(
         float3 cell_lin = mix(bg_lin, fg_lin, a);
         cell_color = linear_to_srgb(cell_lin);
     }
-    if (is_color && a > 0.0f) {
+    if (is_color && !struck && a > 0.0f) {
         cell_color = (u.layer == 2u) ? (emoji.rgb / a) : (emoji.rgb + base_bg * (1.0f - a));
     }
 
@@ -672,7 +685,7 @@ fragment float4 fs_main(
     }
 
     uint p_state = u.progress >> 8u;
-    if (p_state != 0u && (v.flags & 128u) == 0u && v.row == u.progress_row
+    if (p_state != 0u && (v.flags & (128u | 32768u)) == 0u && v.row == u.progress_row
         && u.progress_cols > 0u
         && v.col >= u.progress_col && v.col < u.progress_col + u.progress_cols
         && local.y * u.cell.y < max(2.0f, floor(u.cell.y / 8.0f))) {

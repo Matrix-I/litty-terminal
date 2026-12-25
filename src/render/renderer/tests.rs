@@ -1448,6 +1448,106 @@ mod custom_shader_pixels {
                 .collect()
         }
 
+        /// The bell mark and an emoji in a title look in the tab strip and in the
+        /// title bar as they do in a pane with the same background.
+        #[test]
+        fn an_emoji_in_a_title_is_drawn_in_color() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            // As `window.rs` puts an unseen bell before a title. The first tab is
+            // active, the second is not.
+            let titles = ["🔔 one".to_string(), "🔔 two".to_string()];
+            let search = SearchBar::new();
+            let (cw, ch) = stage.renderer.cell_size();
+            let (cw, ch) = (cw as usize, ch as usize);
+            // The fills of `shader.metal`: active and inactive pill.
+            let fills = [[0.204, 0.208, 0.231f32], [0.141, 0.145, 0.161]].map(|c| c.map(|v| (v * 255.0).round() as u8));
+            let sgr = |[r, g, b]: [u8; 3]| format!("\x1b[48;2;{r};{g};{b}m🔔\x1b[0m");
+            let panes = stage.full_pane(&format!("\x1b[?25l{}\r\n{}\r\n🔔", sgr(fills[0]), sgr(fills[1])));
+            stage.renderer.set_titlebar(true);
+            let view = TabBarView { titlebar: true, title: "🔔 window", ..TabBarView::new(&titles, 0) };
+            let draw = |stage: &mut Stage| {
+                stage.renderer.invalidate();
+                assert!(stage.renderer.render_panes(&panes, Some(view), None, true, None, &search, "", None, &[], &[]));
+            };
+            draw(&mut stage);
+            draw_until_settled(&mut stage, &draw);
+            let _ = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+            draw(&mut stage);
+            let frame = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+
+            let color_cells = |row: usize| -> Vec<usize> {
+                stage.renderer.instances.as_slice()[row * stage.cols..(row + 1) * stage.cols].iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.fg & crate::render::renderer::COLOR_GLYPH != 0)
+                    .map(|(col, _)| col)
+                    .collect()
+            };
+            let (title, strip) = (color_cells(0), color_cells(1));
+            assert_eq!((title.len(), strip.len()), (2, 4), "two cells for each bell");
+            // The first and last rows of a tab's text touch the pill's border.
+            let block = |x: usize, y: usize| -> Vec<u8> {
+                (y + 2..y + ch - 2).flat_map(|y| frame[(y * WIDTH + x) * 4..][..2 * cw * 4].to_vec()).collect()
+            };
+            let bar = (ch as f32 * 1.56).floor();
+            let text_top = (bar * 0.5 - ch as f32 * 0.5).floor() as usize;
+            let strip_top = stage.renderer.tab_strip_top() as usize;
+            for (name, col, top, row) in [
+                ("active tab", strip[0], strip_top, 0),
+                ("inactive tab", strip[2], strip_top, 1),
+                ("title bar", title[0], 0, 2),
+            ] {
+                let at = |row, col| {
+                    let (x, y) = stage.renderer.cell_origin_px(row, col, 2);
+                    (x as usize, y as usize)
+                };
+                let (x, y) = at(row, 0);
+                let want = block(x, y);
+                assert!(want.chunks(4).any(|p| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 60), "the bell has color");
+                let got = block(at(0, col).0, top + text_top);
+                let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst <= Some(2), "{name}: off by {worst:?} from the bell in a pane");
+            }
+        }
+
+        /// Every z of the Kitty protocol, a 32-bit number, is drawn, alone and
+        /// in a frame with an image under the text.
+        #[test]
+        fn images_at_both_ends_of_the_z_range_are_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            for z in [i32::MAX, i32::MIN] {
+                for under in ["", &unseen(9, 20, 1, 1, -1)] {
+                    let panes = stage.full_pane(&format!("\x1b[?25l{under}{}", image(1, 2, 3, 2, z)));
+                    let frame = stage.draw(&panes, Shown::default());
+                    assert_eq!(stage.middle(&frame, 3, 0), MAGENTA, "z={z}, layered {}", !under.is_empty());
+                }
+            }
+        }
+
+        /// The line through struck text goes on over an emoji, also in the text
+        /// layer of a frame with an image under the text.
+        #[test]
+        fn a_struck_emoji_shows_its_line() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            for under in ["", &unseen(1, 0, 1, 1, -1)] {
+                let mut stage = Stage::new();
+                let panes = stage.full_pane(&format!("\x1b[?25l{under}\x1b[2;1H\x1b[38;2;250;120;10;9m  🔔  \x1b[0m"));
+                let search = SearchBar::new();
+                assert!(render(&mut stage, &panes, &search, &[]));
+                draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+                let _ = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+                let frame = stage.draw(&panes, Shown::default());
+                let cw = stage.renderer.cell_size().0 as usize;
+                let (x, y) = stage.renderer.cell_origin_px(1, 0, 0);
+                let y = (y as f32 + stage.renderer.atlas.decoration_offsets().1) as usize;
+                let line = &frame[(y * WIDTH + x as usize) * 4..][..6 * cw * 4];
+                assert_ne!(line[..3], frame[..3], "the line is drawn");
+                let broken: Vec<_> = (0..6 * cw).filter(|x| line[x * 4..][..3] != line[..3]).collect();
+                assert!(broken.is_empty(), "the line breaks at pixels {broken:?}, layered {}", !under.is_empty());
+            }
+        }
+
         /// A rebuild of every row pays for many new glyphs, not for one.
         #[test]
         fn new_glyphs_on_a_full_atlas_rarely_rebuild_every_row() {
@@ -1607,6 +1707,37 @@ mod custom_shader_pixels {
             }
         }
 
+        /// The row below an upper split scrolled by part of a row comes from the
+        /// upper split: the cursor and the progress bar of the lower one, on the
+        /// same window row, stay out of it.
+        #[test]
+        fn the_cursor_and_progress_of_a_split_stay_out_of_the_scrolled_split_above() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let half = stage.rows / 2;
+            let text: String = (0..stage.rows * 2).map(|i| format!("line {i}\r\n")).collect();
+            let panes = [(1, 0, half, text.as_str()), (2, half, stage.rows - half, "")].map(|(id, row, rows, text)| {
+                let mut grid = Grid::new(stage.cols, rows);
+                feed(&mut grid, text);
+                let rect = PaneRect { id, col: 0, row, cols: stage.cols, rows, has_border_right: false, has_border_bottom: id == 1 };
+                RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 2 }
+            });
+            let cell_height = f64::from(stage.renderer.cell_size().1);
+            panes[0].grid.lock().scroll_display(5);
+            assert!(panes[0].grid.lock().scroll_pixels(-cell_height / 2.0, cell_height));
+            let between = stage.renderer.cell_origin_px(half, 0, 0).1 as usize * WIDTH * 4;
+            for style in [2, 4, 6] {
+                feed(&mut panes[1].grid.lock(), &format!("\x1b[{style} q\x1b[?25l\x1b]9;4;0\x07"));
+                let without = stage.draw(&panes, Shown::default());
+                for (what, on) in [("cursor", "\x1b[?25h"), ("progress bar", "\x1b[?25l\x1b]9;4;1;100\x07")] {
+                    feed(&mut panes[1].grid.lock(), on);
+                    let with = stage.draw(&panes, Shown::default());
+                    assert!(with[between..] != without[between..], "{what} is drawn, cursor style {style}");
+                    assert!(with[..between] == without[..between], "{what} is drawn in the split above, cursor style {style}");
+                }
+            }
+        }
+
         /// The find box draws a glyph a full atlas has no room for, while the
         /// rows are not rebuilt: the slot it takes may be one a row shows.
         #[test]
@@ -1628,8 +1759,9 @@ mod custom_shader_pixels {
             assert!(got == want, "a row shows another glyph until the next full frame");
         }
 
-        /// A screen with more glyphs than the atlas can ever hold shows wrong
-        /// ones, but must not ask for frame after frame to repair them.
+        /// A screen with more glyphs than the atlas can ever hold leaves some
+        /// out, also those whose slots the size label takes, and must not ask
+        /// for frame after frame to repair that.
         #[test]
         fn glyphs_that_never_fit_the_atlas_leave_the_window_idle() {
             let _gpu = crate::render::backend::TEST_GPU.lock();
@@ -1648,7 +1780,94 @@ mod custom_shader_pixels {
             assert!(render(&mut stage, &panes, &search, &[1]));
             assert!(!stage.renderer.take_glyph_redraw(), "a frame was asked for");
             assert!(!render(&mut stage, &panes, &search, &[1]), "an unchanged window drew again");
-            assert!(stage.renderer.atlas.take_evicted(), "the size label still evicts after the repair");
+            assert!(stage.renderer.atlas.is_starved(), "the rest still does not fit after the repair");
+            assert!(!stage.renderer.atlas.take_evicted(), "no slot was taken from a glyph on screen");
+            let cells = &stage.renderer.instances.as_slice()[..text.len()];
+            let label = |i: &&crate::render::renderer::Instance| i.bg & 16 != 0;
+            assert!(cells.iter().filter(label).filter(|i| i.glyph as u16 != 0).count() >= 3, "the size label is drawn");
+            for (cell, want) in cells.iter().zip(text.bytes()).filter(|(cell, _)| !label(cell)) {
+                let slot = cell.glyph as u16;
+                assert!(slot == 0 || stage.renderer.atlas.key_in(slot) == u32::from(want), "slot {slot} is not {:?}", want as char);
+            }
+        }
+
+        /// `count` different color clusters, two columns each.
+        fn emoji_pairs(count: usize) -> String {
+            let face = |i: usize| char::from_u32(0x1F600 + i as u32).expect("an emoji");
+            (0..count).map(|i| format!("{}\u{200D}{}", face(i % 64), face(i / 64))).collect()
+        }
+
+        /// The atlas slots of the color cells of the window grid.
+        fn color_slots(renderer: &Renderer, cells: std::ops::Range<usize>) -> Vec<u16> {
+            renderer.instances.as_slice()[cells].iter()
+                .filter(|i| i.fg & crate::render::renderer::COLOR_GLYPH != 0)
+                .map(|i| i.glyph as u16)
+                .collect()
+        }
+
+        /// A screen of more clusters than the atlas remembers at first, all of
+        /// which it has room for: every one is drawn, and then nothing is.
+        #[test]
+        fn thousands_of_clusters_settle() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            stage.renderer.set_font_px(10.0, 1.0);
+            stage.resize(1300, 900);
+            let count = 4300;
+            let panes = stage.full_pane(&format!("\x1b[?25l{}", emoji_pairs(count)));
+            assert!(stage.cols / 2 * (stage.rows - 1) > count, "{}x{} cells", stage.cols, stage.rows);
+            let search = SearchBar::new();
+            assert!(render(&mut stage, &panes, &search, &[]));
+            draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+            assert!(!render(&mut stage, &panes, &search, &[]), "an unchanged window drew again");
+            let mut slots = color_slots(&stage.renderer, 0..stage.cols * stage.rows);
+            assert_eq!(slots.len(), 2 * count, "every cluster is drawn in color");
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), 2 * count, "each with its own glyph");
+        }
+
+        /// With more color clusters than the largest atlas holds, those that fit
+        /// are drawn, the others left blank, and the window goes idle. Once some
+        /// are gone the others are drawn, also in rows that did not change.
+        #[test]
+        fn clusters_that_do_not_fit_are_left_out_until_there_is_room() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            stage.renderer.set_font_px(200.0, 1.0);
+            let (cw, ch) = stage.renderer.cell_size();
+            let side = 4096;
+            let slots = (side / cw * (side / ch)) as usize;
+            // More than fit, and than the lines CoreText's cache keeps.
+            let count = slots / 2 + 40;
+            assert!(count > 256, "{count} clusters");
+            let cols = 30;
+            let rows = count.div_ceil(cols / 2) + 1;
+            stage.resize(cols * cw as usize + 16, rows * ch as usize + 8);
+            assert_eq!((stage.cols, stage.rows), (cols, rows));
+            let panes = stage.full_pane(&format!("\x1b[?25l{}", emoji_pairs(count)));
+            let search = SearchBar::new();
+            for labels in [&[][..], &[1]] {
+                stage.renderer.invalidate();
+                assert!(render(&mut stage, &panes, &search, labels));
+                draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, labels)));
+                assert!(!render(&mut stage, &panes, &search, labels), "an unchanged window drew again");
+                let mut shown = color_slots(&stage.renderer, 0..cols * rows);
+                assert!((slots - 40..slots).contains(&shown.len()), "{} of {slots} slots shown", shown.len());
+                let drawn = shown.len();
+                shown.sort_unstable();
+                shown.dedup();
+                assert_eq!(shown.len(), drawn, "a cluster shows the glyph of another");
+            }
+
+            // Rows 1 to 6 go, which makes room for the last ones.
+            feed(&mut panes[0].grid.lock(), "\x1b[6;1H\x1b[1J");
+            assert!(render(&mut stage, &panes, &search, &[]));
+            draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+            assert!(!render(&mut stage, &panes, &search, &[]), "an unchanged window drew again");
+            let left = 2 * count - 5 * cols;
+            let shown = color_slots(&stage.renderer, 0..cols * rows).len();
+            assert!((left - 2..=left).contains(&shown), "{shown} of {left} cells of the clusters left are drawn");
         }
 
         /// Output that changes a row in place is seen while scrolled back, also

@@ -8,8 +8,32 @@ use parking_lot::Mutex;
 
 use super::system::NativeFont;
 use super::FontSet;
+use crate::render::fontdb::{find_family, FaceRef};
 
-pub(super) static FONT_CACHE: Mutex<Option<(Vec<String>, Arc<FontSet>)>> = Mutex::new(None);
+pub(super) static FONT_CACHE: Mutex<Option<CachedFonts>> = Mutex::new(None);
+
+/// The last font set loaded, and what it was loaded for.
+pub(super) struct CachedFonts {
+    families: Vec<String>,
+    installed: Installed,
+    set: Arc<FontSet>,
+}
+
+/// The font files a set is made of beside the platform's own. A font installed
+/// or removed while Litty runs makes the next window or config reload load the
+/// set anew.
+#[derive(PartialEq)]
+struct Installed {
+    /// Each configured family's face; `None` when there is none.
+    families: Vec<Option<FaceRef>>,
+    symbols: Vec<String>,
+}
+
+impl Installed {
+    fn find(families: &[String]) -> Self {
+        Installed { families: families.iter().map(|f| find_family(f)).collect(), symbols: symbol_fonts() }
+    }
+}
 
 /// Load the primary monospace font and any available symbol/Nerd Font fallbacks.
 ///
@@ -19,15 +43,17 @@ pub(super) static FONT_CACHE: Mutex<Option<(Vec<String>, Arc<FontSet>)>> = Mutex
 /// families, `LITTY_FONT=/path/to/font.ttf` or the platform defaults apply.
 pub fn load_font(families: &[String]) -> Arc<FontSet> {
     let mut cache = FONT_CACHE.lock();
-    if let Some((ref cached_families, ref font_set)) = *cache
-        && cached_families.as_slice() == families
+    let installed = Installed::find(families);
+    if let Some(cached) = &*cache
+        && cached.families == families
+        && cached.installed == installed
     {
-        return Arc::clone(font_set);
+        return Arc::clone(&cached.set);
     }
 
     let mut configured_faces: Vec<(String, u32)> = Vec::new();
-    for fam in families {
-        match crate::render::fontdb::find_family(fam) {
+    for (fam, face) in families.iter().zip(&installed.families) {
+        match face {
             Some(face) => {
                 configured_faces.push((face.path.clone(), face.index));
             }
@@ -106,16 +132,18 @@ pub fn load_font(families: &[String]) -> Arc<FontSet> {
             fallbacks.push(f);
         }
     }
-    if let Some(f) = find_first_symbol_font(primary_path.as_deref()) {
+    let mut symbols = installed.symbols.iter().filter(|path| primary_path.as_ref() != Some(*path));
+    if let Some(f) = symbols.find_map(|path| try_parse_font(path)) {
         fallbacks.push(f);
     }
 
     let set = Arc::new(FontSet { primary, fallbacks });
-    *cache = Some((families.to_vec(), Arc::clone(&set)));
+    *cache = Some(CachedFonts { families: families.to_vec(), installed, set: Arc::clone(&set) });
     set
 }
 
-fn find_first_symbol_font(exclude_path: Option<&str>) -> Option<NativeFont> {
+/// The installed symbol fonts, the preferred one first.
+fn symbol_fonts() -> Vec<String> {
     let mut candidates = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(format!("{home}/Library/Fonts/SymbolsNerdFont-Regular.ttf"));
@@ -133,15 +161,8 @@ fn find_first_symbol_font(exclude_path: Option<&str>) -> Option<NativeFont> {
         ]
         .map(String::from),
     );
-    for path in &candidates {
-        if exclude_path == Some(path.as_str()) {
-            continue;
-        }
-        if let Some(f) = try_parse_font(path) {
-            return Some(f);
-        }
-    }
-    None
+    candidates.retain(|path| Path::new(path).is_file());
+    candidates
 }
 
 fn try_parse_font(path: &str) -> Option<NativeFont> {

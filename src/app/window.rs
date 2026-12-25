@@ -555,12 +555,33 @@ pub(super) fn cursor_is_visible_now(s: &State) -> bool {
     (elapsed % 1000) < 500
 }
 
+/// The window's font set when a font was installed or removed since it was
+/// loaded. Without that this only `stat`s the font directories and files: it
+/// lists no directory and loads nothing.
+pub(super) fn installed_fonts(s: &State) -> Option<Arc<atlas::FontSet>> {
+    let fonts = atlas::load_font(&s.config.font_family);
+    (!Arc::ptr_eq(&fonts, s.renderer.fonts())).then_some(fonts)
+}
+
+/// Draw with a font installed since the window's were loaded, on a reload that
+/// changes no font setting. The zoom stays.
+fn load_installed_fonts(s: &mut State) {
+    let Some(fonts) = installed_fonts(s) else { return };
+    // As for a changed font: a scale change must not resize the window.
+    s.config_size = None;
+    let font_px = (s.font_pt * s.window.scale_factor() as f32).round();
+    s.renderer.set_fonts(fonts, font_px);
+    sync_size(s);
+    s.window.request_redraw();
+}
+
 pub(super) fn reload_config(s: &mut State) {
     let old = s.config.clone();
     let (new, problems) = config::Config::load_with_problems();
     s.config_problems = Some(problems);
     s.config_mtime = config::config_mtime();
     if new == old {
+        load_installed_fonts(s);
         return;
     }
 
@@ -607,6 +628,8 @@ pub(super) fn reload_config(s: &mut State) {
         let font_px = (s.font_pt * sf as f32).round();
         s.renderer.set_fonts(font, font_px);
         sync_size(s);
+    } else {
+        load_installed_fonts(s);
     }
 
     if !new.mouse_hide_while_typing && s.pointer.mouse_hidden {

@@ -258,6 +258,28 @@ impl ConfigBox {
         assert_eq!(self.looks(), [(NEW, 22.0); 2], "the torn-off tab lost its zoom");
     }
 
+    /// A reload finds a font installed since, also when it changes no setting
+    /// or none of the font's, and keeps the window's zoom.
+    fn assert_a_reload_finds_an_installed_font(&mut self, ctx: &LoopCtx) {
+        self.app.windows.truncate(1);
+        let font = self.home.join("later.ttf");
+        let config = format!("font-family = {}\nfont-size = 20\n", font.display());
+        self.reload(ctx, &config);
+        window::zoom(&mut self.app.windows[0], 2.0);
+        for text in [config.clone(), format!("{config}foreground = 333333\n")] {
+            // The font is gone again: back to the fallback.
+            self.reload(ctx, &config);
+            let fallback = self.app.windows[0].renderer.cell_size();
+            std::fs::copy("/System/Library/Fonts/Supplemental/Arial.ttf", &font).expect("install a font");
+            self.reload(ctx, &text);
+            let s = &self.app.windows[0];
+            assert_ne!(s.renderer.cell_size(), fallback, "the reload kept the fallback font");
+            assert_eq!(s.font_pt, 22.0, "the installed font reset the zoom");
+            assert!(window::installed_fonts(s).is_none(), "the next reload would load it again");
+            std::fs::remove_file(&font).expect("remove the font");
+        }
+    }
+
     fn open_second_tab(&mut self, ctx: &LoopCtx) {
         let waker = self.app.waker.clone();
         self.app.windows[0].config.macos_native_tabs = false;
@@ -887,6 +909,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_the_history_selection_is_seen_in_a_low_window(ctx);
         self.assert_a_double_click_in_the_history_ends_there(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
+        self.assert_a_reload_finds_an_installed_font(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
         self.assert_quitting_waits_for_a_windows_deletion();
         self.assert_input_goes_to_its_pane(ctx);

@@ -16,6 +16,9 @@ use super::shaper::{FontFeature, ShapedGlyph, FONT_FEATURES};
 use super::{synthesized_line_metrics, LineMetrics};
 use crate::render::cg::{CGPoint, CGRect, CGSize};
 
+/// A character of a run as this platform's shaper takes it.
+pub(super) type TextUnit = u16;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct CFRange {
@@ -419,27 +422,36 @@ impl NativeFont {
 
     /// Shape a run of ASCII cells using CoreText (`CTLineCreateWithAttributedString`)
     /// and append `(glyph_id, start_cell_index)` for glyphs produced by the primary font.
-    pub(super) fn shape_ascii_run(&self, px: f32, run: &[crate::terminal::grid::Cell], out: &mut Vec<ShapedGlyph>) -> bool {
+    /// `text` is a buffer reused from run to run.
+    pub(super) fn shape_ascii_run(
+        &self,
+        px: f32,
+        run: &[crate::terminal::grid::Cell],
+        text: &mut Vec<TextUnit>,
+        out: &mut Vec<ShapedGlyph>,
+    ) -> bool {
+        /// Glyphs copied at a time, of a run of any length.
+        const BATCH: usize = 256;
         out.clear();
+        text.clear();
+        text.extend(run.iter().map(|c| c.codepoint as TextUnit));
         unsafe {
             let f = self.font_at(px);
             if f.is_null() {
                 return false;
             }
-            let mut utf16 = [0u16; 256];
-            let n_chars = run.len().min(utf16.len());
-            for (idx, c) in run[..n_chars].iter().enumerate() {
-                utf16[idx] = c.codepoint as u16;
-            }
             // A character the font lacks would make CoreText typeset it with a
             // font from its cascade, a font lookup that may hit the disk, under
             // the grid lock: leave such a run to the per-cell fallback path.
-            let mut gids = [0u16; 256];
-            if !CTFontGetGlyphsForCharacters(f, utf16.as_ptr(), gids.as_mut_ptr(), n_chars as isize) {
+            let mut gids = [0u16; BATCH];
+            let covered = text
+                .chunks(BATCH)
+                .all(|part| CTFontGetGlyphsForCharacters(f, part.as_ptr(), gids.as_mut_ptr(), part.len() as isize));
+            if !covered {
                 CFRelease(f);
                 return false;
             }
-            let cf_str = CFStringCreateWithCharacters(ptr::null(), utf16.as_ptr(), n_chars as isize);
+            let cf_str = CFStringCreateWithCharacters(ptr::null(), text.as_ptr(), text.len() as isize);
             if cf_str.is_null() {
                 CFRelease(f);
                 return false;
@@ -476,9 +488,9 @@ impl NativeFont {
             }
             let runs = CTLineGetGlyphRuns(line);
             let run_count = if runs.is_null() { 0 } else { CFArrayGetCount(runs) };
-            let mut glyphs = [0u16; 256];
-            let mut positions = [CGPoint::default(); 256];
-            let mut indices = [0isize; 256];
+            let mut glyphs = [0u16; BATCH];
+            let mut positions = [CGPoint::default(); BATCH];
+            let mut indices = [0isize; BATCH];
 
             for r in 0..run_count {
                 let ct_run = CFArrayGetValueAtIndex(runs, r);
@@ -492,23 +504,24 @@ impl NativeFont {
                         continue;
                     }
                 }
-                let gcount = CTRunGetGlyphCount(ct_run);
-                if gcount <= 0 || gcount as usize > glyphs.len() {
-                    continue;
-                }
-                let range = CFRange { location: 0, length: gcount };
-                CTRunGetGlyphs(ct_run, range, glyphs.as_mut_ptr());
-                CTRunGetPositions(ct_run, range, positions.as_mut_ptr());
-                CTRunGetStringIndices(ct_run, range, indices.as_mut_ptr());
-                for k in 0..gcount as usize {
-                    let cluster = indices[k].max(0) as usize;
-                    if cluster < n_chars {
-                        out.push(ShapedGlyph {
-                            gid: glyphs[k],
-                            cluster,
-                            x_offset_px: 0.0,
-                            y_offset_px: positions[k].y as f32,
-                        });
+                let gcount = CTRunGetGlyphCount(ct_run).max(0) as usize;
+                for first in (0..gcount).step_by(BATCH) {
+                    // Never empty: a zero length would mean the whole run.
+                    let count = (gcount - first).min(BATCH);
+                    let range = CFRange { location: first as isize, length: count as isize };
+                    CTRunGetGlyphs(ct_run, range, glyphs.as_mut_ptr());
+                    CTRunGetPositions(ct_run, range, positions.as_mut_ptr());
+                    CTRunGetStringIndices(ct_run, range, indices.as_mut_ptr());
+                    for k in 0..count {
+                        let cluster = indices[k].max(0) as usize;
+                        if cluster < text.len() {
+                            out.push(ShapedGlyph {
+                                gid: glyphs[k],
+                                cluster,
+                                x_offset_px: 0.0,
+                                y_offset_px: positions[k].y as f32,
+                            });
+                        }
                     }
                 }
             }
@@ -536,7 +549,7 @@ impl NativeFont {
         let mut canvas = [0u8; (CANVAS.0 * CANVAS.1) as usize];
         let run = bytes.map(|b| crate::terminal::grid::Cell { codepoint: u32::from(b), fg: 0, bg: 0 });
         let mut shaped = Vec::with_capacity(run.len());
-        self.shape_ascii_run(px, &run, &mut shaped);
+        self.shape_ascii_run(px, &run, &mut Vec::with_capacity(run.len()), &mut shaped);
         self.rasterize_cluster_primary(&mut canvas, CANVAS.0, CANVAS.1, CANVAS.1 as i32 * 3 / 4, px, text);
     }
 
@@ -1446,12 +1459,12 @@ mod tests {
         // No printable ASCII: CoreText takes all of it from its cascade.
         let braille = super::parse_font("/System/Library/Fonts/Apple Braille.ttf", 0, false).expect("Apple Braille");
         let before = typeset();
-        assert!(!braille.shape_ascii_run(27.25, &run, &mut out), "left unshaped");
+        assert!(!braille.shape_ascii_run(27.25, &run, &mut Vec::new(), &mut out), "left unshaped");
         assert!(out.is_empty());
         assert_eq!(typeset(), before, "no CTLine typeset with a cascade font");
 
         let menlo = super::parse_font("/System/Library/Fonts/Menlo.ttc", 0, false).expect("Menlo");
-        assert!(menlo.shape_ascii_run(27.25, &run, &mut out), "a run the primary covers is shaped");
+        assert!(menlo.shape_ascii_run(27.25, &run, &mut Vec::new(), &mut out), "a run the primary covers is shaped");
         assert_eq!(out.len(), run.len());
         assert_eq!(typeset(), before + 1);
     }
