@@ -82,6 +82,17 @@ fn region_scroll() -> String {
     s
 }
 
+/// The same with a region that starts at the first row, as `apt` sets it to
+/// keep its progress bar.
+fn status_line_scroll() -> String {
+    let mut s = String::from("\x1b[1;49r\x1b[49;1H");
+    for i in 0..5_000 {
+        let _ = write!(s, "region line {i} lorem ipsum dolor sit amet\r\n");
+    }
+    s.push_str("\x1b[r");
+    s
+}
+
 fn alt_redraw() -> String {
     let bar = "=".repeat(120);
     let mut s = String::from("\x1b[?1049h");
@@ -145,12 +156,13 @@ fn osc8_ls() -> String {
 #[test]
 #[ignore = "release-mode performance probe; run explicitly for refactor gates"]
 fn grid_throughput_probe() {
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         ("ascii_scroll", ascii_scroll),
         ("sgr_log", sgr_log),
         ("unicode_mixed", unicode_mixed),
         ("emoji_clusters", emoji_clusters),
         ("region_scroll", region_scroll),
+        ("status_line_scroll", status_line_scroll),
         ("alt_redraw", alt_redraw),
         ("alt_scroll", alt_scroll),
         ("vietnamese", vietnamese),

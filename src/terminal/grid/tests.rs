@@ -2119,6 +2119,92 @@ fn scroll_region() {
     assert_eq!(line(&g, 3), "4");
 }
 
+/// A status line pinned with a region that starts at the first row, as `apt`
+/// does for its progress bar: the output above it goes to the scrollback.
+#[test]
+fn rows_leaving_a_region_from_the_first_row_go_to_the_scrollback() {
+    let mut g = Grid::new(10, 4);
+    feed(&mut g, "\x1b[4;1Hstatus\x1b[1;3r\x1b[1;1H");
+    let output: Vec<String> = (0..19).map(|i| format!("line {i}")).collect();
+    feed(&mut g, &output.join("\r\n"));
+    assert_eq!(g.history, 16);
+    assert_eq!(screen(&g), ["line 16", "line 17", "line 18", "status"]);
+    g.scroll_display(16);
+    assert_eq!(screen(&g), output[..4], "the oldest lines, in order");
+    // CSI S scrolls the same way, more than one row at once.
+    feed(&mut g, "\x1b[2S");
+    assert_eq!(g.history, 18);
+    g.reset_display();
+    assert_eq!(screen(&g), ["line 18", "", "", "status"]);
+    // DL deletes its rows, and the alternate screen keeps none.
+    feed(&mut g, "\x1b[1;1H\x1b[M");
+    assert_eq!(g.history, 18);
+    feed(&mut g, "\x1b[?1049h\x1b[3;1H\n\n");
+    assert_eq!(g.history, 18);
+}
+
+/// The rows below such a region stay where they are while the lines above them
+/// are numbered on, and what is tied to their lines stays with them.
+#[test]
+fn marks_stay_with_their_text_when_a_region_scrolls_into_the_scrollback() {
+    let mut g = Grid::new(10, 5);
+    // A finished command on rows 0 and 1, a prompt on the last row.
+    feed(&mut g, "\x1b]133;A\x07$ one\r\n\x1b]133;C\x07output\r\n\x1b]133;D\x07\x1b[5;1H\x1b]133;A\x07$ \x1b]133;B\x07two");
+    let id = g.graphics.insert(9, 1, 1, vec![0; 4]);
+    g.graphics.place(image_at(id, g.lines_pushed + 1, 8, false));
+    g.graphics.place(image_at(id, g.lines_pushed + 4, 8, false));
+    let hit = |row: usize, col: usize| Selection { start: (row, col), end: (row, col + 2) };
+    g.set_search_matches(vec![hit(1, 0), hit(4, 2)]);
+    g.set_selection(Some(Selection { start: (4, 2), end: (4, 4) }));
+
+    // Two lines in the output region, over text on every row, then three.
+    feed(&mut g, "\x1b[1;4r\x1b[4;1H\n\n\x1b[3S\x1b[r\x1b[5;6H");
+    assert_eq!(g.history, 5);
+    assert_eq!(screen(&g), ["", "", "", "", "$ two"]);
+    assert_eq!(g.selected_text().as_deref(), Some("two"));
+    assert!(g.is_selected(4, 2) && !g.is_selected(3, 2));
+    assert_eq!(g.full_prompt_input(), "two");
+    assert_eq!(g.search_hits(4).at(2), SearchHit::Current);
+    assert_eq!(g.prompt_rows_above_cursor(), 0);
+    let lines: Vec<usize> = g.graphics.placements.iter().map(|p| p.line).collect();
+    assert_eq!(lines, [1, g.lines_pushed + 4]);
+    // The lines that went to the scrollback kept their marks.
+    assert_eq!(g.select_last_output().as_deref(), Some("output"));
+    assert!(g.jump_to_prompt(1));
+
+    // A view scrolled back keeps showing the same lines.
+    g.scroll_display(5);
+    feed(&mut g, "\x1b[1;4r\x1b[4;1H\n");
+    assert_eq!((g.display_offset, line(&g, 0).as_str(), line(&g, 1).as_str()), (6, "$ one", "output"));
+
+    // Output that fills the region ends on its last row, not below it.
+    let mut g = Grid::new(10, 3);
+    feed(&mut g, "\x1b[1;2r\x1b]133;A\x07\x1b]133;C\x07a\r\nb\x1b]133;D\x07\n");
+    assert_eq!(g.prompts[0].output, Some((0, Some(2))));
+}
+
+/// The rows below the region are moved with their wrap flag and links, and the
+/// scrollback still ends at its limit.
+#[test]
+fn a_region_scroll_into_a_full_scrollback_keeps_the_rows_below() {
+    for scrollback in [0, 1, 3] {
+        let mut g = Grid::with_small_scrollback(4, 6, scrollback);
+        g.wrapped.truncate(g.cap);
+        feed(&mut g, "\x1b[5;1H\x1b]8;;https://a.test\x1b\\abcdef\x1b]8;;\x1b\\\x1b[1;4r\x1b[1;1H");
+        for i in 0..20 {
+            feed(&mut g, &format!("{i}\r\n"));
+            assert_eq!((line(&g, 4), line(&g, 5)), ("abcd".into(), "ef".into()), "scrollback {scrollback}, line {i}");
+            assert!(g.line_wrapped(g.lines_pushed + 4) && !g.line_wrapped(g.lines_pushed + 3));
+        }
+        assert_eq!(g.history, scrollback);
+        assert_eq!(screen(&g)[..4], ["17", "18", "19", ""]);
+        let link = g.find_hyperlink_at(4, 0, None).expect("link below the region");
+        assert_eq!((link.url.as_str(), link.spans.len()), ("https://a.test", 2));
+        g.scroll_display(9);
+        assert_eq!(line(&g, 0), format!("{}", 17 - scrollback));
+    }
+}
+
 #[test]
 fn resize_keeps_cursor_line() {
     let mut g = Grid::new(4, 4);

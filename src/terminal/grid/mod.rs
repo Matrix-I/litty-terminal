@@ -410,16 +410,17 @@ impl Grid {
         self.clusters.held = 0;
     }
 
-    /// Before repeats wrap at the bottom of a region that drops the lines it
-    /// scrolls out: scroll once for all the rows the `n` characters need, as
-    /// each scroll moves the whole region. Returns the characters still to be
-    /// written, without the rows that would scroll out again.
+    /// Before repeats wrap at the bottom of a region: scroll once for all the
+    /// rows the `n` characters need, as each scroll moves the rows of the
+    /// region, or those below it. Returns the characters still to be written,
+    /// without the rows that would scroll out again of a region that drops them.
     fn scroll_for_repeats(&mut self, w: usize, n: usize) -> usize {
         let (top, bot) = (self.scroll_top, self.scroll_bot);
         let wraps = self.wrap_pending || self.cur.col + w > self.cols;
-        // Lines that go to the scrollback cost O(1) each and must all be kept.
-        let to_history = !self.alt_active && top == 0 && bot == self.rows - 1;
-        if !self.modes.autowrap || !wraps || self.cur.row != bot || to_history {
+        // Lines that go to the scrollback must all be kept, and cost O(1) each
+        // if there is no row below the region.
+        let to_history = !self.alt_active && top == 0;
+        if !self.modes.autowrap || !wraps || self.cur.row != bot || (to_history && bot == self.rows - 1) {
             return n;
         }
         let per_row = self.cols / w;
@@ -429,7 +430,7 @@ impl Grid {
         // other, which flags their hyperlink or underline colour: at the second
         // row in a partial region, past a screenful where the screen rotates.
         let rotates = self.alt_active && top == 0 && bot == self.rows - 1;
-        if rows > if rotates { scroll } else { 1 } && self.cur.pen.extra != 0 {
+        if !to_history && rows > if rotates { scroll } else { 1 } && self.cur.pen.extra != 0 {
             self.extras_dirty = true;
         }
         // What `put_char` does when it wraps, `scroll` rows at once.
@@ -437,10 +438,17 @@ impl Grid {
             self.clear_cols(bot, self.cur.col, self.cols);
         }
         self.set_wrapped(bot, true);
-        self.scroll_rows_of_repeats(top, bot, scroll, rows);
+        if to_history {
+            self.scroll_up_in(top, bot, scroll, true);
+        } else {
+            self.scroll_rows_of_repeats(top, bot, scroll, rows);
+        }
         self.cur.row = bot + 1 - scroll;
         self.cur.col = 0;
         self.wrap_pending = false;
+        if to_history {
+            return n;
+        }
         n - (rows - scroll) * per_row
     }
 

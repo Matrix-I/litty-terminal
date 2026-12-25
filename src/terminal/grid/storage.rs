@@ -1,7 +1,8 @@
 //! Scrollback storage: one flat zero-initialized `Vec<Cell>` ring of
 //! `cols * cap` cells, grown on demand up to `scrollback + rows` rows.
-//! Full-screen scrolling is O(1) (advance `top`, clear one row); nothing here
-//! allocates except `grow_capacity`.
+//! Full-screen scrolling is O(1) (advance `top`, clear one row), and a region
+//! from the first row adds only the rows below it; nothing here allocates
+//! except `grow_capacity`.
 
 use super::*;
 
@@ -223,9 +224,61 @@ impl Grid {
         self.all_dirty = true;
     }
 
-    /// Scroll rows `t..=b` up by `n`. When the region is the whole main screen
-    /// and `to_history` is set, this is an O(1) ring rotation into scrollback;
-    /// the whole alternate screen rotates in place.
+    /// Put the rows below the region `0..=b` back where they were, after a
+    /// scroll by `n` turned the whole ring to move that region's rows into the
+    /// scrollback. Their absolute lines grew by `n`: what is tied to them
+    /// follows, and what is tied to the region's lines already fits.
+    fn put_back_rows_below(&mut self, b: usize, n: usize) {
+        let c = self.cols;
+        for r in (b + 1..self.rows).rev() {
+            #[cfg(test)]
+            crate::test_cost::charge(1);
+            let (s, d) = (self.row_start(r - n), self.row_start(r));
+            self.cells.copy_within(s..s + c, d);
+            self.wrapped[d / c] = self.wrapped[s / c];
+        }
+        // These hold copies of the rows just moved, or are blank already: no
+        // cell is lost, so `extras_dirty` stays as it is.
+        let blank = self.blank();
+        for r in b + 1 - n..=b {
+            self.row_mut(r).fill(blank);
+            self.set_wrapped(r, false);
+        }
+
+        let below = self.lines_pushed - n + b + 1;
+        let follow = |line: &mut usize| {
+            if *line >= below {
+                *line += n;
+            }
+        };
+        for p in &mut self.prompts {
+            follow(&mut p.prompt);
+            if let Some((start, end)) = &mut p.output {
+                follow(start);
+                // The line after the last one: output that fills the region
+                // still ends there.
+                if let Some(end) = end.as_mut().filter(|end| **end > below) {
+                    *end += n;
+                }
+            }
+        }
+        if let Some((line, _)) = &mut self.prompt_input_mark {
+            follow(line);
+        }
+        for p in self.graphics.placements.iter_mut().filter(|p| !p.alt) {
+            follow(&mut p.line);
+        }
+        let first_hit = self.search_matches.partition_point(|m| m.end.0 < below);
+        for m in self.search_matches[first_hit..].iter_mut().chain(&mut self.selection) {
+            follow(&mut m.start.0);
+            follow(&mut m.end.0);
+        }
+    }
+
+    /// Scroll rows `t..=b` up by `n`. When the region starts at the first row
+    /// of the main screen and `to_history` is set, the rows go to the
+    /// scrollback: an O(1) ring rotation, plus moving the rows below the region.
+    /// The whole alternate screen rotates in place.
     pub(super) fn scroll_up_in(&mut self, t: usize, b: usize, n: usize, to_history: bool) {
         if t > b || b >= self.rows {
             return;
@@ -234,7 +287,7 @@ impl Grid {
         if n == 0 {
             return;
         }
-        if to_history && !self.alt_active && t == 0 && b == self.rows - 1 {
+        if to_history && !self.alt_active && t == 0 {
             for _ in 0..n {
                 if self.history + self.rows >= self.cap && self.cap < self.scrollback + self.rows {
                     self.grow_capacity();
@@ -262,6 +315,9 @@ impl Grid {
                     self.history += 1;
                 }
                 self.clear_cols(self.rows - 1, 0, self.cols);
+            }
+            if b < self.rows - 1 {
+                self.put_back_rows_below(b, n);
             }
             if self.display_offset > 0 {
                 // Keep the user's scrolled-back view anchored on the same lines.
