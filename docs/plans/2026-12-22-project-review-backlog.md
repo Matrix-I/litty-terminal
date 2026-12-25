@@ -656,9 +656,15 @@ Take these when working nearby.
   `src/terminal/graphics/kitty.rs:336`).
   Fixed 2026-12-24 (#266): one decoder in `src/terminal/base64.rs`; OSC
   payloads keep their 1 MiB cap and reject spaces before it. Nothing left.
-- [ ] **RV-42** (M) — benchmark code sits in the production event loop
+- [x] **RV-42** (M) — benchmark code sits in the production event loop
   (`src/app/mod.rs`), and there is no library target, so
   `tests/native_activation.rs` recompiles every module.
+  Fixed 2026-12-25: the benchmark state, window setup, `about_to_wait` steps
+  and in-app entry points moved to `BenchState` in `src/app/gui_bench.rs`. The
+  library target stays descoped (`docs/plans/0.13.0.md`, "Optional lib
+  target"; `docs/plans/2026-11-01-layered-layout.md`, "not now"), so the test
+  still recompiles every module. Left: the `+bench-ram` scenario actions stay
+  in `src/app/user_event.rs`, and the normal start's `run` in `mod.rs`.
 - [x] **RV-43** (S) — three tests assert wall-clock limits and may flake under
   load: `src/terminal/pty.rs:2111`, `src/platform/clipboard.rs:399`,
   `src/ai/http.rs:242`. None was seen failing.

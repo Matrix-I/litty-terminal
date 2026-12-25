@@ -1,6 +1,7 @@
 //! Main-thread integration fixture; only the OS launch-classification boundary
 //! is injected. Menu dispatch, window creation, PTY and activation are real.
 use super::*;
+use crate::render::frame_metrics;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -17,24 +18,24 @@ struct Lifecycle {
 
 impl Lifecycle {
     fn assert_benchmarks_do_not_advertise(&mut self) {
-        self.app.bench_ram_mode = true;
+        self.app.bench.ram_mode = true;
         self.app.start_activation_service();
         assert!(self.app.activation.is_none(), "RAM benchmark advertised activation");
-        self.app.bench_ram_mode = false;
-        self.app.scroll_fps_run = Some(frame_metrics::ScrollRun::new());
+        self.app.bench.ram_mode = false;
+        self.app.bench.scroll_fps_run = Some(frame_metrics::ScrollRun::new());
         self.app.start_activation_service();
         assert!(self.app.activation.is_none(), "scroll benchmark advertised activation");
-        self.app.scroll_fps_run = None;
+        self.app.bench.scroll_fps_run = None;
         for benchmark in [
             gui_bench::GuiBench::FirstFrame(gui_bench::FirstFrameRun::new(0)),
             gui_bench::GuiBench::InputLatency(gui_bench::InputLatencyRun::new(1)),
             gui_bench::GuiBench::Throughput { find: None },
         ] {
-            self.app.gui_bench = Some(benchmark);
+            self.app.bench.gui = Some(benchmark);
             self.app.start_activation_service();
             assert!(self.app.activation.is_none(), "GUI benchmark advertised activation");
         }
-        self.app.gui_bench = None;
+        self.app.bench.gui = None;
     }
 
     /// Deliver one admitted request to the app as the activation worker would.
@@ -648,10 +649,10 @@ impl EventHandler<AppEvent> for ConfigBox {
         assert_eq!(self.titles(), [None], "seen once the popup is gone");
 
         // Benchmarks measure frames without the box.
-        self.app.bench_ram_mode = true;
+        self.app.bench.ram_mode = true;
         self.reload(ctx, "bogus = 1\nnope = 2\n");
         assert_eq!(self.titles(), [None], "the box is in a benchmark's frames");
-        self.app.bench_ram_mode = false;
+        self.app.bench.ram_mode = false;
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
 
@@ -813,8 +814,8 @@ fn config_box_child(home: PathBuf) -> ! {
 fn new_app(proxy: platform::gui::EventProxy<AppEvent>) -> App {
     App {
         waker: Waker::new(proxy), activation: None, _notification_router: None,
-        startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
-        scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+        startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(),
+        bench: Default::default(),
         shown_config_problems: Default::default(),
         image_release: Default::default(),
     }
