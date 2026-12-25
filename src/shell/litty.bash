@@ -48,6 +48,8 @@ _litty_record_title() {
 
 _litty_yo_redraw=
 _litty_yo_query=
+# Litty's part of PS0, for Bash from 4.4 on.
+_litty_ps0=
 # What has to stay the last hook, for Bash before 4.4.
 _litty_arm_last=
 
@@ -103,6 +105,9 @@ _litty_prompt_marks() {
   local ret=$?
   _litty_unmark_prompt
   PS1="$_litty_mark_a$PS1$_litty_mark_b"
+  # The user may have set another PS0 since: without the mark the prompt would
+  # seem to go on while a command runs.
+  if [[ -n $_litty_ps0 && ${PS0-} != *"$_litty_ps0"* ]]; then PS0="$_litty_ps0${PS0-}"; fi
   # A program can leave bracketed paste on. Readline turns it on again for its
   # prompt where it knows it; to Bash 3.2 the marks of a paste would be keys.
   builtin printf '\e[?2004l'
@@ -126,14 +131,10 @@ _litty_wrap_prompt_command() {
 
 # PS0 (bash 4.4+) runs after a command is read, before it executes.
 if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
-  if _litty_has title; then
-    PS0='${_litty_cmd_title-}'"${PS0-}"
-  fi
-  if _litty_has cursor; then
-    PS0='\[\e[0 q\e]133;C\a\]'"${PS0-}"
-  else
-    PS0='\[\e]133;C\a\]'"${PS0-}"
-  fi
+  _litty_ps0='\[\e]133;C\a\]'
+  if _litty_has cursor; then _litty_ps0='\[\e[0 q\e]133;C\a\]'; fi
+  if _litty_has title; then _litty_ps0+='${_litty_cmd_title-}'; fi
+  PS0="$_litty_ps0${PS0-}"
   _litty_wrap_prompt_command _litty_prompt_marks
 elif [[ -z "$(trap -p DEBUG)" ]]; then
   # Older bash (macOS /bin/bash 3.2) has no PS0: a DEBUG trap armed at the end

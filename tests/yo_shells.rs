@@ -608,6 +608,54 @@ fn unset_variables_are_an_error_zsh() {
     run_with_unset_an_error("zsh", &["setopt no_unset\n", &again], "setopt no_unset");
 }
 
+/// A command is marked as started once, also after the user has replaced what
+/// Litty's mark is printed from, and the user's own part is kept.
+fn run_start_mark(shell: &str, changes: &[&str]) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    for env in [&[][..], &features] {
+        for change in changes {
+            let Some((mut session, _)) = launch(shell, env) else { return };
+            session.write(format!("{change}\n").as_bytes());
+            session.read_command();
+            for _ in 0..2 {
+                session.write(b"echo STARTED\n");
+                let output = session.read_until("the next prompt", |data| {
+                    find(data, b"133;D;0").is_some_and(|done| has(&data[done..], b"133;B"))
+                });
+                assert_eq!(count(&output, b"\x1b]133;C"), 1, "{shell}: {change}: {}", text(&output));
+                assert!(!change.contains("OWN") || has(&output, b"OWN-START"), "{shell}: {change}: {}", text(&output));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replaced_start_hook_keeps_the_start_mark_bash() {
+    let Some(bash) = which("bash") else { return };
+    let changes: &[&str] = if has_ps0(&bash) { &["PS0=", "unset PS0", "PS0='OWN-START;'", "PS0=\"OWN-START;$PS0\"", "PS0+='OWN-START;'"] } else { &["PS0="] };
+    run_start_mark("bash", changes);
+}
+
+fn has_ps0(bash: &Path) -> bool {
+    let test = "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))";
+    Command::new(bash).args(["-c", test]).status().is_ok_and(|status| status.success())
+}
+
+#[test]
+fn a_replaced_start_hook_keeps_the_start_mark_zsh() {
+    let changes = [
+        "preexec_functions=()", "unset preexec_functions", "add-zsh-hook -d preexec _litty_preexec",
+        "own() { print -n 'OWN-START;' }; preexec_functions=(own)", "own() { print -n 'OWN-START;' }; preexec_functions+=(own)",
+    ];
+    run_start_mark("zsh", &changes);
+    // Options and variables that change how an array is read or joined.
+    let changes = [
+        "setopt ksh_arrays; preexec_functions=()", "setopt no_unset; unset preexec_functions",
+        "IFS=:; own() { print -n 'OWN-START;' }; preexec_functions=(own _litty_preexec own)",
+    ];
+    run_start_mark("zsh", &changes);
+}
+
 /// The user's hooks see the status of the command, and all of them run.
 #[test]
 fn prompt_command_hooks_see_the_status_bash() {

@@ -50,6 +50,13 @@ _litty_precmd() {
   # Prompt start / end marks, re-added whenever a theme rebuilds PS1.
   [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
   [[ $PS1 == *"$_litty_mark_b"* ]] || PS1="$PS1$_litty_mark_b"
+  # The user may have set other hooks since: without the start mark the prompt
+  # would seem to go on while a command runs.
+  local IFS=' '
+  if [[ " ${preexec_functions[*]-} " != *" _litty_preexec "* ]]; then
+    typeset -ga preexec_functions
+    preexec_functions+=(_litty_preexec)
+  fi
   _litty_announce_prompt
   # The chord that asks for a repaint. Bound here, after the .zshrc, which may
   # pick another main keymap or reset them all.
