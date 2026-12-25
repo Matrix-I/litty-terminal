@@ -406,6 +406,15 @@ mod tests {
     use super::*;
     use crate::terminal::pty::Pty;
 
+    #[test]
+    fn a_secret_in_a_column_reached_by_a_tab_is_redacted() {
+        let mut g = Grid::new(60, 4);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        g.feed_local(&format!("token\t{token}\r\nkey\x1b[20GAKIAIOSFODNN7EXAMPLE\r\n"));
+        let sent = crate::ai::redact::redact(&g.extract_scrollback_lines(2)).0.into_owned();
+        assert!(!sent.contains(&token) && !sent.contains("AKIAIOSFODNN7EXAMPLE"), "{sent}");
+    }
+
     /// The reader thread takes the lock once per read, so the AI's text can come
     /// between any two bytes of what a program writes.
     #[test]

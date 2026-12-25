@@ -23,8 +23,25 @@ pub(super) fn cut_at_char(s: &str, max: usize) -> &str {
 // Includes OSC 52 command/target fields in addition to its 1 MiB base64 payload.
 pub(super) const MAX_OSC_BYTES: usize = (1 << 20) + 64;
 
-/// A control string still open after this long is not coming to an end.
+/// A control string that got no bytes for this long is not coming to an end.
 pub(super) const STRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The bytes of a string between two looks at the clock: reading it for every
+/// byte of an image would cost more than storing the byte.
+pub(super) const STRING_CHECK_BYTES: usize = 64;
+
+/// Whether the string that last got bytes at `since` has been silent too long.
+/// If not, it has just got some, so `since` moves to now: a transfer that is
+/// slow but live is never cut off.
+pub(super) fn string_stalled(since: &mut Option<std::time::Instant>) -> bool {
+    let Some(last) = since else { return false };
+    let now = std::time::Instant::now();
+    let stalled = now.duration_since(*last) > STRING_TIMEOUT;
+    if !stalled {
+        *last = now;
+    }
+    stalled
+}
 
 impl Grid {
     /// XTGETTCAP: answer one hex-encoded terminfo capability name.

@@ -158,6 +158,40 @@ fn osc_timeout_cancels_clipboard_without_dispatching_a_prefix() {
     assert_eq!(g.clipboard_request.as_deref(), Some("abc"));
 }
 
+/// The time limit of a string runs from the bytes it last got: a transfer
+/// that is slow but live outlasts it many times over.
+#[test]
+fn a_slow_string_that_keeps_arriving_is_not_timed_out() {
+    let pause = std::time::Duration::from_secs(3);
+    let back = |start: &mut Option<std::time::Instant>| *start = start.map(|t| t - pause);
+    for (opening, piece, closing) in [
+        ("\x1b]52;c;", "YWJj".repeat(64), "\x07"),
+        ("\x1bPq", "~".repeat(256), "\x1b\\"),
+        ("\x1b_Ga=T,f=24,s=1,v=1,q=2;", "A".repeat(256), "\x1b\\"),
+    ] {
+        let (mut g, mut p) = (Grid::new(80, 24), vte::Parser::new());
+        g.defer_images = true;
+        feed_all(&mut g, &mut p, opening.as_bytes(), false);
+        for _ in 0..4 {
+            back(&mut g.osc_start);
+            back(&mut g.dcs_start);
+            back(&mut g.apc_start);
+            feed_all(&mut g, &mut p, piece.as_bytes(), false);
+        }
+        match opening.as_bytes()[1] {
+            b']' => assert!(g.osc_start.is_some() && !g.osc_discard, "{opening:?}"),
+            b'P' => assert!(g.dcs.is_some(), "{opening:?}"),
+            _ => assert!(g.apc_start.is_some() && !g.apc_discard, "{opening:?}"),
+        }
+        feed_all(&mut g, &mut p, closing.as_bytes(), false);
+        match opening.as_bytes()[1] {
+            b']' => assert_eq!(g.clipboard_request.as_deref(), Some("abc".repeat(256).as_str())),
+            b'P' => assert!(g.image_job.is_some(), "the sixel is decoded"),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn kitty_composition_overflow_returns_protocol_error_through_grid() {
     let mut g = Grid::new(80, 24);
@@ -346,6 +380,88 @@ fn ai_execution_reads_full_edited_wrapped_input_and_exit() {
     assert_eq!(g.ai.command.as_deref(),Some("printf hello_world"));assert_eq!(g.last_exit,Some(7));assert_eq!(g.prompt_epoch,2);
 }
 
+#[test]
+fn scrollback_past_the_size_limit_keeps_the_newest_whole_lines() {
+    let mut g = Grid::new(400, 4);
+    // 900 lines of 396 bytes: past 256 KiB.
+    for i in 0..900 {
+        feed_fast(&mut g, format!("{i:04}{}\r\n", "x".repeat(392)).as_bytes());
+    }
+    let text = g.extract_scrollback_lines(1000);
+    assert!(text.len() <= 256 * 1024, "{}", text.len());
+    assert!(text.ends_with(&format!("0899{}\n", "x".repeat(392))), "newest line lost");
+    // Every line kept is whole, and no more are dropped than the limit asks.
+    assert_eq!(text.len() % 397, 0);
+    assert!(text.lines().all(|line| line.len() == 396));
+    assert_eq!(text.lines().count(), 256 * 1024 / 397);
+}
+
+/// One line longer than the limit keeps its end, from a blank on, so that no
+/// word, a token among them, is left half.
+#[test]
+fn a_single_line_past_the_size_limit_keeps_its_end_from_a_blank() {
+    let mut g = Grid::new(100, 4);
+    feed_fast(&mut g, format!("{}END\r\n", "word567 ".repeat(40_000)).as_bytes());
+    let text = g.extract_scrollback_lines(1);
+    assert!(text.len() <= 256 * 1024 && text.len() > 255 * 1024, "{}", text.len());
+    assert!(text.starts_with("word567 ") && text.ends_with("END\n"), "{:?}", &text[..16]);
+}
+
+/// Cells that a tab or a cursor jump went over hold nothing, but they are
+/// the blanks between two columns.
+#[test]
+fn text_for_the_ai_keeps_the_blanks_of_skipped_cells() {
+    for (output, text) in [
+        ("a\tb", "a       b"),
+        ("one\x1b[10Gtwo\x1b[20G", "one      two"),
+        ("\u{65e5}\u{672c}\tx", "\u{65e5}\u{672c}    x"),
+        ("123456789012345678\x1b[20G\u{65e5}", "123456789012345678 \u{65e5}"),
+        ("12345678901234567890123\u{65e5}", "12345678901234567890123\u{65e5}"),
+    ] {
+        let mut g = Grid::new(if output.starts_with("12345678901234567890123") { 24 } else { 30 }, 4);
+        feed(&mut g, output);
+        feed(&mut g, "\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(g.extract_scrollback_lines(1), format!("{text}\n"), "{output:?}");
+    }
+}
+
+#[test]
+fn prompt_input_keeps_the_blanks_of_skipped_cells() {
+    let mut g = Grid::new(30, 4);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b[10G\u{65e5}\tx");
+    assert_eq!(g.full_prompt_input(), "ls     \u{65e5}     x");
+    assert_eq!(g.current_prompt_input(), "ls     \u{65e5}     x");
+}
+
+#[test]
+fn delete_before_cursor_reaches_over_the_rows_of_a_wrapped_command() {
+    let command = "echo abcdefghijklmnopqrstuvwxyz"; // 31 characters on 4 rows
+    for marks in [true, false] {
+        let mut g = Grid::new(10, 3);
+        if marks {
+            feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07");
+        } else {
+            feed(&mut g, "$ ");
+        }
+        feed(&mut g, command);
+        // The prompt's row is in the scrollback by now.
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 31]), "marks {marks}");
+        // The first column of a continuation row has text before it too.
+        feed(&mut g, "\r");
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 28]), "marks {marks}");
+    }
+}
+
+#[test]
+fn delete_before_cursor_counts_wide_characters_once_and_a_filled_last_column() {
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07\u{65e5}x\u{672c}");
+    assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07abc");
+    assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
+}
+
 /// Feed 30 lines of output, then scroll the view 5 lines back.
 fn scrolled_back_grid() -> Grid {
     let mut g = Grid::new(20, 5);
@@ -428,6 +544,124 @@ fn unicode_widths_follow_east_asian_and_emoji_tables() {
     assert_eq!(g.display_row(0)[0].codepoint, '🚀' as u32);
     assert_eq!(g.display_row(0)[1].codepoint, 0);
     assert_eq!(g.display_row(0)[2].codepoint, 'x' as u32);
+}
+
+/// The first two rows of a 5 column grid after `tail` follows a filled row
+/// and `between`, byte by byte and in batches.
+fn wrapped_after(between: &str, tail: &str) -> [(String, String); 2] {
+    [false, true].map(|batched| {
+        let (mut g, mut p) = (Grid::new(5, 3), vte::Parser::new());
+        feed_all(&mut g, &mut p, format!("abcde{between}").as_bytes(), batched);
+        feed_all(&mut g, &mut p, tail.as_bytes(), batched);
+        (line(&g, 0), line(&g, 1))
+    })
+}
+
+/// The wrap a full row leaves pending lasts until the cursor moves or text is
+/// erased, as in xterm.
+#[test]
+fn a_pending_wrap_outlives_sequences_that_leave_the_cursor() {
+    let wrapped = ("abcde".to_string(), "fghij".to_string());
+    for between in [
+        "\x1b]8;;https://e.test\x1b\\",
+        "\x1b]133;C\x1b\\",
+        "\x1b]0;title\x07",
+        "\x1bP+q544e\x1b\\",
+        "\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\",
+        "\x1b(B\x1b[m",
+        "\x1b=\x1b>\x1bH",
+        "\x1b[0m",
+        "\x1b[?25l\x1b[?2026h\x1b[?2026l\x1b[4l\x1b[?1049l",
+        "\x1b[6n\x1b[c\x1b[18t\x1b[?2004$p\x1b[2 q\x1b[>1u\x1b[g\x1b[s",
+        "\x1b7",
+        "\x1b7\x1b[H\x1b8",
+        "\x1b[s\x1b[H\x1b[u",
+    ] {
+        for (batched, rows) in wrapped_after(between, "fghij").into_iter().enumerate() {
+            assert_eq!(rows, wrapped, "{between:?}, mode {batched}");
+        }
+    }
+}
+
+#[test]
+fn a_pending_wrap_ends_with_a_cursor_movement_or_an_erase() {
+    for between in ["\x1b[C", "\x1b[5G", "\x1b[1;5H", "\x1b[K", "\x1b[1K", "\x1b[X", "\x1b[1P", "\x1b[1@"] {
+        for rows in wrapped_after(between, "Z") {
+            assert!(rows.0.ends_with('Z') && rows.1.trim().is_empty(), "{between:?}: {rows:?}");
+        }
+    }
+    // DECRC restores what DECSC saved, a wrap not pending too.
+    for rows in wrapped_after("\x1b[2;1H\x1b7\x1b[1;5He\x1b8", "Z") {
+        assert_eq!(rows.1.trim(), "Z");
+    }
+}
+
+#[test]
+fn a_wrap_saved_at_a_narrower_width_is_not_pending_after_a_resize() {
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b[?1049habcde\x1b7");
+    g.resize(10, 3);
+    feed(&mut g, "\x1b8Z");
+    assert_eq!((line(&g, 0), line(&g, 1)), ("abcdZ".to_string(), String::new()));
+}
+
+/// A private marker or an intermediate makes another command of a CSI final
+/// byte: an unknown one must do nothing.
+#[test]
+fn csi_with_an_unknown_marker_or_intermediate_does_nothing() {
+    const FINALS: &str = "@ABCDEFGHIJKLMPSTXZ`abcdefghlnpqrstu";
+    // What each marker is known with, besides `m` which has its own parser.
+    let known: [(&str, &str, &str); 10] = [
+        ("?", "", "JKhlnu"),
+        (">", "", "cnu"),
+        ("=", "", "cu"),
+        ("<", "", "u"),
+        ("", " ", "q"),
+        ("", "!", ""),
+        ("", "$", ""),
+        ("", "'", ""),
+        ("", "\"", ""),
+        ("", "*", ""),
+    ];
+    let state = |g: &Grid| {
+        let rows: Vec<String> = (0..g.rows).map(|r| line(g, r)).collect();
+        (rows, g.cur.row, g.cur.col, g.saved.row, g.saved.col, g.scroll_top, g.scroll_bot, g.response.clone(), g.modes.cursor_shape, g.modes.cursor_visible, g.modes.insert_mode, g.history)
+    };
+    let prepared = || {
+        let mut g = Grid::new(20, 5);
+        // A region, a saved cursor and the cursor inside the text.
+        feed(&mut g, "one two three\r\nfour five\r\nsix\x1b[2;4r\x1b[1;3H\x1b7\x1b[2;5H");
+        g
+    };
+    let before = state(&prepared());
+    for (marker, intermediate, finals) in known {
+        for action in FINALS.chars().filter(|&c| !finals.contains(c)) {
+            for params in ["", "4", "1;2"] {
+                let sequence = format!("\x1b[{marker}{params}{intermediate}{action}");
+                let mut g = prepared();
+                feed(&mut g, &sequence);
+                assert_eq!(state(&g), before, "{sequence:?}");
+                assert_eq!(g.kitty_keyboard_flags(), 0, "{sequence:?}");
+            }
+        }
+    }
+}
+
+/// The private and intermediate forms that are supported still run.
+#[test]
+fn csi_with_a_known_marker_or_intermediate_still_runs() {
+    let mut g = Grid::new(20, 5);
+    feed(&mut g, "abc\x1b[?1;2H\x1b[1G\x1b[?K");
+    assert_eq!(line(&g, 0), "", "DECSEL");
+    feed(&mut g, "abc\x1b[?2J");
+    assert_eq!(line(&g, 0), "", "DECSED");
+    feed(&mut g, "\x1b[2 q\x1b[?25l\x1b[>5u");
+    assert_eq!((g.modes.cursor_shape, g.modes.cursor_visible, g.kitty_keyboard_flags()), (2, false, 5));
+    feed(&mut g, "\x1b[=1;1u\x1b[?u\x1b[<u\x1b[>c\x1b[=c\x1b[?6n\x1b[?25$p\x1b[>4;2m\x1b[>4n");
+    assert_eq!(g.kitty_keyboard_flags(), 0);
+    assert_eq!(g.modes.modify_other_keys, 0);
+    let reply = String::from_utf8(g.response.clone()).unwrap();
+    assert_eq!(reply, "\x1b[?1u\x1b[>0;0;0c\x1bP!|00000000\x1b\\\x1b[?1;4R\x1b[?25;2$y");
 }
 
 #[test]
@@ -1115,6 +1349,24 @@ fn osc4_sets_queries_and_resets_the_palette() {
     assert_eq!(palette_with(&g.palette_override, 200), 0xABCD_EF00, "only index 1 was reset");
     feed(&mut g, "\x1b]104\x07");
     assert!(g.palette_override.is_empty());
+}
+
+#[test]
+fn a_cursor_color_query_reports_the_configured_color() {
+    let query = |g: &mut Grid| {
+        feed(g, "\x1b]12;?\x07");
+        String::from_utf8(std::mem::take(&mut g.response)).unwrap()
+    };
+    let mut g = Grid::new(10, 2);
+    // Only this test reads the cursor color; fg and bg stay as they are.
+    set_default_colors(default_fg(), default_bg(), Some(0x1122_3300));
+    assert_eq!(query(&mut g), "\x1b]12;rgb:1111/2222/3333\x07");
+    feed(&mut g, "\x1b]12;#445566\x07");
+    assert_eq!(query(&mut g), "\x1b]12;rgb:4444/5555/6666\x07");
+    feed(&mut g, "\x1b]112\x07");
+    assert_eq!(query(&mut g), "\x1b]12;rgb:1111/2222/3333\x07");
+    set_default_colors(default_fg(), default_bg(), None);
+    assert!(query(&mut g).starts_with("\x1b]12;rgb:"));
 }
 
 #[test]

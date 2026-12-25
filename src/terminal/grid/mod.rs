@@ -48,7 +48,7 @@ use storage::scrollback_lines;
 
 pub use colors::{color_scheme_is_dark, color_scheme_report, set_color_scheme_dark, set_default_colors, set_palette};
 pub(crate) use images::{ImageCompletion, ImageJob};
-use control::{DcsRequest, MAX_IMAGE_STRING, MAX_OSC_BYTES, STRING_TIMEOUT, parse_osc7_path};
+use control::{DcsRequest, MAX_IMAGE_STRING, MAX_OSC_BYTES, STRING_CHECK_BYTES, STRING_TIMEOUT, parse_osc7_path, string_stalled};
 
 pub use cell::*;
 pub use prompt::*;
@@ -1028,7 +1028,7 @@ impl Grid {
                 }
                 _ => {
                     if !self.osc_discard {
-                        let timed_out = len & 0x03ff == 0 && self.osc_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT);
+                        let timed_out = len.is_multiple_of(STRING_CHECK_BYTES) && string_stalled(&mut self.osc_start);
                         if len >= MAX_OSC_BYTES || timed_out {
                             // Consume the rest of the string.
                             self.cancel_osc(parser);
@@ -1044,8 +1044,8 @@ impl Grid {
         }
 
         if self.apc_state >= 2
-            && (self.apc_buf.len() & 0x03ff == 0)
-            && self.apc_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT)
+            && self.apc_buf.len().is_multiple_of(STRING_CHECK_BYTES)
+            && string_stalled(&mut self.apc_start)
         {
             self.discard_apc();
         }

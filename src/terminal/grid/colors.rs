@@ -21,6 +21,10 @@ pub fn default_bg() -> u32 {
     DEFAULT_BG_RGB.load(Ordering::Relaxed)
 }
 
+/// The configured `cursor-color` as `0xRRGGBB01`, 0 without one. The renderer
+/// gets it from the config; this copy answers OSC 12 queries.
+static DEFAULT_CURSOR_RGB: AtomicU32 = AtomicU32::new(0);
+
 /// Whether the system appearance is dark, for color scheme reports (DSR 996 / mode 2031).
 pub(super) static COLOR_SCHEME_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -41,9 +45,10 @@ pub fn color_scheme_report() -> &'static [u8] {
     }
 }
 
-pub fn set_default_colors(fg: u32, bg: u32) {
+pub fn set_default_colors(fg: u32, bg: u32, cursor: Option<u32>) {
     DEFAULT_FG_RGB.store(fg & !0xFF, Ordering::Relaxed);
     DEFAULT_BG_RGB.store(bg & !0xFF, Ordering::Relaxed);
+    DEFAULT_CURSOR_RGB.store(cursor.map_or(0, |c| c | 1), Ordering::Relaxed);
 }
 
 /// ANSI 16-color base palette (`0xRRGGBB`).
@@ -415,7 +420,10 @@ impl Grid {
                 let c = match slot {
                     0 => self.fg_color(),
                     1 => self.bg_color(),
-                    _ => self.cursor_color().unwrap_or_else(default_fg),
+                    _ => self.cursor_color().unwrap_or_else(|| match DEFAULT_CURSOR_RGB.load(Ordering::Relaxed) {
+                        0 => default_fg(),
+                        c => c & !0xFF,
+                    }),
                 };
                 self.reply_color(&(10 + slot).to_string(), c, st);
             } else if let Some(c) = parse_x11_color(spec) {
