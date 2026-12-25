@@ -3011,6 +3011,21 @@ fn unclosed_apc_stream_cleans_up_on_reset_and_clear() {
     assert!(g.apc_start.is_none());
 }
 
+/// The chunks of an image upload that stopped between two of them are freed by
+/// Cmd+K and by a reset, and what comes after is not taken for its rest.
+#[test]
+fn an_unfinished_image_upload_is_freed_on_reset_and_clear() {
+    for (name, clear) in [("clear", Grid::clear_screen_and_history as fn(&mut Grid)), ("reset", |g| feed(g, "\x1bc"))] {
+        let mut g = Grid::new(20, 3);
+        feed(&mut g, "\x1b_Ga=T,i=7,f=24,s=1,v=1,m=1;/w\x1b\\");
+        assert!(g.graphics.age_transfer(std::time::Duration::ZERO), "{name}: upload in progress");
+        clear(&mut g);
+        assert!(!g.graphics.age_transfer(std::time::Duration::ZERO), "{name}: its chunks are kept");
+        feed(&mut g, "\x1b_Gm=0;AA\x1b\\");
+        assert!(g.graphics.image(7).is_none() && g.graphics.placements.is_empty(), "{name}");
+    }
+}
+
 #[test]
 fn dcs_stream_cleans_up_on_reset_and_clear() {
     let mut g = Grid::new(20, 3);

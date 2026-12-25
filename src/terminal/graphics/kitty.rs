@@ -190,17 +190,34 @@ impl Store {
         self.pending = None;
     }
 
+    /// Forget a chunked transmission whose sender stopped sending. Returns how
+    /// long one still in progress may wait for its next chunk.
+    pub(crate) fn expire_transfer(&mut self, now: Instant) -> Option<Duration> {
+        const CHUNKED_TIMEOUT: Duration = Duration::from_secs(5);
+        let (_, _, last_active) = self.pending.as_ref()?;
+        let left = CHUNKED_TIMEOUT.saturating_sub(now.duration_since(*last_active));
+        if left.is_zero() {
+            self.pending = None;
+            return None;
+        }
+        Some(left)
+    }
+
+    /// Whether a chunked transmission is in progress; `age` makes it older.
+    #[cfg(test)]
+    pub(crate) fn age_transfer(&mut self, age: Duration) -> bool {
+        if let Some((_, _, last_active)) = &mut self.pending {
+            *last_active -= age;
+        }
+        self.pending.is_some()
+    }
+
     /// Assemble chunks and check the command under the grid lock; the returned
     /// job runs without it.
     /// `alt`: the alternate screen is active (scopes deletions).
     pub(crate) fn prepare_kitty(&mut self, cmd: KittyCommand, payload: &[u8], alt: bool) -> KittyPreparation {
-        // Abandoned chunked transmission timeout: free buffers if sender stalled > 5s.
-        const CHUNKED_TIMEOUT: Duration = Duration::from_secs(5);
         let now = Instant::now();
-        if let Some((_, _, last_active)) = self.pending
-            && now.duration_since(last_active) > CHUNKED_TIMEOUT {
-                self.pending = None;
-            }
+        self.expire_transfer(now);
 
         // Chunked transmissions: collect until `m=0`; only the first chunk has the keys.
         let (cmd, data) = match self.pending.take() {

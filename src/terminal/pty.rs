@@ -1616,7 +1616,7 @@ impl Pty {
                 let mut parser = vte::Parser::new();
                 let mut reply: Vec<u8> = Vec::with_capacity(256);
                 'read: loop {
-                    if !wait_ready(raw, libc::POLLIN, shutdown.as_raw_fd()) {
+                    if !wait_output(raw, shutdown.as_raw_fd(), &grid) {
                         break; // Pty dropped
                     }
                     // SAFETY: buf is a valid writable buffer of buf.len() bytes.
@@ -1743,24 +1743,48 @@ fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
 /// Block until `fd` reports `events` (or hangs up / errors). Returns `false` once the
 /// shutdown pipe becomes readable or is closed.
 fn wait_ready(fd: RawFd, events: libc::c_short, shutdown: RawFd) -> bool {
+    wait_ready_for(fd, events, shutdown, None).unwrap_or(false)
+}
+
+/// [`wait_ready`] that gives up after `limit`, with `None`.
+fn wait_ready_for(fd: RawFd, events: libc::c_short, shutdown: RawFd, limit: Option<std::time::Duration>) -> Option<bool> {
+    let deadline = limit.map(|limit| std::time::Instant::now() + limit);
     loop {
+        // Rounded up, so that the last wait does not end early and spin.
+        let timeout = deadline.map_or(-1, |at| {
+            at.saturating_duration_since(std::time::Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+        });
         let mut fds = [
             libc::pollfd { fd, events, revents: 0 },
             libc::pollfd { fd: shutdown, events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: fds is a valid array of two pollfd structs.
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
         if r < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return false;
+            return Some(false);
+        }
+        if r == 0 {
+            return None;
         }
         if fds[1].revents != 0 {
-            return false;
+            return Some(false);
         }
         if fds[0].revents != 0 {
-            return true;
+            return Some(true);
+        }
+    }
+}
+
+/// Wait for output of the child. An image upload that stops halfway is given
+/// up meanwhile: no later output may come to free its buffer.
+fn wait_output(fd: RawFd, shutdown: RawFd, grid: &Mutex<Grid>) -> bool {
+    loop {
+        let limit = grid.lock().graphics.expire_transfer(std::time::Instant::now());
+        if let Some(ready) = wait_ready_for(fd, libc::POLLIN, shutdown, limit) {
+            return ready;
         }
     }
 }
@@ -2303,6 +2327,30 @@ mod tests {
             assert!(g.graphics.image(1).is_none_or(|i| Arc::ptr_eq(&i.rgba, &image)), "{cmd}: the cancelled frame was stored");
             assert_eq!(g.display_row(0)[0].codepoint, b'Z' as u32, "{cmd}: parsing goes on");
         }
+    }
+
+    #[test]
+    fn an_image_upload_that_stops_is_freed_without_further_output() {
+        let grid = Arc::new(Mutex::new(Grid::new(20, 3)));
+        let mut parser = vte::Parser::new();
+        feed_output(&grid, &mut parser, b"\x1b_Ga=t,i=7,f=24,s=1,v=1,m=1;/w\x1b\\", &mut Vec::new(), |job| job.decode());
+        // Its sender has been quiet for almost the whole time it gets.
+        assert!(grid.lock().graphics.age_transfer(std::time::Duration::from_millis(4_900)));
+
+        let (output, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (shutdown, _open) = std::os::unix::net::UnixStream::pair().unwrap();
+        let waiting = Arc::clone(&grid);
+        let reader = std::thread::spawn(move || wait_output(output.as_raw_fd(), shutdown.as_raw_fd(), &waiting));
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while grid.lock().graphics.age_transfer(std::time::Duration::ZERO) && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let freed = !grid.lock().graphics.age_transfer(std::time::Duration::ZERO);
+        // The reader still waits for output, which ends the wait.
+        assert!(!reader.is_finished());
+        io::Write::write_all(&mut &child, b"$ ").unwrap();
+        assert!(reader.join().unwrap(), "output ends the wait");
+        assert!(freed, "the chunks are kept until the next image command");
     }
 
     #[test]
