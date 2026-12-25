@@ -118,4 +118,3 @@ end
 if test -n "$__litty_token"
     printf '\e]778;%s;init;abort-chord\a' "$__litty_token"
 end
-
