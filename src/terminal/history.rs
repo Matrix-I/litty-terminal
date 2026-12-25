@@ -564,7 +564,7 @@ fn line_entry(span: std::ops::Range<usize>, content: &[u8], zsh: bool) -> RawEnt
 }
 
 fn is_bash_timestamp(line: &str) -> bool {
-    line.strip_prefix('#').is_some_and(|time| time.chars().all(|c| c.is_ascii_digit()))
+    line.strip_prefix('#').is_some_and(|time| !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The command of a line in zsh's extended format, `: <start>:<duration>;<command>`.
@@ -766,12 +766,122 @@ fn parse_history_file(path: &Path, out: &mut Vec<String>) {
     out.extend(split_history_entries(path, &bytes).into_iter().rev().filter_map(|e| e.command));
 }
 
+/// Why Litty does not delete from a history file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotEditable {
+    /// See `is_binary_ksh_history`.
+    BinaryKsh,
+    /// See `is_line_of_a_longer_entry`.
+    UnclearEntry,
+}
+
+impl std::fmt::Display for NotEditable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BinaryKsh => "binary ksh history",
+            Self::UnclearEntry => "a line of a longer entry",
+        })
+    }
+}
+
+impl std::error::Error for NotEditable {}
+
+impl From<NotEditable> for std::io::Error {
+    fn from(reason: NotEditable) -> Self {
+        Self::new(std::io::ErrorKind::InvalidData, reason)
+    }
+}
+
+/// Whether `cmd` is a line that may belong to a longer entry. With
+/// `HISTTIMEFORMAT` set, Bash writes a command of several lines as they are, and
+/// only the timestamp above them marks where it starts. The same lines can be
+/// commands of their own, added while the variable was not set. They are taken
+/// for that only when each one is a whole command.
+fn is_line_of_a_longer_entry(entries: &[RawEntry], cmd: &str) -> bool {
+    entries
+        .split(|entry| entry.is_timestamp)
+        // What is above the first timestamp has none.
+        .skip(1)
+        .any(|group| {
+            let lines = || group.iter().filter_map(|entry| entry.command.as_deref());
+            lines().nth(1).is_some() && lines().any(|line| line == cmd) && lines().any(may_be_part_of_a_command)
+        })
+}
+
+/// Whether `line` leaves something open or closes what it did not open: a quote,
+/// a bracket, a compound command, a here-document or an operator. A word such as
+/// `do` counts wherever it stands, so the answer can be a wrong yes.
+fn may_be_part_of_a_command(line: &str) -> bool {
+    const PAIRS: [(&str, &str); 4] = [("if", "fi"), ("case", "esac"), ("do", "done"), ("[[", "]]")];
+    let mut words = vec![String::new()];
+    let mut quote = None;
+    let mut chars = line.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        // What is quoted is left out, so that `'done'` is no keyword.
+        let kept = match quote {
+            // `$'it\'s'` is one string, `'it\'` is another one.
+            Some((close, escapes)) => {
+                if c == '\\' && escapes {
+                    chars.next();
+                } else if c == close {
+                    quote = None;
+                }
+                '"'
+            }
+            None => match c {
+                '\\' if chars.next().is_none() => return true,
+                '\\' => '"',
+                '\'' => {
+                    quote = Some((c, previous == '$'));
+                    '"'
+                }
+                '"' | '`' => {
+                    quote = Some((c, true));
+                    '"'
+                }
+                _ => c,
+            },
+        };
+        previous = c;
+        if kept.is_whitespace() || kept == ';' {
+            words.push(String::new());
+        } else if let Some(word) = words.last_mut() {
+            word.push(kept);
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    let count = |name: &str| words.iter().filter(|word| *word == name).count();
+    let chars = |wanted: char| words.iter().flat_map(|word| word.chars()).filter(|&c| c == wanted).count();
+    let loops: usize = ["for", "while", "until", "select"].into_iter().map(count).sum();
+    let last = words.last().map_or("", String::as_str);
+    quote.is_some()
+        || PAIRS.iter().any(|(open, close)| count(open) != count(close))
+        || loops != count("do")
+        || chars('(') != chars(')')
+        || chars('{') != chars('}')
+        || (chars('{') == 0 && (last.ends_with("()") || count("function") > 0))
+        || words.iter().any(|word| word.replace("<<<", "").contains("<<"))
+        || last.ends_with('|')
+        || last.ends_with("&&")
+}
+
+/// Whether the history file at `path` with these `bytes` has an entry `cmd`.
+fn has_command(path: &Path, bytes: &[u8], cmd: &str) -> bool {
+    split_history_entries(path, bytes).iter().any(|entry| entry.command.as_deref() == Some(cmd))
+}
+
 /// Return `bytes` with every entry equal to `cmd` removed (each along with a bash
 /// timestamp comment directly preceding it), or `None` if nothing matched.
-/// The popup lists a command once, so deleting it must leave no copy behind.
+/// The popup lists a command once, so deleting it must leave no copy behind: when
+/// one of them may be a line of a longer entry, none is removed.
 /// All other entries are kept byte-for-byte, so metafied zsh data is never re-encoded.
-fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Option<Vec<u8>> {
+fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Result<Option<Vec<u8>>, NotEditable> {
     let entries = split_history_entries(path, bytes);
+    // zsh marks the lines of an entry, and fish escapes them.
+    if !is_zsh_history(path) && !is_fish_history(path) && is_line_of_a_longer_entry(&entries, cmd) {
+        return Err(NotEditable::UnclearEntry);
+    }
     let mut kept: Vec<&RawEntry> = Vec::with_capacity(entries.len());
     let mut removed = false;
     for entry in &entries {
@@ -785,13 +895,13 @@ fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Option<Vec<u8>
         kept.push(entry);
     }
     if !removed {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::with_capacity(bytes.len());
     for entry in kept {
         out.extend_from_slice(&bytes[entry.span.clone()]);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// The files the running shell keeps its history in.
@@ -825,13 +935,13 @@ fn delete_and_look(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<P
     }
     let mut still_linked = false;
     for path in &files.linked {
-        still_linked |= strip_command_entries(path, &std::fs::read(path)?, cmd).is_some();
+        still_linked |= has_command(path, &std::fs::read(path)?, cmd);
     }
     if let Some(error) = files.unknown {
         return Err(error);
     }
     let still_elsewhere = discover().iter().filter(|path| !files.edit.contains(path))
-        .any(|path| std::fs::read(path).is_ok_and(|bytes| strip_command_entries(path, &bytes, cmd).is_some()));
+        .any(|path| std::fs::read(path).is_ok_and(|bytes| has_command(path, &bytes, cmd)));
     Ok(if still_linked {
         Some(DeletionNotice::LinkedElsewhere)
     } else if still_elsewhere {
@@ -846,12 +956,14 @@ fn delete_and_look(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<P
 /// The error of a deletion that failed after the command left one file.
 const PARTLY_DELETED: &str = "Deleted from one history file. Another one could not be read or changed and may still have the command.";
 
+const UNCLEAR_ENTRY: &str = "Nothing was deleted: this line may be part of a longer command in the history file. Edit the file to remove it.";
+
 /// Never names the command: it may be a password.
 fn deletion_error_text(error: &std::io::Error) -> &'static str {
-    match error.kind() {
-        // Only `remove_command_from_file` gives this kind, no system call does.
-        std::io::ErrorKind::InvalidData => "Nothing was deleted: the history file is in ksh's binary format, which Litty cannot edit.",
-        _ => "Unable to save the history deletion. Reopen history to refresh.",
+    match error.get_ref().and_then(|reason| reason.downcast_ref()) {
+        Some(NotEditable::BinaryKsh) => "Nothing was deleted: the history file is in ksh's binary format, which Litty cannot edit.",
+        Some(NotEditable::UnclearEntry) => UNCLEAR_ENTRY,
+        None => "Unable to save the history deletion. Reopen history to refresh.",
     }
 }
 
@@ -866,8 +978,8 @@ fn is_binary_ksh_history(bytes: &[u8]) -> bool {
 /// Remove `cmd` from one history file: write the result to a private temp file in
 /// the same directory and atomically `rename` it over the original. If the shell
 /// appends to the file meanwhile, start over from the newer content; fail if that
-/// keeps happening. `Ok(false)`: the file does not hold `cmd`. A binary file is
-/// refused with `InvalidData`.
+/// keeps happening. `Ok(false)`: the file does not hold `cmd`. The error of a file
+/// that must not be changed holds a `NotEditable`.
 fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
     remove_command_from_file_using(path, cmd, || {})
 }
@@ -900,9 +1012,9 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
         let before = std::fs::metadata(&path)?;
         let original = std::fs::read(&path)?;
         if is_binary_ksh_history(&original) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "binary ksh history"));
+            return Err(NotEditable::BinaryKsh.into());
         }
-        let Some(updated) = strip_command_entries(format_path, &original, cmd) else {
+        let Some(updated) = strip_command_entries(format_path, &original, cmd)? else {
             return Ok(false);
         };
 
@@ -1974,6 +2086,76 @@ mod tests {
         }
     }
 
+    /// As written by Bash with `HISTTIMEFORMAT` and `lithist` set.
+    const BASH_MULTILINE: &[u8] = b"#1798172551\ndone\n#1798172552\nfor i in 1 2; do\necho $i\ndone\n#1798172553\necho \"a\nb\"\n#1798172554\necho last\n";
+
+    #[test]
+    fn a_line_of_a_multiline_bash_entry_is_not_cut_out() {
+        // `done` is also an entry of its own, which stays too.
+        for cmd in ["for i in 1 2; do", "echo $i", "done", "echo \"a", "b\""] {
+            let path = temp_history(".bash_history", BASH_MULTILINE);
+            let result = delete_command(cmd, DeletionFiles { edit: vec![path.clone()], ..DeletionFiles::default() }, Vec::new);
+            assert_eq!(std::fs::read(&path).unwrap(), BASH_MULTILINE, "{cmd}");
+            assert_eq!(result, Err(UNCLEAR_ENTRY), "{cmd}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_entry_next_to_a_multiline_bash_entry_is_deleted_with_its_timestamp() {
+        let path = temp_history(".bash_history", BASH_MULTILINE);
+        assert!(remove_command_from_file(&path, "echo last").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), BASH_MULTILINE.strip_suffix(b"#1798172554\necho last\n").unwrap());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn bash_lines_without_a_timestamp_are_entries_of_their_own() {
+        // Bash itself reads each line of such a file as one entry.
+        let path = temp_history(".bash_history", b"for i in 1 2; do\necho $i\ndone\n#1\nls\n");
+        assert!(remove_command_from_file(&path, "echo $i").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"for i in 1 2; do\ndone\n#1\nls\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn zsh_marks_the_lines_of_an_entry_so_none_is_unclear() {
+        let content = b": 1:0;#5\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 3:0;echo $i\n: 4:0;ls (\n";
+        let path = temp_history(".zsh_history", content);
+        assert!(remove_command_from_file(&path, "echo $i").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#5\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 4:0;ls (\n");
+        assert!(remove_command_from_file(&path, "for i in 1; do\necho $i\ndone").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#5\n: 4:0;ls (\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_lone_comment_sign_is_not_a_bash_timestamp() {
+        let path = temp_history(".bash_history", b"#\necho a\n#1\nif x; then\n#\nfi\n");
+        assert!(remove_command_from_file(&path, "echo a").unwrap());
+        assert!(remove_command_from_file(&path, "fi").is_err(), "it belongs to the `if` above the comment");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#\n#1\nif x; then\n#\nfi\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_line_that_is_part_of_a_longer_command_is_recognized() {
+        for part in [
+            "for i in 1 2; do", "for i in 1 2", "done", "while true", "if x; then", "fi", "case $x in", "a) echo;;", "esac",
+            "f() {", "f()", "}", "function f", "(cd /", "echo $(ls", "cat <<EOF", "cat <<-'EOF'", "echo \"a", "echo 'a", "echo `ls",
+            "a=(1", "ls |", "make &&", "make ||", "[[ -f a &&", "[[ -f a", "echo $'it\\'s", "echo a \\",
+        ] {
+            assert!(may_be_part_of_a_command(part), "{part}");
+        }
+        for whole in [
+            "ls", "echo \"a b\" 'c d'", "for i in 1 2; do echo $i; done", "if x; then y; else z; fi", "f() { ls; }", "echo $(ls) ${HOME}",
+            "case x in (x) ls;; esac", "sleep 1 &", "a && b || c | d", "[[ -f a ]]", "cat <<< word", "echo it\\'s", "echo $'it\\'s'",
+            "echo \"it's\"", "echo '\"'", "echo 'done'", "dofoo", "echo \"a\\\"b\"",
+        ] {
+            assert!(!may_be_part_of_a_command(whole), "{whole}");
+        }
+    }
+
     #[test]
     fn removal_drops_bash_timestamp_and_keeps_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -2298,7 +2480,7 @@ mod tests {
 
     #[test]
     fn a_binary_ksh_history_is_refused_and_the_reason_is_reported() {
-        let refused = deletion_error_text(&std::io::ErrorKind::InvalidData.into());
+        let refused = deletion_error_text(&NotEditable::BinaryKsh.into());
         for (shell, name, content) in [
             ("/bin/ksh", ".sh_history", KSH93_HISTORY),
             ("/usr/bin/ksh93", ".sh_history", KSH93_HISTORY),
