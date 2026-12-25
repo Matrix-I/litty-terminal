@@ -31,8 +31,9 @@ pub struct AiTrack {
     /// The pane's token, known to its shell alone: what it does not mark with
     /// it is no word of the shell for the AI bridge. `None` trusts nothing.
     token: Option<String>,
-    /// The shell said that it prints its prompt, and no command ran since. For
-    /// a shell that prints `133;B` itself, without the token (nushell).
+    /// The shell said that it prints its prompt, and no command ran since. The
+    /// `133;B` of its prompt does not have the token, as some shells print it
+    /// themselves, and a prompt variable is no place for a secret.
     pub(super) prompting: bool,
     /// Whether the input mark is the shell's own.
     pub(super) at_prompt: bool,

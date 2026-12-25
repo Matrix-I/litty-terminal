@@ -3,8 +3,8 @@
 # as the login shell Litty would otherwise start, then install the hooks.
 
 # The pane's token tells this shell's marks from those that a program prints.
-# Taken out of the environment before any program can start; it is not exported,
-# and PS1 only refers to it. Without one, in a shell that Litty did not start,
+# Taken out of the environment before any program can start, and not exported.
+# Without one, in a shell that Litty did not start,
 # the AI assistant stays off.
 _litty_token=${LITTY_PANE_TOKEN-${_litty_token-}}
 builtin unset LITTY_PANE_TOKEN
@@ -76,17 +76,24 @@ _litty_prompt_command() {
 # which may build it anew, and come off before those run: a hook that looks at
 # PS1 finds it as it left it, and does not add its part a second time.
 _litty_mark_a='\[\e]133;A\a\]'
-_litty_mark_b='\[\e]133;B;${_litty_token}\a\]'
+_litty_mark_b='\[\e]133;B\a\]'
 _litty_unmark_prompt() {
   PS1="${PS1//"$_litty_mark_a"/}"
   PS1="${PS1//"$_litty_mark_b"/}"
 }
+# Tells Litty that the marks from here until the next command starts (`133;C`)
+# are this shell's. Under `set -x` the token is not printed.
+_litty_announce_prompt() {
+  local flags=$-
+  { set +x; } 2>/dev/null
+  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;prompt\a' "$_litty_token"
+  [[ $flags != *x* ]] || set -x
+}
 _litty_prompt_marks() {
   local ret=$?
   _litty_unmark_prompt
-  # Without `promptvars` the reference would not be read, and no `yo` taken.
-  shopt -q promptvars || _litty_mark_b='\[\e]133;B;'$_litty_token'\a\]'
   PS1="$_litty_mark_a$PS1$_litty_mark_b"
+  _litty_announce_prompt
   return $ret
 }
 

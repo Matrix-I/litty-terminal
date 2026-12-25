@@ -3,8 +3,8 @@
 # at the prompt (`cursor`) and the window title (`title`).
 
 # The pane's token tells this shell's marks from those that a program prints.
-# It is not exported, not shown by `typeset`, and PS1 only refers to it. Without
-# one, in a shell that Litty did not start, the AI assistant stays off.
+# It is not exported and not shown by `typeset`. Without one, in a shell that
+# Litty did not start, the AI assistant stays off.
 if (( ${+LITTY_PANE_TOKEN} )); then
   typeset -gH +x _litty_token=$LITTY_PANE_TOKEN
   unset LITTY_PANE_TOKEN
@@ -18,14 +18,12 @@ typeset -g _litty_running=0
 _litty_feats="${LITTY_SHELL_INTEGRATION_FEATURES-}"
 _litty_has() { [[ ",${_litty_feats}," == *",$1,"* ]] }
 
-# The end mark gets the token as `%99v`, the 99th element of `psvar`, which works
-# with and without PROMPT_SUBST. PS1 itself may be printed or exported. `-H` keeps
-# the values out of what `typeset` and `set` list.
-typeset -gH +x psvar PSVAR
-_litty_mark_b=$'%{\e]133;B;%99v\a%}'
-_litty_show_token() {
-  setopt local_options no_xtrace no_all_export
-  psvar[99]=$_litty_token
+_litty_mark_b=$'%{\e]133;B\a%}'
+# Tells Litty that the marks from here until the next command starts (`133;C`)
+# are this shell's. Under `set -x` the token is not printed.
+_litty_announce_prompt() {
+  setopt local_options no_xtrace
+  [[ -z $_litty_token ]] || builtin printf '\e]778;%s;prompt\a' "$_litty_token"
 }
 
 _litty_precmd() {
@@ -52,7 +50,7 @@ _litty_precmd() {
   # Prompt start / end marks, re-added whenever a theme rebuilds PS1.
   [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
   [[ $PS1 == *"$_litty_mark_b"* ]] || PS1="$PS1$_litty_mark_b"
-  _litty_show_token
+  _litty_announce_prompt
   # The chord that asks for a repaint. Bound here, after the .zshrc, which may
   # pick another main keymap or reset them all.
   local _litty_map

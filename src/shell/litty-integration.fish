@@ -48,6 +48,8 @@ function __litty_prompt_start --on-event fish_prompt
     set _litty_pwd (string replace -a ';' '%3B' -- $_litty_pwd)
     printf '\e]7;file://%s%s\a' (string replace -ra '[[:cntrl:]]' '' -- (prompt_hostname)) $_litty_pwd
     __litty_has cursor; and printf '\e[5 q'
+    # The marks from here until the next command starts (`133;C`) are this shell's.
+    test -n "$__litty_token"; and printf '\e]778;%s;prompt\a' "$__litty_token"
     printf '\e]133;A\a'
 end
 
@@ -57,12 +59,13 @@ function __litty_preexec --on-event fish_preexec
     set -g __litty_running 1
 end
 
-# Mark the end of the prompt (start of the command input) after fish_prompt.
+# Mark the end of the prompt (start of the command input) after fish_prompt, as
+# fish itself does from version 4.
 if functions -q fish_prompt; and not functions -q __litty_original_fish_prompt
     functions -c fish_prompt __litty_original_fish_prompt
     function fish_prompt
         __litty_original_fish_prompt
-        printf '\e]133;B;%s\a' "$__litty_token"
+        printf '\e]133;B\a'
     end
 end
 

@@ -285,6 +285,14 @@ fn strip_ansi(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// How many prompts Litty takes to be ready: an end mark straight behind another
+/// one is at the same place. fish 4 prints its own behind the integration's.
+fn prompts_ready(data: &[u8]) -> usize {
+    let mark = b"\x1b]133;B";
+    let twice = |end: &[u8]| count(data, &[mark, end, mark].concat());
+    count(data, mark) - twice(b"\x07") - twice(b"\x1b\\")
+}
+
 fn text(data: &[u8]) -> String {
     String::from_utf8_lossy(data).into_owned()
 }
@@ -449,7 +457,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
         assert_eq!(text(&decoded).trim(), query, "{shell}: {}", text(&output));
         // A second prompt-ready mark makes Litty draw `Thinking...` on a prompt the
         // shell is about to replace, leaving duplicate prompts on screen.
-        assert_eq!(count(rest, b"133;B"), 1, "{shell}: {}", text(&output));
+        assert_eq!(prompts_ready(rest), 1, "{shell}: {}", text(&output));
         if shell == "zsh" {
             // The empty prompt zsh redraws for the abandoned `yo` line is erased
             // (one row for this test's single-line prompt) before the real one.
@@ -602,7 +610,7 @@ fn run_token_stays_in_the_shell(shell: &str, nested: &str, listing: &str) {
     // The shell itself still has it, for each prompt.
     session.write(b"true\n");
     let output = session.read_command();
-    assert!(has(&output, b"133;B;t0k\x07"), "{shell}: {}", text(&output));
+    assert!(has(&output, b"778;t0k;prompt\x07"), "{shell}: {}", text(&output));
 }
 
 #[test]
@@ -620,8 +628,7 @@ fn the_token_stays_in_the_shell_bash() {
 fn programs_do_not_inherit_the_token() {
     for shell in ["zsh", "bash", "fish", "nu"] {
         let Some((mut session, initial)) = launch(shell, &[]) else { continue };
-        let marked = has(&initial, b"133;B;t0k") || has(&initial, b"778;t0k;prompt");
-        assert!(marked, "{shell}: {}", text(&initial));
+        assert!(has(&initial, b"778;t0k;prompt\x07"), "{shell}: {}", text(&initial));
         session.write(b"sh -c 'echo T=[$LITTY_PANE_TOKEN]'\r");
         let output = session.read_command();
         assert!(has(&strip_ansi(command_span(&output)), b"T=[]"), "{shell}: {}", text(&output));
@@ -647,7 +654,7 @@ fn startup_files_do_not_see_the_token_zsh() {
         ("LITTY_SHELL_INTEGRATION_DIR", dir.as_path()), ("LITTY_PANE_TOKEN", Path::new(TOKEN)),
     ];
     let mut session = Session::spawn(&zsh, &["-i".into()], &home.0, &env);
-    let initial = session.read_until("first prompt", |data| has(data, b"133;B;t0k\x07"));
+    let initial = session.read_until("first prompt", |data| has(data, b"778;t0k;prompt\x07") && has(data, b"133;B"));
     assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init\x07"), "{}", text(&initial));
     session.write(b"env | grep -c t0k\n");
     let output = session.read_command();
@@ -664,7 +671,7 @@ fn a_script_loaded_twice_keeps_the_token() {
         session.read_command();
         session.write(b"true\n");
         let output = session.read_command();
-        assert_eq!(count(&output, b"133;B;t0k\x07"), count(&output, b"133;B"), "{shell}: {}", text(&output));
+        assert_eq!((count(&output, b"778;t0k;prompt\x07"), count(&output, b"133;B")), (1, 1), "{shell}: {}", text(&output));
         session.write(b"yo hi\r");
         if shell == "zsh" {
             session.read_ai_query();
@@ -672,13 +679,36 @@ fn a_script_loaded_twice_keeps_the_token() {
     }
 }
 
-/// The prompt's reference to the token needs `promptvars`.
+/// Prompts without expansion are announced too.
 #[test]
-fn a_prompt_without_expansion_has_the_token_bash() {
+fn a_prompt_without_expansion_is_announced_bash() {
     let Some((mut session, _)) = launch_with("bash", &[], "shopt -u promptvars\n") else { return };
     session.write(b"true\n");
     let output = session.read_command();
-    assert!(has(&output, b"133;B;t0k\x07"), "{}", text(&output));
+    assert!(has(&output, b"778;t0k;prompt\x07") && has(&output, b"133;B\x07"), "{}", text(&output));
+}
+
+/// `set -x` prints each command that a prompt hook runs, but not the token.
+#[test]
+fn a_trace_does_not_show_the_token() {
+    for shell in ["zsh", "bash"] {
+        let Some((mut session, _)) = launch(shell, &[]) else { continue };
+        // The trace names the marks too, but without the escape character.
+        let next_prompt = |data: &[u8]| {
+            find(data, b"\x1b]133;D").is_some_and(|done| has(&data[done..], b"\x1b]133;B"))
+        };
+        session.write(b"set -x\n");
+        session.read_until("a traced prompt", next_prompt);
+        session.write(b"true\n");
+        let output = session.read_until("a traced prompt", next_prompt);
+        assert!(has(&output, b"778;t0k;prompt\x07"), "{shell}: {}", text(&output));
+        assert!(has(&output, b"+") && !has(&strip_ansi(&output), TOKEN.as_bytes()), "{shell}: {}", text(&output));
+        session.write(b"echo FLAGS=$-\n");
+        let output = session.read_until("a traced prompt", next_prompt);
+        let shown = text(&strip_ansi(&output));
+        let flags = shown.split("FLAGS=").skip(1).filter_map(|rest| rest.lines().next()).find(|flags| !flags.starts_with('$')).unwrap_or_default();
+        assert!(flags.contains('x'), "{shell}: the trace goes on: {shown}");
+    }
 }
 
 /// Old Bash with a DEBUG trap of the user's: no mark says that a command starts,

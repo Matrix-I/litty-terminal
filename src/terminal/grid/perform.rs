@@ -538,9 +538,13 @@ impl Perform for Grid {
                 }
                 match params[1].first() {
                     Some(b'B') => {
-                        self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
-                        self.prompt_input_mark = Some((self.cursor_line(), self.cur.col));
-                        self.ai.at_prompt = self.ai.prompting || params.get(2).is_some_and(|token| self.ai.trusts(token));
+                        // fish 4 prints the mark behind Litty's own: one prompt.
+                        let mark = Some((self.cursor_line(), self.cur.col));
+                        if self.prompt_input_mark != mark {
+                            self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
+                            self.prompt_input_mark = mark;
+                        }
+                        self.ai.at_prompt = self.ai.prompting;
                     }
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}

@@ -11,7 +11,7 @@
 //!
 //! The scripts emit OSC 133 prompt marks and OSC 7 directories. Those that the
 //! AI assistant relies on carry the pane's token, which says that this shell
-//! sent them: `133;B;<token>` where the input starts, and `778;<token>;...`.
+//! sent them: `778;<token>;...`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

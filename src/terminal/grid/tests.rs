@@ -268,8 +268,8 @@ fn line(g: &Grid, r: usize) -> String {
         .to_string()
 }
 
-/// What a program prints is not taken for the shell's word: only a mark with the
-/// pane's token makes a prompt where the AI bridge reads a question.
+/// What a program prints is not taken for the shell's word: only an announcement
+/// with the pane's token makes a prompt where the AI bridge reads a question.
 #[test]
 fn only_marks_with_the_token_of_the_pane_are_trusted() {
     let messages = ["init;direct;winch", "yo;aGVsbG8=", "indicator;PiA=", "prompt"];
@@ -287,9 +287,9 @@ fn only_marks_with_the_token_of_the_pane_are_trusted() {
         assert!(g.prompt_ready() && !g.shell_prompt_ready(), "{token:?}");
         assert_eq!(g.full_prompt_input(), "ls");
         feed(&mut g, "\r\x1b]133;B;t0k\x07");
+        assert!(!g.shell_prompt_ready(), "a mark alone, whatever it carries");
+        feed(&mut g, "\r\x1b]778;t0k;prompt\x07$ \x1b]133;B\x07");
         assert!(g.shell_prompt_ready());
-        feed(&mut g, "\r\x1b]133;B\x07");
-        assert!(!g.shell_prompt_ready(), "a later mark without the token");
     }
     // A pane without a token trusts none, and an empty one is none.
     let mut g = Grid::new(20, 6);
@@ -298,8 +298,8 @@ fn only_marks_with_the_token_of_the_pane_are_trusted() {
     assert!(!g.ai.available && !g.shell_prompt_ready());
 }
 
-/// Nushell prints the marks itself: it says so before its prompt, and that
-/// holds for every redraw until a command starts.
+/// A shell says that it prints its prompt, and that holds for every redraw until
+/// a command starts.
 #[test]
 fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
     let mut g = Grid::new(20, 6);
@@ -312,6 +312,23 @@ fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
     feed(&mut g, "ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
     feed(&mut g, prompt);
     assert!(g.prompt_ready() && !g.shell_prompt_ready());
+}
+
+/// fish 4 prints the end mark after Litty's own; a repaint starts with `133;A`
+/// or draws the prompt somewhere else.
+#[test]
+fn a_second_end_mark_in_the_same_place_is_no_new_prompt() {
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("t0k");
+    let prompt = "\x1b]133;A\x07> \x1b]133;B\x07";
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07{prompt}"));
+    let epoch = g.prompt_epoch;
+    feed(&mut g, "\x1b]133;B\x07");
+    assert!(g.shell_prompt_ready() && g.prompt_epoch == epoch);
+    feed(&mut g, &format!("\r{prompt}"));
+    assert_eq!(g.prompt_epoch, epoch + 1, "drawn anew in place");
+    feed(&mut g, "\r\n> \x1b]133;B\x07");
+    assert_eq!(g.prompt_epoch, epoch + 2, "drawn anew further down");
 }
 
 #[test]

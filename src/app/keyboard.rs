@@ -599,7 +599,7 @@ mod tests {
     fn prompt_with(input: &str) -> Grid {
         let mut g = Grid::new(80, 8);
         g.ai.set_token("t0k");
-        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B;t0k\x07{input}"));
+        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]778;t0k;prompt\x07\x1b]133;B\x07{input}"));
         g.ai.available = true;
         g.ai.track = true;
         g
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn the_status_of_a_dropped_line_is_not_the_last_exit_status() {
-        let prompt = "\x1b]133;A\x07P> \x1b]133;B;t0k\x07";
+        let prompt = "\x1b]133;A\x07P> \x1b]778;t0k;prompt\x07\x1b]133;B\x07";
         let mut g = Grid::new(80, 8);
         g.ai.set_token("t0k");
         // Bash 3.2: a command that failed, the next prompt and the typed line.
@@ -789,7 +789,7 @@ mod tests {
     /// What goes to the model after a suggested command: from the question on.
     #[test]
     fn the_text_for_the_next_step_starts_at_the_question() {
-        let prompt = "\x1b]133;A\x07$ \x1b]133;B;t0k\x07";
+        let prompt = "\x1b]133;A\x07$ \x1b]778;t0k;prompt\x07\x1b]133;B\x07";
         let ran = |line: &str, output: &str| format!("{line}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07{prompt}");
         let mut g = prompt_with("");
         feed(&mut g, &ran("cat notes", "PRIVATE\r\n"));
