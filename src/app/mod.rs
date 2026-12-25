@@ -104,7 +104,7 @@ impl App {
         let focused: Vec<bool> = self.windows.iter().map(|s| s.focused).collect();
         let target = config_notice::window_to_show(&focused);
         for (i, s) in self.windows.iter_mut().enumerate() {
-            let closed = s.config_notice.clear();
+            let closed = s.config_notice.clear_problems();
             if Some(i) == target {
                 s.config_notice.show(&problems);
             } else if !closed {
@@ -135,6 +135,32 @@ impl App {
         self.windows.iter_mut().find(|s| s.window.id() == id)
     }
 
+    /// Tell why a window did not open: in the window that `asked` for it, else in
+    /// the one a config box would go to. Without any window, with `alert`, as
+    /// someone who starts Litty from the Dock or a launcher never sees stderr.
+    fn report_window_failure(&mut self, asked: Option<WindowId>, error: &std::io::Error, alert: impl FnOnce(&str, &str)) {
+        let focused: Vec<bool> = self.windows.iter().map(|s| s.focused).collect();
+        let target = asked
+            .and_then(|id| self.windows.iter().position(|s| s.window.id() == id))
+            .or_else(|| config_notice::window_to_show(&focused));
+        match target {
+            Some(i) => self.windows[i].report_failure(WINDOW_FAILED, error),
+            None => {
+                eprintln!("litty: {WINDOW_FAILED}: {error}");
+                self.alert_window_failure(error, alert);
+            }
+        }
+    }
+
+    /// Tell with `alert` that no window opened. Not in an `-e` run or a
+    /// benchmark: whoever waits for those reads stderr, and a dialog would keep
+    /// them waiting.
+    fn alert_window_failure(&self, error: &std::io::Error, alert: impl FnOnce(&str, &str)) {
+        if !self.exec_run && !self.bench.is_active() {
+            alert(WINDOW_FAILED, &error.to_string());
+        }
+    }
+
     /// Also called after each attempt to build a window: it loads the config
     /// and sets the process-wide colors, palette and limits, which older
     /// windows must not mix with the config they still hold. A window whose
@@ -157,8 +183,7 @@ impl App {
                 self.windows.push(s);
                 self.start_activation_service();
             }
-            // Only called without a window, so there is none to show it in.
-            Err(e) => eprintln!("litty: {WINDOW_FAILED}: {e}"),
+            Err(e) => self.report_window_failure(None, &e, platform::alert),
         }
     }
 
@@ -188,7 +213,7 @@ impl App {
                 }
                 Err(e) => {
                     let Some(origin) = self.window_mut(from) else {
-                        eprintln!("litty: {WINDOW_FAILED}: {e}");
+                        self.report_window_failure(None, &e, platform::alert);
                         continue;
                     };
                     origin.report_failure(WINDOW_FAILED, &e);
@@ -348,10 +373,7 @@ impl App {
                     s.window.request_redraw();
                     self.windows.push(s);
                 }
-                Err(e) => match self.window_mut(asking) {
-                    Some(s) => s.report_failure(WINDOW_FAILED, &e),
-                    None => eprintln!("litty: {WINDOW_FAILED}: {e}"),
-                },
+                Err(e) => self.report_window_failure(Some(asking), &e, platform::alert),
             }
         }
 
@@ -418,7 +440,11 @@ impl EventHandler<AppEvent> for App {
                 eprintln!("litty: cannot run the -e program: {error}");
                 std::process::exit(126);
             }
-            Err(error) => { eprintln!("litty: cannot create initial window: {error}"); std::process::exit(1); }
+            Err(error) => {
+                eprintln!("litty: cannot create initial window: {error}");
+                self.alert_window_failure(&error, platform::alert);
+                std::process::exit(1);
+            }
         };
         self.windows.push(state);
 
@@ -705,6 +731,20 @@ mod wake_up_tests {
             pane_release: None,
         };
         (app, rx)
+    }
+
+    /// The window that shows the box is covered by `native_activation` (macOS).
+    #[test]
+    fn a_window_that_fails_to_open_without_any_window_is_told_in_a_dialog() {
+        let (mut app, _rx) = app();
+        let error = std::io::Error::other("no memory");
+        let mut alerts = Vec::new();
+        app.report_window_failure(None, &error, |title, text| alerts.push(format!("{title}: {text}")));
+        assert_eq!(alerts, ["Could not open a window: no memory"]);
+
+        // Whoever waits for `-e` reads stderr, and a dialog would keep it waiting.
+        app.exec_run = true;
+        app.report_window_failure(None, &error, |_, _| panic!("a dialog in an -e run"));
     }
 
     fn wake_ups(rx: &std::sync::mpsc::Receiver<AppEvent>) -> usize {

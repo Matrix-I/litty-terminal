@@ -7,49 +7,63 @@ use crate::platform::gui::Ime;
 /// Problems listed before the rest is only counted.
 const MAX_LISTED: usize = 5;
 
-/// The box of one window. Its lines are built when it opens, so drawing it
-/// allocates nothing.
+/// The box of one window. It holds a failure and the config problems apart: the
+/// failure shows on top, and closing it brings the problems back. Lines are
+/// built when a box opens, so drawing it allocates nothing.
 #[derive(Default)]
 pub(super) struct ConfigNotice {
-    lines: Vec<String>,
-    /// A frame showed the box. Until then no key closes it.
+    /// Why something did not open; empty without such a box.
+    failure: Vec<String>,
+    /// The config problems; empty without such a box.
+    problems: Vec<String>,
+    /// A frame showed the box on top. Until then no key closes it.
     drawn: bool,
 }
 
 impl ConfigNotice {
-    /// Open the box with `problems`; none leave it closed.
+    /// Open the box of `problems`; none close it.
     pub(super) fn show(&mut self, problems: &[String]) {
-        self.lines = lines_for(problems);
-        self.drawn = false;
+        self.problems = lines_for(problems);
+        if self.failure.is_empty() {
+            self.drawn = false;
+        }
     }
 
     /// Open the box with one failure: what did not work, and why.
     pub(super) fn show_failure(&mut self, title: &str, reason: &str) {
-        self.lines = vec![title.into(), printable(reason), CLOSE_HINT.into()];
+        self.failure = vec![title.into(), printable(reason), CLOSE_HINT.into()];
         self.drawn = false;
     }
 
-    /// Title, problems and closing hint; empty when the box is closed.
+    /// Title, text and closing hint of the box on top; empty when none is open.
     pub(super) fn lines(&self) -> &[String] {
-        &self.lines
+        if self.failure.is_empty() { &self.problems } else { &self.failure }
     }
 
     pub(super) fn mark_drawn(&mut self) {
-        self.drawn = !self.lines.is_empty();
+        self.drawn = !self.lines().is_empty();
     }
 
-    /// The user typed. True when that closed the box, so the window must be
-    /// redrawn.
+    /// The user typed. True when that closed the box on top, so the window must
+    /// be redrawn.
     pub(super) fn close_on_typing(&mut self) -> bool {
-        self.drawn && self.clear()
+        if !std::mem::take(&mut self.drawn) {
+            return false;
+        }
+        let top = if self.failure.is_empty() { &mut self.problems } else { &mut self.failure };
+        *top = Vec::new();
+        true
     }
 
-    /// Close the box. True when it was open.
-    pub(super) fn clear(&mut self) -> bool {
-        self.drawn = false;
-        let open = !self.lines.is_empty();
-        self.lines = Vec::new();
-        open
+    /// Close the box of config problems; a failure stays. True when that box
+    /// was on top.
+    pub(super) fn clear_problems(&mut self) -> bool {
+        let on_top = self.failure.is_empty() && !self.problems.is_empty();
+        self.problems = Vec::new();
+        if on_top {
+            self.drawn = false;
+        }
+        on_top
     }
 }
 
@@ -144,6 +158,56 @@ mod tests {
         assert!(notice.close_on_typing());
     }
 
+    const FAILED: &str = "Could not open a tab";
+
+    fn title(notice: &ConfigNotice) -> Option<&str> {
+        notice.lines().first().map(String::as_str)
+    }
+
+    /// Draw the box, then type.
+    fn dismiss(notice: &mut ConfigNotice) {
+        notice.mark_drawn();
+        assert!(notice.close_on_typing());
+    }
+
+    #[test]
+    fn a_config_reload_leaves_the_failure_that_was_not_seen_yet() {
+        let mut notice = ConfigNotice::default();
+        notice.show_failure(FAILED, "no memory");
+        notice.show(&problems(1));
+        assert_eq!(title(&notice), Some(FAILED), "a reload found problems");
+        notice.clear_problems();
+        assert_eq!(title(&notice), Some(FAILED), "a reload in another window");
+        notice.show(&[]);
+        assert_eq!(title(&notice), Some(FAILED), "a reload found the config fixed");
+        dismiss(&mut notice);
+        assert_eq!(title(&notice), None);
+    }
+
+    #[test]
+    fn dismissing_a_failure_brings_the_config_problems_back() {
+        let mut notice = ConfigNotice::default();
+        notice.show(&problems(1));
+        notice.mark_drawn();
+        notice.show_failure(FAILED, "no memory");
+        assert_eq!(title(&notice), Some(FAILED));
+        dismiss(&mut notice);
+        assert_eq!(title(&notice), Some("1 config problem"));
+        assert!(!notice.close_on_typing(), "not drawn again yet");
+        dismiss(&mut notice);
+        assert_eq!(title(&notice), None);
+    }
+
+    #[test]
+    fn problems_under_a_failure_leave_it_closable() {
+        let mut notice = ConfigNotice::default();
+        notice.show_failure(FAILED, "no memory");
+        notice.mark_drawn();
+        notice.show(&problems(2));
+        assert!(notice.close_on_typing(), "the box on screen did not change");
+        assert_eq!(title(&notice), Some("2 config problems"));
+    }
+
     #[test]
     fn control_characters_of_a_config_line_are_not_drawn() {
         let mut notice = ConfigNotice::default();
@@ -176,9 +240,9 @@ mod tests {
     #[test]
     fn no_problems_leave_no_box() {
         let mut notice = ConfigNotice::default();
-        assert!(!notice.clear());
+        assert!(!notice.clear_problems());
         notice.show(&problems(1));
-        assert!(notice.clear(), "there was a box to remove");
+        assert!(notice.clear_problems(), "there was a box to remove");
         notice.show(&[]);
         assert!(notice.lines().is_empty());
     }

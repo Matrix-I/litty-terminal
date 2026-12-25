@@ -640,6 +640,9 @@ impl App {
         let holds_forwarded_drag = self.windows.iter().any(|w| w.pointer.drag_holder == Some(id));
         let Some(s) = self.window_mut(id) else { return };
         if !focused {
+            // Before the focus report: the word was typed while the pane had it.
+            finish_composition(s);
+            // Linux has no composition to end; its input method commits or drops it.
             s.ime.preedit.clear();
             // The new window of a torn-off tab takes focus, but the button is still
             // down here and this window keeps receiving the drag.
