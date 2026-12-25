@@ -190,7 +190,7 @@ fn build_window(
             pointer_icon: CursorIcon::Default,
             hovered_link: None,
             mouse_hidden: false,
-            mouse_button_down: None,
+            reported_presses: Default::default(),
             last_mouse_report: None,
         },
         last_notification: None,

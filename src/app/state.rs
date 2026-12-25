@@ -4,7 +4,7 @@ use super::keyboard::HeldShortcut;
 use std::sync::Arc;
 
 use crate::render::renderer;
-use crate::{ai, config, mouse, scroll};
+use crate::{ai, config, scroll};
 use crate::platform;
 use crate::{HoveredPaneLink, Tab};
 
@@ -216,8 +216,8 @@ pub(super) struct PointerState {
     pub(super) pointer_icon: CursorIcon,
     pub(super) hovered_link: Option<HoveredPaneLink>,
     pub(super) mouse_hidden: bool,
-    /// Mouse button held while the application tracks the mouse (for drag reports).
-    pub(super) mouse_button_down: Option<mouse::Button>,
+    /// Buttons held while the application tracks the mouse, for drag and release reports.
+    pub(super) reported_presses: super::pointer::ReportedPresses,
     /// Last `(pane, row, col)` reported to a mouse-tracking application.
     pub(super) last_mouse_report: Option<(u64, usize, usize)>,
 }

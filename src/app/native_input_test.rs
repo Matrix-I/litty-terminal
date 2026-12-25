@@ -6,6 +6,7 @@ use crate::keymap::Action;
 impl ConfigBox {
     pub(super) fn assert_input_goes_to_its_pane(&mut self, ctx: &LoopCtx) {
         self.assert_a_composed_word_stays_in_its_pane(ctx);
+        self.assert_a_release_goes_to_the_pane_that_got_the_press(ctx);
         self.assert_a_dock_click_brings_back_the_window_used_last(ctx);
     }
 
@@ -128,6 +129,76 @@ impl ConfigBox {
         let s = &self.app.windows[0];
         assert!(!s.history_search.is_open && s.ime.preedit.is_empty());
         assert_eq!(sent, "", "a word of the history popup reached the shell");
+    }
+
+    /// The mouse reports, without their ESC, that `sent_to` gets while `act` runs.
+    fn reports(&mut self, sent_to: u64, act: impl FnOnce(&mut Self)) -> Vec<String> {
+        self.app.windows[0].tabs[0].active_pane_id = sent_to;
+        let hex = self.bytes_sent(act);
+        let bytes: Vec<u8> = hex.as_bytes().chunks(2).map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap()).collect();
+        let text = String::from_utf8(bytes).expect("SGR reports");
+        text.split('\x1b').skip(1).map(str::to_string).collect()
+    }
+
+    fn assert_a_release_goes_to_the_pane_that_got_the_press(&mut self, ctx: &LoopCtx) {
+        use crate::terminal::grid::MouseTracking;
+        const LEFT: MouseButton = MouseButton::Left;
+        const RIGHT: MouseButton = MouseButton::Right;
+        let [left, right] = self.split_in_two(ctx);
+        for pane in &self.app.windows[0].tabs[0].panes {
+            let mut g = pane.grid.lock();
+            g.modes.mouse_tracking = MouseTracking::Drag;
+            g.modes.mouse_sgr = true;
+        }
+        let cols = self.app.windows[0].tabs[0].pane(left).expect("left pane").grid.lock().cols;
+        let (from, to) = (self.cell_of(left, 1, 2), self.cell_of(right, 3, 4));
+
+        let drag = |test: &mut Self| {
+            test.move_to(ctx, from);
+            test.mouse(ctx, ButtonState::Pressed, LEFT);
+            test.move_to(ctx, to);
+            test.mouse(ctx, ButtonState::Released, LEFT);
+        };
+        let expected = ["[<0;3;2M".to_string(), format!("[<32;{cols};4M"), format!("[<0;{cols};4m")];
+        assert_eq!(self.reports(left, drag), expected, "at the edge of the pane that the pointer left");
+        assert_eq!(self.reports(right, drag), [""; 0], "a drag and release without a press");
+
+        // Shift keeps a press from the application, never the release of one it got.
+        let seen = self.reports(left, |test| {
+            test.move_to(ctx, from);
+            test.mouse(ctx, ButtonState::Pressed, LEFT);
+            test.mouse(ctx, ButtonState::Pressed, RIGHT);
+            test.send(ctx, WindowEvent::ModifiersChanged(Mods { shift: true, ..Default::default() }));
+            test.mouse(ctx, ButtonState::Released, LEFT);
+            test.mouse(ctx, ButtonState::Released, RIGHT);
+            // Selects, and copies nothing.
+            test.mouse(ctx, ButtonState::Pressed, LEFT);
+            test.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+            test.mouse(ctx, ButtonState::Released, LEFT);
+        });
+        assert_eq!(seen, ["[<0;3;2M", "[<2;3;2M", "[<0;3;2m", "[<2;3;2m"]);
+
+        // The tab bar takes the next press although a release never came.
+        self.run(ctx, Action::NewTab);
+        self.app.windows[0].active = 0;
+        self.draw(ctx);
+        let from = self.cell_of(left, 1, 2);
+        self.move_to(ctx, from);
+        self.mouse(ctx, ButtonState::Pressed, LEFT);
+        self.drag_second_tab_out(ctx);
+        self.release(ctx);
+        assert_eq!(self.app.windows.len(), 2, "the tab was not torn off");
+        self.app.windows.truncate(1);
+
+        let to = self.cell_of(right, 3, 4);
+        let seen = self.reports(right, |test| {
+            test.move_to(ctx, from);
+            test.mouse(ctx, ButtonState::Pressed, LEFT);
+            test.app.on_child_exit(ctx, left, None);
+            test.move_to(ctx, to);
+            test.mouse(ctx, ButtonState::Released, LEFT);
+        });
+        assert_eq!(seen, [""; 0], "the pane that got the press is closed");
     }
 
     fn visible(&self) -> Vec<bool> {

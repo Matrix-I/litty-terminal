@@ -3,7 +3,7 @@
 use super::pointer::alt_screen_scroll;
 use super::pointer::drag_scrollbar;
 use super::pointer::pane_cell_at_mouse;
-use super::pointer::report_mouse;
+use super::pointer::{report_held, report_mouse};
 use super::pointer::scrollbar_at_mouse;
 use super::pointer::{link_under_pointer, update_hovered_link};
 use crate::probe::{Wait, UI_WAIT};
@@ -210,8 +210,11 @@ impl App {
             return;
         }
         if !s.pointer.selecting && !s.history_search.is_open {
-            let button = s.pointer.mouse_button_down.unwrap_or(mouse::Button::None);
-            if report_mouse(s, button, mouse::Action::Motion) {
+            let owned = match s.pointer.reported_presses.dragging() {
+                Some((button, pane_id)) => report_held(s, pane_id, button, mouse::Action::Motion),
+                None => report_mouse(s, mouse::Button::None, mouse::Action::Motion),
+            };
+            if owned {
                 return;
             }
         }
@@ -268,6 +271,16 @@ impl App {
             MouseButton::Right => Some(mouse::Button::Right),
             _ => None,
         };
+        // A release belongs to the pane that got the press, even one closed since:
+        // the pane now under the pointer never saw that press. A press forgets one
+        // whose release never came.
+        if let Some(b) = reported
+            && let Some(pane_id) = s.pointer.reported_presses.release(b)
+            && btn_state == ButtonState::Released
+        {
+            report_held(s, pane_id, b, mouse::Action::Release);
+            return;
+        }
         if button == MouseButton::Left {
             // A release that never arrived (the new window grabbed the pointer) must not
             // leave the torn-off window following the pointer: a new press ends that drag.
@@ -311,15 +324,16 @@ impl App {
                 return;
             }
         }
-        if let (Some(b), false) = (reported, s.history_search.is_open || s.pointer.selecting) {
-            let action = if btn_state == ButtonState::Pressed { mouse::Action::Press } else { mouse::Action::Release };
-            if report_mouse(s, b, action) {
-                s.pointer.mouse_button_down = (action == mouse::Action::Press).then_some(b);
-                return;
-            }
-        }
-        if btn_state == ButtonState::Released {
-            s.pointer.mouse_button_down = None;
+        if let Some(b) = reported
+            && btn_state == ButtonState::Pressed
+            && !s.history_search.is_open
+            && !s.pointer.selecting
+            && report_mouse(s, b, mouse::Action::Press)
+        {
+            // The press made its pane the active one.
+            let pane_id = s.tabs[s.active].active_pane_id;
+            s.pointer.reported_presses.press(b, pane_id);
+            return;
         }
         if button == MouseButton::Middle
             && btn_state == ButtonState::Pressed

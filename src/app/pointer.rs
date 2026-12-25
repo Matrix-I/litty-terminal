@@ -7,6 +7,7 @@ use super::window::refresh_tab_titles;
 use crate::terminal::grid;
 use crate::render::renderer;
 use crate::mouse;
+use crate::split::PaneRect;
 use crate::probe::Wait;
 use crate::HoveredPaneLink;
 
@@ -50,6 +51,12 @@ pub(super) fn drag_scrollbar(s: &mut State, pane_id: u64) {
 }
 
 pub(super) fn pane_cell_at_mouse(s: &mut State) -> Option<(u64, usize, usize)> {
+    let rect = pane_rect_at_mouse(s)?;
+    let (row, col) = cell_in_pane(s, s.active, &rect, s.pointer.mouse_pos);
+    Some((rect.id, row, col))
+}
+
+fn pane_rect_at_mouse(s: &mut State) -> Option<PaneRect> {
     let bands = s.bands();
     let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
     let (row, col) = s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows)?;
@@ -58,31 +65,70 @@ pub(super) fn pane_cell_at_mouse(s: &mut State) -> Option<(u64, usize, usize)> {
     s.pane_rects
         .iter()
         .find(|r| col >= r.col && col < r.col + r.cols && row >= r.row && row < r.row + r.rows)
-        .map(|r| {
-            // Right-to-left rows are drawn reordered: hit-test the logical cell.
-            let top = s.renderer.cell_origin_px(r.row, r.col, bands).1;
-            let col = col - r.col;
-            let (row, col) = tab.pane(r.id).map_or((row - r.row, col), |p| {
-                let g = p.grid.lock();
-                let row = g.viewport_row(s.pointer.mouse_pos.1 - top, s.renderer.cell_size().1 as f64);
-                (row, g.logical_col(row, col))
-            });
-            (r.id, row, col)
-        })
+        .copied()
+}
+
+/// The pane-relative `(row, col)` cell at the pixel `(x, y)`, which is in the
+/// pane of tab `tab` drawn at `rect`.
+fn cell_in_pane(s: &State, tab: usize, rect: &PaneRect, (x, y): (f64, f64)) -> (usize, usize) {
+    let (left, top) = s.renderer.cell_origin_px(rect.row, rect.col, s.bands());
+    let (cell_w, cell_h) = s.renderer.cell_size();
+    let col = ((x - left).max(0.0) / f64::from(cell_w.max(1))) as usize;
+    let col = col.min(rect.cols.saturating_sub(1));
+    s.tabs[tab].pane(rect.id).map_or((0, col), |p| {
+        // Right-to-left rows are drawn reordered: hit-test the logical cell.
+        let g = p.grid.lock();
+        let row = g.viewport_row(y - top, f64::from(cell_h));
+        (row, g.logical_col(row, col))
+    })
 }
 
 /// Forward a mouse event to the application in the pane under the pointer if it
 /// tracks the mouse (DECSET 1000/1002/1003). Returns `true` when the application
 /// owns the mouse, so the event must not drive selection or scrollback. Holding
 /// Shift bypasses reporting, as in other terminals; Cmd/Super stays free for links.
+/// While a reported button is down, `report_held` is the one to call.
 pub(super) fn report_mouse(s: &mut State, button: mouse::Button, action: mouse::Action) -> bool {
-    use crate::terminal::grid::MouseTracking;
     if s.mods.shift || s.mods.sup {
         return false;
     }
-    let Some((pane_id, row, col)) = pane_cell_at_mouse(s) else { return false };
+    let Some(rect) = pane_rect_at_mouse(s) else { return false };
+    if !report_to_pane(s, s.active, &rect, button, action) {
+        return false;
+    }
     let tab = &mut s.tabs[s.active];
-    let Some(pane) = tab.pane(pane_id) else { return false };
+    if action == mouse::Action::Press && tab.active_pane_id != rect.id {
+        tab.active_pane_id = rect.id;
+        refresh_tab_titles(s);
+        s.renderer.invalidate();
+        s.window.request_redraw();
+    }
+    true
+}
+
+/// Forward the motion or release of a button to the pane `pane_id`, whose
+/// application got its press: wherever the pointer is by now, whatever is held
+/// on the keyboard, and in a tab no longer shown. Returns `false` when that pane
+/// is closed or its application stopped tracking the mouse.
+pub(super) fn report_held(s: &mut State, pane_id: u64, button: mouse::Button, action: mouse::Action) -> bool {
+    let (cols, rows) = s.renderer.grid_size_for_tabs(s.bands());
+    let Some(at) = s.tabs.iter().position(|t| t.pane(pane_id).is_some()) else { return false };
+    s.tabs[at].compute_pane_rects_into(cols, rows, &mut s.pane_rects);
+    let Some(rect) = s.pane_rects.iter().find(|r| r.id == pane_id).copied() else {
+        // Another pane was zoomed over it; the release has to come all the same.
+        let size = s.tabs[at].pane(pane_id).map(|p| p.grid.lock()).map(|g| (g.cols, g.rows));
+        let Some((cols, rows)) = size else { return false };
+        let hidden = PaneRect { id: pane_id, col: 0, row: 0, cols, rows, has_border_right: false, has_border_bottom: false };
+        return action == mouse::Action::Release && report_to_pane(s, at, &hidden, button, action);
+    };
+    report_to_pane(s, at, &rect, button, action)
+}
+
+/// Report to the pane of tab `tab` drawn at `rect`, at its cell nearest to the
+/// pointer. Returns whether its application tracks the mouse.
+fn report_to_pane(s: &mut State, tab: usize, rect: &PaneRect, button: mouse::Button, action: mouse::Action) -> bool {
+    use crate::terminal::grid::MouseTracking;
+    let Some(pane) = s.tabs[tab].pane(rect.id) else { return false };
     let (tracking, sgr, pixels) = {
         let g = pane.grid.lock();
         (g.modes.mouse_tracking, g.modes.mouse_sgr, g.modes.mouse_sgr_pixels)
@@ -90,20 +136,24 @@ pub(super) fn report_mouse(s: &mut State, button: mouse::Button, action: mouse::
     if tracking == MouseTracking::Off {
         return false;
     }
+    let bands = s.bands();
+    let (left, top) = s.renderer.cell_origin_px(rect.row, rect.col, bands);
+    let (right, bottom) = s.renderer.cell_origin_px(rect.row + rect.rows, rect.col + rect.cols, bands);
+    let (x, y) = s.pointer.mouse_pos;
+    let at = (x.min(right - 1.0).max(left), y.min(bottom - 1.0).max(top));
+    let (row, col) = cell_in_pane(s, tab, rect, at);
     // SGR-Pixels (DECSET 1016): the same report with pane-relative pixel coordinates.
     let (row, col) = if pixels {
         let (cw, ch) = s.renderer.cell_size();
-        let (dx, dy) = s.renderer.offset_in_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, s.bands());
+        let (dx, dy) = s.renderer.offset_in_cell(at.0, at.1, bands);
         (row * ch as usize + dy, col * cw as usize + dx)
     } else {
         (row, col)
     };
-    let tab = &mut s.tabs[s.active];
-    let Some(pane) = tab.pane(pane_id) else { return false };
     let wanted = match action {
         mouse::Action::Press | mouse::Action::Release => true,
         mouse::Action::Motion => {
-            let moved = s.pointer.last_mouse_report != Some((pane_id, row, col));
+            let moved = s.pointer.last_mouse_report != Some((rect.id, row, col));
             moved
                 && (tracking == MouseTracking::Motion
                     || (tracking == MouseTracking::Drag && button != mouse::Button::None))
@@ -111,18 +161,37 @@ pub(super) fn report_mouse(s: &mut State, button: mouse::Button, action: mouse::
     };
     if wanted {
         let mods = mouse::Mods { shift: false, alt: s.mods.alt, ctrl: s.mods.ctrl };
-        if let Some((bytes, len)) = mouse::encode(button, action, mods, row, col, sgr || pixels) {
+        if let Some((bytes, len)) = mouse::encode(button, action, mods, row, col, sgr || pixels)
+            && let Some(pane) = s.tabs[tab].pane(rect.id)
+        {
             write_pty(pane, &bytes[..len]);
         }
-        s.pointer.last_mouse_report = Some((pane_id, row, col));
-    }
-    if action == mouse::Action::Press && tab.active_pane_id != pane_id {
-        tab.active_pane_id = pane_id;
-        refresh_tab_titles(s);
-        s.renderer.invalidate();
-        s.window.request_redraw();
+        s.pointer.last_mouse_report = Some((rect.id, row, col));
     }
     true
+}
+
+/// Buttons held down whose press went to an application, each with the pane that
+/// got it, oldest first. A pane closed meanwhile stays: its release is nobody's.
+#[derive(Default)]
+pub(super) struct ReportedPresses(Vec<(mouse::Button, u64)>);
+
+impl ReportedPresses {
+    pub(super) fn press(&mut self, button: mouse::Button, pane_id: u64) {
+        self.release(button);
+        self.0.push((button, pane_id));
+    }
+
+    /// Forget the press of `button`; returns the pane that got it.
+    pub(super) fn release(&mut self, button: mouse::Button) -> Option<u64> {
+        let at = self.0.iter().position(|(held, _)| *held == button)?;
+        Some(self.0.remove(at).1)
+    }
+
+    /// The button a drag is reported with: the last one pressed.
+    pub(super) fn dragging(&self) -> Option<(mouse::Button, u64)> {
+        self.0.last().copied()
+    }
 }
 
 /// Alternate scroll (DECSET 1007): on the alternate screen without mouse tracking,
@@ -234,6 +303,23 @@ pub(super) fn update_hovered_link(s: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    use super::ReportedPresses;
+    use crate::mouse::Button;
+
+    #[test]
+    fn each_button_is_released_in_the_pane_that_got_its_press() {
+        let mut presses = ReportedPresses::default();
+        presses.press(Button::Left, 1);
+        presses.press(Button::Right, 2);
+        assert_eq!(presses.dragging(), Some((Button::Right, 2)));
+        assert_eq!(presses.release(Button::Left), Some(1));
+        assert_eq!(presses.release(Button::Left), None);
+        // Its release never came.
+        presses.press(Button::Right, 3);
+        assert_eq!(presses.release(Button::Right), Some(3));
+        assert_eq!(presses.dragging(), None);
+    }
+
     #[test]
     fn test_cached_hover_candidate_invalidated_when_row_overwritten() {
         let mut g = crate::terminal::grid::Grid::new(80, 24);
