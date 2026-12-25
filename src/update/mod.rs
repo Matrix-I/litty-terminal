@@ -12,7 +12,7 @@ pub use client::fetch_latest_release;
 pub use install::apply_update;
 pub(crate) use install::download_and_verify_in;
 use crate::cli::{out, outln};
-use install::{install_release, platform_asset_candidates, prefetch_release, self_update_blocker, SelfUpdateBlocker, UpdateLock};
+use install::{install_download, install_release, platform_asset_candidates, prefetch_release, self_update_blocker, SelfUpdateBlocker, UpdateLock};
 
 // Exercised by the integration-style checks in `security_poc`.
 #[cfg(test)]
@@ -439,9 +439,8 @@ pub fn cli_update(force: bool) {
     };
 
     out!("Installing update... ");
-    match apply_update(&dest_file, &name) {
+    match install_download(&dir, &release, || apply_update(&dest_file, &name)) {
         Ok(()) => {
-            let _ = fs::remove_dir_all(dir.join(&release.tag_name));
             outln!("done!");
             outln!("\n🎉 Successfully updated Litty to v{}!", release.version);
             outln!("Please restart Litty to use the new version.");
