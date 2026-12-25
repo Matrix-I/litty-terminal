@@ -144,11 +144,13 @@ fn entered_yo_line(queue: &[u8], trigger: &str, shell_direct: bool) -> Option<(u
     None
 }
 
-/// Whether `bytes` can enter a line at a shell's prompt: an Enter in any
-/// encoding, a line break of a paste, or Ctrl+O. In a bracketed paste a line
-/// break does not, but which shell reads it is not known here.
-pub(super) fn enters_line(bytes: &[u8]) -> bool {
-    (0..bytes.len()).any(|at| bytes[at] == CTRL_O || enter_len(&bytes[at..]).is_some())
+/// Where the first line that `bytes` can enter at a shell's prompt ends: behind
+/// an Enter in any encoding, a line break of a paste, or Ctrl+O. In a bracketed
+/// paste a line break does not enter, but which shell reads it is not known here.
+pub(super) fn first_line_end(bytes: &[u8]) -> Option<usize> {
+    (0..bytes.len()).find_map(|at| {
+        if bytes[at] == CTRL_O { Some(at + 1) } else { enter_len(&bytes[at..]).map(|len| at + len) }
+    })
 }
 
 /// Enters a line in zsh and Bash.
@@ -1511,13 +1513,33 @@ mod tests {
         assert!(shell.at_its_prompt());
     }
 
+    /// Several lines sent at once, and one right after another.
+    #[test]
+    fn each_of_several_lines_ends_its_prompt_in_bash() {
+        let waiting = "(echo WAITING; read x)\r";
+        for writes in [vec![format!("true\r{waiting}")], vec![format!("true\rtrue\r{waiting}")], vec!["true\r".into(), waiting.into()]] {
+            let Some(shell) = RealShell::start("bash", "") else { return };
+            for keys in &writes {
+                write_pty(&shell.pane, keys.as_bytes());
+            }
+            shell.wait_for("output", |g| screen(g).last().is_some_and(|row| row == "WAITING"));
+            shell.quiet();
+            assert!(!shell.at_its_prompt(), "{writes:?}");
+            shell.run("");
+            assert!(shell.at_its_prompt(), "{writes:?}");
+        }
+    }
+
     #[test]
     fn every_way_to_enter_a_line_is_known() {
         for bytes in [&b"\r"[..], b"\n", b"\x0f", b"ls\r", b"\x1b\r", b"\x1bOM", b"\x1b[13u", b"\x1b[27;5;13~", b"\x05\x15a\nb"] {
-            assert!(enters_line(bytes), "{:?}", String::from_utf8_lossy(bytes));
+            assert!(first_line_end(bytes).is_some(), "{:?}", String::from_utf8_lossy(bytes));
+        }
+        for (bytes, end) in [(&b"ls\r"[..], 3), (b"ls\x1b[13;2u", 9), (b"ls\rpwd\r", 3), (b"\x0f\r", 1)] {
+            assert_eq!(first_line_end(bytes), Some(end), "{:?}", String::from_utf8_lossy(bytes));
         }
         for bytes in [&b""[..], b"ls", CHORD, b"\x1b[24;7~", b"\x03", b"\t", b"\x1b[A", b"\x1b[13;1:3u", b"\x1b[200~ls\x1b[201~"] {
-            assert!(!enters_line(bytes), "{:?}", String::from_utf8_lossy(bytes));
+            assert!(first_line_end(bytes).is_none(), "{:?}", String::from_utf8_lossy(bytes));
         }
     }
 

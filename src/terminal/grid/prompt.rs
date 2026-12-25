@@ -38,9 +38,12 @@ pub struct AiTrack {
     /// The shell cannot say for each command that it starts (`133;C`), so the
     /// entered line ends the prompt: Bash before 4.4, with its DEBUG trap.
     enter_ends_prompt: bool,
-    /// A line was entered for such a shell while it was not known to be at its
-    /// prompt. A program may have read it, or it waits for the shell to read it.
+    /// Such a shell was sent more than it reads at one prompt. A program may have
+    /// read the rest, or it waits for the shell: a later line does not tell.
     pub(super) typed_ahead: bool,
+    /// Ctrl+C was sent at the prompt, and the terminal dropped what was unread.
+    /// Counts from the next prompt on: a line may just have started before it.
+    pub(super) input_dropped: bool,
     /// Whether the input mark is the shell's own.
     pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
@@ -168,9 +171,13 @@ impl Grid {
                 self.ai.repaint_on_winch = option(b"winch");
                 self.ai.enter_ends_prompt = option(b"enter-ends-prompt");
                 self.ai.typed_ahead = false;
+                self.ai.input_dropped = false;
                 self.ai.indicators.clear();
             }
-            b"prompt" => self.ai.prompting = true,
+            b"prompt" => {
+                self.ai.prompting = true;
+                self.ai.typed_ahead &= !std::mem::take(&mut self.ai.input_dropped);
+            }
             b"indicator" => self.ai.set_indicators(&message[1..]),
             b"yo" if self.ai.armed && !self.alt_active => {
                 self.ai.armed = false;
@@ -185,14 +192,22 @@ impl Grid {
         }
     }
 
-    /// Input that enters a line is on its way to the pane's program.
-    pub fn line_entered(&mut self) {
+    /// Input that enters a line is on its way to the pane's program, with
+    /// `more` behind that line.
+    pub fn line_entered(&mut self, more: bool) {
         if self.ai.enter_ends_prompt {
-            // What comes in before the end mark can be read at this prompt or
-            // at a later one.
-            self.ai.typed_ahead = !self.shell_prompt_ready();
+            // What comes in before the end mark, or after a Ctrl+C, can be read
+            // at this prompt or at a later one.
+            let interrupted = std::mem::take(&mut self.ai.input_dropped);
+            self.ai.typed_ahead |= more || interrupted || !self.shell_prompt_ready();
             self.end_shell_prompt();
         }
+    }
+
+    /// Ctrl+C is on its way to the pane's program.
+    pub fn interrupt_sent(&mut self) {
+        // At a prompt it is a signal; a program may read it as a key.
+        self.ai.input_dropped |= self.ai.enter_ends_prompt && self.shell_prompt_ready();
     }
 
     /// A line feed behind the input at a prompt, after a line was typed ahead:

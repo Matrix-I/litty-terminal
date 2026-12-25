@@ -535,6 +535,7 @@ impl Perform for Grid {
                 if params[1] == b"C" {
                     self.ai.indicators.clear();
                     self.ai.prompting = false;
+                    self.ai.input_dropped = false;
                 }
                 match params[1].first() {
                     Some(b'B') => {

@@ -328,11 +328,11 @@ fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
     };
     // Elsewhere an Enter can pick from a menu, and the same prompt goes on.
     let mut g = shell(";direct");
-    g.line_entered();
+    g.line_entered(false);
     assert!(g.shell_prompt_ready());
 
     let mut g = shell(";direct;enter-ends-prompt");
-    g.line_entered();
+    g.line_entered(false);
     // Not even a mark brings it back, nor one that is printed next.
     feed(&mut g, "ls\r\n\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07yo b");
     assert!(g.prompt_ready() && !g.shell_prompt_ready());
@@ -342,9 +342,9 @@ fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
     assert!(g.shell_prompt_ready());
 
     // Two lines typed while `ls` runs: the shell reads each at its own prompt.
-    g.line_entered();
-    g.line_entered();
-    g.line_entered();
+    g.line_entered(false);
+    g.line_entered(false);
+    g.line_entered(false);
     for line in ["one", "two that takes more than a row"] {
         feed(&mut g, prompt);
         assert!(g.shell_prompt_ready(), "{line}");
@@ -353,6 +353,48 @@ fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
         feed(&mut g, "\r\n\x1b]133;A\x07\x1b]133;B\x07yo b");
         assert!(!g.shell_prompt_ready(), "{line}");
     }
+    // Still so after an Enter at a prompt: an earlier line may be unread.
+    feed(&mut g, prompt);
+    g.line_entered(false);
+    feed(&mut g, prompt);
+    feed(&mut g, "\r\n");
+    assert!(!g.shell_prompt_ready());
+    // Ctrl+C at the prompt drops what is unread, from the next prompt on.
+    feed(&mut g, prompt);
+    g.interrupt_sent();
+    feed(&mut g, "\r\n");
+    assert!(!g.shell_prompt_ready(), "a line had started");
+    feed(&mut g, prompt);
+    feed(&mut g, "l\r\nls  ln\r\n\x1b]133;A\x07> \x1b]133;B\x07l");
+    assert!(g.shell_prompt_ready());
+    // Not so what is sent after it, nor when a command runs, nor away from the prompt.
+    for case in ["entered behind", "started", "not at the prompt"] {
+        let mut g = shell(";direct;enter-ends-prompt");
+        g.line_entered(true);
+        if case != "not at the prompt" {
+            feed(&mut g, prompt);
+        }
+        g.interrupt_sent();
+        match case {
+            "entered behind" => g.line_entered(false),
+            "started" => feed(&mut g, "\r\n\x1b]133;C\x07"),
+            _ => {}
+        }
+        feed(&mut g, prompt);
+        assert!(g.shell_prompt_ready(), "{case}");
+        feed(&mut g, "\r\n");
+        assert!(!g.shell_prompt_ready(), "{case}");
+    }
+    // Several lines sent at once: only the first is read at this prompt.
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered(true);
+    feed(&mut g, prompt);
+    feed(&mut g, "two\r\n");
+    assert!(!g.shell_prompt_ready());
+
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered(false);
+    g.line_entered(false);
     feed(&mut g, prompt);
     // Wrapped input, with the cursor going to its start and back.
     feed(&mut g, "yo what is in this file\x1b[A\r\n");
