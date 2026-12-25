@@ -382,7 +382,8 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
         }
         _ => {
             if !rc.is_empty() {
-                fs::write(home.join(".bash_profile"), rc).expect("write .bash_profile");
+                // Over the prompt of /etc/profile, which runs first.
+                fs::write(home.join(".bash_profile"), format!("PS1='test> '\n{rc}")).expect("write .bash_profile");
                 extra_env.push(("LITTY_BASH_INJECT", Path::new("1")));
             }
             vec![
@@ -483,6 +484,17 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     session.write(b"printf NORMAL_TEST\r");
     let normal = session.read_command();
     assert!(has(&normal, b"NORMAL_TEST") && has(&normal, b"133;C"), "{shell}: {}", text(&normal));
+}
+
+/// `/etc/profile` can put the machine's name in the Bash prompt. On a machine
+/// with a long one the typed line would wrap, and Readline breaks a wrapped
+/// line with a space and a CR, so no test would find the text it typed.
+#[test]
+fn a_startup_file_keeps_the_test_prompt_bash() {
+    let Some((_session, initial)) = launch_with("bash", &[], "set -o vi\n") else { return };
+    let plain = strip_ansi(&initial);
+    let prompt = plain.rsplit(|&byte| byte == b'\n').next().unwrap_or(&plain);
+    assert_eq!(text(prompt).trim_start_matches('\r'), "test> ");
 }
 
 #[test]
