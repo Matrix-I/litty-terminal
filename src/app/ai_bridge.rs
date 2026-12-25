@@ -1,8 +1,10 @@
 //! Bridges grid AI requests to the async `ai` module and back.
 
+use super::keyboard::litty_drops_line;
 use super::state::State;
 use super::terminal_io::write_pty;
 
+use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,11 +77,103 @@ fn show_answer(pane: &Pane, ai: &ai::PaneState, mut text: String) {
     request_prompt_repaint(pane);
 }
 
+/// An Enter in queued input that must not reach the shell: the line it ends is,
+/// or could be, a `yo` line that the shell would run. `before` is what Litty
+/// types in front of the queue. Returns how much of the queue may be sent, and
+/// whether more than that Enter is left out: a `yo` line typed behind a
+/// suggestion is left out whole, as it would be a part of that command.
+///
+/// Only printable text tells what is on the line. After any other key, a paste
+/// for one, a shell whose lines Litty drops is not sent the Enter either.
+fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool) -> Option<(usize, bool)> {
+    let (mut line, mut at) = (0, 0);
+    while at < queue.len() {
+        let rest = &queue[at..];
+        if let Some(pasted) = rest.strip_prefix(PASTE_START) {
+            // A newline in a bracketed paste does not enter the line.
+            let end = pasted.windows(PASTE_END.len()).position(|bytes| bytes == PASTE_END);
+            at = end.map_or(queue.len(), |end| at + PASTE_START.len() + end + PASTE_END.len());
+            continue;
+        }
+        let Some(len) = enter_len(rest) else {
+            at += 1;
+            continue;
+        };
+        let typed = std::str::from_utf8(&queue[line..at]).ok().filter(|typed| !typed.contains(char::is_control));
+        if line == 0 && !before.is_empty() && typed.is_some_and(|typed| ai::query(typed, trigger).is_some()) {
+            return Some((0, true));
+        }
+        let held = match typed {
+            Some(typed) => {
+                let text = if line == 0 { Cow::Owned(format!("{before}{typed}")) } else { Cow::Borrowed(typed) };
+                // The shell's binding takes a `\r`; another Enter may get past it.
+                ai::query(&text, trigger)
+                    .is_some_and(|query| litty_drops_line(shell_direct, &text, query) || &rest[..len] != b"\r")
+            }
+            None => shell_direct,
+        };
+        if held {
+            return Some((at, at + len < queue.len()));
+        }
+        at += len;
+        line = at;
+    }
+    None
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// The length of the Enter or numpad Enter that `bytes` start with, however it
+/// is encoded and whatever the modifiers.
+fn enter_len(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        [b'\r' | b'\n', ..] => Some(1),
+        // With Alt, and the keypad in application mode.
+        [0x1b, b'\r' | b'\n', ..] => Some(2),
+        [0x1b, b'O', b'M', ..] => Some(3),
+        [0x1b, b'[', rest @ ..] => {
+            let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b';' | b':'))?;
+            let mut fields = std::str::from_utf8(&rest[..end]).ok()?.split(';');
+            let key = fields.next()?.split(':').next()?;
+            let enter = match rest[end] {
+                // Kitty: `13` or `57414`, then modifiers and the event, 3 being a release.
+                b'u' => matches!(key, "13" | "57414") && fields.next().is_none_or(|m| !m.ends_with(":3")),
+                // modifyOtherKeys: `27;modifiers;13`.
+                b'~' => key == "27" && fields.nth(1) == Some("13"),
+                _ => false,
+            };
+            enter.then_some(end + 3)
+        }
+        _ => None,
+    }
+}
+
+/// Takes the Enter off a queued `yo` line that the shell would run, so that the
+/// line waits at the prompt for the user's own, which Litty intercepts. What was
+/// queued behind it is dropped, and the return value tells whether anything but
+/// that Enter was.
+fn hold_back_yo_line(pane: &Pane, ai: &mut ai::PaneState, trigger: &str) -> bool {
+    let (available, direct) = {
+        let g = pane.grid.lock();
+        (g.ai.available, g.ai.direct)
+    };
+    let Some(outcome) = &ai.result else { return false };
+    // Without shell integration no Enter is intercepted.
+    if !available || trigger.is_empty() || ai.overflow {
+        return false;
+    }
+    let suggestion = outcome.command.as_ref().map_or("", |(command, _)| command.as_str());
+    let Some((keep, dropped)) = entered_yo_line(suggestion, &ai.queue, trigger, direct) else { return false };
+    ai.queue.truncate(keep);
+    dropped
+}
+
 /// Ends the wait for the prompt that repaints below the answer: what the
 /// answer suggests and what was typed meanwhile go to the shell. A prompt that
 /// has not come when the wait is over is not waited for any longer, and only
 /// the suggestion goes to the shell then.
-fn finish_repaint_wait(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch: u64, alt: bool, now: Instant) {
+fn finish_repaint_wait(pane: &Pane, ai: &mut ai::PaneState, trigger: &str, ready: bool, epoch: u64, alt: bool, now: Instant) {
     let Some(repaint) = ai.repaint_epoch else { return };
     let answered = ready && epoch != repaint && !alt;
     if !answered {
@@ -106,6 +200,16 @@ fn finish_repaint_wait(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch: 
     ai.repaint_epoch = None;
     ai.wait_until = None;
     ai.prompt_epoch = epoch;
+    if answered && hold_back_yo_line(pane, ai, trigger) {
+        // Tell above the prompt, as an answer is drawn: text on the input row
+        // would be unknown to the shell. The queue is written after the redraw.
+        clear_for_answer(&pane.grid, ai);
+        ai.repaint_epoch = Some(epoch);
+        ai.wait_until = Some(now + REPAINT_WAIT);
+        let notice = "\r\x1b[2KQueued input was discarded: press Enter to run or ask what is on the prompt.\r\n";
+        show_answer(pane, ai, notice.into());
+        return;
+    }
     if let Some(outcome) = ai.result.take() {
         ai.session = Some(outcome.session);
         let mut bytes = Vec::new();
@@ -253,7 +357,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 }
             }
             if ai.repaint_epoch.is_some() {
-                finish_repaint_wait(pane, ai, ready, epoch, alt, Instant::now());
+                finish_repaint_wait(pane, ai, s.config.ai.trigger(), ready, epoch, alt, Instant::now());
                 continue;
             }
             if ai.awaiting && !ai.busy && ready && epoch != ai.prompt_epoch && !alt {
@@ -497,7 +601,7 @@ mod tests {
             (g.prompt_ready(), g.prompt_epoch, g.alt_active)
         };
         if ai.repaint_epoch.is_some() {
-            finish_repaint_wait(pane, ai, ready, epoch, alt, now);
+            finish_repaint_wait(pane, ai, "yo", ready, epoch, alt, now);
         } else if ai.busy {
             draw_answer_or_status(pane, ai, ready, epoch, now);
         }
@@ -575,7 +679,7 @@ mod tests {
         ai.enqueue(b"ls\r");
         let seen = shell.pane.grid.lock().prompt_epoch;
         shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
-        finish_repaint_wait(&shell.pane, &mut ai, false, seen, false, start + REPAINT_WAIT);
+        finish_repaint_wait(&shell.pane, &mut ai, "yo", false, seen, false, start + REPAINT_WAIT);
         assert!(shell.pane.grid.lock().prompt_ready(), "the new prompt's mark was dropped");
         advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
         assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
@@ -804,5 +908,226 @@ mod tests {
             let typed = [&top[..], &["P> yo question"]].concat();
             assert_eq!(shown, [&typed[..], &["TOP", "ANSWER1"], &drawn].concat());
         }
+    }
+
+    /// Lets the request loop run, with the shell redrawing its prompt each time
+    /// it is asked to, until the queue is written. Returns the bytes sent and
+    /// whether the screen told of discarded input.
+    fn sent_after_answer(init: &str, trigger: &str, suggestion: Option<&str>, queue: &[u8]) -> (Vec<u8>, bool) {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, false);
+        shell.pane.grid.lock().feed_local(init);
+        if let Some(outcome) = &mut ai.result {
+            outcome.command = suggestion.map(|command| (command.into(), false));
+        }
+        ai.enqueue(queue);
+        let start = Instant::now();
+        advance(&shell.pane, &mut ai, start);
+        let mut told = false;
+        for _ in 0..3 {
+            if !ai.busy {
+                break;
+            }
+            shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+            let (ready, epoch) = {
+                let g = shell.pane.grid.lock();
+                (g.prompt_ready(), g.prompt_epoch)
+            };
+            finish_repaint_wait(&shell.pane, &mut ai, trigger, ready, epoch, false, start);
+            told |= screen(&shell.pane.grid.lock()).iter().any(|row| row.starts_with("Queued input was discarded"));
+        }
+        assert!(!ai.busy, "the pane hangs: {queue:?}");
+        let mut heard = shell.heard();
+        assert!(heard.ends_with(b"Z\n"), "the test's own end mark");
+        heard.truncate(heard.len() - 2);
+        (heard, told)
+    }
+
+    const DIRECT: &str = "\x1b]778;init;direct\x07";
+    const MEDIATED: &str = "\x1b]778;init\x07";
+
+    #[test]
+    fn a_queued_yo_line_that_the_shell_would_run_is_not_entered() {
+        // (the shell's report, queued, sent after it, told of discarded input)
+        let cases: &[(&str, &[u8], &[u8], bool)] = &[
+            (DIRECT, b"yo b\r", b"yo b", false),
+            (DIRECT, b"ls\ryo b\rpwd\r", b"ls\ryo b", true),
+            (MEDIATED, b" yo b\r", b" yo b", false),
+            // Lines that cannot be read from the bytes.
+            (DIRECT, b"yi\x7fo b\r", b"yi\x7fo b", false),
+            (DIRECT, b"\x1b[200~yo b\x1b[201~\r", b"\x1b[200~yo b\x1b[201~", false),
+            (DIRECT, b"\x1b[200~ls\ryo b\x1b[201~\rpwd\r", b"\x1b[200~ls\ryo b\x1b[201~", true),
+            (MEDIATED, b"yi\x7fo b\r", b"yi\x7fo b\r", false),
+            // Every Enter.
+            (DIRECT, b"yo b\n", b"yo b", false),
+            (DIRECT, b"yo b\x1b\r", b"yo b", false),
+            (DIRECT, b"yo b\x1b[13u", b"yo b", false),
+            (DIRECT, b"yo b\x1b[13;2u", b"yo b", false),
+            (DIRECT, b"yo b\x1b[57414;5u", b"yo b", false),
+            (DIRECT, b"yo b\x1b[27;5;13~", b"yo b", false),
+            (DIRECT, b"yo b\x1bOM", b"yo b", false),
+            // Bash 5 binds its hook to `\r` alone.
+            (MEDIATED, b"yo b\n", b"yo b", false),
+            // Lines that are not Litty's.
+            (DIRECT, b"ls\r", b"ls\r", false),
+            (DIRECT, b"yosemite\recho yo\r", b"yosemite\recho yo\r", false),
+            (MEDIATED, b"yo b\rpwd\r", b"yo b\rpwd\r", false),
+            // No shell integration: nothing would intercept the user's Enter.
+            ("", b"yo b\r", b"yo b\r", false),
+        ];
+        for &(init, queue, expected, told) in cases {
+            let (sent, notice) = sent_after_answer(init, "yo", None, queue);
+            let chords = if told { 2 } else { 1 };
+            assert_eq!(sent, [&CHORD.repeat(chords), expected].concat(), "{init:?} {:?}", String::from_utf8_lossy(queue));
+            assert_eq!(notice, told, "{:?}", String::from_utf8_lossy(queue));
+        }
+    }
+
+    #[test]
+    fn a_queued_query_too_long_for_the_shells_report_is_not_entered() {
+        for (length, held) in [(4096, false), (4097, true)] {
+            let queue = format!("yo {}\r", "x".repeat(length));
+            let sent = (queue.len() - 1, false);
+            assert_eq!(entered_yo_line("", queue.as_bytes(), "yo", false), held.then_some(sent), "{length}");
+        }
+    }
+
+    #[test]
+    fn a_queued_line_is_read_with_the_trigger_and_the_suggestion_before_it() {
+        assert_eq!(sent_after_answer(DIRECT, "ai", None, b"ai b\r").0, [CHORD, b"ai b"].concat());
+        assert_eq!(sent_after_answer(DIRECT, "ai", None, b"yo b\r").0, [CHORD, b"yo b\r"].concat());
+        assert_eq!(sent_after_answer(DIRECT, "", None, b"yo\x7f\r").0, [CHORD, b"yo\x7f\r"].concat());
+        for (suggestion, queue, entered) in [("echo hi", &b"\r"[..], true), ("yo b", b"\r", false), ("yo", b" b\r", false)] {
+            let (sent, _) = sent_after_answer(DIRECT, "yo", Some(suggestion), queue);
+            let typed = &queue[..queue.len() - usize::from(!entered)];
+            assert_eq!(sent, [CHORD, b"\x05\x15", suggestion.as_bytes(), typed].concat(), "{suggestion}");
+        }
+    }
+
+    #[test]
+    fn a_queued_yo_line_is_not_glued_to_the_suggestion() {
+        for init in [DIRECT, MEDIATED] {
+            for queue in [&b"yo why\r"[..], b"yo why\rpwd\r"] {
+                let (sent, told) = sent_after_answer(init, "yo", Some("ls -la"), queue);
+                let shown = String::from_utf8_lossy(queue);
+                assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls -la"].concat(), "{init:?} {shown:?}");
+                assert!(told, "{init:?} {shown:?}");
+            }
+            assert_eq!(sent_after_answer(init, "yo", Some("ls"), b" -h\r").0, [CHORD, b"\x05\x15ls -h\r"].concat(), "{init:?}");
+        }
+        let (sent, told) = sent_after_answer(DIRECT, "yo", Some("ls"), b"\ryo b\rpwd\r");
+        assert_eq!(sent, [CHORD, CHORD, b"\x05\x15ls\ryo b"].concat());
+        assert!(told);
+    }
+
+    /// The same against the real shells that Litty drops the line for: the
+    /// queued line is on the prompt, not run, and the user's Enter takes it.
+    fn queued_yo_line_is_not_run(shell: &str, program: &str, args: &[&str], home: &std::path::Path, env: &[(&str, &str)]) {
+        let pty = Pty::spawn_program(program, args, env, (200, 24), (8, 16)).expect("spawn the shell");
+        let pane = Pane::new(1, Arc::new(Mutex::new(Grid::new(200, 24))), pty);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
+        let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
+            // Bounds a stalled shell; the grid and the files decide.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(&pane.grid.lock()) {
+                assert!(Instant::now() < deadline, "{shell}: no {what}; screen: {:#?}", screen(&pane.grid.lock()));
+                let _ = rx.recv_timeout(Duration::from_millis(20));
+            }
+        };
+        wait_for("first prompt", &|g| g.ai.available && g.prompt_ready());
+        assert!(pane.grid.lock().ai.direct, "{shell}");
+
+        let (ran, done) = (home.join("RAN"), home.join("DONE"));
+        let line = format!("yo b; touch {}", ran.display());
+        for behind in ["", "pwd\r"] {
+            let mut ai = ai::PaneState::default();
+            ai.busy = true;
+            ai.result = Some(ai::Outcome { session: ai::Session::default(), command: None, text: "ANSWER".into(), error: false, literal: false });
+            ai.enqueue(format!("{line}\r{behind}").as_bytes());
+            ai.prompt_epoch = pane.grid.lock().prompt_epoch;
+            clear_for_answer(&pane.grid, &mut ai);
+            let epoch = ai.prompt_epoch;
+            draw_answer_or_status(&pane, &mut ai, true, epoch, Instant::now());
+            while ai.busy {
+                let asked = ai.repaint_epoch.expect("a wait for the repaint");
+                wait_for("repainted prompt", &|g| g.prompt_ready() && g.prompt_epoch != asked);
+                let epoch = pane.grid.lock().prompt_epoch;
+                finish_repaint_wait(&pane, &mut ai, "yo", true, epoch, false, Instant::now());
+            }
+            wait_for("the queued line", &|g| screen(g).iter().any(|row| row.ends_with(&line)));
+            // Until the shell is quiet: a line that was entered has run then, and
+            // the abort key below cannot interrupt it.
+            while rx.recv_timeout(Duration::from_millis(500)).is_ok() {}
+            assert!(!ran.exists(), "{shell}: the queued line ran (behind: {behind:?})");
+            // As the user's Enter does.
+            let decision = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), false, "yo");
+            let epoch = pane.grid.lock().prompt_epoch;
+            pane.pty.write(ai::abort_keys::abort_line(false)).expect("throw the line away");
+            wait_for("new prompt", &|g| g.prompt_ready() && g.prompt_epoch != epoch);
+            // Whatever the shell was sent before has run by now.
+            pane.pty.write(format!("touch {}\r", done.display()).as_bytes()).expect("type a command");
+            wait_for("the next command", &|_| done.exists());
+            assert!(!ran.exists(), "{shell}: the queued line ran (behind: {behind:?})");
+            let intercept = decision.intercept.unwrap_or_else(|| panic!("{shell}: not intercepted: {:?}", decision.input));
+            assert_eq!(intercept.query, line["yo ".len()..], "{shell}");
+            assert!(intercept.direct, "{shell}");
+            std::fs::remove_file(&done).expect("remove marker");
+            wait_for("its prompt", &|g| g.prompt_ready() && screen(g).last().is_some_and(|row| row.ends_with('>')));
+        }
+    }
+
+    fn temp_home(name: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("litty-ai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create home");
+        home
+    }
+
+    #[test]
+    fn a_queued_yo_line_is_not_run_by_bash_3() {
+        let version = installed("bash").and_then(|bash| std::process::Command::new(bash).arg("--version").output().ok());
+        if !version.is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains("version 3.")) {
+            eprintln!("bash 3: skipped (not installed)");
+            return;
+        }
+        let bash = installed("bash").expect("bash");
+        let home = temp_home("bash3");
+        std::fs::write(home.join("litty.bash"), include_str!("../shell/litty.bash")).expect("write litty.bash");
+        std::fs::write(home.join("rc"), "PS1='P> '\nsource \"$HOME/litty.bash\"\n").expect("write rc");
+        let (own, rc) = (home.to_str().expect("utf-8").to_owned(), home.join("rc").to_str().expect("utf-8").to_owned());
+        let args = ["bash", "--noprofile", "--rcfile", rc.as_str(), "-i"];
+        queued_yo_line_is_not_run("bash 3", bash.to_str().expect("utf-8"), &args, &home, &[("HOME", &own), ("TERM", "xterm-256color")]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_queued_yo_line_is_not_run_by_nushell() {
+        let Some(nu) = installed("nu") else {
+            eprintln!("nu: skipped (not installed)");
+            return;
+        };
+        let home = temp_home("nu-queue");
+        let autoload = home.join("data/nushell/vendor/autoload");
+        let config = home.join("config/nushell");
+        std::fs::create_dir_all(&autoload).expect("create autoload dir");
+        std::fs::create_dir_all(&config).expect("create config dir");
+        std::fs::write(autoload.join("litty.nu"), include_str!("../shell/litty.nu")).expect("write litty.nu");
+        std::fs::write(config.join("env.nu"), "").expect("write env.nu");
+        // No indicator: up to nushell 0.110 the input mark comes before it, so
+        // that Litty would read it as part of the line.
+        std::fs::write(config.join("config.nu"), "$env.config.show_banner = false\n$env.PROMPT_COMMAND = {|| \"P> \" }\n$env.PROMPT_INDICATOR = \"\"\n$env.PROMPT_COMMAND_RIGHT = {|| \"\" }\n").expect("write config.nu");
+        let dir = |name: &str| home.join(name).to_str().expect("utf-8 temp dir").to_owned();
+        let (data, configs, cache, own) = (dir("data"), dir("config"), dir("cache"), dir(""));
+        let env = [
+            ("HOME", own.as_str()),
+            ("XDG_CONFIG_HOME", configs.as_str()),
+            ("XDG_DATA_HOME", data.as_str()),
+            ("XDG_DATA_DIRS", data.as_str()),
+            ("XDG_CACHE_HOME", cache.as_str()),
+            ("TERM", "xterm-256color"),
+        ];
+        queued_yo_line_is_not_run("nushell", nu.to_str().expect("utf-8"), &["nu"], &home, &env);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

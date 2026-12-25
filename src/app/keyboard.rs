@@ -367,35 +367,40 @@ fn shortcut_key<'a>(
 
 /// An Enter at a prompt that the AI bridge takes over.
 #[derive(Debug, PartialEq, Eq)]
-struct Intercept {
-    query: String,
+pub(super) struct Intercept {
+    pub(super) query: String,
     /// The shell never sees the text: the buffer is cleared and an empty line submitted.
-    direct: bool,
+    pub(super) direct: bool,
 }
 
-struct EnterDecision {
-    input: String,
-    epoch: u64,
-    intercept: Option<Intercept>,
+pub(super) struct EnterDecision {
+    pub(super) input: String,
+    pub(super) epoch: u64,
+    pub(super) intercept: Option<Intercept>,
 }
 
 /// Longest query that may still travel through the shell's own line editor.
 const MAX_SHELL_MEDIATED_QUERY: usize = 4096;
 
+/// Whether Litty throws a `yo` line away itself instead of leaving it to the
+/// shell's Enter binding: the shell has none, a blank in front keeps the line
+/// from it, or the query is longer than the shell's report may be.
+pub(super) fn litty_drops_line(shell_direct: bool, line: &str, query: &str) -> bool {
+    shell_direct || line.starts_with(char::is_whitespace) || query.len() > MAX_SHELL_MEDIATED_QUERY
+}
+
 /// Inspect the prompt and update the grid's AI state in one critical section, so
 /// the request, the epoch and the input always describe the same prompt. Taking
 /// `&mut Grid` makes that the only way to call it; the caller drops the lock
 /// before touching UI state, history or the PTY.
-fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
+pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
     let query = (g.prompt_ready() && g.ai.available)
         .then(|| ai::query(&input, trigger))
         .flatten();
     let intercept = query.map(|query| {
-        let direct = g.ai.direct
-            || input.starts_with(char::is_whitespace)
-            || query.len() > MAX_SHELL_MEDIATED_QUERY;
+        let direct = litty_drops_line(g.ai.direct, &input, query);
         g.ai.track = false;
         g.ai.line_dropped = direct;
         if direct {

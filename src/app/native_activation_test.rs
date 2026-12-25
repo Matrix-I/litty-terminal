@@ -180,14 +180,14 @@ impl EventHandler<AppEvent> for Lifecycle {
     fn about_to_wait(&mut self, _: &LoopCtx) {}
 }
 
-/// The box of config problems through the app's own entry points: a real
-/// window, its frames, key events and reloads.
 /// A cleared screen with `line` typed at the prompt of a shell that reported
 /// `init`.
 fn yo_line(init: &str, line: &str) -> String {
     format!("\x1b[2J\x1b[H\x1b]778;{init}\x07\x1b]133;A\x07P> \x1b]133;B\x07{line}")
 }
 
+/// The box of config problems through the app's own entry points: a real
+/// window, its frames, key events and reloads.
 struct ConfigBox {
     app: App,
     home: PathBuf,

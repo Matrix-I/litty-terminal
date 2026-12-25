@@ -1216,13 +1216,25 @@ Found in the fixes and reviews of 2026-12-24:
   not wait, and the next Enter can run the line. Returns that are still not
   intercepted: Ctrl+M, Ctrl+J, a `text:` binding with `\r`, and an unbracketed
   paste that ends in a newline.
-- [ ] **RV-153** (Medium, S, run) — a second `yo ...` line typed with Enter
-  while the AI works is queued as input and later written to the shell as it is
-  (`src/app/ai_bridge.rs`, where the queue is written). Litty does not take that
-  Enter over, so no request starts and the question is lost. Bash 3.2 and
-  nushell also parse the line as shell syntax: of `yo why; touch Q` they run
-  `touch Q`. zsh keeps the line in its editor and runs nothing. Bash 5 and fish
-  were not tried. Older than `fix/ai-prompt-wait`.
+- [x] **RV-153** (Medium, S, run) — a second `yo ...` line typed with Enter
+  while the AI works is queued as input and was written to the shell as it was.
+  No request started, and Bash 3.2 and nushell parsed the line as shell syntax:
+  of `yo why; touch Q` they ran `touch Q`, as did Bash 5 with a newline for the
+  Enter. Fixed 2026-12-25 (`fix/ai-prompt-wait`): such a line is put on the
+  prompt without its Enter and what follows it is discarded with a notice, so
+  that the user's Enter is intercepted. Where Litty drops `yo` lines itself, a
+  queued line that cannot be read from its bytes (editing keys, a paste) loses
+  its Enter too. Behind a suggestion a queued `yo` line is discarded whole.
+  Left: Ctrl+O (Bash `operate-and-get-next`) enters a line and is not counted
+  as an Enter; in zsh, Bash 5 and fish a queued `yo` line entered with
+  a carriage return is not run, but its question is still lost without a
+  notice. On those shells an unreadable line is written as before, so a pasted
+  line that starts with a space runs as a command. Ctrl+J or Ctrl+M encoded as
+  a letter (Kitty, modifyOtherKeys) is not counted as an Enter.
+- [ ] **RV-154** (High, S-M, run) — in nushell 0.101.0 and 0.110.0 with a
+  prompt indicator such as `> `, Litty reads the indicator as a part of the
+  line, so no typed `yo` Enter is intercepted and nushell runs the line.
+  0.118.0 is not affected.
 
 ## 13. Improvements
 
