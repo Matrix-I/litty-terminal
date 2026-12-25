@@ -381,9 +381,13 @@ impl Grid {
     /// ED 3 (`CSI 3 J`): drop the scrollback and keep the screen.
     pub(super) fn erase_scrollback(&mut self) {
         self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
-        // Without scrollback no image can be in it.
+        // Without scrollback no image can be in it, and no cell to lose.
         if self.history > 0 {
             self.graphics.prune(self.lines_pushed);
+            // Not worth reading the rows for. The next search reads all rows
+            // left, whatever `extras_scan_debt` says: none is older than the
+            // last one's.
+            self.extras_dirty = true;
         }
         self.history = 0;
         self.display_offset = 0;

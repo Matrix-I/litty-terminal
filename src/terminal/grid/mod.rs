@@ -210,6 +210,9 @@ pub struct Grid {
     /// since, and `lines_pushed` at that scan (see `reclaim_extra_slot`).
     extras_scan_debt: usize,
     extras_scanned_at: usize,
+    /// `lines_pushed` at the last scan, full or not: the next one reads the
+    /// rows on screen then and all newer ones.
+    extras_searched_at: usize,
     /// `lines_pushed` when the unused pages of the ring were last given back:
     /// only rows pushed since then can hold more of them. 0 after a resize.
     pages_released_at: usize,
@@ -328,6 +331,7 @@ impl Grid {
             extras_since: [0; 256],
             extras_scan_debt: 0,
             extras_scanned_at: 0,
+            extras_searched_at: 0,
             pages_released_at: 0,
             #[cfg(test)]
             page_releases: 0,

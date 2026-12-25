@@ -235,13 +235,15 @@ impl Grid {
         }
     }
 
-    /// Look for unused slots, first among the extras made since the lines now
-    /// on screen were pushed: older rows cannot use those. The rest of the
-    /// scrollback is only read once the new extras asked for and the lines
-    /// pushed since the last time make up for it.
+    /// Look for unused slots, first among the extras made since the lines on
+    /// screen at the last search were pushed: older rows cannot use those, and
+    /// a clear or the end of the alternate screen may have dropped them all
+    /// since. The rest of the scrollback is only read once the new extras asked
+    /// for and the lines pushed since the last time make up for it.
     fn reclaim_extra_slot(&mut self) -> Option<usize> {
-        let recent = self.lines_pushed.saturating_sub(self.rows);
+        let recent = self.extras_searched_at.saturating_sub(self.rows);
         if recent > self.first_line() {
+            self.extras_searched_at = self.lines_pushed;
             if let Some(slot) = self.scan_extras(recent) {
                 return Some(slot);
             }
@@ -300,6 +302,7 @@ impl Grid {
         }
         self.extras_scan_debt = self.history.saturating_sub(self.rows) * self.cols;
         self.extras_scanned_at = self.lines_pushed;
+        self.extras_searched_at = self.lines_pushed;
         let free = self.scan_extras(self.first_line());
         self.extras_dirty = false;
         self.extras_full = free.is_none();
