@@ -27,6 +27,8 @@ pub(super) struct TornTab {
     /// Font size that window was zoomed to; `None` follows the config, which
     /// may have changed since that window read it.
     pub(super) zoom_pt: Option<f32>,
+    /// Secure Keyboard Entry of that window, which the new one starts with.
+    pub(super) secure_input: bool,
     /// Where to put the new window; `None` where the platform gives no window positions.
     pub(super) position: Option<LogicalPosition<f64>>,
 }
@@ -218,6 +220,7 @@ fn detach_held_tab(s: &mut State) -> bool {
         from: s.window.id(),
         index,
         size: size.to_logical(scale),
+        secure_input: s.secure_input,
         zoom_pt: (s.font_pt != s.config.font_size).then_some(s.font_pt),
         position,
     });

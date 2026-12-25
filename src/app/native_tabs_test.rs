@@ -13,6 +13,8 @@ impl ConfigBox {
         self.assert_leaving_a_zoomed_split_resizes_its_pane(ctx);
         self.assert_a_torn_off_tab_leaves_the_find_box_behind(ctx);
         self.assert_a_failed_open_is_shown_in_the_window(ctx);
+        // Closes the last window.
+        self.assert_a_torn_off_tab_keeps_secure_keyboard_entry(ctx);
     }
 
     /// Run `action` in window 0; a pane it opens runs `program`.
@@ -141,6 +143,75 @@ impl ConfigBox {
             if self.app.windows[0].tabs[0].zoomed_pane_id.is_some() {
                 self.act(ctx, Action::ToggleSplitZoom);
             }
+        }
+    }
+
+    /// Window `at` gets the focus from the window that has it, as AppKit reports it.
+    fn focus(&mut self, ctx: &LoopCtx, at: usize) {
+        for i in (0..self.app.windows.len()).filter(|&i| i != at) {
+            if self.app.windows[i].focused { self.send_focus(ctx, i, false); }
+        }
+        self.send_focus(ctx, at, true);
+    }
+
+    fn send_focus(&mut self, ctx: &LoopCtx, at: usize, focused: bool) {
+        let id = self.app.windows[at].window.id();
+        self.app.window_event(ctx, id, WindowEvent::Focused(focused));
+    }
+
+    /// Whether Secure Keyboard Entry is held, and whether the menu shows it checked.
+    fn secure() -> (bool, bool) {
+        (platform::macos::secure_input_held_for_test(), platform::macos::secure_input_checked_for_test())
+    }
+
+    fn assert_a_torn_off_tab_keeps_secure_keyboard_entry(&mut self, ctx: &LoopCtx) {
+        self.start_over();
+        self.focus(ctx, 0);
+        assert_eq!(Self::secure(), (false, false));
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        self.open_second_tab(ctx);
+        self.act(ctx, Action::ToggleSecureInput);
+        assert_eq!(Self::secure(), (true, true));
+
+        let bar = self.drag_second_tab_out(ctx);
+        assert_eq!(self.app.windows.len(), 2, "no tab was torn off");
+        assert!(self.app.windows[1].secure_input, "the new window lost Secure Keyboard Entry");
+        assert!(self.app.windows[0].secure_input);
+        let platform::gui::WindowInner::Native(window) = &self.app.windows[1].window.0;
+        let title = window.title_for_test();
+        assert!(title.starts_with("🔒 "), "no lock in the title {title:?}");
+        self.focus(ctx, 1);
+        assert_eq!(Self::secure(), (true, true));
+
+        // Dragged back: its window closes, and the other one gets the focus.
+        self.send(ctx, WindowEvent::CursorMoved(bar));
+        assert_eq!(self.app.windows.len(), 1, "the tab did not come back");
+        self.release(ctx);
+        assert_eq!(Self::secure(), (false, false), "held for a window that is gone");
+        self.focus(ctx, 0);
+        assert_eq!(Self::secure(), (true, true));
+
+        // Each window has its own from then on.
+        self.tear_off_second_tab(ctx);
+        self.focus(ctx, 1);
+        let waker = self.app.waker.clone();
+        run_action(&mut self.app.windows[1], Action::ToggleSecureInput, &waker);
+        assert_eq!(Self::secure(), (false, false));
+        self.focus(ctx, 0);
+        assert_eq!(Self::secure(), (true, true));
+        self.focus(ctx, 1);
+        assert_eq!(Self::secure(), (false, false));
+        self.focus(ctx, 0);
+        // Another app comes to the front.
+        self.send_focus(ctx, 0, false);
+        assert!(!Self::secure().0, "held while Litty is in the background");
+        self.focus(ctx, 0);
+
+        for left in [1, 0] {
+            self.app.windows[0].requests.close = true;
+            self.app.process_window_requests(ctx);
+            assert_eq!(self.app.windows.len(), left);
+            assert_eq!(Self::secure(), (false, false), "{left} windows left");
         }
     }
 

@@ -138,6 +138,8 @@ fn build_window(
 
     let adopted = adopt.take();
     let is_adopted = adopted.is_some();
+    // Held once the window reports the focus, as in any other window.
+    let secure_input = adopted.as_ref().is_some_and(|torn| torn.secure_input);
     let (mut tab, ai) = match adopted {
         Some(torn) => (torn.tab, torn.ai.into_iter().collect()),
         None => {
@@ -194,7 +196,7 @@ fn build_window(
             last_mouse_report: None,
         },
         last_notification: None,
-        secure_input: false,
+        secure_input,
         config: cfg,
         color_scheme_dark: dark,
         config_mtime,
@@ -239,6 +241,10 @@ fn build_window(
     if is_adopted {
         // The adopted panes were sized for the old window.
         sync_size(&mut state);
+        // Its title changes no more, so nothing else would give it to the
+        // window, with the lock of Secure Keyboard Entry.
+        state.tab_titles.clear();
+        refresh_tab_titles(&mut state);
     }
     Ok(state)
 }

@@ -153,6 +153,8 @@ impl Drop for State {
         platform::cleanup_window(&self.window);
         if self.secure_input && self.focused {
             platform::set_secure_input(false);
+            // The window focused next checks the menu item again if it has it.
+            platform::set_secure_input_menu_state(false);
         }
     }
 }

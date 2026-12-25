@@ -186,6 +186,15 @@ pub fn install_menu() {
     }
 }
 
+/// Whether the "Secure Keyboard Entry" menu item is checked.
+#[cfg(test)]
+pub(crate) fn secure_input_checked_for_test() -> bool {
+    let item = SECURE_ITEM.load(Ordering::Relaxed);
+    assert!(!item.is_null(), "no menu");
+    // SAFETY: the item lives as long as the menu, i.e. the process.
+    unsafe { msg_send!(item, c"state"; -> isize) != 0 }
+}
+
 /// Show or clear the check mark of the "Secure Keyboard Entry" menu item.
 pub fn set_secure_input_menu_state(on: bool) {
     let item = SECURE_ITEM.load(Ordering::Relaxed);

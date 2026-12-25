@@ -645,6 +645,15 @@ impl NativeWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn title_for_test(&self) -> String {
+        // SAFETY: self.inner holds a live NSWindow, messaged on the main thread; its title is a live NSString.
+        unsafe {
+            let title = msg_send!(self.inner.ns_window, c"title"; -> Id);
+            std::ffi::CStr::from_ptr(msg_send!(title, c"UTF8String"; -> *const std::ffi::c_char)).to_string_lossy().into_owned()
+        }
+    }
+
     pub fn restore_and_focus(&self) {
         crate::platform::macos::app::restore_and_focus(self.inner.ns_window);
     }
