@@ -1,18 +1,77 @@
 //! Remove this instance's activation endpoint when SIGTERM, SIGHUP or SIGINT
 //! ends the process (ISSUE-046); the process still dies of the signal.
 //! Crashes and SIGKILL leave a tombstone that the next start prunes.
+//!
+//! Also ends child processes that must not outlive this one, on these signals and on
+//! every regular exit: none of them runs the destructors of other threads.
 
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 static SOCKET: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
 static DIR: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
 /// Forked children (before exec) must not remove the parent's endpoint.
 static OWNER: AtomicI32 = AtomicI32::new(0);
+
+/// PIDs of the children to end, 0 where free. More at a time than this are not covered.
+static CHILDREN: [AtomicI32; 64] = [const { AtomicI32::new(0) }; 64];
+static CHILDREN_OWNER: AtomicI32 = AtomicI32::new(0);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Holds a child's slot; drop it as soon as the child was waited for, since its PID
+/// can then name another process.
+#[derive(Debug)]
+pub(crate) struct KillOnExit(Option<&'static AtomicI32>);
+
+/// End `child` with this process, unless that crashes or gets a SIGKILL.
+pub(crate) fn kill_on_exit(child: &std::process::Child) -> KillOnExit {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: plain FFI; the handler is a function without captured state.
+        unsafe {
+            CHILDREN_OWNER.store(libc::getpid(), Ordering::SeqCst);
+            libc::atexit(kill_children);
+        }
+        // Without the signal handler a regular exit is still covered.
+        let _ = install();
+    });
+    let pid = child.id() as libc::pid_t;
+    let slot = CHILDREN.iter().find(|s| s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+    // Started while the process was already ending.
+    if EXITING.load(Ordering::SeqCst) {
+        kill_children();
+    }
+    KillOnExit(slot)
+}
+
+impl Drop for KillOnExit {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Async-signal-safe only: atomics, getpid, kill.
+extern "C" fn kill_children() {
+    EXITING.store(true, Ordering::SeqCst);
+    // SAFETY: plain FFI; a slot is freed as soon as its child was waited for.
+    unsafe {
+        if libc::getpid() != CHILDREN_OWNER.load(Ordering::SeqCst) {
+            return;
+        }
+        for slot in &CHILDREN {
+            let pid = slot.swap(0, Ordering::SeqCst);
+            if pid > 0 {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 /// Tests that register in this process share the one slot above.
 #[cfg(test)]
@@ -89,8 +148,9 @@ fn install() -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// Async-signal-safe only: atomics, getpid, unlink, rmdir, signal, raise.
+/// Async-signal-safe only: atomics, getpid, kill, unlink, rmdir, signal, raise.
 extern "C" fn on_signal(sig: libc::c_int) {
+    kill_children();
     unsafe {
         if libc::getpid() == OWNER.load(Ordering::SeqCst) {
             let socket = SOCKET.swap(std::ptr::null_mut(), Ordering::SeqCst);

@@ -116,6 +116,88 @@ fn schemas(s: Style) -> Vec<J> {
         })
         .collect()
 }
+/// How a model of the Messages API is told how much to think.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Thinking {
+    /// A number of tokens (`enabled`), and none unless asked for. Claude before 4.6, and
+    /// other models behind a compatible endpoint.
+    Budget,
+    /// `adaptive` with an effort, and none unless asked for.
+    Adaptive,
+    /// `adaptive` with an effort, also when nothing is asked for. Most of these models
+    /// refuse to turn it off, so that the lowest effort stands for "off".
+    Always,
+}
+/// The form that `model` documents. A Claude name without a version is taken for a current one.
+fn thinking_form(model: &str) -> Thinking {
+    let Some((_, name)) = model.split_once("claude") else {
+        return Thinking::Budget;
+    };
+    // `claude-sonnet-4-5-20250929`, `claude-3-5-haiku-latest`, `claude-opus-5`. A date is no version.
+    let number = |part: &str| part.parse::<u32>().ok().filter(|_| part.len() <= 2);
+    let mut parts = name.split(|c: char| !c.is_ascii_alphanumeric()).skip_while(|part| number(part).is_none());
+    let Some(major) = parts.next().and_then(number) else {
+        return Thinking::Always;
+    };
+    match (major, parts.next().and_then(number).unwrap_or(0)) {
+        (0..=3, _) | (4, 0..=5) => Thinking::Budget,
+        (4, _) => Thinking::Adaptive,
+        _ => Thinking::Always,
+    }
+}
+fn is_off(thinking: &str) -> bool {
+    ["off", "none"].contains(&thinking)
+}
+fn set_claude_thinking(req: &mut J, c: &Config) {
+    let form = thinking_form(&c.model);
+    let level = c.thinking.as_str();
+    if form == Thinking::Budget {
+        if !is_off(level) {
+            let budget = match level {
+                "minimal" | "low" => 1024usize,
+                "medium" => 2048,
+                "high" => 4096,
+                _ => 6144,
+            };
+            req.set("thinking", obj([("type", "enabled".into()), ("budget_tokens", budget.into())]));
+        }
+        return;
+    }
+    if is_off(level) && form == Thinking::Adaptive {
+        return;
+    }
+    // Thinking counts towards the limit.
+    req.set("max_tokens", 16_000usize.into());
+    if !is_off(level) {
+        req.set("thinking", obj([("type", "adaptive".into())]));
+    }
+    let effort = match level {
+        "off" | "none" | "minimal" => "low",
+        other => other,
+    };
+    req.set("output_config", obj([("effort", effort.into())]));
+}
+/// A request for a summary of `messages`: no tools, a short answer, and where the model
+/// can do without it no thinking, which could use up the limit.
+pub fn build_summary(c: &Config, system: &str, messages: &[J]) -> J {
+    match style(c) {
+        Style::Anthropic => {
+            let c = Config { thinking: "off".into(), ..c.clone() };
+            let mut req = build(&c, system, messages, false);
+            if thinking_form(&c.model) != Thinking::Always {
+                req.set("max_tokens", 2048usize.into());
+                req.set("thinking", obj([("type", "disabled".into())]));
+            }
+            req
+        }
+        Style::Responses => {
+            let mut req = build(c, system, messages, false);
+            req.set("max_output_tokens", 2048usize.into());
+            req
+        }
+        Style::Chat => build(c, system, messages, false),
+    }
+}
 pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
     let s = style(c);
     let mut req = obj([("model", c.model.clone().into()), ("stream", false.into())]);
@@ -145,24 +227,7 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
                 );
             }
             req.set("messages", J::Arr(history));
-            if !["off", "none"].contains(&c.thinking.as_str()) {
-                req.set(
-                    "thinking",
-                    obj([
-                        ("type", "enabled".into()),
-                        (
-                            "budget_tokens",
-                            match c.thinking.as_str() {
-                                "minimal" | "low" => 1024usize,
-                                "medium" => 2048,
-                                "high" => 4096,
-                                _ => 6144,
-                            }
-                            .into(),
-                        ),
-                    ]),
-                );
-            }
+            set_claude_thinking(&mut req, c);
         }
         Style::Responses => {
             req.set("instructions", system.into());
@@ -188,7 +253,12 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
                 }
             }
             req.set("messages", J::Arr(messages));
-            if let Some(effort) = reasoning(c) {
+            if c.provider == Provider::DeepSeek && is_off(&c.thinking) {
+                // On unless told otherwise.
+                req.set("thinking", obj([("type", "disabled".into())]));
+            } else if c.provider == Provider::Kimi && !c.model.contains("k2") {
+                req.set("reasoning_effort", kimi_effort(&c.thinking).into());
+            } else if let Some(effort) = reasoning(c) {
                 match c.provider {
                     Provider::OpenRouter => req.set("reasoning", obj([("effort", effort.into())])),
                     Provider::DeepSeek | Provider::Kimi | Provider::Zai => {
@@ -228,7 +298,7 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
     req
 }
 fn reasoning(c: &Config) -> Option<&str> {
-    let off = ["off", "none"].contains(&c.thinking.as_str());
+    let off = is_off(&c.thinking);
     if c.provider == Provider::OpenAi && c.model.starts_with("gpt-5.2") {
         return Some(match c.thinking.as_str() {
             "off" | "none" => "none",
@@ -237,13 +307,24 @@ fn reasoning(c: &Config) -> Option<&str> {
             other => other,
         });
     }
-    if off {
+    if off && c.provider == Provider::OpenRouter && c.model.contains("claude") && thinking_form(&c.model) == Thinking::Always {
+        Some("low")
+    } else if off {
         None
     } else {
         Some(match c.thinking.as_str() {
             "max" => "high",
             other => other,
         })
+    }
+}
+/// Kimi K3 and later always think, at the highest effort unless told otherwise. They
+/// take an effort instead of `thinking`, and not all of them take "medium".
+fn kimi_effort(thinking: &str) -> &'static str {
+    match thinking {
+        "medium" | "high" => "high",
+        "max" => "max",
+        _ => "low",
     }
 }
 fn mark_cache(message: &mut J) {
@@ -388,12 +469,22 @@ pub fn redact_replay(s: Style, replay: &mut [J]) -> usize {
     for item in replay {
         match s {
             Style::Anthropic => {
-                for block in members(item, "content") {
-                    hits += match block.text("type") {
-                        "text" => member(block, "text").map_or(0, redact_strings),
-                        "tool_use" => member(block, "input").map_or(0, redact_strings),
-                        _ => 0,
-                    };
+                if let Some(J::Arr(blocks)) = member(item, "content") {
+                    let mut is_changed = false;
+                    blocks.retain_mut(|block| {
+                        // Tied to the text before it: Claude refuses it behind a changed one.
+                        if is_changed && is_thinking(block) {
+                            return false;
+                        }
+                        let removed = match block.text("type") {
+                            "text" => member(block, "text").map_or(0, redact_strings),
+                            "tool_use" => member(block, "input").map_or(0, redact_strings),
+                            _ => 0,
+                        };
+                        is_changed |= removed > 0;
+                        hits += removed;
+                        true
+                    });
                 }
             }
             Style::Responses => match item.text("type") {
@@ -422,6 +513,38 @@ pub fn redact_replay(s: Style, replay: &mut [J]) -> usize {
         }
     }
     hits
+}
+fn is_thinking(block: &J) -> bool {
+    ["thinking", "redacted_thinking"].contains(&block.text("type"))
+}
+/// Whether `c`'s model can refuse its earlier thinking behind another system prompt,
+/// other tools or other messages. Current Claude models do; some other providers
+/// refuse a history that lacks it.
+pub fn ties_thinking(c: &Config) -> bool {
+    [Provider::Anthropic, Provider::OpenRouter].contains(&c.provider) && c.model.contains("claude")
+}
+/// The Messages API's answer to a thinking block that no longer fits what is before it.
+pub fn refuses_thinking(body: &str) -> bool {
+    body.contains("bound to a different conversation")
+}
+/// Removes the thinking from earlier replies, and returns whether there was any. The
+/// vendor allows to leave out all of it, but not some in the middle.
+pub fn drop_thinking(history: &mut [J]) -> bool {
+    let mut dropped = false;
+    for message in history {
+        if let Some(J::Arr(blocks)) = member(message, "content") {
+            let before = blocks.len();
+            blocks.retain(|block| !is_thinking(block));
+            dropped |= blocks.len() < before;
+        }
+        // OpenRouter's form.
+        if let J::Obj(fields) = message {
+            let before = fields.len();
+            fields.retain(|(key, _)| !["reasoning", "reasoning_details"].contains(&key.as_str()));
+            dropped |= fields.len() < before;
+        }
+    }
+    dropped
 }
 fn member<'a>(value: &'a mut J, key: &str) -> Option<&'a mut J> {
     let J::Obj(pairs) = value else { return None };
@@ -523,6 +646,59 @@ mod tests {
             assert_eq!(J::parse(&r.encode()).unwrap(), r);
             assert_eq!(r.get("tools").unwrap().array().len(), 4);
             assert!(!r.encode().contains("secret"));
+        }
+    }
+    #[test]
+    fn the_thinking_form_follows_the_model_name() {
+        for (form, models) in [
+            (Thinking::Budget, &["claude-sonnet-4-5-20250929", "claude-haiku-4-5", "claude-opus-4-20250514", "claude-3-5-haiku-latest", "claude-opus-4-1", "glm-4.7"][..]),
+            (Thinking::Adaptive, &["claude-sonnet-4-6", "claude-opus-4-8", "anthropic.claude-opus-4-7"]),
+            (Thinking::Always, &["claude-sonnet-5-6", "claude-opus-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-mythos-preview", "claude-next-10"]),
+        ] {
+            for model in models {
+                assert_eq!(thinking_form(model), form, "{model}");
+            }
+        }
+    }
+    #[test]
+    fn chat_providers_get_the_thinking_form_of_their_model() {
+        for (provider, model, thinking, expected) in [
+            // On unless told otherwise.
+            (Provider::DeepSeek, "deepseek-flash", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::DeepSeek, "deepseek-flash", "high", r#"{"thinking":{"type":"enabled"}}"#),
+            // Always on, at the highest effort unless told otherwise, and without `thinking`.
+            (Provider::Kimi, "kimi-k3.1-pro", "off", r#"{"reasoning_effort":"low"}"#),
+            (Provider::Kimi, "kimi-k3.1-pro", "medium", r#"{"reasoning_effort":"high"}"#),
+            (Provider::Kimi, "kimi-k3.1-pro", "max", r#"{"reasoning_effort":"max"}"#),
+            (Provider::Kimi, "kimi-k2.6", "off", "{}"),
+            (Provider::Kimi, "kimi-k2.6", "high", r#"{"thinking":{"type":"enabled"}}"#),
+            (Provider::OpenRouter, "anthropic/claude-sonnet-5.6", "off", r#"{"reasoning":{"effort":"low"}}"#),
+            (Provider::OpenRouter, "anthropic/claude-sonnet-4.5", "off", "{}"),
+            (Provider::OpenRouter, "qwen/qwen3", "high", r#"{"reasoning":{"effort":"high"}}"#),
+            (Provider::Zai, "glm-4.7", "off", "{}"),
+        ] {
+            let c = Config { model: model.into(), thinking: thinking.into(), ..c(provider) };
+            let J::Obj(fields) = build(&c, "system", &[message("user", "hi")], true) else { panic!("no object") };
+            let sent = fields.into_iter().filter(|(key, _)| ["thinking", "reasoning", "reasoning_effort"].contains(&key.as_str()));
+            assert_eq!(J::Obj(sent.collect()).encode(), expected, "{model}, {thinking}");
+        }
+    }
+    #[test]
+    fn thinking_is_dropped_in_both_wire_forms_and_nothing_else() {
+        for (message, expected) in [
+            (
+                r#"{"role":"assistant","content":[{"type":"thinking","signature":"s"},{"type":"redacted_thinking","data":"d"},{"type":"text","text":"a"}]}"#,
+                r#"{"role":"assistant","content":[{"type":"text","text":"a"}]}"#,
+            ),
+            (
+                r#"{"role":"assistant","content":"a","reasoning":"r","reasoning_details":[{"signature":"s"}]}"#,
+                r#"{"role":"assistant","content":"a"}"#,
+            ),
+        ] {
+            let mut history = [J::parse(message).unwrap()];
+            assert!(drop_thinking(&mut history));
+            assert_eq!(history[0], J::parse(expected).unwrap());
+            assert!(!drop_thinking(&mut history), "nothing is left to drop");
         }
     }
     #[test]

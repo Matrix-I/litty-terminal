@@ -13,7 +13,9 @@ ai-web-search = false
 
 Providers are `anthropic`, `openai`, `openrouter`, `deepseek`, `kimi`, `qwen`, `zai`, and `ollama`. OpenAI uses Responses by default; a full `ai-base-url` ending in `/chat/completions` selects Chat Completions. For Ollama, use `ai-provider = ollama` and `ai-model = <your installed model>`; no key is required. `ai-base-url` accepts an API root such as `http://localhost:11434/v1` or a complete endpoint. Custom models can set `ai-context-window` in tokens.
 
-Keys resolve from `ai-api-key`, the selected provider's environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `QWEN_API_KEY`, or `ZAI_API_KEY`), Yosh `~/.yoconf`, or the matching `~/.<provider>key` file. Explicit Litty provider/model/endpoint settings override Yosh fallback values. Configuration is read when a query starts. Thinking and web search are off by default; server web search is available through Anthropic and Responses endpoints.
+Without `ai-model`, Litty uses `claude-sonnet-5-6` (Anthropic), `gpt-5.2` (OpenAI), `anthropic/claude-sonnet-5.6` (OpenRouter), `deepseek-flash` (DeepSeek), `kimi-k3.1-pro` (Kimi), `qwen-plus` (Qwen), `glm-4.7` (Z.ai) and `qwen3` (Ollama). Vendors retire models: if `yo` answers with HTTP 404, set `ai-model` to a name from the vendor's list.
+
+Keys resolve from `ai-api-key`, the selected provider's environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `QWEN_API_KEY`, or `ZAI_API_KEY`), Yosh `~/.yoconf`, or the matching `~/.<provider>key` file. Explicit Litty provider/model/endpoint settings override Yosh fallback values. Configuration is read when a query starts. Thinking and web search are off by default; current Claude models (5 and later) and Kimi K3 always think, so `ai-thinking = off` asks them for the lowest effort instead. Server web search is available through Anthropic and Responses endpoints.
 
 Multi-step suggestions still require Enter for every command. Editing a pending suggestion continues the workflow with the command actually executed and its output. Empty Enter, Ctrl+C, or a new `yo` query cancels the previous chain. Model-requested scrollback and continuation output are sent to the configured provider; sessions and the last response stay in memory per pane. Local commands are `yo reset`, `yo show last response`, and `yo show documentation`.
 
@@ -95,7 +97,7 @@ Not covered, among others:
 
 More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, after a name in bold or backticks a type or another single word alone on its line, and anything in backticks (`` - `token`: string ``, `` - `secret`: `string` (required) ``), and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
-Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
+Network errors such as a failed name lookup, a timeout while connecting or a dropped connection are retried with backoff (10 attempts in all). An answer has 10 minutes to arrive and is not asked for again after that; when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 
 ---
 

@@ -108,27 +108,29 @@ impl Provider {
             Self::Ollama => "ollama",
         }
     }
+    /// Endpoint, model and context window. Vendors retire models: check the names
+    /// before each release (`docs/development/release.md`).
     pub fn defaults(self) -> (&'static str, &'static str, usize) {
         match self {
             Self::Anthropic => (
                 "https://api.anthropic.com/v1/messages",
-                "claude-sonnet-4-5-20250929",
+                "claude-sonnet-5-6",
                 200_000,
             ),
             Self::OpenAi => ("https://api.openai.com/v1/responses", "gpt-5.2", 400_000),
             Self::OpenRouter => (
                 "https://openrouter.ai/api/v1/chat/completions",
-                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-sonnet-5.6",
                 128_000,
             ),
             Self::DeepSeek => (
                 "https://api.deepseek.com/chat/completions",
-                "deepseek-chat",
+                "deepseek-flash",
                 128_000,
             ),
             Self::Kimi => (
                 "https://api.moonshot.ai/v1/chat/completions",
-                "kimi-k2.5",
+                "kimi-k3.1-pro",
                 128_000,
             ),
             Self::Qwen => (
@@ -307,6 +309,20 @@ fn endpoint_url(base: &str, p: Provider) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Names that their makers have retired or announced to retire, seen on 2026-12-25.
+    /// `docs/development/release.md` lists the pages to check before a release.
+    #[test]
+    fn no_default_model_is_retired() {
+        for (provider, retired) in [
+            (Provider::Anthropic, &["claude-sonnet-4-5", "claude-opus-4-1", "claude-opus-4-5"][..]),
+            (Provider::OpenRouter, &["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.1"]),
+            (Provider::DeepSeek, &["deepseek-chat", "deepseek-reasoner"]),
+            (Provider::Kimi, &["kimi-k2", "kimi-latest", "moonshot-v1"]),
+        ] {
+            let (_, model, _) = provider.defaults();
+            assert!(!retired.iter().any(|name| model.starts_with(name)), "{model}");
+        }
+    }
     #[test]
     fn missing_credentials_prompt_uses_config_keys() {
         for provider in [None, Some("anthropic"), Some("openai")] {
