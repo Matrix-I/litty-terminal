@@ -1347,6 +1347,45 @@ fn bitset_scans_across_word_edges_and_refills_cleanly() {
     assert!(!s.get(0) && !s.get(16));
 }
 
+/// Output while the user is scrolled back marks the rows where it is seen.
+#[test]
+fn a_live_row_is_dirty_where_the_scrolled_view_shows_it() {
+    let dirty_rows = |g: &Grid| (0..=g.rows).filter(|&r| g.display_row_dirty(r)).collect::<Vec<_>>();
+    let written = |back: isize, pixels: f64, output: &str| {
+        let mut g = Grid::new(8, 4);
+        feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh");
+        g.scroll_display(back);
+        g.scroll_pixels(pixels, 24.0);
+        g.all_dirty = false;
+        g.dirty.clear();
+        feed(&mut g, output);
+        g
+    };
+    for (back, pixels, live, seen) in [
+        (0, 0.0, 1, vec![1]),
+        (2, 0.0, 0, vec![2]),
+        (2, 0.0, 1, vec![3]),
+        // Below the view, but in the row a partial scroll brings in.
+        (2, 0.0, 2, vec![4]),
+        (2, -12.0, 2, vec![4]),
+        (2, 0.0, 3, vec![]),
+        (4, 0.0, 0, vec![4]),
+    ] {
+        let g = written(back, pixels, &format!("\x1b[{};1HX", live + 1));
+        let case = format!("live row {live}, {back} rows back, {pixels} px");
+        assert!(!g.all_dirty, "{case}: everything rebuilt");
+        assert_eq!(dirty_rows(&g), seen, "{case}");
+        for r in seen {
+            assert_eq!(g.display_row(r)[0].codepoint, u32::from(b'X'), "{case}: shown on row {r}");
+        }
+    }
+    // The alternate screen has no scrollback in view.
+    let mut g = written(2, 0.0, "\x1b[?1049h");
+    g.dirty.clear();
+    feed(&mut g, "\x1b[2;1HX");
+    assert_eq!(dirty_rows(&g), [1]);
+}
+
 #[test]
 fn dirty_rows_are_tracked_beyond_512_rows() {
     let mut g = Grid::new(10, 600);

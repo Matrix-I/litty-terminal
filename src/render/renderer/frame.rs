@@ -449,7 +449,7 @@ impl Renderer {
             }
 
             for r in 0..p_rows {
-                if pane_full || g.dirty.get(r) {
+                if pane_full || g.display_row_dirty(r) {
                     let dst_row = top_rows + pane.rect.row + r;
                     if dst_row < total_rows {
                         build_pane_row(&mut cells, scratch, &g, &row_ctx, r, None, dst_row);

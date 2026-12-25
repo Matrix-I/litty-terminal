@@ -89,6 +89,15 @@ impl Grid {
         }
     }
 
+    /// Whether [`Grid::display_row`] `r` changed since `dirty` was cleared: the
+    /// bits are rows of the live screen, below the scrollback in view. Moving
+    /// the view sets `all_dirty`, so the bits always fit the current offset.
+    #[inline]
+    pub fn display_row_dirty(&self, r: usize) -> bool {
+        let scrolled = if self.alt_active { 0 } else { self.display_offset };
+        r.checked_sub(scrolled).is_some_and(|live| self.dirty.get(live))
+    }
+
     /// Cursor position in screen coordinates, if it should be drawn.
     /// Absolute line number of visible row `r`.
     #[inline]

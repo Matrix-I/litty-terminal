@@ -1598,6 +1598,27 @@ mod custom_shader_pixels {
             assert!(stage.renderer.atlas.take_evicted(), "the size label still evicts after the repair");
         }
 
+        /// Output that changes a row in place is seen while scrolled back, also
+        /// in the row that a scroll by part of a row brings into view.
+        #[test]
+        fn a_row_changed_in_place_is_redrawn_while_scrolled_back() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let text: String = (0..stage.rows * 2).map(|i| format!("line {i}\r\n")).collect();
+            let cell_height = f64::from(stage.renderer.cell_size().1);
+            for (part, live) in [(0.0, 1), (-0.5, 1), (-0.5, stage.rows - 3)] {
+                let panes = stage.full_pane(&text);
+                panes[0].grid.lock().scroll_display(3);
+                panes[0].grid.lock().scroll_pixels(part * cell_height, cell_height);
+                let before = stage.draw(&panes, Shown::default());
+                feed(&mut panes[0].grid.lock(), &format!("\x1b[{};1H50 %", live + 1));
+                let got = stage.redraw(&panes, Shown::default());
+                let want = stage.draw(&panes, Shown::default());
+                assert!(want != before, "live row {live} is in view");
+                assert!(got == want, "live row {live}, scrolled back 3 rows and {part}: the old text stays");
+            }
+        }
+
         /// The popup stays inside the grid below the title bar and the tab
         /// strip, and `history_popup_geometry` (mouse, scrolling) says what is
         /// drawn.
