@@ -196,22 +196,56 @@ void main() {{
 /// there; Vulkan compiles here, which reports real errors with their line.
 fn validate(user: &str) -> Result<String, String> {
     let src = wrap(user);
+    let code = without_comments(user);
     #[cfg(target_os = "macos")]
-    let result = check(user).and_then(|()| crate::render::backend::validate_postfx(&src));
+    let result = check(&code).and_then(|()| crate::render::backend::validate_postfx(&src));
     #[cfg(not(target_os = "macos"))]
     let result = crate::render::backend::validate_postfx(&src);
     // A missing `}` makes the compiler fail in the wrapper after the user's
     // code; say where the mistake probably is.
     match result {
         Ok(()) => Ok(src),
-        Err(e) => Err(match balance(user) {
+        Err(e) => Err(match balance(&code) {
             Ok(()) => e,
             Err(hint) => format!("{e} ({hint} in your shader?)"),
         }),
     }
 }
 
-/// Whether braces and parentheses pair up (comments are not skipped).
+/// `user` with each comment replaced by a space and the line ends in it, for
+/// the checks below; the compiler gets the shader as written.
+fn without_comments(user: &str) -> String {
+    let mut code = String::with_capacity(user.len());
+    let mut rest = user;
+    let comment_start = |text: &str| text.match_indices('/').map(|(at, _)| at).find(|&at| text[at + 1..].starts_with(['/', '*']));
+    while let Some(start) = comment_start(rest) {
+        let (before, comment) = rest.split_at(start);
+        let len = if comment.starts_with("/*") {
+            comment[2..].find("*/").map_or(comment.len(), |end| 2 + end + 2)
+        } else {
+            line_comment_len(comment)
+        };
+        code.push_str(before);
+        code.push(' ');
+        code.extend(comment[..len].matches('\n'));
+        rest = &comment[len..];
+    }
+    code + rest
+}
+
+/// Length of the `//` comment `text` starts with, its line end left out. A `\`
+/// at the end of a line joins the next one to it.
+fn line_comment_len(text: &str) -> usize {
+    text.match_indices('\n')
+        .map(|(end, _)| end)
+        .find(|&end| {
+            let line = &text[..end];
+            !line.strip_suffix('\r').unwrap_or(line).ends_with('\\')
+        })
+        .unwrap_or(text.len())
+}
+
+/// Whether braces and parentheses pair up in code [`without_comments`].
 fn balance(user: &str) -> Result<(), String> {
     let mut braces = 0i32;
     let mut parens = 0i32;
@@ -240,7 +274,7 @@ fn balance(user: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a user's Shadertoy shader before the backend compiles it.
+/// Validate a user's Shadertoy shader, [`without_comments`], before the backend compiles it.
 /// Checks balanced braces/parens, `mainImage` entrypoint presence, and Undeclared identifiers.
 #[cfg(any(target_os = "macos", test))]
 fn check(user: &str) -> Result<(), String> {
@@ -314,22 +348,6 @@ fn scan_ident_tokens(s: &str) -> Vec<(usize, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip line comments
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Skip block comments
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
         // Skip preprocessor lines
         if bytes[i] == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -374,7 +392,7 @@ pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> (Vec<Source>, bool
             .and_then(|user| validate(&user).map(|src| (user, src)));
         match loaded {
             Ok((user, src)) => {
-                animated |= uses_time(&user);
+                animated |= uses_time(&without_comments(&user));
                 sources.push(Source { path: path.clone(), src });
             }
             Err(e) => problems.push(problem(path, &e)),
@@ -589,6 +607,7 @@ mod tests {
                 "void dim(inout vec4 c) { c *= 0.5; }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); dim(o); }",
             ),
             // A `\` on the last line splices the next one into it.
+            ("brackets in comments", "// 1) a }\n/* 2) */ void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); // )\n}"),
             ("trailing backslash", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n// \\"),
             ("trailing backslash and newline", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n// \\\n"),
         ]
@@ -653,6 +672,41 @@ mod tests {
     #[test]
     fn defined_names_are_declared() {
         check("#define PI 3.14159\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o.x = PI; }").unwrap();
+    }
+
+    /// Nothing written in a comment counts: no bracket, name, `#define` or
+    /// entry point, and no `iTime`, which would draw frame after frame.
+    #[test]
+    fn comments_are_not_read_as_code() {
+        const MAIN: &str = "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }";
+        for comment in [
+            "// 1) see below, } too, iTime\n",
+            "// (\n",
+            "/* 1) one\n * 2) two }\n iTime */",
+            "/* // */",
+            "// /*\n",
+            "/**/",
+            "/* ) **/",
+            "// caf\u{e9} \u{1f514})\n",
+            // A `\` at the end of the line carries the comment on.
+            "// one \\\n ) two iTime\n",
+            "// one \\\r\n ) two iTime\r\n",
+        ] {
+            for user in [format!("{comment}{MAIN}"), MAIN.replace(" { ", &format!(" {{ {comment}")), format!("{MAIN} {comment}")] {
+                let code = without_comments(&user);
+                assert_eq!(check(&code), Ok(()), "{user:?}");
+                assert!(!uses_time(&code), "{user:?}");
+            }
+        }
+        // Code right after a comment counts.
+        for user in [format!("/* a */ ) {MAIN}"), format!("// a\n) {MAIN}"), format!("{MAIN} / 1)")] {
+            assert!(check(&without_comments(&user)).is_err_and(|e| e.contains("unmatched `)`")), "{user:?}");
+        }
+        assert!(uses_time(&without_comments("a/* b */iTime")));
+        assert!(check(&without_comments(&format!("/* {MAIN} */"))).is_err_and(|e| e.contains("missing `mainImage`")));
+        let undeclared = "/*\n#define K 1.0\n*/ void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o *= K; }";
+        assert!(check(&without_comments(undeclared)).is_err_and(|e| e.contains("`K`")));
+        assert_eq!(without_comments("a/* x\n y */b // c\nd /* e"), "a \nb  \nd  ", "lines and words stay apart");
     }
 
     /// Only `iChannel0` is bound; the others would fail later, in the
