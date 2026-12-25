@@ -1,5 +1,6 @@
 //! Mouse pointer: scrollbar drag, application mouse reporting, link hover.
 
+use super::ime::finish_composition;
 use super::state::State;
 use super::terminal_io::write_pty;
 use super::window::refresh_tab_titles;
@@ -96,9 +97,11 @@ pub(super) fn report_mouse(s: &mut State, button: mouse::Button, action: mouse::
     if !report_to_pane(s, s.active, &rect, button, action) {
         return false;
     }
-    let tab = &mut s.tabs[s.active];
-    if action == mouse::Action::Press && tab.active_pane_id != rect.id {
-        tab.active_pane_id = rect.id;
+    if action == mouse::Action::Press && s.tabs[s.active].active_pane_id != rect.id {
+        // A button press has done this already; a wheel turn within the pane
+        // leaves the word alone.
+        finish_composition(s);
+        s.tabs[s.active].active_pane_id = rect.id;
         refresh_tab_titles(s);
         s.renderer.invalidate();
         s.window.request_redraw();
