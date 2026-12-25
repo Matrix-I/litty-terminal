@@ -131,7 +131,9 @@ jobs:
       - name: cargo test
         env:
           LITTY_REQUIRE_SHELLS: ${{ runner.os == 'Linux' && 'zsh bash fish nu' || 'zsh bash' }}
-        run: cargo test
+        # Without --no-fail-fast a failure in one test binary keeps the others,
+        # tests/yo_shells.rs among them, from running at all.
+        run: cargo test --no-fail-fast
       - name: Install Xvfb and lavapipe
         if: runner.os == 'Linux'
         # The renderer's X11 swapchain tests need a display and a Vulkan
