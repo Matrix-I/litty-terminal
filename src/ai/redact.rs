@@ -40,6 +40,11 @@ const MAX_PAIR_NAME: usize = 64;
 /// many replacements were made. Unchanged text is returned without copying. Ordinary
 /// code after a secret name comes back at the end (`is_code_value`).
 pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
+    let (out, count) = redact_all_but_last_forms(text);
+    run_passes(out, count, &[redact_last_forms])
+}
+
+fn redact_all_but_last_forms(text: &str) -> (Cow<'_, str>, usize) {
     let unmarked = break_code_markers(text);
     let (out, count) = redact_most(&unmarked);
     let (out, count) = run_passes(out, count, &[redact_annotated_and_emphasized]);
@@ -1583,22 +1588,50 @@ const FORMS: [FormFinder; 9] = [
     mysql_password,
 ];
 
+/// The forms of rule 12 that run over the finished text of all the other rules: a marker they
+/// leave can then change nothing that those find, so they only add.
+const LAST_FORMS: [FormFinder; 1] = [shaped_token];
+
+/// Reads the command that starts at a position of the text, if one does, and adds its
+/// passwords. Returns the next position to look at, behind all that was read.
+type CommandReader = fn(&str, usize, &mut Vec<Replacement>) -> usize;
+
+/// The commands of rule 12, which can have more than one password each. They run last, too.
+const COMMANDS: [CommandReader; 2] = [curl_passwords, sshpass_passwords];
+
 /// Shortest secret of these forms, as in rule 5.
 const MIN_SECRET_CHARS: usize = 4;
 
 fn redact_known_forms(text: &str) -> Option<(String, usize)> {
+    redact_forms(text, &FORMS)
+}
+
+fn redact_last_forms(text: &str) -> Option<(String, usize)> {
+    let mut out = redact_forms(text, &LAST_FORMS);
+    for read in COMMANDS {
+        let current = out.as_ref().map_or(text, |(text, _)| text);
+        let mut spans: Vec<Replacement> = Vec::new();
+        let mut at = 0;
+        while at < current.len() {
+            at = read(current, at, &mut spans);
+        }
+        if let Some((replaced, hits)) = replace_late(current, &spans) {
+            out = Some((replaced, hits + out.map_or(0, |(_, hits)| hits)));
+        }
+    }
+    out
+}
+
+fn redact_forms(text: &str, forms: &[FormFinder]) -> Option<(String, usize)> {
     let mut out: Option<(String, usize)> = None;
-    for find in FORMS {
+    for find in forms {
         let current = out.as_ref().map_or(text, |(text, _)| text);
         let mut spans: Vec<Replacement> = Vec::new();
         let mut at = 0;
         while at < current.len() {
             at = match find(current, at) {
                 Ok((start, end)) => {
-                    let value = &current[start..end];
-                    if !is_replaced(value) && value.chars().nth(MIN_SECRET_CHARS - 1).is_some() {
-                        spans.push((start, end, None));
-                    }
+                    add_secret(current, &mut spans, start, end);
                     end
                 }
                 Err(next) => next,
@@ -1609,6 +1642,13 @@ fn redact_known_forms(text: &str) -> Option<(String, usize)> {
         }
     }
     out
+}
+
+fn add_secret(text: &str, spans: &mut Vec<Replacement>, start: usize, end: usize) {
+    let value = &text[start..end];
+    if !is_replaced(value) && value.chars().nth(MIN_SECRET_CHARS - 1).is_some() {
+        spans.push((start, end, None));
+    }
 }
 
 /// End of the run of bytes from `start` on for which `is_part` holds.
@@ -2165,6 +2205,348 @@ fn is_mysql_password(text: &str, start: usize, end: usize) -> bool {
         && !is_ports
         && !is_placeholder(value)
         && !matches!(value, "rint" | "rint0" | "rintf" | "rune")
+}
+
+/// How far the end of a string in quotes is looked for.
+const MAX_QUOTED: usize = 4096;
+
+/// A word of a shell command.
+struct Word {
+    start: usize,
+    end: usize,
+    /// The quote that is around all of it, and the length of its opening: `"` or `\"`.
+    quote: Option<(u8, usize)>,
+}
+
+/// Why a command cannot be read further: the next one of the same program starts here.
+struct NextCommand(usize);
+
+/// Whether `bytes[at..]` starts the command `name`, with arguments behind it.
+fn starts_command(bytes: &[u8], at: usize, name: &[u8]) -> bool {
+    bytes[at..].starts_with(name)
+        && at_word_start(bytes, at)
+        && matches!(bytes.get(at + name.len()), Some(b' ' | b'\t'))
+}
+
+/// Start of the next word of the command at `at`, unless it ends before one. Lines can be
+/// joined with `\`.
+fn next_word(bytes: &[u8], mut at: usize) -> Option<usize> {
+    #[cfg(test)]
+    let from = at;
+    let found = loop {
+        match bytes.get(at) {
+            Some(b' ' | b'\t' | b'\r') => at += 1,
+            Some(b'\\') if line_break_len(bytes, at + 1).is_some() => at += 1 + line_break_len(bytes, at + 1).unwrap_or(0),
+            None | Some(b'\n' | b';' | b'|' | b'&') => break None,
+            Some(_) => break Some(at),
+        }
+    };
+    #[cfg(test)]
+    crate::test_cost::charge(at - from);
+    found
+}
+
+/// The word that starts at `start`, with its strings in quotes and its substitutions. It ends
+/// before a quote that closes a string around the command: `sh -c 'curl -u a:b'`.
+fn command_word(bytes: &[u8], start: usize, program: &[u8]) -> Result<Word, NextCommand> {
+    let mut at = start;
+    let mut depth = 0usize;
+    let mut quote = None;
+    // A quote right behind a word closes the string around the command.
+    if matches!(bytes.get(start), Some(b'"' | b'\'')) && !bytes[..start].last().is_none_or(u8::is_ascii_whitespace) {
+        return Ok(Word { start, end: start, quote });
+    }
+    while let Some(&b) = bytes.get(at) {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        if at > start && starts_command(bytes, at, program) {
+            return Err(NextCommand(at));
+        }
+        let escaped = b == b'\\' && matches!(bytes.get(at + 1), Some(b'"' | b'\''));
+        match b {
+            b'"' | b'\'' | b'\\' if b != b'\\' || escaped => {
+                let open = 1 + usize::from(escaped);
+                let q = bytes[at + open - 1];
+                // Inside the word a quote before a blank is the end of a string around it.
+                let opens = at == start
+                    || matches!(bytes[at - 1], b':' | b'=')
+                    || bytes.get(at + open).is_some_and(|&next| !next.is_ascii_whitespace() && !b";|&)`".contains(&next));
+                let close = if opens { string_end(bytes, at + open, q, escaped, program)? } else { None };
+                match close {
+                    Some(close) => {
+                        if at == start && ends_word(bytes, close + open) {
+                            quote = Some((q, open));
+                        }
+                        at = close + open;
+                    }
+                    // Cut off: all of the line belongs to it.
+                    None if at == start => {
+                        let end = char_end(bytes, line_end(bytes, at).min(at + MAX_QUOTED));
+                        return Ok(Word { start, end, quote: Some((q, open)) });
+                    }
+                    // `'it'\''s'`
+                    None if escaped && opens => at += open,
+                    None => break,
+                }
+                continue;
+            }
+            b'\\' if line_break_len(bytes, at + 1).is_some() => break,
+            b'\\' => at += 1,
+            b'$' if matches!(bytes.get(at + 1), Some(b'(' | b'{')) => {
+                depth += 1;
+                at += 1;
+            }
+            b')' | b'}' if depth > 0 => depth -= 1,
+            b'\n' => break,
+            b' ' | b'\t' | b'\r' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'`' if depth == 0 => break,
+            _ => {}
+        }
+        at += 1;
+    }
+    // A character behind `\` can have more than one byte.
+    Ok(Word { start, end: char_end(bytes, at.min(bytes.len())), quote })
+}
+
+/// `at`, or the end of the character it is inside.
+fn char_end(bytes: &[u8], at: usize) -> usize {
+    at + bytes[at..].iter().take_while(|&&b| b & 0xc0 == 0x80).count()
+}
+
+/// Where the quote `q` closes the string that goes on at `from`, if it does so nearby.
+fn string_end(bytes: &[u8], from: usize, q: u8, escaped: bool, program: &[u8]) -> Result<Option<usize>, NextCommand> {
+    let mut at = from;
+    while at < bytes.len() && at - from < MAX_QUOTED {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        if starts_command(bytes, at, program) {
+            return Err(NextCommand(at));
+        }
+        match bytes[at] {
+            b'\\' if escaped && bytes.get(at + 1) == Some(&q) => return Ok(Some(at)),
+            b'\\' if q == b'"' => at += 1,
+            b if b == q && !escaped => return Ok(Some(at)),
+            _ => {}
+        }
+        at += 1;
+    }
+    Ok(None)
+}
+
+fn ends_word(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at).is_none_or(|&b| b.is_ascii_whitespace() || b";|&<>()`\"'\\".contains(&b))
+}
+
+/// What is inside the quote around `word`, or all of it, and whether that quote is `'`.
+fn unquoted(bytes: &[u8], word: &Word) -> (usize, usize, bool) {
+    let Some((q, open)) = word.quote else { return (word.start, word.end, false) };
+    let start = word.start + open;
+    let is_closed = word.end >= start + open && bytes[word.end - 1] == q;
+    (start, if is_closed { word.end - open } else { word.end }, q == b'\'')
+}
+
+/// The password in `user:password` at `start..end`, unless it is a variable or stands for one.
+fn password_of_pair(text: &str, start: usize, end: usize, mut is_single: bool) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = start;
+    let colon = loop {
+        if at >= end {
+            return None;
+        }
+        match bytes[at] {
+            // Not the colon in a marker or in `${USER:-admin}`.
+            b'[' => at += marker_len(&text[at..]).map_or(0, |len| len - 1),
+            b'$' if matches!(bytes.get(at + 1), Some(b'(' | b'{')) => depth += 1,
+            b')' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => break at,
+            _ => {}
+        }
+        at += 1;
+    };
+    #[cfg(test)]
+    crate::test_cost::charge(at - start);
+    let (mut start, mut end) = (colon + 1, end);
+    // `user:"password"`
+    let open = opening_quote_len(&bytes[start..end]);
+    if open > 0 && end - start >= 2 * open && bytes[end - 1] == bytes[start + open - 1] {
+        is_single = bytes[end - 1] == b'\'';
+        (start, end) = (start + open, end - open);
+    }
+    is_password(&text[start..end], is_single).then_some((start, end))
+}
+
+/// Whether the argument of an option is a password itself: no variable, and nothing that
+/// stands for one that is filled in.
+fn is_password(value: &str, is_single: bool) -> bool {
+    let is_variable = !is_single
+        && value.strip_prefix('$').is_some_and(|name| name.starts_with(|c: char| c == '{' || c == '(' || c.is_ascii_alphabetic() || c == '_'));
+    let is_in = |start: &str, end: char| value.starts_with(start) && value.ends_with(end);
+    !is_variable
+        && !is_in("{", '}')
+        && !is_in("<", '>')
+        && !opens_placeholder(value)
+        && !value.bytes().all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
+}
+
+/// Whether the option, without its `-`, is `-u` or `-U`, maybe behind flags that take no
+/// argument. Returns where an argument joined to it starts in it.
+fn curl_user_option(option: &[u8]) -> Option<usize> {
+    const FLAGS: &[u8] = b"#012346BfgGiIjJkLlMnNOpqRsSvZa";
+    let at = option.iter().position(|&b| !FLAGS.contains(&b))?;
+    matches!(option[at], b'u' | b'U').then_some(at + 1)
+}
+
+/// `curl -u user:<password>`, also `--user` and the options of a proxy.
+fn curl_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize {
+    const PROGRAM: &[u8] = b"curl";
+    let bytes = text.as_bytes();
+    if !starts_command(bytes, at, PROGRAM) {
+        return at + 1;
+    }
+    // Only a command that started in backticks or brackets ends with them.
+    let closer = match bytes[..at].last() {
+        Some(b'`') => Some(b'`'),
+        Some(b'(') => Some(b')'),
+        _ => None,
+    };
+    let mut pos = at + PROGRAM.len();
+    let mut takes_user = false;
+    while let Some(start) = next_word(bytes, pos) {
+        let word = match command_word(bytes, start, PROGRAM) {
+            Ok(word) => word,
+            Err(NextCommand(next)) => return next,
+        };
+        if word.end == word.start {
+            if Some(bytes[start]) == closer {
+                return start;
+            }
+            pos = start + 1;
+            continue;
+        }
+        let (mut from, to, is_single) = unquoted(bytes, &word);
+        let option = &bytes[from..to];
+        let mut is_value = takes_user;
+        takes_user = false;
+        if !is_value {
+            if let Some(long) = [&b"--user="[..], b"--proxy-user="].iter().find(|long| option.starts_with(long)) {
+                from += long.len();
+                is_value = true;
+            } else if option == b"--user" || option == b"--proxy-user" {
+                takes_user = true;
+            } else if let Some(joined) = option.strip_prefix(b"-").and_then(curl_user_option) {
+                from += 1 + joined;
+                is_value = from < to;
+                takes_user = !is_value;
+            }
+        }
+        if is_value {
+            // The argument can have quotes of its own: `--user="a:b"`, `-u'a:b'`.
+            let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
+            let (from, to, is_single_inside) = unquoted(bytes, &inner);
+            if let Some((start, end)) = password_of_pair(text, from, to, is_single || is_single_inside) {
+                add_secret(text, spans, start, end);
+            }
+        }
+        if closer.is_some() && bytes.get(word.end).copied() == closer {
+            return word.end;
+        }
+        pos = word.end;
+    }
+    pos.max(at + 1)
+}
+
+/// The quote around all of `start..end`, if it is one string.
+fn quote_around(bytes: &[u8], start: usize, end: usize) -> Option<(u8, usize)> {
+    let open = opening_quote_len(&bytes[start..end]);
+    if open == 0 {
+        return None;
+    }
+    let q = bytes[start + open - 1];
+    let body = &bytes[start + open..end];
+    #[cfg(test)]
+    crate::test_cost::charge(body.len());
+    // `"user":"password"` is two strings.
+    let first = body.iter().position(|&b| b == q);
+    first.is_some_and(|first| first + 1 + start + open == end || open == 2).then_some((q, open))
+}
+
+/// `sshpass -p <password> ssh host`. Only the options before the command are its own.
+fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize {
+    const PROGRAM: &[u8] = b"sshpass";
+    let bytes = text.as_bytes();
+    if !starts_command(bytes, at, PROGRAM) {
+        return at + 1;
+    }
+    let mut pos = at + PROGRAM.len();
+    // The option whose argument is the next word.
+    let mut pending = None;
+    while let Some(start) = next_word(bytes, pos) {
+        let word = match command_word(bytes, start, PROGRAM) {
+            Ok(word) => word,
+            Err(NextCommand(next)) => return next,
+        };
+        if word.end == word.start {
+            break;
+        }
+        pos = word.end;
+        let (mut from, to, is_single) = unquoted(bytes, &word);
+        let option = match pending.take() {
+            Some(option) => option,
+            None => {
+                let Some(letters) = bytes[from..to].strip_prefix(b"-") else { break };
+                let Some(found) = letters.iter().position(|b| !b"ehvV".contains(b)) else { continue };
+                if !b"pfdP".contains(&letters[found]) {
+                    break;
+                }
+                from += found + 2;
+                if from == to {
+                    pending = Some(letters[found]);
+                    continue;
+                }
+                letters[found]
+            }
+        };
+        if option == b'p' {
+            let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
+            let (from, to, is_single_inside) = unquoted(bytes, &inner);
+            if from < to && is_password(&text[from..to], is_single || is_single_inside) {
+                add_secret(text, spans, from, to);
+            }
+        }
+    }
+    pos.max(at + 1)
+}
+
+/// A token with a prefix and a fixed shape, also one that looks like a word: Hugging Face has
+/// `hf_` and 34 letters or digits, SendGrid `SG.`, 22 characters, `.` and 43 more.
+fn shaped_token(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    const HF: &[u8] = b"hf_";
+    const HF_LEN: usize = 34;
+    const SG: &[u8] = b"SG.";
+    const SG_PARTS: [usize; 2] = [22, 43];
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) {
+        return Err(at + 1);
+    }
+    if bytes[at..].starts_with(HF) {
+        let start = at + HF.len();
+        let end = run_end(bytes, start, |b| b.is_ascii_alphanumeric());
+        return if end - start >= HF_LEN && at_word_end(bytes, end) { Ok((at, end)) } else { Err(end) };
+    }
+    if !bytes[at..].starts_with(SG) {
+        return Err(at + 1);
+    }
+    let is_part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let dot = at + SG.len() + SG_PARTS[0];
+    let end = dot + 1 + SG_PARTS[1];
+    #[cfg(test)]
+    crate::test_cost::charge(SG_PARTS[0] + SG_PARTS[1]);
+    let is_token = end <= bytes.len()
+        && bytes[at + SG.len()..dot].iter().all(is_part)
+        && bytes[dot] == b'.'
+        && bytes[dot + 1..end].iter().all(is_part)
+        && !bytes.get(end).is_some_and(is_part);
+    if is_token { Ok((at, end)) } else { Err(at + 1) }
 }
 
 /// Replaces the value that `find` returns for the start and end of a name.
@@ -6157,6 +6539,116 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn the_password_of_a_user_of_curl_and_wget_is_covered() {
+        check_forms(&[
+            ("curl -u admin:FAKEhorse http://h", "curl -u admin:<S> http://h"),
+            ("curl -uadmin:FAKEhorse h", "curl -uadmin:<S> h"),
+            ("curl --user admin:FAKEhorse h", "curl --user admin:<S> h"),
+            ("curl --user=admin:FAKEhorse h", "curl --user=admin:<S> h"),
+            ("curl -U admin:FAKEhorse h", "curl -U admin:<S> h"),
+            ("curl --proxy-user admin:FAKEhorse h", "curl --proxy-user admin:<S> h"),
+            ("curl -su admin:FAKEhorse h", "curl -su admin:<S> h"),
+            ("curl -sSLu admin:FAKEhorse h", "curl -sSLu admin:<S> h"),
+            ("curl http://h -s -u admin:FAKEhorse", "curl http://h -s -u admin:<S>"),
+            ("curl -u \"admin:FAKE horse\" h", "curl -u \"admin:<S>\" h"),
+            ("curl -u 'admin:FAKE;|horse' h", "curl -u 'admin:<S>' h"),
+            ("curl -u admin:'FAKE horse' h", "curl -u admin:'<S>' h"),
+            ("curl -u \"admin\":\"FAKEhorse\" h", "curl -u \"admin\":\"<S>\" h"),
+            ("curl -u admin:'$FAKEhorse' h", "curl -u admin:'<S>' h"),
+            ("curl -u admin:FAKE:horse h", "curl -u admin:<S> h"),
+            ("curl -u $USER:FAKEhorse h", "curl -u $USER:<S> h"),
+            ("curl -u ${U:-admin}:FAKEhorse h", "curl -u ${U:-admin}:<S> h"),
+            ("sudo -E curl -u admin:FAKEhorse h", "sudo -E curl -u admin:<S> h"),
+            ("time -p /usr/bin/curl -u admin:FAKEhorse h", "time -p /usr/bin/curl -u admin:<S> h"),
+            ("docker exec db sh -c 'curl -u admin:FAKEhorse'", "docker exec db sh -c 'curl -u admin:<S>'"),
+            ("sh -c 'sudo curl -u admin:FAKEhorse' x", "sh -c 'sudo curl -u admin:<S>' x"),
+            ("sh -c \"curl -u \\\"admin:FAKEhorse\\\" h\"", "sh -c \"curl -u \\\"admin:<S>\\\" h\""),
+            ("run:\n  - curl -u admin:FAKEhorse h", "run:\n  - curl -u admin:<S> h"),
+            ("cd /x && curl -u admin:FAKEhorse h; ls", "cd /x && curl -u admin:<S> h; ls"),
+            ("echo `curl -u admin:FAKEhorse`", "echo `curl -u admin:<S>`"),
+            ("curl h \\\n  -s \\\n  -u admin:FAKEhorse", "curl h \\\n  -s \\\n  -u admin:<S>"),
+            ("curl h -d '{\n \"a\": 1\n}' -u admin:FAKEhorse", "curl h -d '{\n \"a\": 1\n}' -u admin:<S>"),
+            ("curl -A 'my curl client' -u admin:FAKEhorse", "curl -A 'my curl client' -u admin:<S>"),
+            ("curl -u admin:FAKEhorse a; curl -u bob:FAKEmule b", "curl -u admin:<S> a; curl -u bob:<S> b"),
+            ("curl -u \"admin:FAKE horse", "curl -u \"admin:<S>"),
+            ("curl -d 'it'\\''s' -u admin:FAKEhorse", "curl -d 'it'\\''s' -u admin:<S>"),
+            ("curl -d \"{\\\"q\\\": \\\"curl x\\\"}\" -u admin:FAKEhorse", "curl -d \"{\\\"q\\\": \\\"curl x\\\"}\" -u admin:<S>"),
+            ("curl -u admin:é\u{1f511}FAKE h", "curl -u admin:<S> h"),
+            ("curl -u admin:FAKEhorse -U bob:FAKEmule h", "curl -u admin:<S> -U bob:<S> h"),
+            ("curl -u a:pw -x p --proxy-user bob:FAKEmule h", "curl -u a:pw -x p --proxy-user bob:<S> h"),
+            ("curl -u token:FAKEhorse h", "curl -u token:<S> h"),
+            ("wget --password=FAKEhorse h", "wget --password=<S> h"),
+            ("wget --user=bob --http-password=FAKEhorse h", "wget --user=bob --http-password=<S> h"),
+        ]);
+        check_kept(&[
+            "curl -u admin h",
+            "curl -u \"$USER:$PASS\" h",
+            "curl -u admin:$TOKEN h",
+            "curl -u admin:\"${TOKEN}\" h",
+            "curl -u admin:$(cat f) h",
+            "curl -u admin:<password> h",
+            "curl -u admin:**** h",
+            "curl -s h; docker run -u 1000:1000 img",
+            "curl -s h | ssh -u admin:FAKEhorse",
+            "curl -s h\ndocker run -u 1000:1000 img",
+            "sh -c 'curl h' && docker run -u 1000:1000 img",
+            "echo `curl h` docker run -u 1000:1000 img",
+            "x=$(curl h) docker run -u 1000:1000 img",
+            "docker run -u 1000:1000 curlimages/curl h",
+            "curl -H 'x -u admin:FAKEhorse' h",
+            "curl --user-agent name:FAKEhorse h",
+            "curl -ofile.u:FAKEhorse h",
+            "python -u x:FAKEhorse",
+            "mkdir -p a:FAKEhorse",
+        ]);
+    }
+
+    #[test]
+    fn a_token_in_a_name_does_not_shorten_what_the_name_hides() {
+        let hf = concat!("hf", "_FAKEfakeFAKEfakeFAKEfakeFAKEfakeFA");
+        let (once, _) = clean(&format!("{hf}-passphrase: FAKE horse mule"));
+        assert!(!once.contains("horse") && !once.contains("mule") && !once.contains(hf), "{once}");
+    }
+
+    #[test]
+    fn the_password_of_sshpass_is_covered() {
+        check_forms(&[
+            ("sshpass -p FAKEhorse ssh -p 2222 host", "sshpass -p <S> ssh -p 2222 host"),
+            ("sshpass -pFAKEhorse ssh host", "sshpass -p<S> ssh host"),
+            ("sshpass -p 'FAKE horse' ssh host", "sshpass -p '<S>' ssh host"),
+            ("sshpass -p\"FAKE horse\" ssh host", "sshpass -p\"<S>\" ssh host"),
+            ("sshpass -v -p FAKEhorse ssh host", "sshpass -v -p <S> ssh host"),
+            ("sshpass -P assword -p FAKEhorse ssh host", "sshpass -P assword -p <S> ssh host"),
+            ("sshpass \\\n  -p FAKEhorse ssh host", "sshpass \\\n  -p <S> ssh host"),
+            ("sudo -E sshpass -p FAKEhorse ssh host", "sudo -E sshpass -p <S> ssh host"),
+            ("docker exec db sh -c 'sshpass -p FAKEhorse'", "docker exec db sh -c 'sshpass -p <S>'"),
+            ("- sshpass -p FAKEhorse scp a h:b", "- sshpass -p <S> scp a h:b"),
+        ]);
+        check_kept(&[
+            "sshpass -f /etc/pass.txt ssh -p 2222 host",
+            "sshpass -e ssh -p 2222 host",
+            "sshpass -P passphrase -e ssh host",
+            "sshpass -p \"$SSH_PW\" ssh host",
+            "sshpass -p $pw ssh host",
+            "sshpass -e; mkdir -p a:FAKEhorse",
+            "sshpass\nssh -p 2222 host",
+            "apt install sshpass && mkdir -p FAKEhorse",
+        ]);
+    }
+
+    #[test]
+    fn tokens_of_hugging_face_and_sendgrid_are_covered() {
+        let hf = concat!("hf", "_FAKEfakeFAKEfakeFAKEfakeFAKEfakeFA");
+        let sg = concat!("SG", ".FAKEfake0123FAKEfake01.FAKEfake-123_FAKEfake0123FAKEfake0123FAKEfa");
+        assert_eq!((hf.len(), sg.len()), (37, 69));
+        for token in [hf, sg] {
+            check_forms(&[(&format!("use {token}."), "use <S>."), (&format!("é\n\"{token}\""), "é\n\"<S>\"")]);
+        }
+        check_forms(&[(&format!("x.{sg}.bak"), "x.<S>.bak")]);
+        check_kept(&[&hf[..36], &sg[..68], &format!("{sg}a"), &format!("{hf}_x"), &format!("M{sg}"), "hf_hub_download(repo_id)", "SG.example.com"]);
+    }
+
     /// Every pair and triple of what the last rules look for, joined in the ways that text has.
     #[test]
     fn the_last_rules_never_panic_and_settle() {
@@ -6164,7 +6656,7 @@ mod tests {
         let parts = [
             "", " ", "\n", "\\", "\\n", "\"", "'", "é", "\u{1f511}", "@", ":", "=", "/", ";", ",", "$", "(", "-p", "abcd1234", "://", "https://u:",
             "Basic ", "Authorization: ", "Cookie: a=", "Set-Cookie: a=", token, "DB_PASS", "MY_KEY=", "name: ", "value: ", "machine a.b ",
-            "login ", "password ", "h:5432:d:u:", "mysql ", "[REDACTED:secret]", "[REDACTED:keep-",
+            "login ", "password ", "h:5432:d:u:", "mysql ", "curl ", "-u a:", "--user=", "\\\"", "sshpass ", "hf_", "SG.", "[REDACTED:secret]", "[REDACTED:keep-",
         ];
         for a in parts {
             for b in parts {
@@ -6196,6 +6688,7 @@ mod tests {
             "name:", "name: token\n", "name: token,", "name: token,value:", "name: token\nvalue: abc\n", "name: token\nvalue: $(", "name: token,value: *",
             "machine ", "machine a.b ", "machine a.b login ", "machine login ", "default login ", "password ", "a:1234:", "a:1234:b:c:", "*:",
             "mysql ", "mysql -p", "mysql -p$", "mysql -p'", "mysql -p\"", "mysql -e '", "mysql \\", "/mysql", "-- mysql ", "mysql -pa ",
+            "curl ", "curl -u ", "curl -u a:", "curl \"", "curl '", "curl \\", "curl -d \"a\" ", "curl a'b ", "curl $( ", "curl \\\"a ", "-u a:", "sshpass ", "sshpass -p ", "sshpass -p '", "sshpass -e ", "sshpass -f ", "hf_", "hf_a.", "SG.", "SG.a.",
         ] {
             let cost = |repeats: usize| {
                 let text = unit.repeat(repeats);
