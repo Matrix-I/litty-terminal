@@ -1,6 +1,9 @@
 # Installation
 
-## macOS (Pre-built DMG / App)
+## macOS (Pre-built DMG / App, Apple Silicon only)
+
+The download is built for Macs with Apple Silicon and does not run on Intel
+Macs. **Apple menu ▸ About This Mac** shows the chip.
 
 1. Download **`Litty.dmg`** from the [Latest Release](https://github.com/Matrix-I/litty-terminal/releases/latest).
 2. Open `Litty.dmg` and drag `Litty.app` into your `/Applications` folder.
