@@ -181,11 +181,10 @@ pub(super) enum KeyRoute {
 
 /// Route a key press. Cmd shortcuts are never text (the menu has already had its
 /// chance), nor is Option as Alt, which would start a dead key (US Option+E).
-/// `composing`: there is marked text.
+/// `composing`: there is marked text, which is accepted before such a key acts:
+/// Cmd+V pastes after the word, Cmd+T leaves it in its own shell.
 pub(super) fn key_route(flags: usize, setting: OptionAsAlt, composing: bool) -> KeyRoute {
-    if flags & MODIFIER_COMMAND != 0 {
-        KeyRoute::Direct
-    } else if !option_is_alt(flags, setting) {
+    if flags & MODIFIER_COMMAND == 0 && !option_is_alt(flags, setting) {
         KeyRoute::InputMethod
     } else if composing {
         KeyRoute::CommitThenDirect
@@ -596,11 +595,22 @@ mod tests {
         assert_eq!(route(OPTION, false), Direct, "US Option+E must not start a dead key");
         assert_eq!(route(OPTION, true), CommitThenDirect, "Option+B after a Telex word");
         assert_eq!([route(0, false), route(0, true)], [InputMethod, InputMethod]);
-        assert_eq!([route(MODIFIER_COMMAND, false), route(MODIFIER_COMMAND, true)], [Direct, Direct]);
-        assert_eq!(route(MODIFIER_COMMAND | OPTION, true), Direct, "Cmd wins");
+        assert_eq!(route(MODIFIER_COMMAND | OPTION, false), Direct);
         for composing in [false, true] {
             assert_eq!(key_route(OPTION, OptionAsAlt::Off, composing), InputMethod);
             assert_eq!(key_route(OPTION | RIGHT_OPTION, OptionAsAlt::Left, composing), InputMethod, "the other side");
+        }
+    }
+
+    /// Passed on alone, the key is dropped: the app takes no key while text is
+    /// being composed.
+    #[test]
+    fn a_cmd_shortcut_accepts_a_composition_first() {
+        for setting in [OptionAsAlt::Off, OptionAsAlt::Both] {
+            for flags in [MODIFIER_COMMAND, MODIFIER_COMMAND | OPTION, MODIFIER_COMMAND | MODIFIER_CONTROL] {
+                assert_eq!(key_route(flags, setting, false), KeyRoute::Direct, "{flags:#x}");
+                assert_eq!(key_route(flags, setting, true), KeyRoute::CommitThenDirect, "{flags:#x}: Cmd+T after a Telex word");
+            }
         }
     }
 

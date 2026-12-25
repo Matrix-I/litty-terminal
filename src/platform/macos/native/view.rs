@@ -546,6 +546,26 @@ mod tests {
 
     type Seen = Arc<Mutex<Vec<(WindowId, WindowEvent)>>>;
 
+    /// What the views of the tests send to the process-wide callback, which
+    /// only one of them can set.
+    fn sent_by_views() -> &'static Seen {
+        static SEEN: OnceLock<Seen> = OnceLock::new();
+        SEEN.get_or_init(|| recording_sink(&GLOBAL_EVENT_SINK))
+    }
+
+    /// The events of the view tagged `id`, as short names.
+    fn sent_by(id: u64) -> Vec<String> {
+        let seen = sent_by_views().lock().unwrap();
+        let of_view = seen.iter().filter(|(window, _)| *window == WindowId::from_raw(id));
+        of_view
+            .map(|(_, event)| match event {
+                WindowEvent::Ime(ime) => format!("{ime:?}"),
+                WindowEvent::Key(key) => format!("Key({:?})", key.logical),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
     /// A sink whose callback records every event it receives.
     fn recording_sink(sink: &EventSink) -> Seen {
         let seen: Seen = Arc::default();
@@ -628,32 +648,84 @@ mod tests {
         this
     }
 
+    /// An instance, tagged `id`, of a new `LittyView` subclass `name` that is its
+    /// own input context and answers its discard as `discard_with_callbacks`.
+    ///
+    /// # Safety
+    /// `name` is used once per process. The instance stands in for a view: it is
+    /// never initialized as an NSView, so it takes only messages LittyView or the
+    /// subclass implement without touching NSView state, and is never released.
+    unsafe fn view_answering_discard(name: &std::ffi::CStr, id: usize) -> Id {
+        ensure_litty_view_class();
+        // SAFETY: the class pair is registered once per this fn's contract; each method has the C signature of its type encoding; setTag: only sets an associated object.
+        unsafe {
+            let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), name.as_ptr(), 0);
+            class_addMethod(cls, sel(c"inputContext"), own_input_context as *const (), c"@@:".as_ptr() as *const _);
+            class_addMethod(cls, sel(c"discardMarkedText"), discard_with_callbacks as *const (), c"v@:".as_ptr() as *const _);
+            objc_registerClassPair(cls);
+            let view = msg_send!(cls, c"alloc"; -> Id);
+            msg_send!(view, c"setTag:", id => usize);
+            view
+        }
+    }
+
+    /// Compose "chào" in `view`, as Telex does.
+    ///
+    /// # Safety
+    /// `view` is a live `LittyView`.
+    unsafe fn compose(view: Id) {
+        let range = NSRange { location: 0, length: 0 };
+        // SAFETY: view is live per this fn's contract; the signature matches the method.
+        unsafe {
+            msg_send!(view, c"setMarkedText:selectedRange:replacementRange:", ns_string("chào").unwrap() => Id, range => NSRange, range => NSRange);
+        }
+    }
+
     #[test]
     fn accepting_a_composition_survives_an_input_method_that_answers_the_discard() {
-        ensure_litty_view_class();
-        let seen: Seen = Arc::default();
-        let log = Arc::clone(&seen);
-        set_event_callback(move |id, event| log.lock().unwrap().push((id, event)));
+        sent_by_views();
         autoreleasepool(|| {
-            // SAFETY: the class pair is registered once, by this test only; each method has the C signature of its type encoding. The instance stands in for a view: it is never initialized as an NSView, only receives messages LittyView or this subclass implement without touching NSView state, and is never released.
+            // SAFETY: the name is used by this test only; the view is live.
             unsafe {
-                let cls = objc_allocateClassPair(class(c"LittyView").unwrap(), c"LittyViewAnsweringDiscard".as_ptr(), 0);
-                class_addMethod(cls, sel(c"inputContext"), own_input_context as *const (), c"@@:".as_ptr() as *const _);
-                class_addMethod(cls, sel(c"discardMarkedText"), discard_with_callbacks as *const (), c"v@:".as_ptr() as *const _);
-                objc_registerClassPair(cls);
-                let view = msg_send!(cls, c"alloc"; -> Id);
-                let range = NSRange { location: 0, length: 0 };
-                msg_send!(view, c"setMarkedText:selectedRange:replacementRange:", ns_string("chào").unwrap() => Id, range => NSRange, range => NSRange);
+                let view = view_answering_discard(c"LittyViewAnsweringDiscard", 101);
+                compose(view);
                 accept_marked_text(view);
                 assert_eq!(marked_len(view), 0);
             }
         });
-        let events: Vec<Ime> = seen.lock().unwrap().iter().filter_map(|(_, e)| match e {
-            WindowEvent::Ime(ime) => Some(ime.clone()),
-            _ => None,
-        }).collect();
-        assert_eq!(events, [Ime::Preedit("chào".into()), Ime::Accept, Ime::Preedit(String::new())]);
+        assert_eq!(sent_by(101), ["Preedit(\"chào\")", "Accept", "Preedit(\"\")"]);
         assert!(KEY_DOWN.with(|k| !k.borrow().active && k.borrow().inserted.is_none()), "the guard is dropped");
+    }
+
+    /// The word goes out once, before the paste.
+    #[test]
+    fn cmd_v_while_composing_accepts_the_word_then_sends_the_key() {
+        sent_by_views();
+        autoreleasepool(|| {
+            // SAFETY: the name is used by this test only; the event's selector has the signature Apple documents, its strings are live autoreleased NSStrings and a nil context is allowed.
+            unsafe {
+                let view = view_answering_discard(c"LittyViewTakingCmdV", 102);
+                compose(view);
+                let event = msg_send!(
+                    class(c"NSEvent").unwrap(),
+                    c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                    10usize => usize, // NSEventTypeKeyDown
+                    NSPoint { x: 0.0, y: 0.0 } => NSPoint,
+                    super::super::events::MODIFIER_COMMAND => usize,
+                    0.0f64 => f64,
+                    0isize => isize,
+                    std::ptr::null_mut::<c_void>() => Id,
+                    ns_string("v").unwrap() => Id,
+                    ns_string("v").unwrap() => Id,
+                    0i8 => i8,
+                    9u16 => u16
+                    ; -> Id
+                );
+                assert!(!event.is_null(), "AppKit built no key event");
+                msg_send!(view, c"keyDown:", event => Id);
+            }
+        });
+        assert_eq!(sent_by(102), ["Preedit(\"chào\")", "Accept", "Preedit(\"\")", "Key(Character(\"v\"))"]);
     }
 
     static INVALIDATIONS: AtomicUsize = AtomicUsize::new(0);
