@@ -46,7 +46,8 @@ def --env --wrapped yo [...rest: string] {
     let payload = ($rest | str join ' ' | encode base64)
     print -n $"(char -i 27)]778;yo;($payload)(char bel)"
 }
-# Nushell prints `133;B` itself. This tells Litty that the marks from here until the next command starts (`133;C`) are nushell's.
+# Nushell prints `133;B` itself. This tells Litty that the marks from here until
+# the next command starts (`133;C`) are nushell's.
 if ($litty_token | is-not-empty) {
     $env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {||
         print -n $"(char -i 27)]778;($litty_token);prompt(char bel)"

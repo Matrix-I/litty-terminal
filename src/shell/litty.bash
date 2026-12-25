@@ -7,8 +7,7 @@
 
 # The pane's token tells this shell's marks from those that a program prints.
 # Taken out of the environment before any program can start, and not exported.
-# Without one, in a shell that Litty did not start,
-# the AI assistant stays off.
+# Without one, in a shell that Litty did not start, the AI assistant stays off.
 _litty_token=${LITTY_PANE_TOKEN-${_litty_token-}}
 builtin unset LITTY_PANE_TOKEN
 

@@ -1441,7 +1441,9 @@ mod tests {
             shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
             let mut g = shell.pane.grid.lock();
             assert_eq!(g.ai.request.take().as_deref().map(str::trim), Some("why; echo RAN"), "{name}");
-            assert_eq!(g.prompt_epoch, decision.epoch + 1, "{name}: {:#?}", screen(&g));
+            // Bash from 4 on first draws the prompt of the abandoned line anew.
+            let marks = if name == "bash" && !intercept.direct { 2 } else { 1 };
+            assert_eq!(g.prompt_epoch, decision.epoch + marks, "{name}: {:#?}", screen(&g));
         }
     }
 
