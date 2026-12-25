@@ -115,7 +115,14 @@ fn scripts_dir() -> Option<&'static Path> {
             .map_or_else(|| PathBuf::from(&home).join(".cache"), PathBuf::from);
         let dir = cache.join("litty").join("shell-integration").join(env!("CARGO_PKG_VERSION"));
         match write_scripts(&dir) {
-            Ok(()) => Some(dir),
+            Ok(()) => {
+                // Not from a test binary: it is no Litty, so it could take the
+                // scripts from one that runs.
+                if !cfg!(test) {
+                    remove_old_scripts_in_background(cache.join("litty"));
+                }
+                Some(dir)
+            }
             Err(e) => {
                 eprintln!("litty: shell integration disabled, cannot write {}: {e}", dir.display());
                 None
@@ -145,6 +152,100 @@ fn write_scripts(dir: &Path) -> std::io::Result<()> {
         write_atomic(&path, content)?;
     }
     Ok(())
+}
+
+/// `major.minor.patch`, `None` for any other name.
+fn parse_version(name: &str) -> Option<[u32; 3]> {
+    let mut parts = name.split('.').map(|part| part.parse::<u32>().ok().filter(|n| n.to_string() == part));
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
+}
+
+/// The script folders of versions before `current` in `<litty_cache>/shell-integration`.
+/// None through a symlink: what it leads to may not be Litty's.
+fn old_script_dirs(litty_cache: &Path, current: &str) -> Vec<PathBuf> {
+    let is_real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let root = litty_cache.join("shell-integration");
+    let Some(current) = parse_version(current) else { return Vec::new() };
+    if !is_real_dir(litty_cache) || !is_real_dir(&root) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().and_then(parse_version).is_some_and(|version| version < current))
+        .map(|entry| entry.path())
+        .filter(|path| is_real_dir(path))
+        .collect()
+}
+
+/// Remove the scripts older versions left. An older Litty that still runs
+/// starts its shells with them and writes them only once, so nothing is removed
+/// unless `another_runs` is sure (`Some(false)`) that this Litty is alone.
+fn remove_old_scripts(litty_cache: &Path, current: &str, another_runs: impl FnOnce() -> Option<bool>) {
+    let old = old_script_dirs(litty_cache, current);
+    if old.is_empty() || another_runs() != Some(false) {
+        return;
+    }
+    for dir in old {
+        // Does not follow symlinks inside either.
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("litty: cannot remove the old shell scripts {}: {e}", dir.display());
+        }
+    }
+}
+
+/// The first pane does not wait for it. A failure only leaves old files.
+fn remove_old_scripts_in_background(litty_cache: PathBuf) {
+    let work = move || remove_old_scripts(&litty_cache, env!("CARGO_PKG_VERSION"), another_litty_runs);
+    if let Err(e) = std::thread::Builder::new().name("litty-old-scripts".into()).spawn(work) {
+        eprintln!("litty: cannot remove old shell scripts: {e}");
+    }
+}
+
+/// The name of the program that `pid` runs, `None` if the OS does not say.
+#[cfg(target_os = "macos")]
+fn process_name(pid: libc::pid_t) -> Option<Vec<u8>> {
+    let mut name = [0u8; 64];
+    // SAFETY: `name` is a writable buffer of the given size.
+    let len = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    usize::try_from(len).ok().filter(|&len| len > 0).map(|len| name[..len.min(name.len())].to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_name(pid: libc::pid_t) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/comm")).ok().map(|name| name.trim_ascii_end().to_vec())
+}
+
+#[cfg(target_os = "macos")]
+fn process_ids() -> Option<Vec<libc::pid_t>> {
+    // SAFETY: without a buffer the call only returns the number of processes.
+    let count = usize::try_from(unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }).ok().filter(|&n| n > 0)?;
+    // Room for those that start meanwhile; a full list may have left some out.
+    let mut pids = vec![0 as libc::pid_t; count + 256];
+    let bytes = libc::c_int::try_from(std::mem::size_of_val(&pids[..])).ok()?;
+    // SAFETY: `pids` is a writable buffer of `bytes` bytes.
+    let listed = usize::try_from(unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) }).ok()?;
+    if listed == 0 || listed >= pids.len() {
+        return None;
+    }
+    pids.truncate(listed);
+    Some(pids)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_ids() -> Option<Vec<libc::pid_t>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    Some(entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect())
+}
+
+/// Whether another process runs a program with the name of this one, or of an
+/// installed Litty; `None` when the OS does not tell.
+fn another_litty_runs() -> Option<bool> {
+    let own_pid = libc::pid_t::try_from(std::process::id()).ok()?;
+    let own_name = process_name(own_pid)?;
+    let is_litty = |pid| process_name(pid).is_some_and(|name| name == own_name || name == b"litty");
+    Some(process_ids()?.into_iter().any(|pid| pid != own_pid && is_litty(pid)))
 }
 
 /// Write `content` to a private, uniquely named temp file next to `path` and
@@ -256,6 +357,83 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         assert!(failures.is_empty(), "{} writer failures, e.g. {:?}", failures.len(), &failures[..failures.len().min(3)]);
+    }
+
+    /// A cache with script folders of these names; removed by the caller.
+    fn cache_with(test: &str, versions: &[&str]) -> PathBuf {
+        let cache = std::env::temp_dir().join(format!("litty-si-old-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        for version in versions {
+            write_scripts(&cache.join("shell-integration").join(version)).unwrap();
+        }
+        cache
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_the_scripts_of_older_versions_are_removed() {
+        let all = ["0.14.0", "0.16.10", "0.16.2", "0.16.3", "0.9.12", "00.1.2", "0.1", "0.1.2.3", "own"];
+        let cache = cache_with("versions", &all);
+        remove_old_scripts(&cache, "0.16.3", || Some(false));
+        let left = names_in(&cache.join("shell-integration"));
+        let _ = std::fs::remove_dir_all(&cache);
+        assert_eq!(left, ["0.1", "0.1.2.3", "0.16.10", "0.16.3", "00.1.2", "own"]);
+    }
+
+    #[test]
+    fn old_scripts_stay_while_another_litty_may_run() {
+        let cache = cache_with("running", &["0.14.0"]);
+        for answer in [Some(true), None] {
+            remove_old_scripts(&cache, "0.16.3", || answer);
+            assert_eq!(names_in(&cache.join("shell-integration")), ["0.14.0"], "{answer:?}");
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn old_scripts_are_never_removed_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let target = cache_with("target", &["0.14.0"]);
+        let real = target.join("shell-integration/0.14.0");
+        // A version, the folder of all versions, and Litty's cache as links.
+        let version = cache_with("link", &["0.16.3"]);
+        symlink(&real, version.join("shell-integration/0.14.0")).unwrap();
+        let folder = cache_with("folder", &[]);
+        std::fs::create_dir_all(&folder).unwrap();
+        symlink(target.join("shell-integration"), folder.join("shell-integration")).unwrap();
+        let whole = cache_with("whole", &[]);
+        symlink(&target, &whole).unwrap();
+        // And one inside a folder that goes.
+        let inside = cache_with("inside", &["0.14.0"]);
+        symlink(&real, inside.join("shell-integration/0.14.0/link")).unwrap();
+        for cache in [&version, &folder, &whole, &inside] {
+            remove_old_scripts(cache, "0.16.3", || Some(false));
+            assert!(real.join("bash/litty.bash").exists(), "{}", cache.display());
+        }
+        assert!(!inside.join("shell-integration/0.14.0").exists());
+        std::fs::remove_file(&whole).unwrap();
+        for cache in [target, version, folder, inside] {
+            let _ = std::fs::remove_dir_all(cache);
+        }
+    }
+
+    /// The process list names this one, so another Litty would be seen too.
+    #[test]
+    fn a_running_process_is_found_by_its_name() {
+        let own = libc::pid_t::try_from(std::process::id()).unwrap();
+        assert!(process_ids().unwrap().contains(&own));
+        let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let (listed, name) = (process_ids().unwrap().contains(&pid), process_name(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(listed);
+        assert_eq!(name.as_deref(), Some(&b"sleep"[..]));
     }
 
     #[test]
