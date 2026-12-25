@@ -17,7 +17,8 @@
 git clone https://github.com/Matrix-I/litty-terminal.git
 cd litty-terminal
 
-# Run tests
+# Run tests (a shell test skips a shell that is not installed; CI makes that a
+# failure with LITTY_REQUIRE_SHELLS="zsh bash fish nu")
 cargo test
 
 # Build optimized release binary
