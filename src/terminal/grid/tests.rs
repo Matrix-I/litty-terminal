@@ -480,6 +480,56 @@ fn prompt_input_keeps_the_blanks_of_skipped_cells() {
     assert_eq!(g.current_prompt_input(), "ls     \u{65e5}     x");
 }
 
+/// What the history gets for `typed`, entered at a prompt of a 30-column pane,
+/// when the shell starts the command.
+fn entered(typed: &str) -> Option<String> {
+    let mut g = Grid::new(30, 8);
+    feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07{typed}"));
+    g.ai.record_entered = g.prompt_ready();
+    // The shell goes to the end of the line first.
+    feed(&mut g, "\x1b[8;1H\r\n\x1b]133;C\x07");
+    g.ai.entered.take()
+}
+
+#[test]
+fn the_history_gets_the_whole_command() {
+    let long = "make all && rm -rf old && echo it is done";
+    assert_eq!(entered(long).as_deref(), Some(long), "wrapped");
+    assert_eq!(entered(&format!("{long}\x1b[D\x1b[D\x1b[A")).as_deref(), Some(long), "with the cursor inside");
+    assert_eq!(entered("echo a  b").as_deref(), Some("echo a  b"));
+    assert_eq!(entered("echo \u{65e5}\u{672c}").as_deref(), Some("echo \u{65e5}\u{672c}"));
+    // Filled to the last column.
+    let full = format!("echo {}", "x".repeat(23));
+    assert_eq!(entered(&full).as_deref(), Some(full.as_str()));
+}
+
+#[test]
+fn a_right_prompt_is_not_part_of_the_command() {
+    for right in ["\x1b[25G12:34", "\x1b[26G12:34", "\x1b[20Gon main ok"] {
+        assert_eq!(entered(&format!("ls -la{right}\x1b[9G")).as_deref(), Some("ls -la"), "{right:?}");
+    }
+    assert_eq!(entered("\x1b[25G12:34\x1b[3G"), None, "nothing entered");
+}
+
+#[test]
+fn a_command_the_screen_does_not_show_for_certain_is_not_recorded() {
+    for typed in [
+        "for i in 1 2; do\r\n> echo $i; done", "echo a \\", "echo a\x1b[15Gb",
+        "ls        \x1b[16G   ok   12:34", "ls                    12:34",
+    ] {
+        assert_eq!(entered(typed), None, "{typed:?}");
+    }
+}
+
+#[test]
+fn only_an_enter_at_a_prompt_is_recorded() {
+    let mut g = Grid::new(30, 8);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07login\r\n\x1b]133;C\x07API key: hunter2");
+    g.ai.record_entered = g.prompt_ready();
+    feed(&mut g, "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07");
+    assert_eq!(g.ai.entered, None);
+}
+
 #[test]
 fn delete_before_cursor_reaches_over_the_rows_of_a_wrapped_command() {
     let command = "echo abcdefghijklmnopqrstuvwxyz"; // 31 characters on 4 rows

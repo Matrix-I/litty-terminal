@@ -523,6 +523,9 @@ impl Perform for Grid {
                 if params[1] == b"C" {
                     self.ai.line_dropped = false;
                 }
+                if params[1] == b"C" {
+                    self.record_entered_command();
+                }
                 if params[1] == b"C" && self.ai.track && !self.alt_active {
                     self.ai.track=false;
                     self.ai.command=Some(self.full_prompt_input());

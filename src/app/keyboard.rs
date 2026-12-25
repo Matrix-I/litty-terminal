@@ -318,10 +318,9 @@ pub(super) fn handle_key(
                 }
             }
             Key::Named(NamedKey::Enter) => {
-                let cmd = if g.alt_active { String::new() } else { g.current_prompt_input() };
-                if !cmd.is_empty() {
-                    s.history_search.add_session_command(&cmd);
-                }
+                // Recorded once the shell starts it: until then the row can show
+                // more than was typed, and at a program's question it never does.
+                g.ai.record_entered = g.prompt_ready();
                 None
             }
             _ => None,

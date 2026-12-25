@@ -24,6 +24,10 @@ pub struct AiTrack {
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
+    /// Enter was pressed at a prompt: the command the shell starts next is one
+    /// for the history, and `entered` gets it.
+    pub record_entered: bool,
+    pub entered: Option<String>,
     /// The pane's token, known to its shell alone: what it does not mark with
     /// it is no word of the shell for the AI bridge. `None` trusts nothing.
     token: Option<String>,
@@ -212,18 +216,62 @@ impl Grid {
             .map_or(0, |p| self.cursor_line().saturating_sub(p.prompt))
     }
 
+    /// Where the input ends on a row that does not wrap, `cells` from `first` on,
+    /// and whether that is certain. A right prompt reaches the row's edge, and the
+    /// shell moves the cursor to it: the cells between hold nothing, unlike blanks
+    /// that were typed.
+    fn input_end(&self, line: usize, cells: &[Cell], first: usize) -> (usize, bool) {
+        // The last column stays free in zsh.
+        const EDGE: usize = 2;
+        let Some(last) = cells.iter().rposition(|c| !Self::is_blank(c.codepoint)).filter(|&last| last >= first) else {
+            return (cells.len(), true);
+        };
+        let skipped = |col: usize| {
+            cells[col].codepoint == 0
+                && !(col > 0 && is_wide_cp(cells[col - 1].codepoint) || self.is_wide_wrap_padding(line, col))
+        };
+        let gap_end = (first..last).rev().find(|&col| skipped(col));
+        let Some(gap_end) = gap_end else {
+            // The shell can also have typed blanks over an old line's rest.
+            let blanks = cells[first..last].windows(2).any(|pair| pair.iter().all(|c| c.codepoint == b' ' as u32));
+            return (cells.len(), last + EDGE < cells.len() || !blanks);
+        };
+        if last + EDGE < cells.len() {
+            return (cells.len(), false);
+        }
+        let gap = (first..=gap_end).rev().find(|&col| !skipped(col)).map_or(first, |col| col + 1);
+        (gap, !(first..gap).any(skipped))
+    }
+
     /// Whole editable input, including text after the cursor and soft-wrapped rows.
     pub fn full_prompt_input(&self) -> String {
+        self.read_prompt_input().0
+    }
+
+    /// The command that was entered, as the shell starts it. `None` when the
+    /// screen does not show for certain what it was: over several lines, where a
+    /// line break and the prompt of the next line look like input, or with a gap
+    /// that is no blank. A wrong entry could be run from the history.
+    fn entered_command(&self) -> Option<String> {
+        let (text, certain) = self.read_prompt_input();
+        (certain && !text.is_empty() && !text.contains('\n') && !text.ends_with('\\')).then_some(text)
+    }
+
+    /// `full_prompt_input`, and whether it is certain to be what was typed.
+    fn read_prompt_input(&self) -> (String, bool) {
         let Some((start, col)) = self.input_start() else {
-            return String::new();
+            return (String::new(), false);
         };
+        let mut certain = true;
         let mut text = String::new();
         let mut line = start;
         let cursor = self.lines_pushed + self.cur.row;
         while let Some(cells) = self.line_cells(line) {
             let first = if line == start { col } else { 0 };
-            self.push_line_text(line, cells, first, cells.len(), &mut text);
             let wrapped = self.line_wrapped(line);
+            let (end, sure) = if wrapped { (cells.len(), true) } else { self.input_end(line, cells, first) };
+            certain &= sure;
+            self.push_line_text(line, cells, first, end, &mut text);
             if !wrapped {
                 if line >= cursor {
                     break;
@@ -234,10 +282,19 @@ impl Grid {
             }
             line += 1;
             if line >= self.lines_pushed + self.rows || text.len() > MAX_INPUT {
+                certain &= text.len() <= MAX_INPUT;
                 break;
             }
         }
-        text.trim_end().to_owned()
+        (text.trim_end().to_owned(), certain)
+    }
+
+    /// Notes the input of the command that the shell starts (`133;C`), when an
+    /// Enter at its prompt asked for that.
+    pub(super) fn record_entered_command(&mut self) {
+        if std::mem::take(&mut self.ai.record_entered) && !self.alt_active {
+            self.ai.entered = self.entered_command();
+        }
     }
 
     /// The user entered a question at the current prompt.

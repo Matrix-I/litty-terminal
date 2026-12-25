@@ -366,6 +366,10 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
     // Iteration does not allocate on ordinary PTY wakeups or idle frames.
     for tab in &mut s.tabs {
         for pane in &mut tab.panes {
+            let entered = pane.grid.lock().ai.entered.take();
+            if let Some(command) = entered {
+                s.history_search.add_session_command(&command);
+            }
             let Some(ai) = s.ai.get_mut(&pane.id) else {
                 continue;
             };
@@ -407,6 +411,10 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 }
                 ai.awaiting =
                     ai.suggestion.take().is_some_and(|(_, pending)| pending) || ai.awaiting;
+            }
+            if let Some(question) = request.as_ref().filter(|_| ai.authorized.is_some() && ai.wait_until.is_some()) {
+                // One that Litty took itself is in the history already.
+                s.history_search.add_session_command(&format!("{} {question}", s.config.ai.trigger()));
             }
             await_report(pane, ai, request, ready, epoch, Instant::now());
             if ai.repaint_epoch.is_some() {
@@ -1266,6 +1274,75 @@ mod tests {
         let args = ["bash", "--noprofile", "--rcfile", rc.as_str(), "-i"];
         queued_yo_line_is_not_run("bash 3", bash.to_str().expect("utf-8"), &args, &home, &[("HOME", &own), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k")]);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Types `typed` and Enter at the prompt of a real shell in a 40-column pane;
+    /// returns what the history gets once the shell has started the command.
+    fn entered_in(shell: &str, rc: &str, typed: &[&[u8]]) -> Option<Option<String>> {
+        let program = installed(shell)?;
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let home = temp_home(&format!("entered-{shell}-{unique}"));
+        let own = home.to_str().expect("utf-8").to_owned();
+        let (name, script, args) = match shell {
+            "zsh" => (".zshrc", include_str!("../shell/litty-integration.zsh"), vec!["zsh", "-i"]),
+            _ => ("rc", include_str!("../shell/litty.bash"), vec!["bash", "--noprofile", "--rcfile", "rc", "-i"]),
+        };
+        std::fs::write(home.join("script"), script).expect("write the script");
+        std::fs::write(home.join(name), format!("PS1='P> '\n{rc}\nsource \"$HOME/script\"\n")).expect("write the startup file");
+        let rc_path = home.join("rc").to_str().expect("utf-8").to_owned();
+        let args: Vec<&str> = args.into_iter().map(|arg| if arg == "rc" { rc_path.as_str() } else { arg }).collect();
+        let env = [("HOME", own.as_str()), ("ZDOTDIR", own.as_str()), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k")];
+        let pty = Pty::spawn_program(program.to_str().expect("utf-8"), &args, &env, (40, 24), (8, 16)).expect("spawn the shell");
+        let pane = Pane::new(1, shell_grid(40, 24), pty);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pane.pty.spawn_reader(pane.grid.clone(), move || { let _ = tx.send(()); }, |_| {}).expect("spawn reader");
+        let wait_for = |what: &str, done: &dyn Fn(&Grid) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(&pane.grid.lock()) {
+                assert!(Instant::now() < deadline, "{shell}: no {what}; screen: {:#?}", screen(&pane.grid.lock()));
+                let _ = rx.recv_timeout(Duration::from_millis(20));
+            }
+        };
+        wait_for("first prompt", &|g| g.shell_prompt_ready());
+        for keys in typed {
+            // The shell has drawn what was typed before the next key comes.
+            while rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
+            pane.pty.write(keys).expect("type");
+        }
+        while rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        let epoch = {
+            let mut g = pane.grid.lock();
+            g.ai.record_entered = g.prompt_ready();
+            g.prompt_epoch
+        };
+        pane.pty.write(b"\r").expect("enter");
+        wait_for("next prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch && !g.ai.record_entered);
+        let entered = pane.grid.lock().ai.entered.take();
+        drop(pane);
+        let _ = std::fs::remove_dir_all(&home);
+        Some(entered)
+    }
+
+    #[test]
+    fn the_history_gets_what_was_entered_in_real_shells() {
+        let long = "true one two three four five && true six seven";
+        for (shell, rc) in [("zsh", ""), ("zsh", "RPROMPT='12:34:56'"), ("zsh", "RPROMPT='on main'; ZLE_RPROMPT_INDENT=0"), ("bash", "")] {
+            for (typed, expected) in [
+                (vec![&b"true a  b"[..]], "true a  b"),
+                (vec![long.as_bytes(), b"\x1b[D\x1b[D\x1b[D"], long),
+                // Long enough to push a right prompt out, then short again.
+                (vec![b"true aaaaaaaaaaaaaaaaaaaaaaaaaa", b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f"], "true aa"),
+            ] {
+                let Some(entered) = entered_in(shell, rc, &typed) else { continue };
+                // Rather none than a wrong one, where blanks were drawn over the rest.
+                let undecided = !rc.is_empty() && expected == "true aa" && entered.is_none();
+                assert!(undecided || entered.as_deref() == Some(expected), "{shell} {rc:?}: {entered:?}, not {expected:?}");
+            }
+            // The first line waits for a second one.
+            let entered = entered_in(shell, rc, &[b"true 'a\r", b"b'"]);
+            assert!(entered.is_none_or(|e| e.is_none()), "{shell} {rc:?}");
+        }
     }
 
     /// Writes a nushell home with Litty's integration and `settings`, and returns
