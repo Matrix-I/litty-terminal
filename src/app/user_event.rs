@@ -9,7 +9,7 @@ use super::window::record_exec_exit;
 use super::window::refresh_tab_titles;
 use super::window::sync_size;
 use super::actions::{start_update_check, windowless_action, WindowlessAction};
-use super::update_check::{end_check, report_running_install, NativeWindows};
+use super::update_check::{end_check, record_check, report_running_install, NativeWindows};
 use super::App;
 
 use crate::terminal::grid;
@@ -114,7 +114,7 @@ impl App {
     }
 
     pub(super) fn on_update_check_result(&mut self, result: Result<update::ReleaseInfo, String>) {
-        update::mark_checked();
+        record_check(&result, update::mark_checked);
         if !end_check(update::install_running(), &mut NativeWindows) {
             return;
         }

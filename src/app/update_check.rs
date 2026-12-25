@@ -52,6 +52,14 @@ pub(super) fn end_check(installing: bool, windows: &mut impl CheckWindows) -> bo
     true
 }
 
+/// `mark` puts the next automatic check a day off. A check without an answer
+/// (no network, say) must not: nothing was learned about new releases.
+pub(super) fn record_check<T, E>(answer: &Result<T, E>, mark: impl FnOnce()) {
+    if answer.is_ok() {
+        mark();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +90,17 @@ mod tests {
 
     fn installing() -> Windows {
         Windows { progress: Some(INSTALL.to_string()), alerts: Vec::new() }
+    }
+
+    #[test]
+    fn only_an_answered_check_puts_the_automatic_one_off() {
+        let marks = |answer: Result<(), &str>| {
+            let mut marked = false;
+            record_check(&answer, || marked = true);
+            marked
+        };
+        assert!(marks(Ok(())));
+        assert!(!marks(Err("no network")));
     }
 
     #[test]
