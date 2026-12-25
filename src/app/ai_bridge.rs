@@ -1385,7 +1385,12 @@ mod tests {
             };
             std::fs::write(home.join("script"), script).expect("write the script");
             std::fs::create_dir_all(home.join(file).parent().expect("a directory")).expect("create the config directory");
-            let prompt = if name == "fish" { "function fish_prompt; echo -n 'P> '; end" } else { "PS1='P> '" };
+            let prompt = match name {
+                "fish" => "function fish_prompt; echo -n 'P> '; end",
+                // The host's prompt hooks can be an array, which tests set as a string.
+                "bash" => "unset PROMPT_COMMAND PS0\nPS1='P> '",
+                _ => "PS1='P> '",
+            };
             std::fs::write(home.join(file), format!("{prompt}\n{rc}\nsource \"$HOME/script\"\n")).expect("write the startup file");
             let rc_path = home.join("rc").to_str().expect("utf-8").to_owned();
             let args: Vec<&str> = args.into_iter().map(|arg| if arg == "rc" { rc_path.as_str() } else { arg }).collect();

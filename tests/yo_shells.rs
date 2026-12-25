@@ -395,8 +395,10 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
         }
         _ => {
             if !rc.is_empty() {
-                // Over the prompt of /etc/profile, which runs first.
-                fs::write(home.join(".bash_profile"), format!("PS1='test> '\n{rc}")).expect("write .bash_profile");
+                // Over the prompt of /etc/profile, which runs first, and without the
+                // hooks of the host: in an array of them, a plain assignment in `rc`
+                // replaces the first one only.
+                fs::write(home.join(".bash_profile"), format!("unset PROMPT_COMMAND PS0\nPS1='test> '\n{rc}")).expect("write .bash_profile");
                 extra_env.push(("LITTY_BASH_INJECT", Path::new("1")));
             }
             vec![
