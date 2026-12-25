@@ -1318,6 +1318,24 @@ fn osc4_sets_queries_and_resets_the_palette() {
 }
 
 #[test]
+fn a_cursor_color_query_reports_the_configured_color() {
+    let query = |g: &mut Grid| {
+        feed(g, "\x1b]12;?\x07");
+        String::from_utf8(std::mem::take(&mut g.response)).unwrap()
+    };
+    let mut g = Grid::new(10, 2);
+    // Only this test reads the cursor color; fg and bg stay as they are.
+    set_default_colors(default_fg(), default_bg(), Some(0x1122_3300));
+    assert_eq!(query(&mut g), "\x1b]12;rgb:1111/2222/3333\x07");
+    feed(&mut g, "\x1b]12;#445566\x07");
+    assert_eq!(query(&mut g), "\x1b]12;rgb:4444/5555/6666\x07");
+    feed(&mut g, "\x1b]112\x07");
+    assert_eq!(query(&mut g), "\x1b]12;rgb:1111/2222/3333\x07");
+    set_default_colors(default_fg(), default_bg(), None);
+    assert!(query(&mut g).starts_with("\x1b]12;rgb:"));
+}
+
+#[test]
 fn osc_10_11_12_set_query_and_reset_dynamic_colors() {
     let mut g = Grid::new(8, 1);
     feed(&mut g, "\x1b]10;?\x07");

@@ -62,7 +62,7 @@ fn build_window(
     strict_cwd: bool,
 ) -> std::io::Result<State> {
     let (cfg, mut problems) = config::Config::load_with_problems();
-    grid::set_default_colors(cfg.foreground, cfg.background);
+    grid::set_default_colors(cfg.foreground, cfg.background, cfg.cursor_color);
     grid::set_palette(&cfg.palette);
     grid::set_scrollback_limit(cfg.scrollback_limit);
     grid::set_grapheme_default(cfg.grapheme_unicode);
@@ -108,7 +108,7 @@ fn build_window(
         let second = config::Config::load_with_problems();
         let cfg = second.0;
         problems = second.1;
-        grid::set_default_colors(cfg.foreground, cfg.background);
+        grid::set_default_colors(cfg.foreground, cfg.background, cfg.cursor_color);
         grid::set_palette(&cfg.palette);
         cfg
     } else {
@@ -554,7 +554,7 @@ pub(super) fn reload_config(s: &mut State) {
         return;
     }
 
-    grid::set_default_colors(new.foreground, new.background);
+    grid::set_default_colors(new.foreground, new.background, new.cursor_color);
     grid::set_palette(&new.palette);
 
     platform::apply_window_config(&s.window, &(&new).into());
