@@ -500,6 +500,9 @@ impl Perform for Grid {
                 }
             }
             b"133" => {
+                if params[1] == b"C" {
+                    self.ai.line_dropped = false;
+                }
                 if params[1] == b"C" && self.ai.track && !self.alt_active {
                     self.ai.track=false;
                     self.ai.command=Some(self.full_prompt_input());
@@ -512,7 +515,7 @@ impl Perform for Grid {
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}
                 }
-                if params[1] == b"D" {
+                if params[1] == b"D" && !std::mem::take(&mut self.ai.line_dropped) {
                     self.last_exit=params.get(2).and_then(|s|std::str::from_utf8(s).ok()?.parse().ok());
                 }
                 if !self.alt_active {

@@ -1187,26 +1187,42 @@ Found in the fixes and reviews of 2026-12-24:
 - [x] **RV-149** (Low, S, run) — where the shell clears the typed `yo` line
   itself, the test did not check that the line was not run as well. Fixed (#324):
   it runs one more command and looks at everything printed up to its end.
-- [ ] **RV-150** (Medium, S-M, run) — three gaps the reviews of RV-148 left. The
+- [x] **RV-150** (Medium, S-M, run) — three gaps the reviews of RV-148 left. The
   wait for the prompt after an answer had no bound, so without that prompt the
   pane only queued keys and Ctrl+C did not end it. The answer held after a resize
   had none either. A quoted or continued request was padded by 8 rows at most.
-  Fixed on `fix/ai-prompt-wait`, not merged: both waits end after 2 s or on
+  Fixed 2026-12-25 (`fix/ai-prompt-wait`): both waits end after 2 s or on
   Ctrl+C, and the padding takes all rows. Ctrl+C also ends the wait for the
   first prompt (no time bound there). When the redraw does not come, the queued
   input is dropped with a notice, and a suggestion run afterwards is still
   recorded. The repaint chord and the `yo` hook are bound in the vi keymaps of
   zsh, Bash and fish too, and macOS Bash 3.2 no longer errors on the chord.
-  The chord leaves vi command mode, so a suggestion is typed as text.
-- [ ] **RV-152** (High, S, run) — on the direct path (nushell, Bash 3.2, a `yo`
+  The chord leaves vi command mode, so a suggestion is typed as text. A keymap
+  the user deleted is skipped without an error.
+- [x] **RV-152** (High, S, run) — on the direct path (nushell, Bash 3.2, a `yo`
   line that starts with a space or exceeds 4096 bytes) Litty cleared the line
   with `Ctrl+E Ctrl+U` and sent Enter. Where the keys do not clear it (vi
   command mode; also vi insert mode with the cursor inside the line, and nushell
-  vi insert mode anywhere) the shell ran the query as a command. Fixed on
-  `fix/ai-prompt-wait`, not merged: Litty sends Ctrl+C, or a private chord in
-  fish, and never Enter. Left, nothing runs: with a pending key in vi command
-  mode (nushell 0.118 `d`, `2`, `f`, `r`; fish `r`, `f`) or a zsh emacs history
-  search no new prompt opens, and the request waits until Ctrl+C.
+  vi insert mode anywhere) the shell ran the query as a command. Fixed 2026-12-25
+  (`fix/ai-prompt-wait`): Litty sends Ctrl+C, or a private chord in fish, and
+  never Enter. The status the shell reports for the dropped line is ignored.
+  With a pending key in vi command mode or a history search no new prompt may
+  open; the request waits, and Ctrl+C ends it and sends the key again. An Enter
+  with Shift or Ctrl held that reaches the shell as a return is intercepted too,
+  and a `yo` line from the history search that Litty would intercept is not run.
+  Left: a shell that traps and ignores INT keeps the line, and the next Enter
+  runs it. With `r` pending, nushell 0.118.0 takes the Ctrl+C as the replacement
+  character and redraws the prompt with the line still in it: the request does
+  not wait, and the next Enter can run the line. Returns that are still not
+  intercepted: Ctrl+M, Ctrl+J, a `text:` binding with `\r`, and an unbracketed
+  paste that ends in a newline.
+- [ ] **RV-153** (Medium, S, run) — a second `yo ...` line typed with Enter
+  while the AI works is queued as input and later written to the shell as it is
+  (`src/app/ai_bridge.rs`, where the queue is written). Litty does not take that
+  Enter over, so no request starts and the question is lost. Bash 3.2 and
+  nushell also parse the line as shell syntax: of `yo why; touch Q` they run
+  `touch Q`. zsh keeps the line in its editor and runs nothing. Bash 5 and fish
+  were not tried. Older than `fix/ai-prompt-wait`.
 
 ## 13. Improvements
 

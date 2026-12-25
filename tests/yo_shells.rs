@@ -532,6 +532,24 @@ fn keymaps_reset_by_the_zshrc_zsh() {
     run_with("zsh", &[], "bindkey -d\n");
 }
 
+/// A keymap the user deleted is left alone, without an error at every prompt.
+#[test]
+fn a_deleted_keymap_zsh() {
+    let Some((mut session, initial)) = launch_with("zsh", &[], "bindkey -D vicmd\n") else { return };
+    session.write(b"true\r");
+    let output = [initial, session.read_command()].concat();
+    assert!(!has(&output, b"keymap"), "{}", text(&output));
+}
+
+/// The same with `err_exit`, which would close the shell at its first prompt.
+#[test]
+fn a_deleted_keymap_with_err_exit_zsh() {
+    let Some((mut session, _)) = launch_with("zsh", &[], "bindkey -D vicmd\nsetopt err_exit\n") else { return };
+    session.write(b"echo STILL_HERE\r");
+    let output = session.read_command();
+    assert!(has(command_span(&output), b"STILL_HERE"), "{}", text(&output));
+}
+
 /// Leaves insert mode and waits for the shell to say so: fish shows the mode in
 /// its prompt, and the others step the cursor back.
 fn leave_insert_mode(shell: &str, session: &mut Session) {

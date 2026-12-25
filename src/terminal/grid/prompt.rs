@@ -17,6 +17,9 @@ pub struct AiTrack {
     pub repaint_on_winch: bool,
     /// A line is thrown away with the private chord instead of Ctrl+C.
     pub abort_by_chord: bool,
+    /// Litty threw the typed line away, and the shell has not yet ended it.
+    /// The status it reports for that line is not a command's.
+    pub line_dropped: bool,
     pub armed: bool,
     pub track: bool,
     pub command: Option<String>,
@@ -30,6 +33,14 @@ pub struct PromptMark {
     pub prompt: usize,
     /// First output line (OSC 133;C) and the line after the last (OSC 133;D).
     pub output: Option<(usize, Option<usize>)>,
+}
+
+impl AiTrack {
+    /// Whether the chord is what throws away a line that may still be there.
+    /// Otherwise it is Ctrl+C, which also reaches a shell stuck in a hook.
+    pub fn by_chord(&self) -> bool {
+        self.abort_by_chord && self.line_dropped
+    }
 }
 
 impl Grid {

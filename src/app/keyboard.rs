@@ -184,9 +184,21 @@ pub(super) fn handle_key(
         let cancel = keymap::ai_cancel(&key.logical, m);
         if cancel {
             ai.cancel_request();
-            if ai.submitted.take().is_some() {
-                // No prompt to start at yet, and a hung shell hook may mean
-                // none comes: end here, so the next Ctrl+C reaches the shell.
+            let (line_dropped, by_chord) = {
+                let g = pane.grid.lock();
+                (g.ai.line_dropped, g.ai.by_chord())
+            };
+            // The request is `authorized` until the shell next says something,
+            // which after a dropped line may be never.
+            let waiting = ai.submitted.take().is_some() || (line_dropped && ai.authorized.take().is_some());
+            if waiting {
+                // No prompt to start at yet, and none may come: a hung shell
+                // hook, or an editor that took the abort key for something
+                // else and still holds the line. End here and send the key, so
+                // that the next Enter does not run the line. A repeat on its
+                // own could interrupt a prompt hook.
+                write_pty(pane, ai::abort_keys::abort_line(by_chord));
+                pane.grid.lock().ai.request = None;
                 ai.busy = false;
                 ai.status.clear();
                 ai_display(&pane.grid, "\r\x1b[2KCancelled\r\n");
@@ -224,8 +236,19 @@ pub(super) fn handle_key(
         }
         return;
     }
-    let is_enter =
-        ev.logical == Key::Named(NamedKey::Enter) && !m.alt && !m.ctrl && !m.shift && !m.sup;
+    // An Enter without modifiers is intercepted whatever it encodes to (Kitty
+    // flags a shell turned on), and so is any other that the shell gets as a
+    // return and would submit the line with.
+    let is_enter = ev.logical == Key::Named(NamedKey::Enter)
+        && !m.sup
+        && (!(m.alt || m.ctrl || m.shift) || {
+            let (app_cursor, kitty_flags, modify_other_keys) = {
+                let g = pane.grid.lock();
+                (g.modes.app_cursor, g.kitty_keyboard_flags(), g.modes.modify_other_keys)
+            };
+            let locks = lock_state(s.locks, kitty_flags);
+            encode_terminal_key(ev, m, locks, app_cursor, kitty_flags, modify_other_keys).is_some_and(|bytes| bytes == b"\r")
+        });
     if is_enter {
         let trigger = s.config.ai.trigger().to_owned();
         let trigger = trigger.as_str();
@@ -251,7 +274,7 @@ pub(super) fn handle_key(
                 // every editor mode, and an Enter would then run the query. The
                 // shell opens a new prompt below it.
                 s.history_search.add_session_command(&input);
-                let by_chord = pane.grid.lock().ai.abort_by_chord;
+                let by_chord = pane.grid.lock().ai.by_chord();
                 write_pty(pane, ai::abort_keys::abort_line(by_chord));
                 consume_key(s, ev);
                 return;
@@ -374,6 +397,7 @@ fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> Enter
             || input.starts_with(char::is_whitespace)
             || query.len() > MAX_SHELL_MEDIATED_QUERY;
         g.ai.track = false;
+        g.ai.line_dropped = direct;
         if direct {
             g.ai.request = Some(query.into());
         } else {
@@ -642,6 +666,24 @@ mod tests {
         held.run(&w, keymap::Action::CloseTab, || true);
         assert!(!held.swallows(&w), "a fresh press of the same key");
         assert!(!held.swallows(&KeyInput { repeat: true, ..w }), "and its repeats");
+    }
+
+    #[test]
+    fn the_status_of_a_dropped_line_is_not_the_last_exit_status() {
+        let prompt = "\x1b]133;A\x07P> \x1b]133;B\x07";
+        let mut g = Grid::new(80, 8);
+        // Bash 3.2: a command that failed, the next prompt and the typed line.
+        g.feed_local(&format!("\x1b]778;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
+        assert!(inspect_enter(&mut g, true, "yo").intercept.is_some_and(|i| i.direct));
+        // What it prints for Litty's Ctrl+C.
+        g.feed_local(&format!("^C\r\n\x1b]133;D;1\x07{prompt}"));
+        assert_eq!(g.last_exit, Some(7));
+        // The next command that runs is reported again, also when the shell
+        // said nothing about a dropped line.
+        g.feed_local("yo again");
+        assert!(inspect_enter(&mut g, true, "yo").intercept.is_some());
+        g.feed_local("\r\n\x1b]133;C\x07\x1b]133;D;3\x07");
+        assert_eq!(g.last_exit, Some(3));
     }
 
     #[test]

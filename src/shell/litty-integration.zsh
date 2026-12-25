@@ -37,7 +37,8 @@ _litty_precmd() {
   # pick another main keymap or reset them all.
   local _litty_map
   for _litty_map in emacs viins vicmd; do
-    bindkey -M $_litty_map '\e[24;8~' _litty_ai_repaint
+    # The user may have deleted a keymap.
+    bindkey -M $_litty_map '\e[24;8~' _litty_ai_repaint 2>/dev/null || :
   done
   # Run last, so hooks added later (prompt themes) cannot drop the marks.
   if [[ ${precmd_functions[-1]} != _litty_precmd ]]; then
