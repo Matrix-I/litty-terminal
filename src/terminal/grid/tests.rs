@@ -385,6 +385,17 @@ fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
         feed(&mut g, "\r\n");
         assert!(!g.shell_prompt_ready(), "{case}");
     }
+    // The line feed of a repaint that Litty asked for, but no second one.
+    for (feeds, ready) in [("\r\n", true), ("\r\n\r\n", false)] {
+        let mut g = shell(";direct;enter-ends-prompt");
+        g.line_entered(true);
+        feed(&mut g, prompt);
+        g.ai.repaint_asked = true;
+        feed(&mut g, &format!("{feeds}\x1b]133;A\x07> \x1b]133;B\x07"));
+        assert_eq!(g.shell_prompt_ready(), ready, "{feeds:?}");
+        feed(&mut g, "\r\n");
+        assert!(!g.shell_prompt_ready(), "{feeds:?}: only until the new mark");
+    }
     // Several lines sent at once: only the first is read at this prompt.
     let mut g = shell(";direct;enter-ends-prompt");
     g.line_entered(true);

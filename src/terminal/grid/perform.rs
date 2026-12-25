@@ -546,6 +546,7 @@ impl Perform for Grid {
                             self.prompt_input_mark = mark;
                         }
                         self.ai.at_prompt = self.ai.prompting;
+                        self.ai.repaint_asked = false;
                     }
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}

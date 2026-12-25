@@ -33,8 +33,12 @@ pub(super) fn ai_display(grid: &Arc<Mutex<Grid>>, bytes: &str) {
 /// Asks the shell for a new prompt below the text Litty drew: with SIGWINCH
 /// where its script asks for that, else with the private key chord.
 fn request_prompt_repaint(pane: &Pane) {
-    // Read on its own line: the guard must not be held by `write_pty`.
-    let on_winch = pane.grid.lock().ai.repaint_on_winch;
+    // The guard must not be held by `write_pty`.
+    let on_winch = {
+        let mut g = pane.grid.lock();
+        g.ai.repaint_asked = true;
+        g.ai.repaint_on_winch
+    };
     if on_winch {
         pane.pty.resignal_winch();
     } else {
@@ -1527,6 +1531,52 @@ mod tests {
             assert!(!shell.at_its_prompt(), "{writes:?}");
             shell.run("");
             assert!(shell.at_its_prompt(), "{writes:?}");
+        }
+    }
+
+    impl RealShell {
+        /// Asks as an Enter on a `yo` line does, and lets the request loop draw an
+        /// answer with `suggestion`. `queue` is typed while the request runs.
+        /// Fails if the shell does not redraw its prompt each time.
+        fn ask(&self, suggestion: Option<&str>, queue: impl FnOnce(&Grid) -> Vec<u8>) {
+            self.send(b"yo why");
+            let decision = super::super::keyboard::inspect_enter(&mut self.pane.grid.lock(), false, "yo");
+            let direct = decision.intercept.expect("a question").direct;
+            write_pty(&self.pane, if direct { ai::abort_keys::abort_line(false) } else { b"\r" });
+            self.wait_for("prompt for the answer", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
+            self.quiet();
+            let mut ai = ai::PaneState::default();
+            ai.busy = true;
+            let command = suggestion.map(|command| (command.into(), false));
+            ai.result = Some(ai::Outcome { session: ai::Session::default(), command, text: "ANSWER".into(), error: false, literal: false });
+            ai.enqueue(&queue(&self.pane.grid.lock()));
+            ai.prompt_epoch = self.pane.grid.lock().prompt_epoch;
+            clear_for_answer(&self.pane.grid, &mut ai);
+            let epoch = ai.prompt_epoch;
+            draw_answer_or_status(&self.pane, &mut ai, true, epoch, Instant::now());
+            while ai.busy {
+                let asked = ai.repaint_epoch.expect("a wait for the repaint");
+                self.wait_for("repainted prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != asked);
+                let epoch = self.pane.grid.lock().prompt_epoch;
+                finish_repaint_wait(&self.pane, &mut ai, "yo", true, epoch, false, Instant::now());
+            }
+            self.quiet();
+        }
+    }
+
+    /// A program has read a line before: each question is answered at once, and
+    /// what was typed meanwhile is on the prompt.
+    #[test]
+    fn questions_are_answered_after_a_command_that_read_a_line() {
+        let Some(shell) = RealShell::start("bash", "") else { return };
+        shell.send(b"read x\r");
+        shell.send(b"answer\r");
+        for round in 0..3 {
+            shell.ask(None, |_| b"echo kept".to_vec());
+            let g = shell.pane.grid.lock();
+            assert_eq!(screen(&g).last().map(String::as_str), Some("P> echo kept"), "{round}: {:#?}", screen(&g));
+            drop(g);
+            shell.send(b"\x15");
         }
     }
 

@@ -44,6 +44,9 @@ pub struct AiTrack {
     /// Ctrl+C was sent at the prompt, and the terminal dropped what was unread.
     /// Counts from the next prompt on: a line may just have started before it.
     pub(super) input_dropped: bool,
+    /// Litty asked for the prompt to be drawn anew. Old Bash starts a row of its
+    /// own for that, so one line feed before the new mark is no entered line.
+    pub repaint_asked: bool,
     /// Whether the input mark is the shell's own.
     pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
@@ -214,7 +217,7 @@ impl Grid {
     /// the shell has read that line, and what follows is its output. Between two
     /// rows of wrapped input the line editor only moves the cursor.
     pub(super) fn line_feed_after_typing_ahead(&mut self) {
-        if self.shell_prompt_ready() && !self.line_wrapped(self.cursor_line()) {
+        if self.shell_prompt_ready() && !self.line_wrapped(self.cursor_line()) && !std::mem::take(&mut self.ai.repaint_asked) {
             self.end_shell_prompt();
         }
     }
