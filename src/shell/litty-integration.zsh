@@ -88,7 +88,12 @@ _litty_accept_line() {
   zle .accept-line
 }
 zle -N accept-line _litty_accept_line
-_litty_ai_repaint() { zle reset-prompt; }
+_litty_ai_repaint() {
+  # What Litty types next is text, not vi commands. `main` is the keymap a new
+  # line starts in.
+  [[ $KEYMAP == vicmd ]] && zle -K main
+  zle reset-prompt
+}
 zle -N _litty_ai_repaint
 
 builtin printf '\e]778;init\a'

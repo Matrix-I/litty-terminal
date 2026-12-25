@@ -1197,6 +1197,9 @@ Found in the fixes and reviews of 2026-12-24:
   input is dropped with a notice, and a suggestion run afterwards is still
   recorded. The repaint chord and the `yo` hook are bound in the vi keymaps of
   zsh, Bash and fish too, and macOS Bash 3.2 no longer errors on the chord.
+  The chord leaves vi command mode, so a suggestion is typed as text. Left:
+  where Litty intercepts Enter itself (nushell, Bash 3.2), Enter on a `yo` line
+  in vi command mode does not clear it, and the shell runs it (run).
 
 ## 13. Improvements
 

@@ -167,10 +167,14 @@ for _litty_map in emacs-standard vi-insert vi-command; do
     bind -m $_litty_map -x '"\C-x\C-y":_litty_yo_accept'
     bind -m $_litty_map '"\C-m":"\C-x\C-y\C-j"'
   fi
+done
+for _litty_map in emacs-standard vi-insert; do
   bind -m $_litty_map -x '"\C-x\C-z":_litty_ai_repaint'
   bind -m $_litty_map '"\e[24;8~":"\C-x\C-z"'
 done
 builtin unset _litty_map
+# From vi command mode `i` comes first: what Litty types next is then text.
+bind -m vi-command '"\e[24;8~":"i\C-x\C-z"'
 if (( BASH_VERSINFO[0] >= 4 )); then
   builtin printf '\e]778;init\a'
 else

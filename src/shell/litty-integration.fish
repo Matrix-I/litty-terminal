@@ -80,11 +80,19 @@ function __litty_yo_accept
     end
     commandline -f execute
 end
+# The repaint chord. What Litty types next is text, not vi commands; only the vi
+# bindings have an insert mode to go to.
+function __litty_repaint
+    if contains -- "$fish_key_bindings" fish_vi_key_bindings fish_hybrid_key_bindings
+        set fish_bind_mode insert
+    end
+    commandline -f repaint
+end
 # Vi mode has its own maps, and `bind` alone binds only the default one.
 for mode in default insert visual
     bind -M $mode \r __litty_yo_accept
     bind -M $mode \n __litty_yo_accept
-    bind -M $mode \e\[24\;8~ repaint
+    bind -M $mode \e\[24\;8~ __litty_repaint
 end
 
 printf '\e]778;init\a'

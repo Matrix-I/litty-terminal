@@ -535,13 +535,78 @@ fn check_vi_command_mode(shell: &str, mut session: Session, hooked: bool) {
     session.write(b"\x1b[24;8~");
     let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
     assert_clean_repaint(shell, &repaint);
-    // Still in command mode, with the line untouched: append to it and run it.
-    session.write(b"aT\r");
+    // Back in insert mode, with the line and the cursor untouched: the cursor
+    // is still on the `S`, so what is typed lands before it.
+    session.write(b"T\r");
     let executed = session.read_command();
-    assert!(has(command_span(&executed), b"AI_TEST"), "{shell}: {}", text(&executed));
+    assert!(has(command_span(&executed), b"AI_TETS"), "{shell}: {}", text(&executed));
     for message in ["not found", "Unknown command"] {
         assert!(!has(&strip_ansi(&executed), message.as_bytes()), "{shell}: {}", text(&executed));
     }
+}
+
+/// An answer that reaches a shell in vi command mode: the chord, then at the
+/// new mark the suggestion as Litty types it, then what was queued: more of the
+/// line and an Enter. Returns what the shell printed for the chord.
+fn run_suggestion_in_command_mode(shell: &str, rc: &str) -> Option<Vec<u8>> {
+    let (mut session, initial) = launch_with(shell, &[], rc)?;
+    match shell {
+        // Bash starts every line in insert mode: leave it, and empty the line.
+        "bash" => {
+            session.write(b"x");
+            session.read_until("typed x", |data| data.contains(&b'x'));
+            leave_insert_mode(shell, &mut session);
+            session.write(b"dd");
+        }
+        // fish stays in command mode after an Enter from it.
+        "fish" => {
+            leave_insert_mode(shell, &mut session);
+            session.write(b"\r");
+            session.read_until("next prompt", |data| has(data, b"133;B"));
+        }
+        // The `.zshrc` under test starts every line in command mode.
+        _ => {}
+    }
+    session.write(b"\x1b[24;8~");
+    let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
+    assert_clean_repaint(shell, &repaint);
+    // Bash before 4 has no bracketed paste.
+    let command = "printf 'SUG[%s]\\n' vim mv";
+    if has(&initial, b"778;init;direct") {
+        session.write(format!("\x05\x15{command} too\r").as_bytes());
+    } else {
+        session.write(format!("\x05\x15\x1b[200~{command}\x1b[201~ too\r").as_bytes());
+    }
+    let executed = session.read_command();
+    let plain = strip_ansi(command_span(&executed));
+    assert!(has(&plain, b"SUG[vim]\r\nSUG[mv]\r\nSUG[too]\r\n") && count(&plain, b"SUG[") == 3, "{shell}: {}", text(&executed));
+    assert!(!has(&plain, b"not found") && !has(&plain, b"Unknown command"), "{shell}: {}", text(&executed));
+    Some(repaint)
+}
+
+#[test]
+fn suggestion_in_command_mode_zsh() {
+    // The user's own `zle-keymap-select` (cursor shape, prompt) still runs.
+    let rc = "bindkey -v\n\
+              zle-line-init() { zle -K vicmd }\nzle -N zle-line-init\n\
+              zle-keymap-select() { print -n \"KEYMAP=$KEYMAP;\" }\nzle -N zle-keymap-select\n";
+    let Some(repaint) = run_suggestion_in_command_mode("zsh", rc) else { return };
+    assert!(has(&repaint, b"KEYMAP=main;"), "zle-keymap-select not told: {}", text(&repaint));
+}
+
+#[test]
+fn suggestion_in_command_mode_bash() {
+    run_suggestion_in_command_mode("bash", "set -o vi\n");
+}
+
+#[test]
+fn suggestion_in_command_mode_fish() {
+    run_suggestion_in_command_mode("fish", "fish_vi_key_bindings\n");
+}
+
+#[test]
+fn suggestion_in_command_mode_hybrid_fish() {
+    run_suggestion_in_command_mode("fish", "fish_hybrid_key_bindings\n");
 }
 
 #[test]
