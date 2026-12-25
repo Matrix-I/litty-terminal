@@ -6,6 +6,7 @@ use crate::keymap::Action;
 impl ConfigBox {
     pub(super) fn assert_input_goes_to_its_pane(&mut self, ctx: &LoopCtx) {
         self.assert_a_composed_word_stays_in_its_pane(ctx);
+        self.assert_focus_loss_commits_a_composed_word_once(ctx);
         self.assert_a_release_goes_to_the_pane_that_got_the_press(ctx);
         self.assert_a_dock_click_brings_back_the_window_used_last(ctx);
     }
@@ -129,6 +130,61 @@ impl ConfigBox {
         let s = &self.app.windows[0];
         assert!(!s.history_search.is_open && s.ime.preedit.is_empty());
         assert_eq!(sent, "", "a word of the history popup reached the shell");
+    }
+
+    fn focus_elsewhere_and_back(&mut self, ctx: &LoopCtx) {
+        self.send(ctx, WindowEvent::Focused(false));
+        self.send(ctx, WindowEvent::Focused(true));
+    }
+
+    /// The input method ended the composition of the view on its own, as
+    /// `insertText:` and an emptying `setMarkedText:` do.
+    fn input_method_ends_the_composition(&self) {
+        assert!(self.app.windows[0].window.end_composition(), "nothing was being composed");
+    }
+
+    fn assert_focus_loss_commits_a_composed_word_once(&mut self, ctx: &LoopCtx) {
+        use platform::gui::Ime;
+        const WORD: &str = "6368c3a06f";
+        let [left, right] = self.split_in_two(ctx);
+
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.focus_elsewhere_and_back(ctx);
+        });
+        assert_eq!(sent, WORD, "the window lost the focus");
+        assert_eq!(self.active_pane().0, left);
+        assert_eq!(self.app.windows[0].ime.preedit, "");
+        assert!(!self.app.windows[0].window.end_composition(), "the input method still holds the word");
+
+        // The input method inserts the word itself, before or after the app
+        // hears of the focus.
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.input_method_ends_the_composition();
+            test.send(ctx, WindowEvent::Ime(Ime::Commit("ch\u{e0}o".into())));
+            test.focus_elsewhere_and_back(ctx);
+        });
+        assert_eq!(sent, WORD, "a commit before the focus loss");
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.input_method_ends_the_composition();
+            test.send(ctx, WindowEvent::Focused(false));
+            test.send(ctx, WindowEvent::Ime(Ime::Commit("ch\u{e0}o".into())));
+            test.send(ctx, WindowEvent::Focused(true));
+        });
+        assert_eq!(sent, WORD, "a commit after the focus loss");
+
+        // Escape empties the marked text.
+        let sent = self.bytes_sent(|test| {
+            test.compose(ctx);
+            test.input_method_ends_the_composition();
+            test.send(ctx, WindowEvent::Ime(Ime::Preedit(String::new())));
+            test.focus_elsewhere_and_back(ctx);
+        });
+        assert_eq!(sent, "", "a cancelled word");
+        // The later checks split the tab themselves.
+        self.app.on_child_exit(ctx, right, None);
     }
 
     /// The mouse reports, without their ESC, that `sent_to` gets while `act` runs.
