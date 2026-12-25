@@ -1164,7 +1164,7 @@ impl Grid {
         let dcs = (take(&mut self.dcs), take(&mut self.dcs_buf), take(&mut self.dcs_start));
         let ground = take(&mut self.ground);
         // An answer's line breaks are not the shell's.
-        let typed_ahead = take(&mut self.ai.typed_ahead);
+        let typed = (take(&mut self.ai.typed_ahead), take(&mut self.ai.entered_line));
         let mut parser = vte::Parser::new();
         for b in text.bytes() {
             self.feed_byte(&mut parser, b);
@@ -1173,7 +1173,7 @@ impl Grid {
         (self.apc_state, self.apc_discard, self.apc_buf, self.apc_start) = apc;
         (self.dcs, self.dcs_buf, self.dcs_start) = dcs;
         self.ground = ground;
-        self.ai.typed_ahead = typed_ahead;
+        (self.ai.typed_ahead, self.ai.entered_line) = typed;
     }
 
     /// Take vte out of the OSC it is in, without its dispatch: a partial
@@ -1204,8 +1204,8 @@ impl Grid {
     }
 
     fn linefeed(&mut self) {
-        if self.ai.typed_ahead {
-            self.line_feed_after_typing_ahead();
+        if self.ai.typed_ahead || self.ai.entered_line.is_some() {
+            self.line_feed_at_prompt();
         }
         if self.cur.row == self.scroll_bot {
             self.scroll_up_in(self.scroll_top, self.scroll_bot, 1, true);

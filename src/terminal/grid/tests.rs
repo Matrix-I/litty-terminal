@@ -660,6 +660,10 @@ fn a_command_read_from_another_column_is_not_recorded() {
     // A proposed rest behind the cursor is taken off, and a late echo is added.
     assert_eq!(entered_then_started("git\x1b7 push\x1b8", "\x1b[K").as_deref(), Some("git"));
     assert_eq!(entered_then_started("git pu", "sh").as_deref(), Some("git push"));
+    // Not what is written behind it once the line has ended.
+    for (echo, output) in [("", "\x1b[16Gsh"), ("sh", "\x1b[18G it")] {
+        assert_eq!(entered_then_started("git pu", &format!("{echo}\r\n\x1b[A{output}")), None, "{output:?}");
+    }
     // The cursor may be anywhere in the line.
     assert_eq!(entered_then_started("git push\r", "\x1b[17C").as_deref(), Some("git push"));
 }

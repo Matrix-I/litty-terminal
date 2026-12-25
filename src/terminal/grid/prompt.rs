@@ -60,16 +60,22 @@ pub struct EnteredLine {
     /// The length of what is in front of the cursor. Behind it can be the rest
     /// of an older line that the shell proposes.
     before_cursor: usize,
+    /// A line feed came since: the shell has drawn all that was typed.
+    ended: bool,
 }
 
 impl EnteredLine {
     /// Whether the shell can have started `command` for this line. If the row
     /// was drawn anew since, with a shorter prompt for one, `command` was read
-    /// from the wrong column. The echo of the last keys may come after the Enter.
+    /// from the wrong column.
     fn can_start(&self, command: &str) -> bool {
         !self.text.is_empty()
             && command.starts_with(&self.text[..self.before_cursor])
-            && (self.text.starts_with(command) || command.starts_with(&self.text))
+            && (self.text.starts_with(command) || !self.ended && self.can_grow_to(command))
+    }
+
+    fn can_grow_to(&self, shown: &str) -> bool {
+        !self.text.is_empty() && shown.starts_with(&self.text)
     }
 }
 
@@ -213,10 +219,32 @@ impl Grid {
         self.ai.input_dropped |= self.ai.enter_ends_prompt && self.shell_prompt_ready();
     }
 
+    /// What a line feed tells of the line at the prompt.
+    pub(super) fn line_feed_at_prompt(&mut self) {
+        if self.ai.typed_ahead {
+            self.line_feed_after_typing_ahead();
+        }
+        if self.ai.entered_line.as_ref().is_some_and(|line| !line.ended) {
+            self.end_entered_line();
+        }
+    }
+
+    /// The echo of the last keys can come after the Enter, but not after the
+    /// line feed that ends the line.
+    fn end_entered_line(&mut self) {
+        let shown = self.read_prompt_input().text;
+        if let Some(line) = &mut self.ai.entered_line {
+            line.ended = true;
+            if line.can_grow_to(&shown) {
+                line.text = shown;
+            }
+        }
+    }
+
     /// A line feed behind the input at a prompt, after a line was typed ahead:
     /// the shell has read that line, and what follows is its output. Between two
     /// rows of wrapped input the line editor only moves the cursor.
-    pub(super) fn line_feed_after_typing_ahead(&mut self) {
+    fn line_feed_after_typing_ahead(&mut self) {
         if self.shell_prompt_ready() && !self.line_wrapped(self.cursor_line()) && !std::mem::take(&mut self.ai.repaint_asked) {
             self.end_shell_prompt();
         }
@@ -386,7 +414,7 @@ impl Grid {
     pub fn note_entered_line(&mut self) {
         self.ai.entered_line = self.shell_prompt_ready().then(|| {
             let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
-            EnteredLine { text, before_cursor }
+            EnteredLine { text, before_cursor, ended: false }
         });
     }
 
