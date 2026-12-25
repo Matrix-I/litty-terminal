@@ -5,10 +5,10 @@ first, and what is done. Four independent reviewers covered code quality,
 architecture, features and performance; a fifth pass challenged their
 findings and looked for what they missed.
 
-**Next up:** RV-154. RV-89 is dropped: the maintainer judged it not worth the
+**Next up:** RV-155. RV-89 is dropped: the maintainer judged it not worth the
 effort.
 **State:** the maintainer releases items for fixing one by one. Merged up to
-#330: all items up to RV-153, except those above and RV-44 to RV-49, which were
+#330: all items up to RV-154, except those above and RV-44 to RV-49, which were
 removed. RV-24, RV-55 and RV-56 are closed as not a fault.
 
 ## How to use
@@ -42,7 +42,7 @@ was not checked.
 | 8 | Privacy: history and AI | Medium | S–M | 25 | 24 |
 | 9 | Performance guards | Medium | S–M | 5 | 5 |
 | 10 | Structure and small features | Medium | S–M | 5 | 5 |
-| 11 | Low priority | Low | S–M | 85 | 84 |
+| 11 | Low priority | Low | S–M | 86 | 85 |
 | 13 | Improvements | — | S–M | 5 | 5 |
 
 ## Decisions
@@ -1281,9 +1281,13 @@ Found in the fixes and reviews of 2026-12-24:
   not tried. An indicator is not found if its closure shows another text at
   each call, if it holds a newline, or if the prompt in front of it ends with
   the same text. Below 0.118 a line taller than the screen is painted without
-  marks and is not intercepted. In every version tried a right prompt on the
-  input row (nushell shows date and time there by default) is read as the end
-  of the line, and so of the query.
+  marks and is not intercepted. The right prompt is RV-155.
+- [ ] **RV-155** (Medium, S-M, run) — in nushell (0.101.0 and 0.118.0) a right
+  prompt on the input row is read as the end of the line: with `RIGHT` there,
+  the query of `yo why; touch RAN` was `why; touch RANRIGHT`. The line is still
+  intercepted and nothing runs, but the AI gets that text; by default nushell
+  shows date and time there. 0.118.0 marks its right prompt with `133;P;k=r`,
+  the older ones print it between `ESC 7` and `ESC 8`. Found while fixing RV-154.
 
 ## 13. Improvements
 
@@ -1364,4 +1368,4 @@ DECSTR, DECKPAM and mode 2048.
 | 2026-12-24 | Added RV-128 to RV-141, found during those fixes; RV-55 and RV-56 closed, not a fault | Not started |
 | 2026-12-24 | Merged, in #302 to #315: RV-137 (#302), -138 (#303), -140 (#304), -128 (#305), -129 (#306), -130 (#307), -131 (#308), -135 (#309), -136 (#310), -125 (#311), -126 (#312), -142 (#313), -08 (#314), -16 (#315); RV-141 on `fix/heading-secret`; added RV-142 to RV-144 | `cargo test` on macOS for #313 to #315 together: 1,544 passed, 0 failed, 24 ignored; CI passed on Linux for those three; no independent review of them |
 | 2026-12-24 | Merged RV-141 (#316), RV-76 (#317), RV-145 (#318) and RV-146 (#319); RV-144 on `fix/backtick-names`; RV-139 closed, not a fault; added RV-145 to RV-147 | `cargo test` on macOS for #318: 1,547 passed, 0 failed, 24 ignored; CI passed on Linux for all four; two independent reviews of #316, none of #318 and #319 |
-| 2026-12-25 | Merged RV-147 (#320), RV-144 (#322), RV-148, -149 (#324), RV-38, -151 (#325), RV-42 (#326), RV-143 (#327), RV-150, -152, -153 (#330) and RV-132, -133 (#329); RV-134 closed, not reachable; RV-40 closed as a trade-off; added RV-154 | `cargo test` on macOS and independent reviews for #329 and #330; Linux compiled and linted, the macOS CI job got no runner |
+| 2026-12-25 | Merged RV-147 (#320), RV-144 (#322), RV-148, -149 (#324), RV-38, -151 (#325), RV-42 (#326), RV-143 (#327), RV-150, -152, -153 (#330) and RV-132, -133 (#329); RV-134 closed, not reachable; RV-40 closed as a trade-off; added RV-154, fixed the same day, and RV-155 | `cargo test` on macOS and independent reviews for #329 and #330; Linux compiled and linted, the macOS CI job got no runner |
