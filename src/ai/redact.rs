@@ -118,9 +118,10 @@ pub const KEY_MARKER: &str = "[REDACTED:private-key]";
 const KEY_BEGIN: &[u8] = b"-----BEGIN ";
 const KEY_END: &[u8] = b"-----END ";
 
-/// Start and end of the first `<marker>[A-Z0-9 ]*PRIVATE KEY-----` at or after `from`.
+/// Start and end of the first `<marker>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----` at or after
+/// `from`. PGP writes `BLOCK`.
 fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, usize)> {
-    const NAME: &[u8] = b"PRIVATE KEY";
+    const NAMES: [&[u8]; 2] = [b"PRIVATE KEY", b"PRIVATE KEY BLOCK"];
     const DASHES: &[u8] = b"-----";
 
     let mut pos = from;
@@ -136,7 +137,8 @@ fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, u
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || **b == b' ')
             .count();
         let label_end = label_start + label_len;
-        if bytes[label_start..label_end].ends_with(NAME) && bytes[label_end..].starts_with(DASHES) {
+        let label = &bytes[label_start..label_end];
+        if NAMES.iter().any(|name| label.ends_with(name)) && bytes[label_end..].starts_with(DASHES) {
             return Some((start, label_end + DASHES.len()));
         }
         pos = label_end;
@@ -189,7 +191,7 @@ pub fn restore_key_start(output: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Rule 1: `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`
+/// Rule 1: `<BEGIN>.*?(?:<END>|\z)`, with the markers of [`find_key_marker`].
 fn redact_private_keys(text: &str) -> Option<(String, usize)> {
     replace_private_keys(text, true)
 }
@@ -4233,6 +4235,25 @@ mod tests {
         let (out, n) = clean("x\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r");
         assert_eq!(out, "x\n[REDACTED:private-key]");
         assert_eq!(n, 1);
+    }
+
+    /// PGP writes `BLOCK` behind the name of the key.
+    #[test]
+    fn a_pgp_private_key_block_is_replaced() {
+        const BEGIN: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+        const END: &str = "-----END PGP PRIVATE KEY BLOCK-----";
+        let whole = format!("before\n{BEGIN}\nComment: x\n\nFAKEBODY\n=FAKE\n{END}\nafter");
+        let truncated = format!("before\n{BEGIN}\n\nFAKEBODY");
+        check(&[
+            (&whole, "before\n[REDACTED:private-key]\nafter", 1),
+            (&truncated, "before\n[REDACTED:private-key]", 1),
+        ]);
+        let cut = format!("FAKEBODY\n=FAKE\n{END}\nafter");
+        assert_eq!(clean(&restore_key_start(&cut)), ("[REDACTED:private-key]\nafter".into(), 1));
+        for label in ["PGP PUBLIC KEY BLOCK", "PGP MESSAGE", "PRIVATE KEY BLOCKS", "PRIVATE BLOCK"] {
+            let text = format!("-----BEGIN {label}-----\nbody\n-----END {label}-----\nafter");
+            assert_eq!(clean(&text), (text.clone(), 0));
+        }
     }
 
     #[test]
