@@ -1313,7 +1313,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// zsh or Bash at its prompt in a 40-column pane, with Litty's integration
+    /// zsh, Bash or fish at its prompt in a 40-column pane, with Litty's integration
     /// loaded after the lines `rc` of the startup file.
     struct RealShell {
         name: &'static str,
@@ -1335,10 +1335,13 @@ mod tests {
             let own = home.to_str().expect("utf-8").to_owned();
             let (file, script, args) = match name {
                 "zsh" => (".zshrc", include_str!("../shell/litty-integration.zsh"), vec!["zsh", "-i"]),
+                "fish" => (".config/fish/config.fish", include_str!("../shell/litty-integration.fish"), vec!["fish", "-i"]),
                 _ => ("rc", include_str!("../shell/litty.bash"), vec!["bash", "--noprofile", "--rcfile", "rc", "-i"]),
             };
             std::fs::write(home.join("script"), script).expect("write the script");
-            std::fs::write(home.join(file), format!("PS1='P> '\n{rc}\nsource \"$HOME/script\"\n")).expect("write the startup file");
+            std::fs::create_dir_all(home.join(file).parent().expect("a directory")).expect("create the config directory");
+            let prompt = if name == "fish" { "function fish_prompt; echo -n 'P> '; end" } else { "PS1='P> '" };
+            std::fs::write(home.join(file), format!("{prompt}\n{rc}\nsource \"$HOME/script\"\n")).expect("write the startup file");
             let rc_path = home.join("rc").to_str().expect("utf-8").to_owned();
             let args: Vec<&str> = args.into_iter().map(|arg| if arg == "rc" { rc_path.as_str() } else { arg }).collect();
             let env = [("HOME", own.as_str()), ("ZDOTDIR", own.as_str()), ("TERM", "xterm-256color"), ("LITTY_PANE_TOKEN", "t0k")];
@@ -1419,6 +1422,26 @@ mod tests {
         for line in ["true a && true rm -rf old", "true true true true true"] {
             let Some(entered) = entered_in("zsh", rc, &[line.as_bytes()]) else { return };
             assert!(entered.as_deref().is_none_or(|entered| entered == line), "{entered:?}");
+        }
+    }
+
+    /// The shell's own marks do not hide its prompt, and an entered question
+    /// comes from the shell with one new prompt after it.
+    #[test]
+    fn a_question_is_taken_at_the_prompts_of_real_shells() {
+        for name in ["zsh", "bash", "fish"] {
+            let Some(shell) = RealShell::start(name, "") else { continue };
+            shell.run("true");
+            shell.send(b"yo why; echo RAN");
+            let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");
+            let intercept = decision.intercept.unwrap_or_else(|| panic!("{name}: not taken: {:?}", decision.input));
+            assert_eq!(intercept.query, "why; echo RAN", "{name}");
+            // Bash before 4 leaves the line to Litty, which throws it away.
+            shell.send(if intercept.direct { ai::abort_keys::abort_line(false) } else { b"\r" });
+            shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
+            let mut g = shell.pane.grid.lock();
+            assert_eq!(g.ai.request.take().as_deref().map(str::trim), Some("why; echo RAN"), "{name}");
+            assert_eq!(g.prompt_epoch, decision.epoch + 1, "{name}: {:#?}", screen(&g));
         }
     }
 
