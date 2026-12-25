@@ -61,10 +61,10 @@ echo "==> $APP_NAME created at $APP_DIR"
 
 if [ "$INSTALL" = true ] && [ -d "$INSTALL_DIR" ]; then
     echo "==> Installing to $INSTALL_DIR/$APP_NAME..."
-    rm -rf "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true
-    cp -R "$APP_DIR" "$INSTALL_DIR/" 2>/dev/null || true
-    codesign --force --deep --sign - "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true
-    touch "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true
+    rm -rf "$INSTALL_DIR/$APP_NAME"
+    cp -R "$APP_DIR" "$INSTALL_DIR/"
+    codesign --force --deep --sign - "$INSTALL_DIR/$APP_NAME"
+    touch "$INSTALL_DIR/$APP_NAME"
 fi
 
 # Also package a convenient drag-and-drop DMG for distribution
