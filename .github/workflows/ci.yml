@@ -98,8 +98,42 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: build tests
         run: cargo test --no-run
+      # The shell integration tests (tests/yo_shells.rs, app::ai_bridge) skip a
+      # shell that is not installed; LITTY_REQUIRE_SHELLS on `cargo test` turns
+      # that into a failure for the shells it lists.
+      - name: Install zsh and fish
+        if: runner.os == 'Linux'
+        # Only the download is cut off and started anew, as in the Xvfb step
+        # below.
+        run: |
+          sudo apt-get update
+          packages="zsh fish"
+          for attempt in 1 2 3; do
+            sudo timeout 120 apt-get install -y --no-install-recommends --download-only $packages && break
+            echo "::warning::apt download attempt $attempt failed"
+          done
+          sudo apt-get install -y --no-install-recommends $packages
+      - name: Install nushell
+        if: runner.os == 'Linux'
+        # Not in apt. The checksum is the one in the release's SHA256SUMS;
+        # change it with the version.
+        env:
+          NU_VERSION: "0.118.0"
+          NU_SHA256: 914a5c3ba77a5c9395400247fd132de523b94026c16ff26921434a7ecd67c010
+        run: |
+          name="nu-$NU_VERSION-x86_64-unknown-linux-gnu"
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/nushell/nushell/releases/download/$NU_VERSION/$name.tar.gz"
+          echo "$NU_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/nu"
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP/nu" --strip-components=1 "$name/nu"
+          echo "$RUNNER_TEMP/nu" >> "$GITHUB_PATH"
       - name: cargo test
-        run: cargo test
+        env:
+          LITTY_REQUIRE_SHELLS: ${{ runner.os == 'Linux' && 'zsh bash fish nu' || 'zsh bash' }}
+        # Without --no-fail-fast a failure in one test binary keeps the others,
+        # tests/yo_shells.rs among them, from running at all.
+        run: cargo test --no-fail-fast
       - name: Install Xvfb and lavapipe
         if: runner.os == 'Linux'
         # The renderer's X11 swapchain tests need a display and a Vulkan

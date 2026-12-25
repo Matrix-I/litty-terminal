@@ -2,7 +2,8 @@
 //!
 //! Each test drives a real interactive shell with the Litty integration script
 //! loaded. Run outside a PTY-restricted sandbox; no API keys or network
-//! requests are used. A shell that is not installed is skipped.
+//! requests are used. A shell that is not installed is skipped, unless
+//! `LITTY_REQUIRE_SHELLS` lists it: then the test fails.
 #![cfg(unix)]
 
 use std::{
@@ -20,6 +21,8 @@ use std::{
 
 #[path = "../src/ai/abort_keys.rs"]
 mod abort_keys;
+#[path = "../src/require_shells.rs"]
+mod require_shells;
 
 /// How long a shell is silent before the harness takes it to be waiting.
 const QUIET_MS: i32 = 200;
@@ -61,6 +64,10 @@ impl Session {
             .current_dir(home)
             .env("HOME", home)
             .env("ZDOTDIR", home)
+            // Ubuntu's /etc/zsh/zshrc runs `compinit` unless this is set, and
+            // that asks a question where a completion directory is writable by
+            // others, as on CI's runners: no prompt comes.
+            .env("skip_global_compinit", "1")
             // Inherited ones would lead fish and nushell to the host's files.
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
@@ -314,6 +321,11 @@ fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
+/// `which` for a shell a test cannot run without.
+fn find_shell(name: &str) -> Option<PathBuf> {
+    require_shells::or_skip(name, which(name))
+}
+
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -353,10 +365,7 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
 /// reads them from `.bash_profile` before it installs its hooks.
 fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session, Vec<u8>)> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let Some(binary) = which(shell) else {
-        eprintln!("{shell}: skipped (not installed)");
-        return None;
-    };
+    let binary = find_shell(shell)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
     let home = std::env::temp_dir().join(format!("litty-yo-{shell}-{}-{unique}", std::process::id()));
@@ -633,7 +642,7 @@ fn run_start_mark(shell: &str, changes: &[&str]) {
 
 #[test]
 fn a_replaced_start_hook_keeps_the_start_mark_bash() {
-    let Some(bash) = which("bash") else { return };
+    let Some(bash) = find_shell("bash") else { return };
     let changes: &[&str] = if has_ps0(&bash) { &["PS0=", "unset PS0", "PS0='OWN-START;'", "PS0=\"OWN-START;$PS0\"", "PS0+='OWN-START;'"] } else { &["PS0="] };
     run_start_mark("bash", changes);
 }
@@ -730,7 +739,7 @@ fn prompt_command_hooks_see_the_status_bash() {
 
 /// Whether the shell sees `yo` as a question or as an unknown command.
 fn run_without_token(shell: &str) {
-    let Some(binary) = which(shell) else { return };
+    let Some(binary) = find_shell(shell) else { return };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let stub = StubYo::new(&format!("{shell}-no-token"));
     let path = stub.path_with_stub_first();
@@ -804,7 +813,7 @@ fn programs_do_not_inherit_the_token() {
 /// startup files run.
 #[test]
 fn startup_files_do_not_see_the_token_zsh() {
-    let Some(zsh) = which("zsh") else { return };
+    let Some(zsh) = find_shell("zsh") else { return };
     let home = StubYo::new("zshenv");
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell");
     let ours = home.0.join("litty/zsh");
@@ -919,7 +928,7 @@ fn a_foreign_debug_trap_turns_the_assistant_off_in_old_bash() {
     let rc = "trap 'true' DEBUG\nprintf 'OLD=%s;' $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404 ))\n";
     let home = StubYo::new("debug-trap");
     fs::write(home.0.join(".bash_profile"), format!("PS1='test> '\n{rc}")).expect("write .bash_profile");
-    let Some(bash) = which("bash") else { return };
+    let Some(bash) = find_shell("bash") else { return };
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell/litty.bash").to_string_lossy().into_owned();
     let env = [("LITTY_BASH_INJECT", Path::new("1")), ("LITTY_PANE_TOKEN", Path::new(TOKEN))];
     let mut session = Session::spawn(&bash, &["--noprofile".into(), "--rcfile".into(), script, "-i".into()], &home.0, &env);
