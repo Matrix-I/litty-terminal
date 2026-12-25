@@ -506,30 +506,21 @@ impl ConfigBox {
     }
 
     /// A request that waits for its first prompt ends on Ctrl+C, so that the
-    /// next one reaches the shell. `authorized` is one the shell has not yet
-    /// reported.
+    /// next one reaches the shell.
     fn assert_ctrl_c_ends_the_wait_for_the_first_prompt(&mut self, ctx: &LoopCtx) {
         let (pane, _) = self.active_pane();
         let ai = self.ai(pane);
         *ai = Default::default();
         ai.busy = true;
         ai.submitted = Some("question".into());
-        ai.display_query = Some("yo question".into());
         self.ctrl_c(ctx);
         let ai = self.ai(pane);
         assert!(!ai.busy, "the request still waits");
-        assert_eq!((&ai.submitted, &ai.display_query), (&None, &None));
+        assert_eq!(ai.submitted, None);
         // Only a key that goes to the shell forgets a suggestion.
         ai.suggestion = Some(("echo hi".into(), false));
         self.ctrl_c(ctx);
         assert!(self.ai(pane).suggestion.is_none(), "the next Ctrl+C was held back");
-
-        let ai = self.ai(pane);
-        ai.busy = true;
-        ai.authorized = Some("question".into());
-        ai.display_query = Some("yo question".into());
-        self.ctrl_c(ctx);
-        assert_eq!(self.ai(pane).display_query, None, "the query would be shown by the next request");
         *self.ai(pane) = Default::default();
     }
 

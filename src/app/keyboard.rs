@@ -184,7 +184,6 @@ pub(super) fn handle_key(
         let cancel = keymap::ai_cancel(&key.logical, m);
         if cancel {
             ai.cancel_request();
-            ai.display_query = None;
             if ai.submitted.take().is_some() {
                 // No prompt to start at yet, and a hung shell hook may mean
                 // none comes: end here, so the next Ctrl+C reaches the shell.
@@ -248,11 +247,12 @@ pub(super) fn handle_key(
             ai.busy = true;
             ai.prompt_epoch = epoch;
             if direct {
-                // Clear Readline/Reedline's buffer and submit an empty line. The
-                // natural language is never parsed or executed by the shell.
-                ai.display_query = Some(input.clone());
+                // Throw the line away, never submit it: no key clears it in
+                // every editor mode, and an Enter would then run the query. The
+                // shell opens a new prompt below it.
                 s.history_search.add_session_command(&input);
-                write_pty(pane, b"\x05\x15\r");
+                let by_chord = pane.grid.lock().ai.abort_by_chord;
+                write_pty(pane, ai::abort_keys::abort_line(by_chord));
                 consume_key(s, ev);
                 return;
             }

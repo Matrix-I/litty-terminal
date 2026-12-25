@@ -1,4 +1,5 @@
 //! Per-pane AI workers; all network and model work stays off the UI/PTY threads.
+pub mod abort_keys;
 pub mod config;
 mod http;
 pub mod markdown;
@@ -58,7 +59,6 @@ pub struct PaneState {
     pub busy: bool,
     pub authorized: Option<String>,
     pub submitted: Option<String>,
-    pub display_query: Option<String>,
     pub suggestion: Option<(String, bool)>,
     pub awaiting: bool,
     pub executed: Option<String>,
@@ -85,7 +85,6 @@ impl Default for PaneState {
             busy: false,
             authorized: None,
             submitted: None,
-            display_query: None,
             suggestion: None,
             awaiting: false,
             executed: None,

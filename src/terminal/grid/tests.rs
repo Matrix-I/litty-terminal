@@ -250,7 +250,10 @@ fn ai_init_says_how_the_shell_repaints_its_prompt() {
     assert!(g.ai.available && g.ai.direct && g.ai.repaint_on_winch);
     // A shell started in the same pane later answers for itself.
     feed(&mut g, "\x1b]778;init;direct\x07");
-    assert!(g.ai.direct && !g.ai.repaint_on_winch);
+    assert!(g.ai.direct && !g.ai.repaint_on_winch && !g.ai.abort_by_chord);
+    // fish: the shell widget takes the line, Litty only for some lines.
+    feed(&mut g, "\x1b]778;init;abort-chord\x07");
+    assert!(g.ai.available && !g.ai.direct && g.ai.abort_by_chord);
 }
 
 #[test]

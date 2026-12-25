@@ -1197,9 +1197,16 @@ Found in the fixes and reviews of 2026-12-24:
   input is dropped with a notice, and a suggestion run afterwards is still
   recorded. The repaint chord and the `yo` hook are bound in the vi keymaps of
   zsh, Bash and fish too, and macOS Bash 3.2 no longer errors on the chord.
-  The chord leaves vi command mode, so a suggestion is typed as text. Left:
-  where Litty intercepts Enter itself (nushell, Bash 3.2), Enter on a `yo` line
-  in vi command mode does not clear it, and the shell runs it (run).
+  The chord leaves vi command mode, so a suggestion is typed as text.
+- [ ] **RV-152** (High, S, run) — on the direct path (nushell, Bash 3.2, a `yo`
+  line that starts with a space or exceeds 4096 bytes) Litty cleared the line
+  with `Ctrl+E Ctrl+U` and sent Enter. Where the keys do not clear it (vi
+  command mode; also vi insert mode with the cursor inside the line, and nushell
+  vi insert mode anywhere) the shell ran the query as a command. Fixed on
+  `fix/ai-prompt-wait`, not merged: Litty sends Ctrl+C, or a private chord in
+  fish, and never Enter. Left, nothing runs: with a pending key in vi command
+  mode (nushell 0.118 `d`, `2`, `f`, `r`; fish `r`, `f`) or a zsh emacs history
+  search no new prompt opens, and the request waits until Ctrl+C.
 
 ## 13. Improvements
 

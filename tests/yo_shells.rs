@@ -18,6 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../src/ai/abort_keys.rs"]
+mod abort_keys;
+
+/// How long a shell is silent before the harness takes it to be waiting.
+const QUIET_MS: i32 = 200;
 // A deadline bounds a stalled shell; protocol markers determine completion.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
@@ -95,6 +100,34 @@ impl Session {
         // SAFETY: plain signal send to the shell this test started.
         let sent = unsafe { libc::kill(-pgrp, libc::SIGWINCH) };
         assert_eq!(sent, 0, "SIGWINCH: {}", Error::last_os_error());
+    }
+
+    /// Reads until the shell has been silent for a while, so that it is waiting
+    /// for a key, as it is when a person presses the next one. A Ctrl+C that
+    /// reaches zsh or Bash while it still draws can go unnoticed until the next
+    /// key, and nushell reads an Escape sent while it draws as part of a longer
+    /// key.
+    fn settle(&mut self) {
+        let mut data = Vec::new();
+        let mut scanned = 0;
+        let mut buf = [0u8; 65536];
+        loop {
+            let master = self.master.as_mut().expect("open PTY master");
+            let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` is a valid pollfd and nfds is 1.
+            if unsafe { libc::poll(&mut pfd, 1, QUIET_MS) } <= 0 {
+                return;
+            }
+            let Ok(n @ 1..) = master.read(&mut buf) else { return };
+            assert!(data.len() + n <= MAX_CAPTURE_BYTES, "a shell that does not fall silent");
+            data.extend_from_slice(&buf[..n]);
+            while scanned + CURSOR_QUERY.len() <= data.len() {
+                if data[scanned..].starts_with(CURSOR_QUERY) {
+                    self.write(CURSOR_REPLY);
+                }
+                scanned += 1;
+            }
+        }
     }
 
     /// Wait for an observable boundary rather than assuming a shell finishes
@@ -341,6 +374,10 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
             fs::copy(root.join("src/shell/litty.nu"), autoload.join("litty.nu")).expect("copy litty.nu");
             extra_env.push(("XDG_DATA_DIRS", &data_dirs));
             extra_env.push(("XDG_CONFIG_HOME", &config_home));
+            if !rc.is_empty() {
+                fs::create_dir_all(config_home.join("nushell")).expect("create nushell config dir");
+                fs::write(config_home.join("nushell/config.nu"), rc).expect("write config.nu");
+            }
             Vec::new()
         }
         _ => {
@@ -359,7 +396,7 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
 
     let mut session = Session::spawn(&binary, &args, &home, &extra_env);
     let initial = session.read_until("integration startup and prompt", |data| {
-        (has(data, b"778;init\x07") || has(data, b"778;init;direct\x07") || has(data, b"778;init;direct;winch\x07"))
+        (has(data, b"778;init\x07") || has(data, b"778;init;abort-chord\x07") || has(data, b"778;init;direct\x07") || has(data, b"778;init;direct;winch\x07"))
             && has(data, b"133;B")
     });
     assert!(has(&initial, b"778;init"), "{shell}: {}", text(&initial));
@@ -378,11 +415,10 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     let output = if direct {
         session.write(format!("yo {query}").as_bytes());
         session.read_until("typed query", |data| has(&strip_ansi(data), query.as_bytes()));
-        // Simulate Litty's direct interception before it forwards Enter.
-        session.write(b"\x05\x15\r");
-        // Nushell redraws prompt marks while handling individual editing keys.
-        // Execute a portable barrier after Enter so repaint cannot consume a
-        // prompt left over from clearing the original line.
+        session.settle();
+        // What Litty sends when it takes the line over at Enter.
+        session.write(abort_keys::abort_line(has(&initial, b"778;init;abort-chord")));
+        session.read_until("a new prompt", |data| new_prompt(shell, data));
         session.write(b"echo LITTY_CLEAR_DONE\r");
         let output = session.read_command();
         assert!(has(&output, b"LITTY_CLEAR_DONE"), "{shell}: {}", text(&output));
@@ -501,7 +537,12 @@ fn keymaps_reset_by_the_zshrc_zsh() {
 fn leave_insert_mode(shell: &str, session: &mut Session) {
     session.write(b"\x1b");
     session.read_until("vi command mode", |data| {
-        if shell == "fish" { has(&strip_ansi(data), b"[N]") } else { data.contains(&0x08) }
+        match shell {
+            "fish" => has(&strip_ansi(data), b"[N]"),
+            // The indicator `abort_line_nu` sets: the default differs by version.
+            "nu" => has(&strip_ansi(data), b"NORMAL "),
+            _ => data.contains(&0x08),
+        }
     });
 }
 
@@ -640,6 +681,68 @@ fn vi_mode_turned_on_at_the_prompt_bash() {
     session.write(b"set -o vi\r");
     session.read_command();
     check_vi_command_mode("bash", session, false);
+}
+
+/// A new prompt, not a redraw of the one with the typed line: nushell marks its
+/// prompt again at every key, and reports the thrown-away line as ended first.
+fn new_prompt(shell: &str, data: &[u8]) -> bool {
+    let after_old = match shell {
+        "nu" => data.windows(5).position(|w| w == b"133;D"),
+        _ => Some(0),
+    };
+    after_old.is_some_and(|start| has(&data[start..], b"133;B"))
+}
+
+/// Litty takes a `yo` line over at Enter where the shell cannot (nushell, old
+/// Bash, a line that starts with a space or is very long). The line must be
+/// thrown away, never submitted: in vi command mode, say, no key that clears it
+/// in insert mode does so, and the query would run.
+fn abort_a_typed_line(shell: &str, rc: &str, command_mode: bool) {
+    let Some((mut session, initial)) = launch_with(shell, &[], rc) else { return };
+    session.write(b" yo hi; touch RAN_ANYWAY");
+    session.read_until("typed line", |data| has(&strip_ansi(data), b"RAN_ANYWAY"));
+    if command_mode {
+        session.settle();
+        leave_insert_mode(shell, &mut session);
+        session.write(b"0");
+    }
+    // Litty sends its keys at an Enter typed after the line has been drawn.
+    session.settle();
+    session.write(abort_keys::abort_line(has(&initial, b"778;init;abort-chord")));
+    let aborted = session.read_until("a new prompt", |data| new_prompt(shell, data));
+    assert!(!has(&aborted, b"133;C"), "{shell}: the line was submitted: {}", text(&aborted));
+    // The next line starts empty, ready for text.
+    session.write(b"echo LITTY_NEXT\r");
+    let next = session.read_command();
+    assert!(has(command_span(&next), b"LITTY_NEXT"), "{shell}: {}", text(&next));
+    assert!(!session.home.join("RAN_ANYWAY").exists(), "{shell}: the query ran");
+}
+
+/// `abort_a_typed_line` with emacs keys, vi insert mode and vi command mode.
+fn abort_in_every_mode(shell: &str, emacs: &str, vi: &str) {
+    for (rc, command_mode) in [(emacs, false), (vi, false), (vi, true)] {
+        abort_a_typed_line(shell, rc, command_mode);
+    }
+}
+
+#[test]
+fn abort_line_zsh() {
+    abort_in_every_mode("zsh", "bindkey -e\n", "bindkey -v\n");
+}
+
+#[test]
+fn abort_line_bash() {
+    abort_in_every_mode("bash", "set -o emacs\n", "set -o vi\n");
+}
+
+#[test]
+fn abort_line_fish() {
+    abort_in_every_mode("fish", "fish_default_key_bindings\n", "fish_vi_key_bindings\n");
+}
+
+#[test]
+fn abort_line_nu() {
+    abort_in_every_mode("nu", "$env.config.edit_mode = 'emacs'\n", "$env.config.edit_mode = 'vi'\n$env.PROMPT_INDICATOR_VI_NORMAL = 'NORMAL '\n");
 }
 
 /// A directory with an executable `yo` that reports its arguments, like a real

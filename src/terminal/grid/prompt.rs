@@ -15,6 +15,8 @@ pub struct AiTrack {
     pub direct: bool,
     /// The prompt is repainted on SIGWINCH instead of the private key chord.
     pub repaint_on_winch: bool,
+    /// A line is thrown away with the private chord instead of Ctrl+C.
+    pub abort_by_chord: bool,
     pub armed: bool,
     pub track: bool,
     pub command: Option<String>,

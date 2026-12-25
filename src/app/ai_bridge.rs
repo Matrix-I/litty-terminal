@@ -46,28 +46,19 @@ fn rows_taken_back(grid: &Grid) -> usize {
 /// Makes room at the shell's new prompt for what Litty draws there, and notes
 /// by how many rows the answer has to be padded.
 fn clear_for_answer(grid: &Arc<Mutex<Grid>>, ai: &mut ai::PaneState) {
-    if let Some(query) = ai.display_query.take() {
-        // A shell that repaints on SIGWINCH moves up over its prompt's upper
-        // rows and clears from there, so that many rows must follow the answer.
-        // The chord shells need none. Read before anything moves the cursor.
-        ai.prompt_rows = {
-            let g = grid.lock();
-            if g.ai.repaint_on_winch { rows_taken_back(&g) } else { 0 }
-        };
-        ai_display(grid, &format!("\r\x1b[2K{}\r\n", ai::markdown::clean(&query)));
-    } else {
-        // The typed line is already above this prompt: drop the whole
-        // (possibly multi-line) prompt so the status takes its place.
-        // Litty moves up eight rows at most; a repaint on SIGWINCH takes all.
-        let (above, padding) = {
-            let g = grid.lock();
-            let above = g.prompt_rows_above_cursor().min(8);
-            (above, if g.ai.repaint_on_winch { rows_taken_back(&g) } else { above })
-        };
-        ai.prompt_rows = padding;
-        let up = if above > 0 { format!("\x1b[{above}A") } else { String::new() };
-        ai_display(grid, &format!("{up}\r\x1b[J"));
-    }
+    // The typed line is already above this prompt: drop the whole (possibly
+    // multi-line) prompt so the status takes its place. Litty moves up eight
+    // rows at most. A shell that repaints on SIGWINCH moves up over its
+    // prompt's upper rows and clears from there, so that many rows must follow
+    // the answer; it takes all of them.
+    let (above, padding) = {
+        let g = grid.lock();
+        let above = g.prompt_rows_above_cursor().min(8);
+        (above, if g.ai.repaint_on_winch { rows_taken_back(&g) } else { above })
+    };
+    ai.prompt_rows = padding;
+    let up = if above > 0 { format!("\x1b[{above}A") } else { String::new() };
+    ai_display(grid, &format!("{up}\r\x1b[J"));
 }
 
 /// Draws the answer and asks the shell for its prompt below it.
@@ -375,16 +366,15 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_is_padded_by_the_prompt_rows_only_for_a_winch_repaint() {
-        for (on_winch, rows) in [(true, 1), (false, 0)] {
+    fn the_status_takes_the_place_of_the_new_prompt() {
+        for on_winch in [true, false] {
             let grid = Arc::new(Mutex::new(Grid::new(40, 8)));
             grid.lock().feed_local("\x1b]133;A\x07TOP\r\nP> \x1b]133;B\x07");
             grid.lock().ai.repaint_on_winch = on_winch;
             let mut ai = ai::PaneState::default();
-            ai.display_query = Some("yo q".into());
             clear_for_answer(&grid, &mut ai);
-            assert_eq!(ai.prompt_rows, rows, "repaint on winch: {on_winch}");
-            assert_eq!(screen(&grid.lock()), ["TOP", "yo q"]);
+            assert_eq!(ai.prompt_rows, 1, "repaint on winch: {on_winch}");
+            assert_eq!(screen(&grid.lock()), Vec::<String>::new());
         }
     }
 
@@ -396,14 +386,13 @@ mod tests {
     #[test]
     fn a_winch_repaint_is_padded_by_more_than_eight_rows() {
         // Litty's own erase stops at eight rows, a shell's repaint does not.
-        for (on_winch, typed_by_litty, rows) in [(true, true, 9), (false, true, 0), (true, false, 9), (false, false, 8)] {
+        for (on_winch, rows) in [(true, 9), (false, 8)] {
             let grid = Arc::new(Mutex::new(Grid::new(40, 24)));
             grid.lock().feed_local(&tall_prompt(10));
             grid.lock().ai.repaint_on_winch = on_winch;
             let mut ai = ai::PaneState::default();
-            ai.display_query = typed_by_litty.then(|| "yo q".into());
             clear_for_answer(&grid, &mut ai);
-            assert_eq!(ai.prompt_rows, rows, "winch: {on_winch}, typed by Litty: {typed_by_litty}");
+            assert_eq!(ai.prompt_rows, rows, "winch: {on_winch}");
         }
     }
 
@@ -421,7 +410,6 @@ mod tests {
         pane.grid.lock().ai.repaint_on_winch = on_winch;
         let mut ai = ai::PaneState::default();
         ai.prompt_epoch = pane.grid.lock().prompt_epoch;
-        ai.display_query = Some("yo q".into());
         clear_for_answer(&pane.grid, &mut ai);
         if let Some(rows) = during {
             pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(rows)));
@@ -671,7 +659,7 @@ mod tests {
     /// Runs a direct `yo` request against nushell with Litty's integration and
     /// returns the screen once nushell has repainted its prompt below `answer`;
     /// `None` without nushell.
-    fn screen_after_answer_in_nu(prompt: &str, answer: &[&str], before: &[u16], during: &[u16], typed_by_litty: bool) -> Option<(Vec<String>, Vec<String>)> {
+    fn screen_after_answer_in_nu(prompt: &str, answer: &[&str], before: &[u16], during: &[u16]) -> Option<(Vec<String>, Vec<String>)> {
         let Some(nu) = installed("nu") else {
             eprintln!("nu: skipped (not installed)");
             return None;
@@ -725,8 +713,12 @@ mod tests {
         pane.pty.write(b"yo question").expect("type the request");
         wait_for("echo", &|g| screen(g).iter().any(|row| row.ends_with("> yo question")));
         // As the Enter interception does for a direct shell.
-        pane.pty.write(b"\x05\x15\r").expect("submit an empty line");
-        wait_for("new prompt", &|g| shows(g, &drawn));
+        pane.pty.write(ai::abort_keys::abort_line(false)).expect("throw the line away");
+        let mut typed = drawn.clone();
+        if let Some(input) = typed.last_mut() {
+            input.push_str(" yo question");
+        }
+        wait_for("new prompt", &|g| shows(g, &typed));
 
         let mut ai = ai::PaneState::default();
         // Resizes the pane and waits for the redraw; nushell clears from the
@@ -739,7 +731,6 @@ mod tests {
         };
         before.iter().for_each(|&cols| resize(cols));
         ai.prompt_epoch = pane.grid.lock().prompt_epoch;
-        ai.display_query = typed_by_litty.then(|| "yo question".into());
         clear_for_answer(&pane.grid, &mut ai);
         let status = format!("\r\x1b[2K{}Thinking...\x1b[0m", ai::markdown::BASE);
         ai_display(&pane.grid, &status);
@@ -758,21 +749,21 @@ mod tests {
 
     #[test]
     fn nushell_repaints_a_one_row_prompt_right_below_the_answer() {
-        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1"], &[], &[], true) {
-            assert_eq!(shown, ["P>", "yo question", "ANSWER1", "P>"]);
+        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1"], &[], &[]) {
+            assert_eq!(shown, ["P> yo question", "ANSWER1", "P>"]);
         }
-        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[], true) {
-            assert_eq!(shown, ["P>", "yo question", "ANSWER1", "ANSWER2", "ANSWER3", "P>"]);
+        if let Some((_, shown)) = screen_after_answer_in_nu("P", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[]) {
+            assert_eq!(shown, ["P> yo question", "ANSWER1", "ANSWER2", "ANSWER3", "P>"]);
         }
     }
 
     #[test]
     fn nushell_repaints_a_two_row_prompt_right_below_the_answer() {
-        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1"], &[], &[], true) {
-            assert_eq!(shown, ["TOP", "P>", "TOP", "yo question", "ANSWER1", "TOP", "P>"]);
+        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1"], &[], &[]) {
+            assert_eq!(shown, ["TOP", "P> yo question", "ANSWER1", "TOP", "P>"]);
         }
-        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[], true) {
-            assert_eq!(shown, ["TOP", "P>", "TOP", "yo question", "ANSWER1", "ANSWER2", "ANSWER3", "TOP", "P>"]);
+        if let Some((_, shown)) = screen_after_answer_in_nu("TOP\\nP", &["ANSWER1", "ANSWER2", "ANSWER3"], &[], &[]) {
+            assert_eq!(shown, ["TOP", "P> yo question", "ANSWER1", "ANSWER2", "ANSWER3", "TOP", "P>"]);
         }
     }
 
@@ -782,7 +773,7 @@ mod tests {
         let path = "/home/someone/projects/litty-terminal/srcs";
         assert_eq!(path.len(), 42);
         for answer in [&["ANSWER1"][..], &["ANSWER1", "ANSWER2", "ANSWER3"]] {
-            if let Some((thinking, shown)) = screen_after_answer_in_nu(path, answer, &[], &[30], true) {
+            if let Some((thinking, shown)) = screen_after_answer_in_nu(path, answer, &[], &[30]) {
                 // The answer takes the status row; nushell's own redraw of the
                 // prompt above it differs between versions and stays as it is.
                 let above = &thinking[..thinking.len() - 1];
@@ -797,7 +788,7 @@ mod tests {
     fn nushell_leaves_no_gap_after_the_pane_is_widened() {
         let path = "/home/someone/projects/litty-terminal/srcs";
         // Two rows of prompt when the request starts, one when it is answered.
-        if let Some((thinking, shown)) = screen_after_answer_in_nu(path, &["ANSWER1"], &[30], &[60], true) {
+        if let Some((thinking, shown)) = screen_after_answer_in_nu(path, &["ANSWER1"], &[30], &[60]) {
             let above = &thinking[..thinking.len() - 1];
             assert_eq!(shown, [above, &owned(&["ANSWER1", &format!("{path}>")])].concat(), "{thinking:?}");
         }
@@ -808,9 +799,10 @@ mod tests {
         // A quoted or continued request: Litty moves up eight rows at most.
         let top = ["TOP"; 9];
         let prompt = [&top[..], &["P"]].concat().join("\\n");
-        if let Some((_, shown)) = screen_after_answer_in_nu(&prompt, &["ANSWER1"], &[], &[], false) {
+        if let Some((_, shown)) = screen_after_answer_in_nu(&prompt, &["ANSWER1"], &[], &[]) {
             let drawn = [&top[..], &["P>"]].concat();
-            assert_eq!(shown, [&drawn[..], &["TOP", "ANSWER1"], &drawn].concat());
+            let typed = [&top[..], &["P> yo question"]].concat();
+            assert_eq!(shown, [&typed[..], &["TOP", "ANSWER1"], &drawn].concat());
         }
     }
 }
