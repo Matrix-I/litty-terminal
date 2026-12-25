@@ -35,8 +35,8 @@ Covered:
 - **Names with a space:** `API key`, `access key` and `secret key`: quoted values, and unquoted ones that look generated, except addresses (`https://...` without a user name, `arn:...`).
 - **Names with a type** in code (`password: str = "..."`, `const TOKEN: &[u8] = b"..."`): quoted values, and unquoted ones that look generated. Strings also after `password!:` and `password?:` (TypeScript), after a name with a space (`API key: str = "..."`), and behind `(` or `*` (`password: str = (b"...")`).
 - **Names in bold, italics or backticks** in Markdown (`**password:** ...`, `**password**: ...`, ``**`password`** = ...``, `` `password`: ... ``, `` `password:` ... ``): values in quotes or backticks, and a single word that holds a digit or stands alone on its line.
-- **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line. When a quote stands right before the name (`-p 'token: |`), each line goes that holds no quote inside it and no name with a value of its own.
-- **Items on lines of their own:** below `tokens: [`, `tokens = [` or, in a shell, `TOKENS=(`: strings, and words that look generated, if the list is closed. This can also take names with digits from code, such as `sha256_hash`.
+- **Lists and blocks:** the quoted strings of a list (`tokens: ["...", "..."]`), and the indented lines after `name: |` or `name: >` in YAML, when the name is the first thing on its line. When a quote stands right before the name (`-p 'token: |`), each line goes that holds no quote inside it and no name with a value of its own, up to the next quote of that kind, which ends the block. What follows it on the line stays.
+- **Items on lines of their own:** below `tokens: [`, `tokens = [` or, in a shell, `TOKENS=(`: strings, and words that look generated, if the list is closed and holds nothing else than such items and plain words (see below). This can also take names with digits from code, such as `sha256_hash`.
 - **Line continuations:** the first word or string on the line below `--token=\` or `export TOKEN=\`.
 - **Literal line breaks:** when the lines are separated by `\n` in a string, as for `printf` or `curl -d`: the lines below `token: |`, and the items below `tokens: [`.
 - **Names below a name:** when a line ends in such a name and `:` or `=` (`Secrets:`), the first word on the next line that has text is replaced if it has four or more characters, and if that word is or starts a name (`**API_TOKEN**: ...`, `setenv("token", ...)`), the value of that name too.
@@ -78,6 +78,7 @@ Not covered, among others:
 - a block inside the quoted value of a secret name (`SECRET_YAML="password: |`), below its first line
 - the lines of a block that are indented with tabs, which YAML does not allow
 - items of plain words in a list or an array over several lines, and in code the strings of a tuple (`tokens = (`), and all items of a list that is cut before its closing bracket
+- all items of a list on lines of their own in which one item is more than a word or a string: `${THIRD}`, `$(cat y)`, `{ a: b }`, or a list in the list
 - in the lists and blocks on lines of their own, behind a line continuation, and in the strings after `password!:`, `API key: str =` or `(`: a value that holds a quote, a backslash or a name with `:` or `=` (in a list, then all of its items), and a string after a quote that can still be open (`x='`)
 - the later lines of a quoted value that spans several lines
 - other names with a space, such as `Token value: ...`, and letters only after `API key:`

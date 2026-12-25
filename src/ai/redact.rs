@@ -1271,9 +1271,9 @@ fn redact_literal_lines_below(text: &str) -> Option<(String, usize)> {
 /// Adds what rule 10 finds in `text` from `next_line` on, in lines that end in `line_break`, in
 /// the order of the text.
 fn add_lines_below(text: &str, mut next_line: usize, line_break: &str, spans: &mut Vec<Replacement>) {
-    // Column of what opens a block. In `- token: |` the name is a member of an item, and its
-    // siblings stand below it.
-    let mut block = None;
+    // Column of what opens a block, and the quote right before its name, which also ends the
+    // block. In `- token: |` the name is a member of an item, and its siblings stand below it.
+    let mut block: Option<(usize, Option<char>)> = None;
     // Where the last scan for the items of a list stopped. No text is scanned twice, which
     // keeps this linear and what it adds in order.
     let mut scanned = 0;
@@ -1283,24 +1283,40 @@ fn add_lines_below(text: &str, mut next_line: usize, line_break: &str, spans: &m
         let line_start = next_line;
         next_line += line.len();
         let line = line.strip_suffix(line_break).unwrap_or(line);
-        let content = line.trim_ascii();
+        let mut content = line.trim_ascii();
         if content.is_empty() || next_line < scanned {
             continue;
         }
+        let start = line.len() - line.trim_ascii_start().len();
+        let mut indent = line.len() - line.trim_start_matches(' ').len();
         // YAML has no tabs here. Lines in them are left: the marker of one with a blank would make
         // rule 5 read on to the next name when a chat is compacted.
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        block = block.filter(|&opener| indent > opener && !line[indent..].starts_with('\t'));
-        if block.is_some() {
-            // The quote around the whole block can close behind its last line, and more behind it.
+        block = block.filter(|&(opener, _)| indent > opener && !line[..start].contains('\t'));
+        if let Some((opener, quote)) = block {
+            let block_end = quote.and_then(|quote| content.find(quote));
+            // Without that quote only what closes the text around the block is no part of it.
             let is_closing = |c: char| matches!(c, '"' | '\'' | '\\' | '}' | ']' | ')');
-            let quote = content.find(['"', '\'', '\\']).filter(|&at| content[at..].chars().all(is_closing));
-            let value = &content[..quote.unwrap_or(content.len())];
-            add_value(text, line_start + indent, value.len(), spans);
-        } else if opens_block(content) {
+            let value = match block_end {
+                Some(end) => content[..end].trim_end_matches('\\'),
+                None => {
+                    let end = content.find(['"', '\'', '\\']).filter(|&at| content[at..].chars().all(is_closing));
+                    &content[..end.unwrap_or(content.len())]
+                }
+            };
+            add_value(text, line_start + start, value.len(), spans);
+            let Some(end) = block_end else { continue };
+            // The next block can start behind it.
+            block = None;
+            content = &content[end..];
+            indent = opener;
+        }
+        if let Some(before) = opens_block(content) {
             let after_dashes = content.trim_start_matches(['-', ' ', '\t']);
             let is_item = content.starts_with("- ");
-            block = Some(if is_item { indent + content.len() - after_dashes.len() } else { indent });
+            let column = if is_item { indent + content.len() - after_dashes.len() } else { indent };
+            // Not the quote of a quoted name.
+            let quote = before.chars().next_back().filter(|&c| matches!(c, '"' | '\'') && !content[before.len()..].contains(c));
+            block = Some((column, quote));
         } else if opens_list(content) {
             scanned = add_items(text, next_line, line_break, spans);
         } else if content.strip_suffix('\\').and_then(|before| before_secret_name(before, &['='])).is_some() {
@@ -1340,11 +1356,12 @@ fn opens_list(line: &str) -> bool {
 }
 
 /// Whether `line` ends in a secret name and the start of a YAML block: `token: |-`. The name
-/// is the first word or stands behind a quote, unlike in `Unexpected token: >`.
-fn opens_block(line: &str) -> bool {
+/// is the first word or stands behind a quote, unlike in `Unexpected token: >`. Returns what
+/// stands before it.
+fn opens_block(line: &str) -> Option<&str> {
     let is_option = |c: char| matches!(c, '+' | '-') || c.is_ascii_digit();
     let before = line.trim_end_matches(is_option).strip_suffix(['|', '>']);
-    before.and_then(|before| before_secret_name(before, &[':'])).is_some_and(|before| {
+    before.and_then(|before| before_secret_name(before, &[':'])).filter(|before| {
         before.ends_with(['"', '\'']) || before.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
     })
 }
@@ -3701,6 +3718,59 @@ mod tests {
         }
     }
 
+    /// Not all white space before a value is a space.
+    #[test]
+    fn a_block_line_that_starts_with_other_white_space_is_covered() {
+        check(&[
+            ("x 'token: |\n  \rabcdé\n", "x 'token: |\n  \r[REDACTED:secret]\n", 1),
+            ("token: |\\n  \rabcdé", "token: |\\n  \r[REDACTED:secret]", 1),
+            ("x 'token: |\n \x0cabcdefg", "x 'token: |\n \x0c[REDACTED:secret]", 1),
+        ]);
+        // A tab in the indent, and a value that ends like a name.
+        for text in ["x 'token: |\n  \tsome text", "x 'token: |\n  \r\tsome text", "x 'token: |\n  \rTOKEN=\\\nabc"] {
+            assert_eq!(clean(text), (text.into(), 0), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_ends_at_the_quote_before_its_name() {
+        check(&[
+            (
+                r#"curl -d "token: |\n  FAKE1234" http://x"#,
+                r#"curl -d "token: |\n  [REDACTED:secret]" http://x"#,
+                1,
+            ),
+            (
+                r#"curl -d '{"yaml":"token: |\n  FAKE1234"}' http://x"#,
+                r#"curl -d '{"yaml":"token: |\n  [REDACTED:secret]"}' http://x"#,
+                1,
+            ),
+            (
+                r#"curl -d "{\"yaml\":\"token: |\n  FAKE1234\"}" http://x"#,
+                r#"curl -d "{\"yaml\":\"token: |\n  [REDACTED:secret]\"}" http://x"#,
+                1,
+            ),
+            (
+                "kubectl patch secret x -p 'token: |\n  FAKE1234' -n prod\n  some text",
+                "kubectl patch secret x -p 'token: |\n  [REDACTED:secret]' -n prod\n  some text",
+                1,
+            ),
+            (r"printf 'token: |\n  FAKE1234' > f", r"printf 'token: |\n  [REDACTED:secret]' > f", 1),
+            // The quote before a quoted name is no end.
+            (
+                "x '\"token\": |\n  some \"text\" here\n  FAKE1234'",
+                "x '\"token\": |\n  some \"text\" here\n  [REDACTED:secret]'",
+                1,
+            ),
+            // The next block starts on the line on which the first one ends.
+            (
+                "x 'token: |\n  FAKE1234' 'password: |\n  FAKE5678' y",
+                "x 'token: |\n  [REDACTED:secret]' 'password: |\n  [REDACTED:secret]' y",
+                2,
+            ),
+        ]);
+    }
+
     #[test]
     fn list_items_on_their_own_lines_are_covered() {
         check(&[
@@ -3731,6 +3801,7 @@ mod tests {
             "x='\nTOKENS=(\n'some text'\n)",
             // Another rule can start in an item.
             "tokens = [\n  mysecret123=, some1234text\n]",
+            "TOKENS=(\n  \"`some text`\" some1234text\n)",
             // Never closed.
             "Parsed tokens: [\nINFO worker1234 started job ab12cd34\nls",
             // Text joined to what another rule replaced.
@@ -3759,7 +3830,7 @@ mod tests {
     #[test]
     fn the_last_rules_leave_what_a_compaction_needs() {
         for value in ["FAKE's1234", "FAKE\\1234", "FAKEtoken=", "FAKE password!: string", "FAKE password?: string"] {
-            for text in [format!("x 'token: |\n  {value}\nend"), format!("password: str = (\"{value}\")")] {
+            for text in [format!("x \"token: |\n  {value}\nend"), format!("password: str = (\"{value}\")")] {
                 assert!(clean(&text).0.contains(value), "{text} -> {}", clean(&text).0);
             }
         }

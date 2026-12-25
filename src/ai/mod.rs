@@ -1670,6 +1670,7 @@ mod integration_tests {
             "Token=]\ntoken:|\n\te 7k\ntoken:\ng =FAKEmZm9\nls end",
             "db_password: |\n\tab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
             "x 'db_password: |\n  ab cd1234\n`API_TOKEN`: FAKE-token1:\"\nls end",
+            ";\"db_password: >-\n \rTOKEN=\\\nFK13FAKE\nls end",
         ] {
             for (form, message) in redacted_live(text).into_iter().enumerate() {
                 let sent = compacted_text(message);

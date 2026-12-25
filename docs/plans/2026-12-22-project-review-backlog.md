@@ -376,6 +376,10 @@ was not checked.
   - text that a comma joins behind an AWS secret: it can be the next column of a
     CSV file
   - text between two markers after a key id, which needs typed markers
+  - odd shapes, about 21 of 40 million generated cases in the review, such as
+    `tokens: [\n  FK11ab12]FK14a1b2c3=FK15ab12` with a literal `\n`: a compaction
+    sends a value that it hid before this change. In the cases that were read, the
+    live turn had already sent it
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
@@ -452,11 +456,14 @@ was not checked.
   objects too: `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with
   escaped quotes.
   Closed 2026-12-25, not reachable in the app, no code changed: each form leaks
-  only from text that was never redacted, and `compact` gets none. All that enters
-  the history is redacted first: replies and tool calls by `redact_replay`, before
-  they are stored (`src/ai/mod.rs`), the query, scrollback, recorded commands and
-  summaries by `redact`. Live, all of the forms are hidden, and they stay hidden
-  when the chat is compacted: `values_below_a_heading_in_a_tool_call_never_reach_the_provider`
+  only from text that was never redacted, and `compact` gets none of a tool call.
+  Replies and tool calls are redacted by `redact_replay` before they are stored
+  (`src/ai/mod.rs`), the query, scrollback, recorded commands and summaries by
+  `redact`. The exception is the provider's own reasoning (`thinking` of Anthropic,
+  `reasoning_content` of Chat): `redact_replay` leaves it as it came, so it reaches
+  `compact` raw. It came from that provider. Live, all of the forms are hidden, and
+  they stay hidden when the chat is compacted:
+  `values_below_a_heading_in_a_tool_call_never_reach_the_provider`
   sends them through a mocked provider, the history and a compaction, and fails
   when `redact_replay` leaves the arguments as they came.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
