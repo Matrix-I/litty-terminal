@@ -28,9 +28,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// The token Litty gives a pane's shell, as the marks below spell it.
 const TOKEN: &str = "t0k";
-/// Reply to a cursor-position query (`ESC [ 6 n`) as a real terminal would.
-const CURSOR_QUERY: &[u8] = b"\x1b[6n";
-const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
+/// What a shell asks its terminal, and what Litty replies: the cursor position,
+/// and the device attributes, which fish 4 waits ten seconds for.
+const QUERIES: [(&[u8], &[u8]); 3] =
+    [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62;4;22c"), (b"\x1b[0c", b"\x1b[?62;4;22c")];
 
 /// An interactive shell attached to a fresh PTY, killed and cleaned up on drop.
 struct Session {
@@ -93,6 +94,17 @@ impl Session {
         self.master.as_mut().expect("open PTY master").write_all(data).expect("write to pty");
     }
 
+    /// Replies to the queries that end in `data[scanned..]`; one can span two
+    /// reads. Returns how far the data is looked at.
+    fn reply_to_queries(&mut self, data: &[u8], scanned: usize) -> usize {
+        for end in scanned + 1..=data.len() {
+            if let Some((_, reply)) = QUERIES.iter().find(|(query, _)| data[..end].ends_with(query)) {
+                self.write(reply);
+            }
+        }
+        data.len()
+    }
+
     /// Signal the foreground job as `Pty::resignal_winch` does.
     fn resignal_winch(&self) {
         let master = self.master.as_ref().expect("open PTY master").as_raw_fd();
@@ -123,12 +135,7 @@ impl Session {
             let Ok(n @ 1..) = master.read(&mut buf) else { return };
             assert!(data.len() + n <= MAX_CAPTURE_BYTES, "a shell that does not fall silent");
             data.extend_from_slice(&buf[..n]);
-            while scanned + CURSOR_QUERY.len() <= data.len() {
-                if data[scanned..].starts_with(CURSOR_QUERY) {
-                    self.write(CURSOR_REPLY);
-                }
-                scanned += 1;
-            }
+            scanned = self.reply_to_queries(&data, scanned);
         }
     }
 
@@ -173,12 +180,7 @@ impl Session {
                         "excess output waiting for {description}"
                     );
                     data.extend_from_slice(&buf[..n]);
-                    while scanned + CURSOR_QUERY.len() <= data.len() {
-                        if data[scanned..].starts_with(CURSOR_QUERY) {
-                            self.write(CURSOR_REPLY);
-                        }
-                        scanned += 1;
-                    }
+                    scanned = self.reply_to_queries(&data, scanned);
                 }
             }
         }
@@ -840,9 +842,9 @@ fn run_suggestion_in_command_mode(shell: &str, rc: &str) -> Option<Vec<u8>> {
     session.write(b"\x1b[24;8~");
     let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
     assert_clean_repaint(shell, &repaint);
-    // Bash before 4 has no bracketed paste.
+    // As Litty types it: only a shell that asks for bracketed paste gets one.
     let command = "printf 'SUG[%s]\\n' vim mv";
-    if has(&initial, b"778;t0k;init;direct") {
+    if !has(&initial, b"\x1b[?2004h") {
         session.write(format!("\x05\x15{command} too\r").as_bytes());
     } else {
         session.write(format!("\x05\x15\x1b[200~{command}\x1b[201~ too\r").as_bytes());
@@ -1182,8 +1184,21 @@ fn accept_hook_status_is_zero_without_title() {
     assert!(has(&output, b"hook-status=0\r"), "non-zero hook status: {}", text(&output));
 }
 
+/// The path of an OSC 7 report, as Litty decodes it.
+fn percent_decode(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some((&byte, after)) = rest.split_first() {
+        let hex = after.get(..2).filter(|_| byte == b'%').and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        out.push(hex.unwrap_or(byte));
+        rest = if hex.is_some() { &after[2..] } else { after };
+    }
+    out
+}
+
 /// The OSC 7 report must encode what the terminal would otherwise decode or
-/// split (`%`, `;`, space) and leave every other byte alone.
+/// split (`%`, `;`, space). Which other bytes are encoded is the shell's choice:
+/// fish 4 sends a report of its own after Litty's.
 fn run_directory_report(shell: &str) {
     let Some((mut session, _)) = launch(shell, &[]) else { return };
     fs::create_dir(session.home.join("a%41 %;b &c \u{e9}")).expect("create directory");
@@ -1196,9 +1211,10 @@ fn run_directory_report(shell: &str) {
         .windows(marker.len())
         .rposition(|window| window == marker)
         .unwrap_or_else(|| panic!("{shell}: {}", text(&output)));
-    let report = output[start + marker.len()..].split(|&byte| byte == 0x07).next().unwrap_or_default();
-    let expected = "/a%2541%20%25%3Bb%20&c%20\u{e9}";
-    assert!(report.ends_with(expected.as_bytes()), "{shell}: {}", text(report));
+    let report = output[start + marker.len()..].split(|&byte| byte == 0x07 || byte == 0x1b).next().unwrap_or_default();
+    assert!(!report.contains(&b';') && !report.contains(&b' '), "{shell}: {}", text(report));
+    let path = percent_decode(report);
+    assert!(path.ends_with("/a%41 %;b &c \u{e9}".as_bytes()), "{shell}: {}", text(report));
 }
 
 #[test]

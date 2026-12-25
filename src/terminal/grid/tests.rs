@@ -2062,12 +2062,14 @@ fn osc_7_over_the_limit_keeps_the_last_directory() {
     assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"));
 }
 
-/// What Litty's own scripts send for `/tmp/a%41 b;c`.
+/// What Litty's own scripts send for `/tmp/a%41 b;c&é`, and what fish 4 does.
 #[test]
 fn osc_7_decodes_an_encoded_percent_sign_once() {
-    let mut g = Grid::new(20, 2);
-    feed(&mut g, "\x1b]7;file:///tmp/a%2541%20b%3Bc\x07");
-    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a%41 b;c"));
+    for path in ["/tmp/a%2541%20b%3Bc&\u{e9}", "/tmp/a%2541%20b%3Bc%26%C3%A9"] {
+        let mut g = Grid::new(20, 2);
+        feed(&mut g, &format!("\x1b]7;file://{path}\x07"));
+        assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a%41 b;c&\u{e9}"), "{path}");
+    }
 }
 
 /// A report that names no usable path changes nothing, as before.
