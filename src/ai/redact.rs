@@ -2309,8 +2309,7 @@ fn command_word(bytes: &[u8], start: usize, program: &[u8]) -> Result<Word, Next
                     }
                     // Cut off: all of the line belongs to it.
                     None if at == start => {
-                        let end = char_end(bytes, line_end(bytes, at).min(at + MAX_QUOTED));
-                        return Ok(Word { start, end, quote: Some((q, open)) });
+                        return Ok(Word { start, end: cut_off_end(bytes, at), quote: Some((q, open)) });
                     }
                     // `'it'\''s'`
                     None if escaped && opens => at += open,
@@ -2333,6 +2332,24 @@ fn command_word(bytes: &[u8], start: usize, program: &[u8]) -> Result<Word, Next
     }
     // A character behind `\` can have more than one byte.
     Ok(Word { start, end: char_end(bytes, at.min(bytes.len())), quote })
+}
+
+/// Where a string ends that opens at `at` and is cut off before its closing quote.
+fn cut_off_end(bytes: &[u8], at: usize) -> usize {
+    char_end(bytes, line_end(bytes, at).min(at + MAX_QUOTED))
+}
+
+/// What is inside the string that opens right behind `word` and is cut off, and whether its quote
+/// is `'`: `-p"passw`. `command_word` ends a word there only when that quote is not closed. The
+/// quote can also close a string around the command, with `}` or a mark such as `, ` behind it.
+fn cut_off_behind(bytes: &[u8], word: &Word) -> Option<(usize, usize, bool)> {
+    let q = *bytes.get(word.end).filter(|&&b| word.quote.is_none() && matches!(b, b'"' | b'\''))?;
+    let start = word.end + 1;
+    let closes = match bytes.get(start)? {
+        b',' | b'.' | b':' | b'!' | b'?' => bytes.get(start + 1).is_none_or(u8::is_ascii_whitespace),
+        b => b.is_ascii_whitespace() || b";|&)}]`".contains(b),
+    };
+    (!closes).then(|| (start, cut_off_end(bytes, word.end), q == b'\''))
 }
 
 /// `at`, or the end of the character it is inside.
@@ -2430,6 +2447,19 @@ fn is_password(value: &str, is_single: bool) -> bool {
         && !value.bytes().all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
 }
 
+/// Adds the password at `start..end`. A string that is cut off covers its line, and the line is
+/// still read behind its quote, so a password found there makes that range longer.
+fn add_password(text: &str, spans: &mut Vec<Replacement>, (start, end): (usize, usize), is_single: bool) {
+    let known = spans.len();
+    add_secret_if(text, spans, (start, end), |value| is_password(value, is_single));
+    if let [.., last, (start, end, _)] = &mut spans[..]
+        && *start < last.1
+    {
+        (last.0, last.1) = (last.0.min(*start), last.1.max(*end));
+        spans.truncate(known);
+    }
+}
+
 /// Whether the option, without its `-`, is `-u` or `-U`, maybe behind flags that take no
 /// argument. Returns where an argument joined to it starts in it.
 fn curl_user_option(option: &[u8]) -> Option<usize> {
@@ -2486,7 +2516,22 @@ fn curl_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize 
             let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
             let (from, to, is_single_inside) = unquoted(bytes, &inner);
             if let Some((start, end, is_single)) = password_of_pair(text, from, to, is_single || is_single_inside) {
-                add_secret_if(text, spans, (start, end), |value| is_password(value, is_single));
+                add_password(text, spans, (start, end), is_single);
+            }
+        }
+        // `-u"user:passw`, `--user="user:passw`, `-u user:"passw`
+        let is_pair = from == to && (is_value || takes_user);
+        if is_pair || is_value && bytes[to - 1] == b':' {
+            let password = cut_off_behind(bytes, &word).and_then(|(from, to, is_single)| {
+                // `sshpass` in this line is read later and can have a password that goes on behind it.
+                // What separates it stays, too: a word in front of it would else go on into it.
+                let is_separator = |b: &u8| matches!(b, b' ' | b'\t' | b';' | b'|' | b'&');
+                let next = (from..to).find(|&at| starts_command(bytes, at, SSHPASS));
+                let to = next.map_or(to, |next| next - bytes[from..next].iter().rev().take_while(|b| is_separator(b)).count());
+                if is_pair { password_of_pair(text, from, to, is_single) } else { Some((from, to, is_single)) }
+            });
+            if let Some((start, end, is_single)) = password {
+                add_password(text, spans, (start, end), is_single);
             }
         }
         if closer.is_some() && bytes.get(word.end).copied() == closer {
@@ -2512,9 +2557,11 @@ fn quote_around(bytes: &[u8], start: usize, end: usize) -> Option<(u8, usize)> {
     first.is_some_and(|first| first + 1 + start + open == end || open == 2).then_some((q, open))
 }
 
+const SSHPASS: &[u8] = b"sshpass";
+
 /// `sshpass -p <password> ssh host`. Only the options before the command are its own.
 fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize {
-    const PROGRAM: &[u8] = b"sshpass";
+    const PROGRAM: &[u8] = SSHPASS;
     let bytes = text.as_bytes();
     if !starts_command(bytes, at, PROGRAM) {
         return at + 1;
@@ -2542,6 +2589,10 @@ fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usi
                 }
                 from += found + 2;
                 if from == to {
+                    // `-p"passw`
+                    if let Some((start, end, is_single)) = cut_off_behind(bytes, &word).filter(|_| letters[found] == b'p') {
+                        add_password(text, spans, (start, end), is_single);
+                    }
                     pending = Some(letters[found]);
                     continue;
                 }
@@ -2552,7 +2603,7 @@ fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usi
             let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
             let (from, to, is_single_inside) = unquoted(bytes, &inner);
             if from < to {
-                add_secret_if(text, spans, (from, to), |value| is_password(value, is_single || is_single_inside));
+                add_password(text, spans, (from, to), is_single || is_single_inside);
             }
         }
     }
@@ -6718,6 +6769,92 @@ mod tests {
         check_kept(&[r#"curl -u admin:\"é"é""#, r#"sshpass -p \"é""#]);
     }
 
+    /// The text ends, or its line does, before the quote right behind the option is closed.
+    #[test]
+    fn a_quote_joined_to_its_option_can_be_cut_off() {
+        check_forms(&[
+            ("sshpass -p\"FAKEhorse", "sshpass -p\"<S>"),
+            ("sshpass -p'FAKEhorse", "sshpass -p'<S>"),
+            ("sshpass -vp\"FAKE horse…", "sshpass -vp\"<S>"),
+            ("sshpass -p'é\u{1f511}é\u{1f511}", "sshpass -p'<S>"),
+            ("sshpass -p'$FAKEhorse", "sshpass -p'<S>"),
+            ("sshpass -p\"FAKEhorse…\nls -la", "sshpass -p\"<S>\nls -la"),
+            ("sshpass -p'FAKE horsé\r\nls -la", "sshpass -p'<S>\r\nls -la"),
+            ("curl --user=\"bob:FAKEhorse", "curl --user=\"bob:<S>"),
+            ("curl --user='bob:FAKEhorse", "curl --user='bob:<S>"),
+            ("curl --proxy-user='bob:FAKE horsé…", "curl --proxy-user='bob:<S>"),
+            ("curl --user=\"bob:FAKE \u{1f511}\nls -la", "curl --user=\"bob:<S>\nls -la"),
+            ("curl --user='bob:FAKEhorse…\r\nls -la", "curl --user='bob:<S>\r\nls -la"),
+            ("curl -u\"bob:FAKE horse…", "curl -u\"bob:<S>"),
+            ("curl -su'bob:FAKE horse…\nls -la", "curl -su'bob:<S>\nls -la"),
+            ("curl -u bob:\"FAKE horse…", "curl -u bob:\"<S>"),
+            ("curl -ubob:'FAKE horsé\nls -la", "curl -ubob:'<S>\nls -la"),
+            ("curl --user=bob:\"é\u{1f511}é\u{1f511}\nls -la", "curl --user=bob:\"<S>\nls -la"),
+            // The rest of the line is still read when the string holds no password.
+            ("curl --user=\"bob -u amy:FAKEhorse", "curl --user=\"bob -u amy:<S>"),
+            ("curl --user=\"bob:$PW -u amy:FAKEhorse", "curl --user=\"bob:$PW -u amy:<S>"),
+            ("curl -d a=\"it -u amy:FAKEhorse h", "curl -d a=\"it -u amy:<S> h"),
+            // The quote behind the password closes the string around the command.
+            ("{\"cmd\": \"curl -u bob:FAKEhorse\"}", "{\"cmd\": \"curl -u bob:<S>\"}"),
+            ("{\"cmd\": \"sshpass -pFAKEhorse\"}", "{\"cmd\": \"sshpass -p<S>\"}"),
+        ]);
+        check_kept(&[
+            "sshpass -p\"$SSH_PW",
+            "sshpass -p\"${SSH_PW} ssh host",
+            "curl --user=\"$USER:$PASS",
+            "curl -u bob:\"$PASS",
+            // These quotes close a string around the command.
+            "Do not use \"sshpass -p\", which shows the password",
+            "Use 'sshpass -p': it is short",
+            "{\"cmd\": \"sshpass -p\"}",
+            "{\"cmd\": \"curl --user=\"}",
+            "I can't say why curl isn't here: it didn't install",
+            "curl's manual says: don't",
+        ]);
+        // The rule of `curl` covers the end of the password first and leaves no closing quote.
+        let (out, _) = clean(r#"curl -u \'bob' && sshpass -p"front1:back22"'"#);
+        assert_eq!(out, format!(r#"curl -u \'bob' && sshpass -p"{SECRET_MARKER}"#));
+        // A long line is cut at a number of bytes, which can be inside a character.
+        for option in ["sshpass -p\"", "sshpass -vp\"", "curl --user='bob:", "curl -u bob:\"", "curl -u bob:'a"] {
+            for long in ["é", "\u{1f511}"] {
+                let (out, hits) = clean(&format!("{option}{}", long.repeat(MAX_QUOTED)));
+                assert!(hits == 1 && out.contains(&format!("{SECRET_MARKER}{long}")), "{option}");
+            }
+        }
+    }
+
+    /// What is found in the line of a string that is cut off is one range with it.
+    #[test]
+    fn the_line_of_a_cut_off_password_is_still_read() {
+        check_forms(&[
+            ("curl -u\"bob:FAKE\\new-horse", "curl -u\"bob:<S>"),
+            ("curl -u\"bob:FAKE \\\n -u amy:FAKEhorse h", "curl -u\"bob:<S>\n -u amy:<S> h"),
+            ("curl -u'bob:FAKE -u amy:FAKE\\rhorse", "curl -u'bob:<S>"),
+            ("sshpass -p\"FAKE\\sshpass -p FAKEhorse", "sshpass -p\"<S>"),
+            ("curl -u\"bob:FAKE\\curl -u amy:FAKEhorse", "curl -u\"bob:<S>"),
+        ]);
+        // The rule of `sshpass` runs later and covers its own password, also behind a `\n`.
+        let (out, _) = clean("curl -u\"bob:FAKEhorse && sshpass -p FAKE\\new-mule");
+        assert_eq!(out, format!("curl -u\"bob:{SECRET_MARKER} && sshpass -p {SECRET_MARKER}"));
+    }
+
+    /// What is between the password and the next `sshpass` stays, or the word of a password before
+    /// them would go on into that command and not be read.
+    #[test]
+    fn a_cut_off_password_ends_before_the_separator_of_the_next_command() {
+        for separator in [" && ", " | ", " ; ", ";", "\t||\t", " "] {
+            // The range of `sshpass` takes in the marker that `curl` has left.
+            for first in ["sshpass -p \"front22…\ncurl --user=\"bob:back22…", "sshpass -p front's22 ssh h; curl -u'bob:back22"] {
+                let text = format!("{first}{separator}sshpass -e ssh h");
+                assert_eq!(clean(&text).0, format!("sshpass -p {SECRET_MARKER}{separator}sshpass -e ssh h"), "{text}");
+            }
+            // Nothing but the separator is behind the quote.
+            for option in ["-u\"", "-u bob:\"", "--user='bob:", "-u é:'"] {
+                check_kept(&[&format!("curl {option}{separator}sshpass -e ssh h")]);
+            }
+        }
+    }
+
     /// Every pair and triple of what the last rules look for, joined in the ways that text has.
     #[test]
     fn the_last_rules_never_panic_and_settle() {
@@ -6800,7 +6937,7 @@ mod tests {
             "name:", "name: token\n", "name: token,", "name: token,value:", "name: token\nvalue: abc\n", "name: token\nvalue: $(", "name: token,value: *",
             "machine ", "machine a.b ", "machine a.b login ", "machine login ", "default login ", "password ", "a:1234:", "a:1234:b:c:", "*:",
             "mysql ", "mysql -p", "mysql -p$", "mysql -p'", "mysql -p\"", "mysql -e '", "mysql \\", "/mysql", "-- mysql ", "mysql -pa ",
-            "curl ", "curl -u ", "curl -u a:", "curl \"", "curl '", "curl \\", "curl -d \"a\" ", "curl a'b ", "curl $( ", "curl \\\"a ", "-u a:", "sshpass ", "sshpass -p ", "sshpass -p '", "sshpass -e ", "sshpass -f ", "hf_", "hf_a.", "SG.", "SG.a.",
+            "curl ", "curl -u ", "curl -u a:", "curl \"", "curl '", "curl \\", "curl -d \"a\" ", "curl a'b ", "curl $( ", "curl \\\"a ", "-u a:", "-u'a:", "curl -u'", "curl -u a:\"", "sshpass ", "sshpass -p ", "sshpass -p '", "sshpass -p\"", "sshpass -e ", "sshpass -f ", "hf_", "hf_a.", "SG.", "SG.a.",
         ] {
             let cost = |repeats: usize| {
                 let text = unit.repeat(repeats);
