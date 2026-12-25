@@ -1119,6 +1119,7 @@ pub(crate) fn run() {
     });
     platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
     platform::macos::native::app::assert_a_commit_precedes_the_click_that_follows_it();
+    platform::macos::native::app::assert_a_commit_precedes_the_user_event_of_its_cycle();
     platform::macos::native::events::assert_a_press_outside_the_content_view_is_not_delivered();
     assert_terminate_keeps_the_exec_status();
     assert_terminate_calls_exiting();
