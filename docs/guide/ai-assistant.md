@@ -47,7 +47,7 @@ Covered:
 - **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
 - **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated. The name can also be an index (`config['password'] = ...`) or the first argument of `define(`, `setenv(` or `putenv(`.
 - **Compaction:** when a long chat is summarized, a private key without its end line is removed to the end of its message, and so is every later message with a line that looks like part of a key (40 or more characters of base64). Such later messages also go after a whole key that was removed.
-- **Tokens with a known start**, when the rest looks random: `sk-` (OpenAI, Anthropic), `sk_live_`, `sk_test_`, `rk_live_`, `rk_test_` (Stripe), `xoxb-` and its relatives, `xapp-` (Slack), `glpat-`, `gldt-`, `glrt-` (GitLab), `npm_`, `pypi-`, `AIza` (Google), `hvs.`, `hvb.`, `hvr.` (Vault), and JWTs (`eyJ...`).
+- **Tokens with a known start**, when the rest looks random: `sk-` (OpenAI, Anthropic), `sk_live_`, `sk_test_`, `rk_live_`, `rk_test_` (Stripe), `xoxb-` and its relatives, `xapp-` (Slack), `glpat-`, `gldt-`, `glrt-` (GitLab), `npm_`, `pypi-`, `AIza` (Google), `hvs.`, `hvb.`, `hvr.` (Vault), and JWTs (`eyJ...`). With their fixed shape, also when it does not look random: `hf_` and 34 or more letters or digits (Hugging Face), and `SG.`, 22 characters, `.` and 43 more (SendGrid).
 - **Passwords in a URL** (`https://user:...@host`), up to the last `@`.
 - **HTTP headers:** `Basic` credentials; in `Cookie:` everything after the first `name=`, and in `Set-Cookie:` the value of the cookie.
 - **Passphrases with spaces:** when the first word of an unquoted passphrase is replaced, the rest of its line goes too, in two forms: `GPG_PASSPHRASE=...` in capitals at the start of a line, also after `export` or `declare -x`, and `passphrase: ...` at the start of a line, also after `- `, up to a comment. In `MY_PASSPHRASE=... ./deploy.sh` this takes the command as well.
@@ -56,6 +56,8 @@ Covered:
 - **`name:` with `value:`** on the next line or after a comma, as for the variables of a Kubernetes container: the value, when the name is one of those above.
 - **Password files:** the password of an entry of `.netrc` (`machine ... login ... password ...`) and of `.pgpass` (`host:port:database:user:...`, with a port of four or five digits or `*`).
 - **MySQL and MariaDB clients:** the password joined to `-p` (`mysql -u root -p...`).
+- **curl:** the password in `-u user:password`, `--user`, `-U` and `--proxy-user`, also joined (`-uuser:...`, `-su user:...`, `--user=...`) and in quotes. The user name stays, and so do variables (`$TOKEN`) and placeholders.
+- **sshpass:** the password of `-p`, but not what `-f`, `-e` or `-P` are given.
 - **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
 
 Kept, although the name contains one of these words:
@@ -70,7 +72,8 @@ Otherwise, and except in YAML below a name, such values are replaced, since a PI
 
 Not covered, among others:
 
-- other secret shapes, short values, and values passed as `--flag value`, also `curl -u user:...`, `curl -b ...` and `sshpass -p ...`
+- other secret shapes, short values, and values passed as `--flag value`, also `curl -b ...` and `wget --password ...`
+- with `curl` and `sshpass`: a password of less than four characters, the command as a list of strings (`["curl", "-u", ...]`), `curl.exe`, and an option behind a string in quotes of more than 4096 bytes
 - a token given as the user name of a URL (`https://<token>@host`) if it has no known start, and a password in a URL that holds a space, a quote, `<` or `>`, or that starts with digits and then has `/`, `?` or `#` (`https://user:12/ab@host`), which looks like a port
 - `Basic` credentials that are written out before they are encoded (`$(echo -n user:... | base64)`), other schemes than `Basic` and `Bearer`, and cookies outside of these headers
 - `value:` that stands before its `name:`, or whose value is a YAML block (`value: |`)
