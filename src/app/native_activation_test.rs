@@ -180,6 +180,12 @@ impl EventHandler<AppEvent> for Lifecycle {
     fn about_to_wait(&mut self, _: &LoopCtx) {}
 }
 
+/// A cleared screen with `line` typed at the prompt of a shell that reported
+/// `init`.
+fn yo_line(init: &str, line: &str) -> String {
+    format!("\x1b[2J\x1b[H\x1b]778;{init}\x07\x1b]133;A\x07P> \x1b]133;B\x07{line}")
+}
+
 /// The box of config problems through the app's own entry points: a real
 /// window, its frames, key events and reloads.
 struct ConfigBox {
@@ -466,6 +472,212 @@ impl ConfigBox {
         self.press(ctx, Key::Character(c.into()), false);
     }
 
+    fn active_pane(&self) -> (u64, std::sync::Arc<parking_lot::Mutex<crate::terminal::grid::Grid>>) {
+        let s = &self.app.windows[0];
+        let pane = s.tabs[s.active].active_pane().expect("pane");
+        (pane.id, pane.grid.clone())
+    }
+
+    fn ai(&mut self, pane: u64) -> &mut crate::ai::PaneState {
+        self.app.windows[0].ai.entry(pane).or_default()
+    }
+
+    /// The event loop ends a wait whose time is over, seen window or not.
+    fn assert_an_overdue_ai_wait_ends(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        // With a wake-up queued the loop polls and ends nothing: none is here.
+        let probe = Waker::new(platform::gui::EventProxy::from_native(mpsc::channel().0));
+        let real = std::mem::replace(&mut self.app.waker, probe);
+        for occluded in [false, true] {
+            let epoch = grid.lock().prompt_epoch;
+            let ai = self.ai(pane);
+            ai.busy = true;
+            ai.repaint_epoch = Some(epoch);
+            ai.wait_until = Some(std::time::Instant::now());
+            ai.result = Some(crate::ai::Outcome {
+                session: Default::default(), command: None, text: "answer".into(), error: false, literal: false,
+            });
+            self.app.windows[0].occluded = occluded;
+            self.app.about_to_wait(ctx);
+            assert!(!self.ai(pane).busy, "the wait did not end, occluded: {occluded}");
+        }
+        self.app.windows[0].occluded = false;
+        self.app.waker = real;
+    }
+
+    fn ctrl_c(&mut self, ctx: &LoopCtx) {
+        self.send(ctx, WindowEvent::ModifiersChanged(Mods { ctrl: true, ..Default::default() }));
+        self.type_char(ctx, "c");
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+    }
+
+    /// The bytes, in hex, that the active pane's program is sent while `act`
+    /// runs: a program that records them takes its place meanwhile.
+    fn bytes_sent(&mut self, act: impl FnOnce(&mut Self)) -> String {
+        let fifo = self.home.join("sent");
+        if !fifo.exists() {
+            let path = std::ffi::CString::new(fifo.to_str().expect("UTF-8 path")).expect("no NUL");
+            // SAFETY: `path` is a valid C string for the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+        }
+        // Reads until the "Z" that ends the recording.
+        let script = r#"stty raw -echo; printf ready > "$1"; got=
+            while c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$c" != 5a ]; do got=$got$c; done
+            printf '%s.' "$got" > "$1""#;
+        let args = ["sh", "-c", script, "sh", fifo.to_str().expect("UTF-8 path")];
+        let mut pty = crate::terminal::pty::Pty::spawn_program("/bin/sh", &args, &[], (80, 24), (8, 16)).expect("spawn sh");
+        let swap = |test: &mut Self, pty: &mut crate::terminal::pty::Pty| {
+            let s = &mut test.app.windows[0];
+            std::mem::swap(&mut s.tabs[s.active].active_pane_mut().expect("pane").pty, pty);
+        };
+        swap(self, &mut pty);
+        assert_eq!(std::fs::read_to_string(&fifo).expect("recorder"), "ready");
+        act(self);
+        let s = &self.app.windows[0];
+        s.tabs[s.active].active_pane().expect("pane").pty.write(b"Z").expect("end the recording");
+        // The "." keeps the record from being empty: macOS can leave the reader
+        // of a FIFO blocked when its writer closes without writing.
+        let mut sent = std::fs::read_to_string(&fifo).expect("recorded bytes");
+        assert_eq!(sent.pop(), Some('.'), "recorded bytes");
+        swap(self, &mut pty);
+        sent
+    }
+
+    /// An Enter without modifiers takes a `yo` line over whatever it encodes
+    /// to, and so does every other one that the shell gets as a return.
+    fn assert_every_return_takes_a_yo_line_over(&mut self, ctx: &LoopCtx) {
+        use crate::input::KeyLocation::{Numpad, Standard};
+        let (pane, grid) = self.active_pane();
+        let none = Mods::default();
+        // Kitty keyboard flags: 1 disambiguates, 8 reports all keys.
+        for (flags, location, mods, expected) in [
+            (8, Standard, none, "03"),
+            (1, Numpad, none, "03"),
+            (0, Standard, Mods { shift: true, ..none }, "03"),
+            (0, Standard, Mods { ctrl: true, ..none }, "03"),
+            (0, Standard, Mods { alt: true, ..none }, "1b0d"),
+        ] {
+            grid.lock().feed_local(&format!(
+                "\x1b[2J\x1b[H\x1b[={flags}u\x1b]778;init;direct\x07\x1b]133;A\x07P> \x1b]133;B\x07yo hi"
+            ));
+            let sent = self.bytes_sent(|test| {
+                test.send(ctx, WindowEvent::ModifiersChanged(mods));
+                test.send(ctx, WindowEvent::Key(KeyInput {
+                    logical: Key::Named(NamedKey::Enter),
+                    unshifted: Key::Named(NamedKey::Enter),
+                    physical: PhysicalKey::Unidentified(0),
+                    location,
+                    text: None,
+                    pressed: true,
+                    repeat: false,
+                    composed: false,
+                    layout_c: None,
+                }));
+                test.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+            });
+            assert_eq!(sent, expected, "flags {flags}, {location:?}, {mods:?}");
+            *self.ai(pane) = Default::default();
+            grid.lock().ai.request = None;
+        }
+        grid.lock().feed_local("\x1b[=0u");
+    }
+
+    /// Cmd+Enter is Litty's, never the shell's: no request starts, whichever
+    /// side would take the line.
+    fn assert_cmd_enter_takes_nothing_over(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        let cmd = Mods { sup: true, ..Mods::default() };
+        for init in ["init;direct", "init"] {
+            for mods in [cmd, Mods { ctrl: true, ..cmd }] {
+                grid.lock().feed_local(&yo_line(init, "yo hi"));
+                let sent = self.bytes_sent(|test| {
+                    test.send(ctx, WindowEvent::ModifiersChanged(mods));
+                    test.press(ctx, Key::Named(NamedKey::Enter), false);
+                    test.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+                });
+                assert_eq!(sent, "", "{init}, {mods:?}");
+                assert!(!self.ai(pane).busy, "the pane hangs: {init}, {mods:?}");
+                let g = grid.lock();
+                assert!(g.ai.request.is_none() && !g.ai.armed, "{init}, {mods:?}");
+            }
+        }
+    }
+
+    /// Ctrl+C right after Litty took a line over, from a shell that has not
+    /// said a thing: the line may still be there, so the key goes out again.
+    fn assert_ctrl_c_sends_the_abort_key_again(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        for (init, line, expected) in [
+            ("init;direct", "yo hi", "0303"),
+            ("init;abort-chord", " yo hi", "1b5b32343b377e1b5b32343b377e"),
+        ] {
+            grid.lock().feed_local(&yo_line(init, line));
+            let sent = self.bytes_sent(|test| {
+                test.press(ctx, Key::Named(NamedKey::Enter), false);
+                test.ctrl_c(ctx);
+            });
+            assert_eq!(sent, expected, "{init}");
+            assert!(!self.ai(pane).busy, "the request still waits: {init}");
+            assert!(grid.lock().ai.request.is_none(), "{init}");
+            *self.ai(pane) = Default::default();
+        }
+    }
+
+    /// A `yo` line from the history is left for the user's own Enter, which
+    /// Litty sees. Where Litty would not take it, it runs like any other.
+    fn assert_a_yo_line_from_the_history_is_not_run(&mut self, ctx: &LoopCtx) {
+        let histfile = self.home.join(".bash_history");
+        let (_, grid) = self.active_pane();
+        // Ctrl+E, Ctrl+U and the line; the last row ends with a return.
+        for (available, expected) in [(true, "0515796f20776879"), (false, "0515796f207768790d")] {
+            let (search, _wakes) = history_ui::search_with_pending_reload(&histfile, "yo why\n", "yo why\n");
+            let s = &mut self.app.windows[0];
+            s.history_search = search;
+            s.history_search.poll(5);
+            self.draw_held(ctx);
+            grid.lock().feed_local(&yo_line("init", ""));
+            grid.lock().ai.available = available;
+            let sent = self.bytes_sent(|test| test.press(ctx, Key::Named(NamedKey::Enter), false));
+            assert!(!self.app.windows[0].history_search.is_open);
+            assert_eq!(sent, expected, "AI available: {available}");
+        }
+    }
+
+    /// A request that waits for its first prompt ends on Ctrl+C, which also
+    /// reaches the shell: the line may still be there.
+    fn assert_ctrl_c_ends_the_wait_for_the_first_prompt(&mut self, ctx: &LoopCtx) {
+        let (pane, _) = self.active_pane();
+        let ai = self.ai(pane);
+        *ai = Default::default();
+        ai.busy = true;
+        ai.submitted = Some("question".into());
+        let sent = self.bytes_sent(|test| test.ctrl_c(ctx));
+        assert_eq!(sent, "03", "the line stays in the shell");
+        let ai = self.ai(pane);
+        assert!(!ai.busy, "the request still waits");
+        assert_eq!(ai.submitted, None);
+        // Only a key that goes to the shell forgets a suggestion.
+        ai.suggestion = Some(("echo hi".into(), false));
+        self.ctrl_c(ctx);
+        assert!(self.ai(pane).suggestion.is_none(), "the next Ctrl+C was held back");
+        *self.ai(pane) = Default::default();
+    }
+
+    /// After a wait that ran out the grid cannot read the line, and Enter runs
+    /// the suggestion that was typed there all the same.
+    fn assert_a_suggestion_run_without_an_input_mark_is_recorded(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        grid.lock().forget_prompt_input();
+        grid.lock().ai.track = true;
+        self.ai(pane).suggestion = Some(("echo hi".into(), false));
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(self.ai(pane).suggestion.is_some(), "recorded as skipped before the shell said what ran");
+        grid.lock().feed_local("\x1b]133;C\x07");
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        assert_eq!(self.ai(pane).executed.as_deref(), Some("echo hi"));
+        *self.ai(pane) = Default::default();
+    }
+
     fn pane_count(&self) -> usize {
         let s = &self.app.windows[0];
         s.tabs[s.active].panes.len()
@@ -655,6 +867,14 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.app.bench.ram_mode = false;
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
+
+        self.assert_an_overdue_ai_wait_ends(ctx);
+        self.assert_ctrl_c_ends_the_wait_for_the_first_prompt(ctx);
+        self.assert_a_suggestion_run_without_an_input_mark_is_recorded(ctx);
+        self.assert_every_return_takes_a_yo_line_over(ctx);
+        self.assert_cmd_enter_takes_nothing_over(ctx);
+        self.assert_ctrl_c_sends_the_abort_key_again(ctx);
+        self.assert_a_yo_line_from_the_history_is_not_run(ctx);
 
         self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
         self.assert_the_history_selection_is_seen_in_a_low_window(ctx);

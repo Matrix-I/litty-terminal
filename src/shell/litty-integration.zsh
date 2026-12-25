@@ -33,6 +33,13 @@ _litty_precmd() {
   # Prompt start / end marks, re-added whenever a theme rebuilds PS1.
   [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
   [[ $PS1 == *$'\e]133;B'* ]] || PS1="$PS1"$'%{\e]133;B\a%}'
+  # The chord that asks for a repaint. Bound here, after the .zshrc, which may
+  # pick another main keymap or reset them all.
+  local _litty_map
+  for _litty_map in emacs viins vicmd; do
+    # The user may have deleted a keymap.
+    bindkey -M $_litty_map '\e[24;8~' _litty_ai_repaint 2>/dev/null || :
+  done
   # Run last, so hooks added later (prompt themes) cannot drop the marks.
   if [[ ${precmd_functions[-1]} != _litty_precmd ]]; then
     precmd_functions=(${precmd_functions:#_litty_precmd} _litty_precmd)
@@ -82,8 +89,12 @@ _litty_accept_line() {
   zle .accept-line
 }
 zle -N accept-line _litty_accept_line
-_litty_ai_repaint() { zle reset-prompt; }
+_litty_ai_repaint() {
+  # What Litty types next is text, not vi commands. `main` is the keymap a new
+  # line starts in.
+  [[ $KEYMAP == vicmd ]] && zle -K main
+  zle reset-prompt
+}
 zle -N _litty_ai_repaint
-bindkey '\e[24;8~' _litty_ai_repaint
 
 builtin printf '\e]778;init\a'

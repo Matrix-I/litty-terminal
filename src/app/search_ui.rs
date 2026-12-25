@@ -1,9 +1,11 @@
 //! Find box and history search popup key handling.
 
+use crate::terminal::grid::Grid;
 use super::history_ui::{HistorySearch, typed_text};
 use super::state::State;
 use super::terminal_io::write_pane_input;
 
+use crate::ai;
 use crate::keymap;
 use crate::terminal::search::LiveRefresh;
 
@@ -103,6 +105,15 @@ fn history_chord(platform: keymap::Platform, keybinds: &[(keymap::Trigger, keyma
     }
 }
 
+/// The keys that put a history entry on the input line and, with `run`, run it.
+/// A `yo` line that Litty would take over is never run from here: only an Enter
+/// the user presses is intercepted, and the shell would take the question for a
+/// command.
+pub(super) fn history_payload(cmd: &str, run: bool, trigger: &str, g: &Grid) -> Vec<u8> {
+    let held = g.prompt_ready() && g.ai.available && ai::query(cmd, trigger).is_some();
+    history_insert_payload(cmd, run && !held, g.modes.bracketed_paste)
+}
+
 /// Keys while the history search popup is open (paste is handled by the caller).
 /// Keys the popup does not use never reach the shell, apart from a `text:`
 /// binding on an `Alt` or `Cmd` chord (`Pass`). `unshifted` matches keybinds.
@@ -113,8 +124,8 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
         HistoryCmd::Accept { run } => {
             if let (Some(cmd), Some(tab)) = (hs.accept(), s.tabs.get(s.active))
                 && let Some(pane) = tab.active_pane() {
-                    let bracketed = pane.grid.lock().modes.bracketed_paste;
-                    write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, run, bracketed));
+                    let payload = history_payload(&cmd, run, s.config.ai.trigger(), &pane.grid.lock());
+                    write_pane_input(pane,&mut s.ai,&payload);
                 }
         }
         HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),

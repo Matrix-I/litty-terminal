@@ -110,7 +110,8 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     builtin printf '\e]2;%s\a' "${cmd//[[:cntrl:]]/}"
   }
   _litty_debug() {
-    [[ -n $_litty_armed && $BASH_COMMAND != _litty_prompt_command* ]] || return 0
+    # Nor the repaint chord's function, which the user did not run.
+    [[ -n $_litty_armed && $BASH_COMMAND != _litty_prompt_command* && $BASH_COMMAND != _litty_ai_repaint ]] || return 0
     _litty_armed=
     _litty_has cursor && printf '\e[0 q'
     printf '\e]133;C\a'
@@ -158,12 +159,22 @@ _litty_yo_accept() {
 }
 # READLINE_LINE exists only in Bash 4+. Older Bash delegates interception to
 # Litty before Enter reaches Readline, keeping punctuation out of shell syntax.
-if (( BASH_VERSINFO[0] >= 4 )); then
-  bind -x '"\C-x\C-y":_litty_yo_accept'
-  bind '"\C-m":"\C-x\C-y\C-j"'
-fi
 _litty_ai_repaint() { :; }
-bind -x '"\e[24;8~":_litty_ai_repaint'
+# Bound in every keymap: the user may turn on vi mode at any time. The repaint
+# chord goes through a macro because `bind -x` takes only two keys before 4.3.
+for _litty_map in emacs-standard vi-insert vi-command; do
+  if (( BASH_VERSINFO[0] >= 4 )); then
+    bind -m $_litty_map -x '"\C-x\C-y":_litty_yo_accept'
+    bind -m $_litty_map '"\C-m":"\C-x\C-y\C-j"'
+  fi
+done
+for _litty_map in emacs-standard vi-insert; do
+  bind -m $_litty_map -x '"\C-x\C-z":_litty_ai_repaint'
+  bind -m $_litty_map '"\e[24;8~":"\C-x\C-z"'
+done
+builtin unset _litty_map
+# From vi command mode `i` comes first: what Litty types next is then text.
+bind -m vi-command '"\e[24;8~":"i\C-x\C-z"'
 if (( BASH_VERSINFO[0] >= 4 )); then
   builtin printf '\e]778;init\a'
 else

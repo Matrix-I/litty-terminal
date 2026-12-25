@@ -488,7 +488,7 @@ impl Perform for Grid {
             b"8" => {
                 self.osc8(params);
             }
-            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());}
+            b"778" if params[1] == b"init" => {self.ai.available=true;self.ai.direct=params.get(2)==Some(&b"direct".as_slice());self.ai.abort_by_chord=params.get(2)==Some(&b"abort-chord".as_slice());self.ai.repaint_on_winch=params.get(3)==Some(&b"winch".as_slice());}
             b"778" if params[1] == b"yo" => {
                 if self.ai.armed && !self.alt_active {
                     self.ai.armed = false;
@@ -500,6 +500,9 @@ impl Perform for Grid {
                 }
             }
             b"133" => {
+                if params[1] == b"C" {
+                    self.ai.line_dropped = false;
+                }
                 if params[1] == b"C" && self.ai.track && !self.alt_active {
                     self.ai.track=false;
                     self.ai.command=Some(self.full_prompt_input());
@@ -512,7 +515,7 @@ impl Perform for Grid {
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,
                     _ => {}
                 }
-                if params[1] == b"D" {
+                if params[1] == b"D" && !std::mem::take(&mut self.ai.line_dropped) {
                     self.last_exit=params.get(2).and_then(|s|std::str::from_utf8(s).ok()?.parse().ok());
                 }
                 if !self.alt_active {

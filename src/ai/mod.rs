@@ -1,4 +1,5 @@
 //! Per-pane AI workers; all network and model work stays off the UI/PTY threads.
+pub mod abort_keys;
 pub mod config;
 mod http;
 pub mod markdown;
@@ -58,7 +59,6 @@ pub struct PaneState {
     pub busy: bool,
     pub authorized: Option<String>,
     pub submitted: Option<String>,
-    pub display_query: Option<String>,
     pub suggestion: Option<(String, bool)>,
     pub awaiting: bool,
     pub executed: Option<String>,
@@ -73,6 +73,8 @@ pub struct PaneState {
     /// When the request began waiting for the shell's next prompt.
     pub waiting_since: Option<std::time::Instant>,
     pub repaint_epoch: Option<u64>,
+    /// When Litty stops waiting for the shell to redraw its prompt.
+    pub wait_until: Option<std::time::Instant>,
 }
 impl Default for PaneState {
     fn default() -> Self {
@@ -83,7 +85,6 @@ impl Default for PaneState {
             busy: false,
             authorized: None,
             submitted: None,
-            display_query: None,
             suggestion: None,
             awaiting: false,
             executed: None,
@@ -95,6 +96,7 @@ impl Default for PaneState {
             prompt_rows: 0,
             waiting_since: None,
             repaint_epoch: None,
+            wait_until: None,
         }
     }
 }
@@ -110,6 +112,10 @@ impl PaneState {
         self.busy
             && self.submitted.is_some()
             && self.waiting_since.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
+    }
+    /// When the event loop has to end a wait for the shell's redraw.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.wait_until.filter(|_| self.busy)
     }
     pub fn enqueue(&mut self, bytes: &[u8]) {
         if self.overflow {
@@ -146,6 +152,8 @@ impl PaneState {
         self.queue.clear();
         self.overflow = false;
         self.awaiting = false;
+        // A wait for the shell ends at once.
+        self.wait_until = self.wait_until.map(|_| std::time::Instant::now());
         let had_suggestion = self.suggestion.take().is_some();
         if let Some(result) = &mut self.result {
             result.command = None;

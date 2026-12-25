@@ -15,6 +15,11 @@ pub struct AiTrack {
     pub direct: bool,
     /// The prompt is repainted on SIGWINCH instead of the private key chord.
     pub repaint_on_winch: bool,
+    /// A line is thrown away with the private chord instead of Ctrl+C.
+    pub abort_by_chord: bool,
+    /// Litty threw the typed line away, and the shell has not yet ended it.
+    /// The status it reports for that line is not a command's.
+    pub line_dropped: bool,
     pub armed: bool,
     pub track: bool,
     pub command: Option<String>,
@@ -30,9 +35,22 @@ pub struct PromptMark {
     pub output: Option<(usize, Option<usize>)>,
 }
 
+impl AiTrack {
+    /// Whether the chord is what throws away a line that may still be there.
+    /// Otherwise it is Ctrl+C, which also reaches a shell stuck in a hook.
+    pub fn by_chord(&self) -> bool {
+        self.abort_by_chord && self.line_dropped
+    }
+}
+
 impl Grid {
     pub fn prompt_ready(&self) -> bool {
         self.prompt_input_mark.is_some() && !self.alt_active
+    }
+
+    /// For a redraw that never came: what follows the old mark is not input.
+    pub fn forget_prompt_input(&mut self) {
+        self.prompt_input_mark = None;
     }
 
     /// Rows between the start of the current prompt (`133;A`) and the cursor, so a
