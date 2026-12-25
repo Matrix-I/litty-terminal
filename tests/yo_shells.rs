@@ -421,16 +421,21 @@ fn run(shell: &str) {
 }
 
 fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
-    let Some((mut session, initial)) = launch_with(shell, env, rc) else { return };
+    let Some((session, initial)) = launch_with(shell, env, rc) else { return };
+    run_round(shell, session, &initial);
+}
 
+/// A question, the repaint after its answer, the suggestion with an edit, and a
+/// plain command. `initial` is what the shell printed when it started.
+fn run_round(shell: &str, mut session: Session, initial: &[u8]) {
     let query = "find files > 100MB; echo SHOULD_NOT_EXECUTE";
-    let direct = has(&initial, b"778;t0k;init;direct");
+    let direct = has(initial, b"778;t0k;init;direct");
     let output = if direct {
         session.write(format!("yo {query}").as_bytes());
         session.read_until("typed query", |data| has(&strip_ansi(data), query.as_bytes()));
         session.settle();
         // What Litty sends when it takes the line over at Enter.
-        session.write(abort_keys::abort_line(has(&initial, b"778;t0k;init;abort-chord")));
+        session.write(abort_keys::abort_line(has(initial, b"778;t0k;init;abort-chord")));
         session.read_until("a new prompt", |data| new_prompt(shell, data));
         session.write(b"echo LITTY_CLEAR_DONE\r");
         let output = session.read_command();
@@ -474,7 +479,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     // Ask for a new prompt the way Litty does once the AI has answered: the
     // private chord, or SIGWINCH for a shell that asks for it. Either must
     // emit prompt-ready and run nothing.
-    if has(&initial, b"778;t0k;init;direct;winch") {
+    if has(initial, b"778;t0k;init;direct;winch") {
         session.resignal_winch();
     } else {
         session.write(b"\x1b[24;8~");
@@ -483,7 +488,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     assert_clean_repaint(shell, &repaint);
 
     // Prefill alone cannot execute. An explicit Enter executes after edits.
-    if has(&initial, b"?2004h") {
+    if has(initial, b"?2004h") {
         session.write(b"\x1b[200~printf AI_TEST\x1b[201~");
     } else {
         session.write(b"printf AI_TEST");
@@ -547,6 +552,60 @@ fn prompt_command_hooks_keep_the_marks_bash() {
         let second = text(&strip_ansi(command_span(&session.read_command())));
         assert_eq!(first, second, "{hooks}: the marks pile up");
     }
+}
+
+/// Where an unset variable is an error, set in a startup file or typed at the
+/// prompt: nothing of the integration fails, with the variables that it reads
+/// gone too, and the user's setting stays.
+fn run_with_unset_an_error(shell: &str, startup: &[&str], option: &str) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    let complains = |data: &[u8]| ["unbound variable", "parameter not set"].iter().any(|error| has(data, error.as_bytes()));
+    let check = |mut session: Session, initial: &[u8], what: &str| {
+        assert!(!complains(initial), "{shell} {what:?}: {}", text(initial));
+        session.write(b"echo \"FLAGS=[$-]\"\n");
+        let output = session.read_command();
+        let shown = text(&strip_ansi(command_span(&output)));
+        let flags = shown.rsplit("FLAGS=[").next().and_then(|rest| rest.split(']').next()).unwrap_or_default();
+        assert!(flags.contains('u') && !complains(&output), "{shell} {what:?}: {}", text(&output));
+        assert!(has(&output, b"133;D;0") && has(&output, b"778;t0k;prompt\x07") && has(&output, b"133;A"), "{shell} {what:?}: {}", text(&output));
+        // An empty line, which the Enter binding looks at too.
+        session.write(b"\r");
+        let output = session.read_until("the prompt after an empty line", |data| {
+            find(data, b"778;t0k;prompt\x07").is_some_and(|announced| has(&data[announced..], b"133;B"))
+        });
+        assert!(!complains(&output), "{shell} {what:?}: {}", text(&output));
+        run_round(shell, session, initial);
+    };
+    for env in [&[][..], &features] {
+        for rc in startup {
+            let Some((session, initial)) = launch_with(shell, env, rc) else { return };
+            check(session, &initial, rc);
+        }
+        let Some((mut session, initial)) = launch_with(shell, env, "") else { return };
+        session.write(format!("{option}\n").as_bytes());
+        let output = session.read_command();
+        assert!(!complains(&output), "{shell}: {}", text(&output));
+        check(session, &initial, "typed");
+    }
+}
+
+#[test]
+fn unset_variables_are_an_error_bash() {
+    let startup = [
+        "set -u\n",
+        "set -u\nPROMPT_COMMAND='true'\n",
+        "set -u\nPROMPT_COMMAND=()\n",
+        "set -u\nunset HOSTNAME HOME PS0 PROMPT_COMMAND\n",
+    ];
+    run_with_unset_an_error("bash", &startup, "set -u");
+}
+
+#[test]
+fn unset_variables_are_an_error_zsh() {
+    // The script loads before these lines, so load it once more after them.
+    let script = shell_quote(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell/litty-integration.zsh"));
+    let again = format!("setopt no_unset\nunset _litty_loaded LITTY_SHELL_INTEGRATION_FEATURES\nsource {script}\n");
+    run_with_unset_an_error("zsh", &["setopt no_unset\n", &again], "setopt no_unset");
 }
 
 /// The user's hooks see the status of the command, and all of them run.
