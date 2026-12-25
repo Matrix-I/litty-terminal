@@ -21,6 +21,10 @@ use crate::tab::Pane;
 /// milliseconds; this leaves room for a slow prompt or a remote one.
 const REPAINT_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the shell has to report a question that Litty left it to take. Its
+/// Enter binding does that at once, before any prompt hook runs.
+pub(super) const REPORT_WAIT: Duration = Duration::from_secs(2);
+
 /// Feed trusted, locally generated UI bytes without ever writing to the PTY under lock.
 pub(super) fn ai_display(grid: &Arc<Mutex<Grid>>, bytes: &str) {
     grid.lock().feed_local(bytes);
@@ -285,7 +289,66 @@ fn draw_answer_or_status(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch
     }
 }
 
-/// Ends the waits for a shell's redraw that are over, and returns when the
+/// Takes the question the shell reports for the line the user entered, or ends
+/// the request when none comes: a key binding or a menu took the Enter for
+/// something else, say. A report without a request is late and dropped.
+fn await_report(pane: &Pane, ai: &mut ai::PaneState, report: Option<String>, ready: bool, epoch: u64, now: Instant) {
+    if ai.authorized.is_none() {
+        return;
+    }
+    if let Some(question) = report {
+        // The shell knows what was typed. The screen can show more: the rest of
+        // an older line that it proposes behind the cursor.
+        ai.authorized = None;
+        ai.submitted = Some(question);
+        ai.waiting_since = Some(now);
+        ai.wait_until = None;
+        return;
+    }
+    if ai.wait_until.is_none_or(|until| now < until) {
+        return;
+    }
+    {
+        let mut g = pane.grid.lock();
+        // One that arrived since the caller looked is the next call's.
+        if g.ai.request.is_some() {
+            return;
+        }
+        g.ai.armed = false;
+    }
+    ai.authorized = None;
+    ai.wait_until = None;
+    let notice = "No answer: the shell did not pass the question on. Press Enter on it again to ask.";
+    if ready && epoch != ai.prompt_epoch {
+        // Told at the new prompt as an answer is, and then the queue is sent.
+        ai.prompt_epoch = epoch;
+        clear_for_answer(&pane.grid, ai);
+        ai.result = Some(ai::Outcome {
+            session: ai.session.take().unwrap_or_default(),
+            command: None,
+            text: notice.into(),
+            error: true,
+            literal: true,
+        });
+        return;
+    }
+    // The line may still be there, or a program runs: what was typed for the
+    // next prompt goes to neither.
+    let dropped = if ai.queue.is_empty() && !ai.overflow { "" } else { " What was typed meanwhile was discarded." };
+    let text = format!("\r\n{notice}{dropped}\r\n");
+    ai.queue.clear();
+    ai.overflow = false;
+    ai.busy = false;
+    ai.status.clear();
+    if ready {
+        ai.prompt_rows = pane.grid.lock().prompt_rows_above_cursor().min(8);
+        show_answer(pane, ai, text);
+    } else {
+        ai_display(&pane.grid, &text);
+    }
+}
+
+/// Ends the waits for a shell's report or redraw that are over, and returns when the
 /// next one is, if any pane waits.
 pub(super) fn end_overdue_waits(s: &mut State, waker: &Waker, now: Instant) -> Option<Instant> {
     let next = |s: &State| {
@@ -345,20 +408,7 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 ai.awaiting =
                     ai.suggestion.take().is_some_and(|(_, pending)| pending) || ai.awaiting;
             }
-            if let Some(q) = request {
-                if ai
-                    .authorized
-                    .as_ref()
-                    .is_some_and(|expected| expected.trim() == q.trim())
-                {
-                    ai.submitted = ai.authorized.take();
-                    ai.waiting_since = Some(std::time::Instant::now());
-                } else {
-                    ai.authorized = None;
-                    ai.busy = false;
-                    ai.queue.clear();
-                }
-            }
+            await_report(pane, ai, request, ready, epoch, Instant::now());
             if ai.repaint_epoch.is_some() {
                 finish_repaint_wait(pane, ai, s.config.ai.trigger(), ready, epoch, alt, Instant::now());
                 continue;
@@ -744,6 +794,83 @@ mod tests {
         ai.cancel_request();
         advance(&shell.pane, &mut ai, Instant::now());
         assert!(answer_shown(&shell.pane));
+    }
+
+    /// A `yo` line entered at a prompt whose shell takes such lines itself.
+    fn asked(pane: &Pane, start: Instant) -> ai::PaneState {
+        pane.grid.lock().feed_local(&format!("{MEDIATED}\r\n{}yo why", tall_prompt(1)));
+        let decision = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), true, "yo");
+        let mut ai = ai::PaneState::default();
+        ai.busy = true;
+        ai.prompt_epoch = decision.epoch;
+        ai.authorized = decision.intercept.map(|i| i.query);
+        ai.wait_until = Some(start + REPORT_WAIT);
+        ai
+    }
+
+    /// What the request loop does while the shell has not reported.
+    fn look(pane: &Pane, ai: &mut ai::PaneState, now: Instant) {
+        let (report, ready, epoch) = {
+            let mut g = pane.grid.lock();
+            (g.ai.request.take(), g.shell_prompt_ready(), g.prompt_epoch)
+        };
+        await_report(pane, ai, report, ready, epoch, now);
+    }
+
+    fn told_of_no_answer(pane: &Pane) -> bool {
+        screen(&pane.grid.lock()).iter().any(|row| row.starts_with("No answer: "))
+    }
+
+    #[test]
+    fn a_question_the_shell_never_reports_ends_with_a_notice_at_the_next_prompt() {
+        let shell = Listener::new();
+        let start = Instant::now();
+        let mut ai = asked(&shell.pane, start);
+        ai.enqueue(b"ls\r");
+        // The shell ran the line and is back.
+        shell.pane.grid.lock().feed_local(&format!("\r\n\x1b]133;C\x07yo: not found\r\n{}", tall_prompt(1)));
+        look(&shell.pane, &mut ai, start + REPORT_WAIT - Duration::from_millis(1));
+        assert!(ai.authorized.is_some() && ai.deadline().is_some(), "within the bound");
+        look(&shell.pane, &mut ai, start + REPORT_WAIT);
+        advance(&shell.pane, &mut ai, start + REPORT_WAIT);
+        assert!(told_of_no_answer(&shell.pane));
+        shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+        advance(&shell.pane, &mut ai, start + REPORT_WAIT);
+        assert!(!ai.busy && ai.session.is_some());
+        // The keys held meanwhile are not lost.
+        assert_eq!(shell.heard(), [CHORD, b"ls\r", b"Z\n"].concat());
+    }
+
+    #[test]
+    fn a_question_that_stays_on_the_prompt_or_starts_a_program_holds_no_keys() {
+        for (after, repaints) in [("", true), ("\r\n\x1b]133;C\x07working", false), ("\r\n\x1b]133;C\x07\x1b]133;B\x07", false)] {
+            let shell = Listener::new();
+            let start = Instant::now();
+            let mut ai = asked(&shell.pane, start);
+            ai.enqueue(b"ls\r");
+            shell.pane.grid.lock().feed_local(after);
+            look(&shell.pane, &mut ai, start + REPORT_WAIT);
+            assert!(!ai.busy && ai.queue.is_empty() && told_of_no_answer(&shell.pane), "{after:?}");
+            // A report that comes too late asks nothing.
+            shell.pane.grid.lock().feed_local("\x1b]778;t0k;yo;d2h5\x07");
+            look(&shell.pane, &mut ai, start + REPORT_WAIT);
+            assert!(!ai.busy && ai.submitted.is_none(), "{after:?}");
+            let expected = if repaints { [CHORD, b"Z\n"].concat() } else { b"Z\n".to_vec() };
+            assert_eq!(shell.heard(), expected, "{after:?}");
+        }
+    }
+
+    /// Shells show the rest of an older line behind the cursor.
+    #[test]
+    fn the_shells_report_is_the_question_also_when_the_screen_shows_more() {
+        let shell = Listener::new();
+        let start = Instant::now();
+        let mut ai = asked(&shell.pane, start);
+        ai.authorized = Some("why not".into());
+        shell.pane.grid.lock().feed_local("\x1b]778;t0k;yo;d2h5\x07");
+        look(&shell.pane, &mut ai, start);
+        assert_eq!((ai.submitted.as_deref(), ai.busy, ai.deadline()), (Some("why"), true, None));
+        shell.heard();
     }
 
     /// The screen's rows without trailing blanks.

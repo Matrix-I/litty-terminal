@@ -1,7 +1,7 @@
 //! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key -> bytes lives in `crate::keymap`.
 
 use super::actions::run_action;
-use super::ai_bridge::{ai_display, handle_ai_requests};
+use super::ai_bridge::{REPORT_WAIT, ai_display, handle_ai_requests};
 use super::search_ui::{HistoryKey, handle_history_search_key};
 use super::search_ui::handle_search_key;
 use super::search_ui::paste_into_history;
@@ -269,6 +269,7 @@ pub(super) fn handle_key(
             ai.cancel = Arc::new(AtomicBool::new(false));
             ai.busy = true;
             ai.prompt_epoch = epoch;
+            ai.wait_until = (!direct).then(|| std::time::Instant::now() + REPORT_WAIT);
             if direct {
                 // Throw the line away, never submit it: no key clears it in
                 // every editor mode, and an Enter would then run the query. The
