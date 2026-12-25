@@ -16,7 +16,8 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
-    /// Whether this image was automatically assigned an ID by the terminal.
+    /// The terminal picked its id and it has no number, so its sender cannot
+    /// name it: it is freed once nothing shows it.
     pub auto: bool,
     /// The number (`I=`) its sender gave it, 0 for none. Not unique.
     pub(super) number: u32,

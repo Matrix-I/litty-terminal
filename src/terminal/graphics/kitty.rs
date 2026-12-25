@@ -276,6 +276,8 @@ impl Store {
                 if let Some(img) = self.images.get_mut(&id) {
                     img.alt = alt;
                     img.number = cmd.number;
+                    // Its sender can still name it, as one with an id.
+                    img.auto &= cmd.number == 0;
                 }
                 let out = if cmd.action == b'T' { KittyOutcome::Place { id } } else { KittyOutcome::None };
                 let mut reply_cmd = cmd;

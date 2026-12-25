@@ -976,6 +976,84 @@ fn links_leaving_the_scrollback_one_by_one_are_collected_in_batches() {
     assert!(shown >= 200, "{shown} of 255 links shown");
 }
 
+/// Rows that go all at once free their slots at once: the links that follow
+/// must not wait until a scan of the scrollback before them is paid off.
+#[test]
+fn new_links_work_once_a_clear_drops_the_old_ones() {
+    let link = |i: usize| format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\");
+    let color = |i: usize| format!("\x1b[4;58;2;1;2;{i}mx\x1b[0m");
+    let lines = |n: usize| (0..n).map(|i| link(i) + "\r\n").collect::<String>();
+    let on_screen = (0..300).map(link).collect::<String>();
+    let colors = (0..256).map(|i| color(i) + "\r\n").collect::<String>() + &lines(20);
+    let mut dropped = Vec::new();
+    for (name, listing, clear) in [
+        ("links in the scrollback", lines(265), "\x1b[H\x1b[2J\x1b[3J"),
+        ("no link on the screen", lines(400), "\x1b[H\x1b[2J\x1b[3J"),
+        ("no link cell erased", lines(255) + &"\r\n".repeat(30) + &link(999) + "\r \r\n", "\x1b[3J"),
+        ("underline colors", colors, "\x1b[H\x1b[2J\x1b[3J"),
+        ("reset", lines(265), "\x1bc"),
+        ("alternate screen", format!("\x1b[?1049h{on_screen}"), "\x1b[?1049l"),
+        ("screen only", on_screen.clone(), "\x1b[H\x1b[2J"),
+        ("screen from the cursor", on_screen.clone(), "\x1b[H\x1b[J"),
+    ] {
+        let mut g = Grid::new(80, 24);
+        feed_fast(&mut g, "y\r\n".repeat(9000).as_bytes());
+        feed(&mut g, &listing);
+        feed(&mut g, clear);
+        feed(&mut g, &"z\r\n".repeat(60));
+        let mut shown = 0;
+        for i in 0..200 {
+            feed(&mut g, &format!("\x1b]8;;https://new.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+            shown += usize::from(g.find_hyperlink_at(22, 0, None).is_some_and(|l| l.url == format!("https://new.test/{i}")));
+        }
+        if shown < 200 {
+            dropped.push((name, 200 - shown));
+        }
+    }
+    assert!(dropped.is_empty(), "links dropped of 200: {dropped:?}");
+}
+
+/// `CSI 3 J` lets the next link look for free slots again. What that reads is
+/// bounded by the lines written since, however often a program does it.
+#[test]
+fn links_between_scrollback_clears_read_no_more_than_was_written() {
+    const ROUNDS: usize = 300;
+    const SCREEN: usize = 24 * 80;
+    for screen in ["", "\x1b[?1049h"] {
+        for clear in ["\x1b[3J", ""] {
+            for lines in [0, 1, 200] {
+                let mut g = Grid::new(80, 24);
+                feed_fast(&mut g, "y\r\n".repeat(5000).as_bytes());
+                feed(&mut g, screen);
+                // 254 slots stay in use below a region that feeds the
+                // scrollback, so every new link has to search for the last one.
+                feed(&mut g, "\x1b[1;3r\x1b[10;1H");
+                for i in 0..254 {
+                    feed(&mut g, &format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\"));
+                }
+                let region = "\x1b[3;1H".to_string() + &"\n".repeat(lines);
+                let mut shown = 0;
+                let ((), cost) = crate::test_cost::measure(|| {
+                    for i in 0..ROUNDS {
+                        feed_fast(&mut g, region.as_bytes());
+                        feed(&mut g, &format!("{clear}\x1b[20;1H\x1b]8;;https://n.test/{i}\x1b\\x\x1b]8;;\x1b\\"));
+                        shown += usize::from(g.find_hyperlink_at(19, 0, None).is_some_and(|l| l.url == format!("https://n.test/{i}")));
+                    }
+                });
+                // The screen before and after the lines, the alternate screen,
+                // what a full scan may read per link and per line, and each
+                // line itself with the 21 rows moved for it.
+                let bound = ROUNDS * (3 * SCREEN + 4096 + lines * (2 * 80 + 21)) + 5000 * 80;
+                let case = format!("{screen:?} {clear:?} {lines} lines");
+                assert!(cost <= bound as u64, "{case}: {cost} units, bound {bound}");
+                // Without a clear the new link waits for a full scan, as its
+                // own old cell stays on screen while the lines go by.
+                assert!(clear.is_empty() || shown >= ROUNDS / 2, "{case}: {shown} of {ROUNDS} links shown");
+            }
+        }
+    }
+}
+
 #[test]
 fn saturated_extras_reclaim_a_slot_once_its_last_cell_is_overwritten() {
     let mut g = Grid::new(80, 24);
@@ -4206,12 +4284,43 @@ fn alt_screen_scrolls_without_removal_do_not_rescan_images() {
 #[test]
 fn next_scroll_frees_an_image_inserted_without_placement() {
     let (mut g, shown) = full_grid_with_image();
-    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,I=1,q=2;/wAA\x1b\\");
+    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,q=2;/wAA\x1b\\");
     // Auto ids count down, and this one was never placed.
     assert!(g.graphics.image(shown - 1).is_some());
     feed(&mut g, "\r\n");
     assert!(g.graphics.image(shown - 1).is_none());
     assert!(g.graphics.image(shown).is_some());
+}
+
+/// A program can name an image by its number (`I=`) as by its id: it stays
+/// until it is deleted, though nothing shows it.
+#[test]
+fn a_numbered_image_stays_until_it_is_deleted() {
+    let send = |g: &mut Grid, cmd: &str| {
+        feed(g, &format!("\x1b_G{cmd}\x1b\\"));
+        String::from_utf8(std::mem::take(&mut g.response)).unwrap()
+    };
+    let id_of = |reply: &str| reply.strip_prefix("\x1b_Gi=").and_then(|r| r.split(',').next()).unwrap().parse::<u32>().unwrap();
+    for lose in ["\r\n", "\x1b[2J", "\x1b[2J\x1b[3J", "\x1b[?1049h\x1b[?1049l"] {
+        let (mut g, shown) = full_grid_with_image();
+        let older = id_of(&send(&mut g, "a=t,f=24,s=1,v=1,I=5;/wAA"));
+        let newer = id_of(&send(&mut g, "a=t,f=24,s=1,v=1,I=5;AP8A"));
+        feed(&mut g, lose);
+        assert_eq!(send(&mut g, "a=p,I=5"), format!("\x1b_Gi={newer},I=5;OK\x1b\\"), "{lose:?}");
+        assert_eq!(send(&mut g, &format!("a=p,i={older}")), format!("\x1b_Gi={older};OK\x1b\\"), "{lose:?}");
+        assert_eq!(g.graphics.placements.iter().filter(|p| p.image_id != shown).count(), 2, "{lose:?}");
+
+        // No longer shown, they can still be placed again.
+        feed(&mut g, "\x1b[2J\r\n");
+        assert!(g.graphics.image(newer).is_some() && g.graphics.image(older).is_some(), "{lose:?}");
+        // Once the newer one is deleted, the number is the older one's.
+        send(&mut g, &format!("a=d,d=I,i={newer}"));
+        assert!(g.graphics.image(newer).is_none());
+        assert_eq!(send(&mut g, "a=p,I=5"), format!("\x1b_Gi={older},I=5;OK\x1b\\"), "{lose:?}");
+
+        feed(&mut g, "\x1bc");
+        assert_eq!(send(&mut g, "a=p,I=5"), "\x1b_Gi=0,I=5;ENOENT:image not found\x1b\\");
+    }
 }
 
 #[test]
