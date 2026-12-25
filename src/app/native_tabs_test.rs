@@ -8,6 +8,7 @@ use crate::split::Direction;
 impl ConfigBox {
     pub(super) fn assert_tabs_and_windows(&mut self, ctx: &LoopCtx) {
         self.assert_leaving_a_zoomed_split_resizes_its_pane(ctx);
+        self.assert_a_torn_off_tab_leaves_the_find_box_behind(ctx);
     }
 
     /// Run `action` in window 0; a pane it opens runs `program`.
@@ -48,6 +49,63 @@ impl ConfigBox {
             assert_eq!(grid, (cols, rows), "{how}: grid");
             assert_eq!(pane.pty.size_for_test(), [cols, rows, cols * cw, rows * ch], "{how}: program");
         }
+    }
+
+    /// Split the active tab and select an upper pane as high in a window with a
+    /// tab bar as in one without: a resize clears its highlights by itself.
+    fn split_off_a_small_pane(&mut self, ctx: &LoopCtx) {
+        self.act_with(ctx, Action::SplitDown, "/bin/cat");
+        let s = &mut self.app.windows[0];
+        let sizes = [0, 1].map(|bands| s.renderer.grid_size_for_tabs(bands));
+        let tab = &mut s.tabs[s.active];
+        let upper_rows = |tab: &crate::Tab| sizes.map(|(cols, rows)| tab.compute_pane_rects(cols, rows)[0].rows);
+        for percent in 15..50 {
+            let crate::split::SplitNode::Split { ratio, .. } = &mut tab.layout else { panic!("no split") };
+            *ratio = percent as f32 / 100.0;
+            let [without_bar, with_bar] = upper_rows(tab);
+            if without_bar == with_bar { break; }
+        }
+        let [without_bar, with_bar] = upper_rows(tab);
+        assert_eq!(without_bar, with_bar, "no such split in this window");
+        tab.active_pane_id = tab.panes[0].id;
+        window::sync_size(s);
+    }
+
+    /// Open the find box of window `at` on what its active pane shows.
+    fn find_in(&mut self, at: usize) {
+        let s = &mut self.app.windows[at];
+        s.tabs[s.active].active_pane().expect("pane").grid.lock().feed_local("\x1b[2J\x1b[Hneedle needle");
+        s.search.open();
+        s.search.append_str("needle");
+        search_ui::refresh_search(s);
+        assert_eq!(self.matches(at), 2, "nothing was found");
+    }
+
+    /// Highlighted matches in the active pane of window `at`.
+    fn matches(&self, at: usize) -> usize {
+        let s = &self.app.windows[at];
+        s.tabs[s.active].active_pane().expect("pane").grid.lock().search_status().1
+    }
+
+    fn assert_a_torn_off_tab_leaves_the_find_box_behind(&mut self, ctx: &LoopCtx) {
+        self.start_over();
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        self.open_second_tab(ctx);
+        self.split_off_a_small_pane(ctx);
+        self.find_in(0);
+        let bar = self.drag_second_tab_out(ctx);
+        assert_eq!(self.app.windows.len(), 2, "no tab was torn off");
+        assert!(!self.app.windows[1].search.is_open);
+        assert_eq!(self.matches(1), 0, "highlights without a find box");
+        let search = &self.app.windows[0].search;
+        assert_eq!((search.is_open, search.pane_id, search.total), (false, None, 0), "a find box on a pane that left");
+
+        // The way back, from a window with a find box of its own.
+        self.find_in(1);
+        self.send(ctx, WindowEvent::CursorMoved(bar));
+        assert_eq!(self.app.windows.len(), 1, "the tab did not come back");
+        self.release(ctx);
+        assert_eq!(self.matches(0), 0, "highlights of the find box of the closed window");
     }
 
     fn assert_leaving_a_zoomed_split_resizes_its_pane(&mut self, ctx: &LoopCtx) {

@@ -3,6 +3,7 @@
 
 use crate::platform::gui::{LogicalPosition, LogicalSize, WindowId};
 
+use super::search_ui::close_search;
 use super::state::State;
 use crate::render::renderer::{tab_slot_at, tab_span};
 use super::window::{refresh_tab_titles, sync_size};
@@ -119,6 +120,10 @@ pub(super) fn adopt_dropped_tab(s: &mut State, from: &mut State, x: f64, held: u
     if from.tabs.is_empty() {
         return None;
     }
+    if from.search.is_open {
+        // As in `detach_held_tab`: that find box closes with its window.
+        close_search(from);
+    }
     let moved = std::mem::take(&mut from.tabs);
     for pane in moved.iter().flat_map(|tab| &tab.panes) {
         if let Some(state) = from.ai.remove(&pane.id) {
@@ -185,6 +190,11 @@ fn detach_held_tab(s: &mut State) -> bool {
     }
     let position = pointer_on_screen(s).map(|screen| new_window_origin(screen, size.width, scale));
 
+    // The new window has no find box: close this one, so that its highlights
+    // do not leave with the tab.
+    if s.search.pane_id.is_some_and(|id| s.tabs[index].pane(id).is_some()) {
+        close_search(s);
+    }
     let tab = s.tabs.remove(index);
     // The animation's index would otherwise point at the neighbour that slid into the gap.
     s.tab_anim.end_drag();
