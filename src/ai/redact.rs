@@ -2,9 +2,10 @@
 //!
 //! This is a bounded safety net, not a guarantee: it recognises a fixed set of
 //! well-known secret shapes (private keys, AWS access key ids, GitHub tokens,
-//! `Bearer` tokens, `password=`-style assignments and the second half of a key
-//! pair such as `AKIA...:<secret>`). Secrets in any other
-//! form pass through unchanged, and an assignment whose value is shorter than
+//! `Bearer` tokens, `password=`-style assignments, the second half of a key
+//! pair such as `AKIA...:<secret>`, passwords in a URL, `Basic` credentials,
+//! cookies, tokens with the prefix of a vendor, `.netrc` and `.pgpass`). Secrets in
+//! any other form pass through unchanged, and an assignment whose value is shorter than
 //! four characters is left alone to avoid rewriting ordinary prose such as
 //! `tokens: 5`.
 //!
@@ -12,7 +13,7 @@
 //! heap tables are needed in the binary.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::terminal::regex_lite::find_literal_cs;
 
@@ -24,7 +25,7 @@ type Replacement = (usize, usize, Option<NameSpan>);
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
 const SECRET_MARKER: &str = "[REDACTED:secret]";
-/// Rules 9 to 11 leave this for a value that looks like a line of a private key, so that
+/// Rules 9 to 12 leave this for a value that looks like a line of a private key, so that
 /// [`holds_key_line`] still knows its text by it.
 const LONG_MARKER: &str = "[REDACTED:long-secret]";
 const AWS_MARKER: &str = "[REDACTED:aws-key]";
@@ -46,9 +47,9 @@ pub fn redact(text: &str) -> (Cow<'_, str>, usize) {
         Some((out, hits)) => (Cow::Owned(out), count + hits),
         None => (out, count),
     };
-    match run_passes(out, count, &[redact_lines_below, redact_literal_lines_below, redact_typed_strings]) {
+    match run_passes(out, count, &[redact_lines_below, redact_literal_lines_below, redact_typed_strings, redact_known_forms]) {
         (_, 0) => (Cow::Borrowed(text), 0),
-        (out, count) => (Cow::Owned(restore_code(out).into_owned()), count),
+        (out, count) => (Cow::Owned(restore_code(extend_passphrases(out, &unmarked)).into_owned()), count),
     }
 }
 
@@ -118,9 +119,10 @@ pub const KEY_MARKER: &str = "[REDACTED:private-key]";
 const KEY_BEGIN: &[u8] = b"-----BEGIN ";
 const KEY_END: &[u8] = b"-----END ";
 
-/// Start and end of the first `<marker>[A-Z0-9 ]*PRIVATE KEY-----` at or after `from`.
+/// Start and end of the first `<marker>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----` at or after
+/// `from`. PGP writes `BLOCK`.
 fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, usize)> {
-    const NAME: &[u8] = b"PRIVATE KEY";
+    const NAMES: [&[u8]; 2] = [b"PRIVATE KEY", b"PRIVATE KEY BLOCK"];
     const DASHES: &[u8] = b"-----";
 
     let mut pos = from;
@@ -136,7 +138,8 @@ fn find_key_marker(bytes: &[u8], from: usize, marker: &[u8]) -> Option<(usize, u
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || **b == b' ')
             .count();
         let label_end = label_start + label_len;
-        if bytes[label_start..label_end].ends_with(NAME) && bytes[label_end..].starts_with(DASHES) {
+        let label = &bytes[label_start..label_end];
+        if NAMES.iter().any(|name| label.ends_with(name)) && bytes[label_end..].starts_with(DASHES) {
             return Some((start, label_end + DASHES.len()));
         }
         pos = label_end;
@@ -189,7 +192,7 @@ pub fn restore_key_start(output: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Rule 1: `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`
+/// Rule 1: `<BEGIN>.*?(?:<END>|\z)`, with the markers of [`find_key_marker`].
 fn redact_private_keys(text: &str) -> Option<(String, usize)> {
     replace_private_keys(text, true)
 }
@@ -414,7 +417,7 @@ fn assigned_name_end(text: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Rule 5: `(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{4,})`
+/// Rule 5: `(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"\n]{4,}"|'[^'\n]{4,}'|[^\s"']{4,})`
 ///
 /// A quoted name, as in JSON, matches with a quoted value:
 /// `(?i)(?<q>\\?["'])<name>\k<q>\s*[=:]\s*<value>`, where `<value>` is quoted
@@ -983,7 +986,7 @@ fn redact_members(text: &str, original: &str) -> Option<(String, usize)> {
     replace_late(text, &spans)
 }
 
-/// `text` with a marker for each of `spans`, which rules 9 to 11 found, and how many they are.
+/// `text` with a marker for each of `spans`, which rules 9 to 12 found, and how many they are.
 fn replace_late(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
     let mut out = String::with_capacity(text.len());
     let mut last_copy = 0;
@@ -1449,6 +1452,79 @@ fn add_first_word(text: &str, at: usize, spans: &mut Vec<Replacement>) {
     }
 }
 
+/// `text` with the rest of the line hidden behind the first word of a passphrase, which has
+/// blanks more often than a password. Only a word that a rule has hidden is extended, so code
+/// and templates stay, and only one without quotes, which `original` tells: the text before any
+/// rule.
+fn extend_passphrases<'a>(text: Cow<'a, str>, original: &str) -> Cow<'a, str> {
+    let mut starts = HashSet::new();
+    let mut has_member = false;
+    for line in original.lines() {
+        #[cfg(test)]
+        crate::test_cost::charge(line.len());
+        if let Some((start, is_member)) = passphrase_start(line)
+            && opening_quote_len(&line.as_bytes()[start..]) == 0
+        {
+            starts.insert(&line[..start]);
+            has_member |= is_member;
+        }
+    }
+    if starts.is_empty() {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        #[cfg(test)]
+        crate::test_cost::charge(line.len());
+        let value = passphrase_start(line)
+            .filter(|&(start, _)| starts.contains(&line[..start]))
+            .or_else(|| start_behind_hidden_name(line).filter(|_| has_member).map(|start| (start, true)))
+            .map(|(start, is_member)| (start, if is_member { without_comment(&line[start..]) } else { line[start..].trim_ascii_end() }));
+        match value {
+            Some((start, value)) if !value.starts_with(CODE_MARKER) && marker_len(value).is_some_and(|len| len < value.len()) => {
+                out.push_str(&line[..start]);
+                out.push_str(if holds_key_line(value) { LONG_MARKER } else { value_marker(value) });
+                out.push_str(&line[start + value.len()..]);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Where the value starts in a `line` such as `GPG_PASSPHRASE=...`, as `env` and `export -p` print
+/// it, or `passphrase: ...`, as in YAML, and whether it is the second form.
+fn passphrase_start(line: &str) -> Option<(usize, bool)> {
+    let entry = line.trim_ascii_start();
+    let variable = ["export ", "declare -x "].iter().find_map(|word| entry.strip_prefix(word)).unwrap_or(entry);
+    let member = entry.trim_start_matches("- ").trim_start_matches(' ');
+    let value = |entry: &str, separator: u8| {
+        let name_end = run_end(entry.as_bytes(), 0, is_ident_char);
+        let is_named = entry.as_bytes().get(name_end) == Some(&separator) && holds_passphrase(&entry.as_bytes()[..name_end]);
+        is_named.then_some((line.len() - entry.len() + name_end + 1, name_end))
+    };
+    if let Some((start, name_end)) = value(variable, b'=')
+        && variable.as_bytes()[..name_end].iter().all(|&b| is_word_byte(b) && !b.is_ascii_lowercase())
+    {
+        return Some((start, false));
+    }
+    let (start, _) = value(member, b':')?;
+    Some((run_end(line.as_bytes(), start, |b| matches!(b, b' ' | b'\t')), true))
+}
+
+/// The same below a secret name, where rule 5 has hidden the name of the first member as well:
+/// `[REDACTED:secret] [REDACTED:secret] ...`.
+fn start_behind_hidden_name(line: &str) -> Option<usize> {
+    let entry = line.trim_ascii_start().trim_start_matches("- ").trim_start_matches(' ');
+    let value = after_name_marker(entry)?.trim_ascii_start();
+    marker_len(value).map(|_| line.len() - value.len())
+}
+
+fn holds_passphrase(name: &[u8]) -> bool {
+    const WORD: &[u8] = b"passphrase";
+    name.windows(WORD.len()).any(|part| part.eq_ignore_ascii_case(WORD))
+}
+
 /// Rule 11: strings that the others leave behind a secret name and a type:
 /// `password!: string = "..."`, `API key: str = "..."`, `password: str = (b"...")`. It only
 /// adds, like rule 10.
@@ -1486,6 +1562,609 @@ fn typed_string(text: &str, key_start: usize, key_end: usize) -> Option<(usize, 
     // With a string joined to it this is a part of a longer value, which a compaction can hide.
     let is_whole = !text[end..].starts_with(['"', '\'']);
     (is_whole && can_go(value) && !is_address(value) && opens_string(bytes, start)).then_some((start + 1, end - 1))
+}
+
+/// Looks for a secret of one form that starts at a position of the text: start and end of what
+/// to hide, or the next position to look at. That one lies behind what was read to its end, so
+/// that no text is read again for each start in it, which keeps the scan linear.
+type FormFinder = fn(&str, usize) -> Result<(usize, usize), usize>;
+
+/// Rule 12: forms that stand for themselves, whatever the other rules think of them. Like
+/// rules 9 to 11 they come last and only add, so the others still see the text around them.
+const FORMS: [FormFinder; 9] = [
+    url_password,
+    basic_credentials,
+    cookie_value,
+    vendor_token,
+    weak_name_value,
+    value_beside_name,
+    netrc_password,
+    pgpass_password,
+    mysql_password,
+];
+
+/// Shortest secret of these forms, as in rule 5.
+const MIN_SECRET_CHARS: usize = 4;
+
+fn redact_known_forms(text: &str) -> Option<(String, usize)> {
+    let mut out: Option<(String, usize)> = None;
+    for find in FORMS {
+        let current = out.as_ref().map_or(text, |(text, _)| text);
+        let mut spans: Vec<Replacement> = Vec::new();
+        let mut at = 0;
+        while at < current.len() {
+            at = match find(current, at) {
+                Ok((start, end)) => {
+                    let value = &current[start..end];
+                    if !is_replaced(value) && value.chars().nth(MIN_SECRET_CHARS - 1).is_some() {
+                        spans.push((start, end, None));
+                    }
+                    end
+                }
+                Err(next) => next,
+            };
+        }
+        if let Some((replaced, hits)) = replace_late(current, &spans) {
+            out = Some((replaced, hits + out.map_or(0, |(_, hits)| hits)));
+        }
+    }
+    out
+}
+
+/// End of the run of bytes from `start` on for which `is_part` holds.
+fn run_end(bytes: &[u8], start: usize, is_part: impl Fn(u8) -> bool) -> usize {
+    let len = bytes[start..].iter().take_while(|&&b| is_part(b)).count();
+    #[cfg(test)]
+    crate::test_cost::charge(len);
+    start + len
+}
+
+/// `scheme://user:<password>@host`
+fn url_password(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    let bytes = text.as_bytes();
+    if !bytes[at..].starts_with(b"://") || at == 0 || !bytes[at - 1].is_ascii_alphanumeric() {
+        return Err(at + 1);
+    }
+    let start = at + b"://".len();
+    // An address in brackets is a host.
+    if bytes.get(start) == Some(&b'[') {
+        return Err(start);
+    }
+    let is_part = |b: u8| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>');
+    // The next address starts behind the `/` that ends this, so no text is read for two of them.
+    let authority_end = run_end(bytes, start, |b| is_part(b) && !matches!(b, b'/' | b'?' | b'#'));
+    // Not the colon in the marker of a part of the user name.
+    let is_separator = |&at: &usize| bytes[at] == b':' && !bytes[start..at].ends_with(b"[REDACTED");
+    let Some(colon) = (start..authority_end).find(is_separator) else { return Err(start) };
+    let last_at = |end: usize| bytes[colon + 1..end].iter().rposition(|&b| b == b'@').map(|len| colon + 1 + len);
+    let end = match last_at(authority_end) {
+        Some(end) => end,
+        // The `@` can end the user name, or the text before it is a host with its port.
+        None if bytes[colon + 1..authority_end].iter().all(u8::is_ascii_digit) || bytes[start..colon].contains(&b'@') => {
+            return Err(start);
+        }
+        // A password can hold characters that should be encoded. Without an `@` in the whole word
+        // no address in it has a password either.
+        None => {
+            let word_end = run_end(bytes, authority_end, is_part);
+            let Some(end) = last_at(word_end) else { return Err(word_end) };
+            end
+        }
+    };
+    if is_placeholder(&text[colon + 1..end]) { Err(end) } else { Ok((colon + 1, end)) }
+}
+
+/// Whether `value` stands for one that is filled in or was left out.
+fn is_placeholder(value: &str) -> bool {
+    let is_in = |start: &str, end: char| value.starts_with(start) && value.ends_with(end);
+    let looks_generated = generated_value_end(value, 0) == Some(value.len());
+    is_reference(value, looks_generated)
+        || value.starts_with("$(")
+        || is_in("{", '}')
+        || is_in("<", '>')
+        || value.bytes().all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
+}
+
+/// Whether `text` starts with words in angle brackets: `<your password>`.
+fn opens_placeholder(text: &str) -> bool {
+    const MAX_LEN: usize = 64;
+    let words = text.strip_prefix('<').and_then(|rest| rest.bytes().take(MAX_LEN).find(|&b| !is_ident_char(b) && b != b' '));
+    words == Some(b'>')
+}
+
+/// `Basic <base64 of user:password>`. Behind `Authorization:` it can also be cut.
+fn basic_credentials(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    const SCHEME: &[u8] = b"basic";
+    const HEADER: &[u8] = b"authorization";
+    const MIN_CUT_LEN: usize = 8;
+    let bytes = text.as_bytes();
+    let scheme_end = at + SCHEME.len();
+    if !at_word_start(bytes, at) || !bytes.get(at..scheme_end).is_some_and(|word| word.eq_ignore_ascii_case(SCHEME)) {
+        return Err(at + 1);
+    }
+    let start = run_end(bytes, scheme_end, |b| matches!(b, b' ' | b'\t'));
+    let end = run_end(bytes, start, |b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+    if start == scheme_end || start == end {
+        return Err(start);
+    }
+    let before = text[..at].trim_end_matches([' ', '\t', ':', '=', '"', '\'', '\\']).as_bytes();
+    let is_header = before.len().checked_sub(HEADER.len()).is_some_and(|start| before[start..].eq_ignore_ascii_case(HEADER));
+    let value = &bytes[start..end];
+    let is_cut = is_header && value.len() >= MIN_CUT_LEN && value.iter().any(u8::is_ascii_digit);
+    if is_cut || decodes_to_pair(value) { Ok((start, end)) } else { Err(end) }
+}
+
+/// Whether `value` is base64 of text with a `:` in it, which prose never is.
+fn decodes_to_pair(value: &[u8]) -> bool {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut bits = 0u32;
+    let mut count = 0;
+    for &b in value.iter().take_while(|&&b| b != b'=') {
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            _ => 63,
+        };
+        bits = bits << 6 | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            decoded.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    decoded.contains(&b':') && String::from_utf8(decoded).is_ok_and(|pair| !pair.contains(char::is_control))
+}
+
+/// `Cookie: name=<value and all other cookies>` and `Set-Cookie: name=<value>; ...`
+fn cookie_value(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let name_end = run_end(bytes, at, is_ident_char);
+    let is_set = bytes[at..name_end].eq_ignore_ascii_case(b"set-cookie");
+    if !is_set && !bytes[at..name_end].eq_ignore_ascii_case(b"cookie") {
+        return Err(name_end);
+    }
+    let name_quote = opening_quote_len(&bytes[name_end..]);
+    let colon = name_end + name_quote;
+    if bytes.get(colon) != Some(&b':') {
+        return Err(name_end);
+    }
+    let mut start = run_end(bytes, colon + 1, |b| matches!(b, b' ' | b'\t'));
+    // What ends the header: the quote around it, or around its value behind a quoted name.
+    let quote = if name_quote > 0 {
+        start += opening_quote_len(&bytes[start..]);
+        bytes.get(start - 1).copied()
+    } else {
+        bytes[..at].last().copied()
+    };
+    let quote = quote.filter(|b| matches!(b, b'"' | b'\''));
+    let equals = run_end(bytes, start, |b| b.is_ascii_graphic() && !matches!(b, b'=' | b';' | b',' | b':' | b'"' | b'\'' | b'(' | b'{' | b'['));
+    if equals == start || bytes.get(equals) != Some(&b'=') {
+        return Err(equals.max(name_end));
+    }
+    let start = equals + 1;
+    let is_end = |&at: &usize| Some(bytes[at]) == quote || is_set && bytes[at] == b';' || is_line_break(bytes, at);
+    let end = (start..bytes.len()).find(is_end).unwrap_or(bytes.len());
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let value = text[start..end].trim_ascii_end().trim_end_matches('\\');
+    // Rule 5 takes the `;` with it.
+    let is_done = is_set && value.starts_with(SECRET_MARKER);
+    if is_done || is_placeholder(value) { Err(end.max(at + 1)) } else { Ok((start, start + value.len())) }
+}
+
+/// Prefix of a token, the characters it can have besides letters and digits, and how many
+/// characters follow the prefix at least.
+type TokenForm = (&'static str, &'static [u8], usize);
+
+const TOKEN_FORMS: [TokenForm; 22] = [
+    // OpenAI, Anthropic and others
+    ("sk-", b"-_", 20),
+    // Stripe
+    ("sk_live_", b"", 16),
+    ("sk_test_", b"", 16),
+    ("rk_live_", b"", 16),
+    ("rk_test_", b"", 16),
+    // Slack
+    ("xoxa-", b"-", 16),
+    ("xoxb-", b"-", 16),
+    ("xoxe-", b"-", 16),
+    ("xoxp-", b"-", 16),
+    ("xoxr-", b"-", 16),
+    ("xoxs-", b"-", 16),
+    ("xapp-", b"-", 16),
+    // GitLab
+    ("glpat-", b"-_.", 20),
+    ("gldt-", b"-_.", 20),
+    ("glrt-", b"-_.", 20),
+    ("npm_", b"", 30),
+    ("pypi-", b"-_", 20),
+    // Google
+    ("AIza", b"-_", 30),
+    // Vault
+    ("hvs.", b"-_", 20),
+    ("hvb.", b"-_", 20),
+    ("hvr.", b"-_", 20),
+    (JWT_PREFIX, b"-_.", 20),
+];
+
+/// `{"` in base64, as at the start of the header of a JWT. Its parts are joined by dots.
+const JWT_PREFIX: &str = "eyJ";
+
+/// A token that shows what it is by its prefix. Words of code can have the same prefix
+/// (`sk-container-id-1`), so the rest must also look random.
+fn vendor_token(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    const MIN_PART: usize = 16;
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) {
+        return Err(at + 1);
+    }
+    let Some((prefix, others, min_len)) = TOKEN_FORMS.iter().find(|(prefix, ..)| bytes[at..].starts_with(prefix.as_bytes())) else {
+        return Err(at + 1);
+    };
+    let start = at + prefix.len();
+    let run_end = run_end(bytes, start, |b| b.is_ascii_alphanumeric() || others.contains(&b));
+    let body = text[start..run_end].trim_end_matches('.');
+    let is_token = body.len() >= *min_len
+        && looks_random(body.as_bytes(), MIN_PART)
+        && at_word_end(bytes, run_end)
+        && (*prefix != JWT_PREFIX || body.contains('.'));
+    if is_token { Ok((at, start + body.len())) } else { Err(run_end) }
+}
+
+/// Whether `value` has upper case, lower case and digits, or one part of at least `min_part`
+/// characters that is no word and no number.
+fn looks_random(value: &[u8], min_part: usize) -> bool {
+    has_mixed_characters(value)
+        || value.split(|b| !b.is_ascii_alphanumeric()).any(|part| {
+            part.len() >= min_part
+                && part.iter().any(u8::is_ascii_digit)
+                && part.iter().any(u8::is_ascii_alphabetic)
+        })
+}
+
+/// The value of a name that rule 5 does not know, since it is often ordinary code:
+/// `DB_PASS=...`, `STRIPE_KEY=...`.
+fn weak_name_value(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let name_end = run_end(bytes, at, is_ident_char);
+    let name = &bytes[at..name_end];
+    let is_password = names_a_password(name);
+    if !is_password && !names_a_key(name) {
+        return Err(name_end);
+    }
+    let start = typed_value_start(text, name_end)
+        .or_else(|| quoted_name_value_start(bytes, at, name_end, false))
+        .or_else(|| set_name_value_start(bytes, at, name_end))
+        .or_else(|| separated_value_start(bytes, name_end).map(|(start, _)| start))
+        .filter(|&start| start < bytes.len() && !bytes[name_end..start].contains(&b'\n'));
+    let Some(start) = start.map(|start| skip_string_prefix(bytes, start)) else { return Err(name_end) };
+    if let Some((start, end)) = quoted_value(text, start) {
+        return if is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(end) };
+    }
+    if opening_quote_len(&bytes[start..]) > 0 {
+        return Err(start);
+    }
+    let Some(word_end) = parse_assignment_value(text, start) else { return Err(start) };
+    if opens_placeholder(&text[start..]) {
+        return Err(word_end);
+    }
+    // In lower case such a name is often one of code, and only a value like a secret goes.
+    let end = if is_password && is_constant_name(name) { Some(word_end) } else { generated_value_end(text, start) };
+    match end {
+        Some(end) if is_weak_secret(name, &text[start..end], false) => Ok((start, end)),
+        _ => Err(word_end),
+    }
+}
+
+/// Start of the value behind a common type: `db_pass: &str = "..."`.
+fn typed_value_start(text: &str, name_end: usize) -> Option<usize> {
+    let rest = text[name_end..].strip_prefix(':')?.trim_start_matches([' ', '&']);
+    let word = &rest[..rest.find(|c| !is_word_char(c)).unwrap_or(rest.len())];
+    if is_type_name(word) { annotated_value_start(text, name_end) } else { None }
+}
+
+/// Start and end of the text in the quotes at `start`, if they open a string.
+fn quoted_value(text: &str, start: usize) -> Option<(usize, usize)> {
+    let quote = opening_quote_len(&text.as_bytes()[start..]);
+    if quote == 0 || !quote_opens(&text[start + quote..], false) {
+        return None;
+    }
+    let end = quoted_value_end(text, start, quote == 2)?;
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    Some((start + quote, end - quote))
+}
+
+/// The value in `name: DB_PASSWORD` and `value: ...`, on the next line or behind a comma, as for
+/// the variables of a container in Kubernetes.
+fn value_beside_name(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let name_end = run_end(bytes, at, is_ident_char);
+    if !bytes[at..name_end].eq_ignore_ascii_case(b"name") {
+        return Err(name_end);
+    }
+    let is_blank = |b: u8| matches!(b, b' ' | b'\t');
+    let member_value = |at: usize| {
+        let colon = run_end(bytes, at + opening_quote_len(&bytes[at..]), is_blank);
+        (bytes.get(colon) == Some(&b':')).then(|| run_end(bytes, colon + 1, is_blank))
+    };
+    let Some(start) = member_value(name_end) else { return Err(name_end) };
+    let start = start + opening_quote_len(&bytes[start..]);
+    let end = run_end(bytes, start, is_ident_char);
+    let name = &bytes[start..end];
+    if !has_secret_keyword(name) && !names_a_password(name) && !names_a_key(name) {
+        return Err(start.max(name_end));
+    }
+    let separator = end + opening_quote_len(&bytes[end..]);
+    let blanks_end = run_end(bytes, separator, is_blank);
+    let has_comment = blanks_end > separator && bytes.get(blanks_end) == Some(&b'#');
+    let separator = if has_comment { run_end(bytes, blanks_end, |b| b != b'\n') } else { separator };
+    // A comment is not read again. The other forms look for secrets in it.
+    let end = if has_comment { separator } else { end };
+    let next = run_end(bytes, separator, |b| b == b',' || b.is_ascii_whitespace());
+    let is_in_braces = bytes[separator..next].contains(&b',');
+    if !is_in_braces && !bytes[separator..next].contains(&b'\n') {
+        return Err(end);
+    }
+    let member = next + opening_quote_len(&bytes[next..]);
+    let member_end = run_end(bytes, member, is_ident_char);
+    let start = member_value(member_end).filter(|_| bytes[member..member_end].eq_ignore_ascii_case(b"value"));
+    let Some(start) = start else { return Err(end) };
+    let (start, end) = quoted_value(text, start).unwrap_or_else(|| {
+        let is_end = |b: u8| b == b'\n' || is_in_braces && matches!(b, b',' | b'}');
+        let line = &text[start..run_end(bytes, start, |b| !is_end(b))];
+        (start, start + without_comment(line).len())
+    });
+    let is_open_quote = opening_quote_len(&bytes[start..]) > 0;
+    if !is_open_quote && is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(end) }
+}
+
+/// Whether `value` of `name` can be a secret. The name of a key alone says little: the value must
+/// look generated, and unless the name says more also random (`STORAGE_KEY = "app-theme-v2"`).
+fn is_weak_secret(name: &[u8], value: &str, is_quoted: bool) -> bool {
+    const MIN_PART: usize = 8;
+    let looks_generated = generated_value_end(value, 0) == Some(value.len());
+    if is_placeholder(value) || is_one_of(value.as_bytes(), &["true", "false", "null", "none"]) {
+        return false;
+    }
+    if has_secret_keyword(name) {
+        return !(is_number(value) && names_an_amount(name));
+    }
+    if !is_quoted && is_expression(name, value) {
+        return false;
+    }
+    if !names_a_password(name) {
+        return looks_generated && (names_a_secret_key(name) || looks_random(value.as_bytes(), MIN_PART));
+    }
+    true
+}
+
+/// Whether the bare `value` of `name` reads as code: a call, a type, a path, or a variable of the
+/// same name, as in `private_key: pkcs1::PrivateKey<'_>` and `db_pass=self.db_pass`.
+fn is_expression(name: &[u8], value: &str) -> bool {
+    let code = value.trim_end_matches([',', ';', ')']);
+    let is_call = code.ends_with(['(', '[']) || code.contains('(') && code.len() < value.len();
+    let is_generic = code.contains('<') && code.ends_with(['<', '>']);
+    is_call || is_generic || code.contains("::") || code.as_bytes().ends_with(name) || is_type_name(code) || is_type(value)
+}
+
+/// Whether `name` ends in the word `pass` behind another word: `DB_PASS`, `dbPass`. Not
+/// `render_pass` or `TEST_PASS`, which are steps and results.
+fn names_a_password(name: &[u8]) -> bool {
+    const STEPS: [&str; 27] = [
+        "render", "compute", "shadow", "depth", "color", "blur", "main", "first", "second", "third", "last", "next", "final", "single",
+        "multi", "one", "two", "per", "num", "low", "high", "band", "forward", "backward", "by", "test", "tests",
+    ];
+    let (rest, last) = split_last_word(name);
+    is_one_of(last, &["pass"]) && !rest.is_empty() && !is_one_of(split_last_word(rest).1, &STEPS)
+}
+
+/// Whether `name` can be that of a secret key: a constant such as `STRIPE_KEY` unless the word
+/// before `KEY` says otherwise, or another name with a word that says so.
+fn names_a_key(name: &[u8]) -> bool {
+    const OTHER_KEYS: [&str; 26] = [
+        "primary", "foreign", "public", "publishable", "pub", "sort", "partition", "cache", "index", "unique", "group", "row", "range",
+        "hash", "object", "s3", "map", "dict", "lookup", "routing", "message", "event", "host", "registry", "idempotency", "monkey",
+    ];
+    const MAYBE_SECRET: [&str; 5] = ["account", "deploy", "service", "session", "storage"];
+    word_before_key(name).is_some_and(|word| {
+        is_constant_name(name) && !is_one_of(word, &OTHER_KEYS) || is_one_of(word, &MAYBE_SECRET) || names_a_secret_key(name)
+    })
+}
+
+/// Whether `name` says that the key is secret: `private_key`, `SIGNING_KEY`.
+fn names_a_secret_key(name: &[u8]) -> bool {
+    const SECRET_KEYS: [&str; 11] =
+        ["private", "encryption", "encrypt", "decryption", "signing", "master", "auth", "license", "jwt", "hmac", "webhook"];
+    word_before_key(name).is_some_and(|word| is_one_of(word, &SECRET_KEYS))
+}
+
+/// The word before `key` in a name that ends in it.
+fn word_before_key(name: &[u8]) -> Option<&[u8]> {
+    let (rest, last) = split_last_word(name);
+    let word = split_last_word(rest).1;
+    (is_one_of(last, &["key"]) && !word.is_empty()).then_some(word)
+}
+
+/// Whether `name` is written like a constant or a variable of the environment: `DB_PASS`.
+fn is_constant_name(name: &[u8]) -> bool {
+    name.contains(&b'_') && name.iter().all(|b| is_word_byte(*b) && !b.is_ascii_lowercase())
+}
+
+/// The password of an entry of `.netrc`: `machine <host> login <name> password <password>`,
+/// also over several lines. Prose has the same words, so the host must look like one, or the
+/// entry must start its line and have a `login`.
+fn netrc_password(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    // `login`, `account` and `port` can stand before the password.
+    const MAX_MEMBERS: usize = 4;
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let first_end = run_end(bytes, at, is_ident_char);
+    let is_blank = |b: u8| b.is_ascii_whitespace();
+    let next_word = |at: usize| {
+        let start = run_end(bytes, at, is_blank);
+        (start, run_end(bytes, start, |b| !is_blank(b) && !matches!(b, b'"' | b'\'' | b'\\')))
+    };
+    let starts_line = || matches!(text[..at].trim_end_matches([' ', '\t']).as_bytes().last(), None | Some(b'\n'));
+    let (mut pos, mut is_entry) = match &bytes[at..first_end] {
+        b"machine" => {
+            let (host, host_end) = next_word(first_end);
+            (host_end, bytes[host..host_end].contains(&b'.') || &bytes[host..host_end] == b"localhost")
+        }
+        b"default" => (first_end, false),
+        _ => return Err(first_end),
+    };
+    if !is_entry && !starts_line() {
+        return Err(first_end);
+    }
+    for _ in 0..MAX_MEMBERS {
+        let (word, word_end) = next_word(pos);
+        match &bytes[word..word_end] {
+            b"password" if is_entry => {
+                let start = run_end(bytes, word_end, is_blank);
+                let (start, end) = quoted_value(text, start).unwrap_or_else(|| next_word(word_end));
+                let is_joined = start == word_end;
+                return if is_joined || is_placeholder(&text[start..end]) { Err(first_end) } else { Ok((start, end)) };
+            }
+            member @ (b"login" | b"account" | b"port") => {
+                is_entry |= member == b"login";
+                pos = next_word(word_end).1;
+            }
+            _ => break,
+        }
+    }
+    Err(first_end)
+}
+
+/// The password of a line of `.pgpass`: `host:port:database:user:<password>`. The port has
+/// at least four digits or is `*`, which tells it from the line of a source file.
+fn pgpass_password(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    const FIELDS: usize = 5;
+    const PORT_DIGITS: std::ops::RangeInclusive<usize> = 4..=5;
+    let bytes = text.as_bytes();
+    let is_end = |b: u8| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'');
+    if is_end(bytes[at]) || at > 0 && !is_end(bytes[at - 1]) {
+        return Err(at + 1);
+    }
+    let end = run_end(bytes, at, |b| !is_end(b));
+    let fields: Vec<&str> = text[at..end].splitn(FIELDS, ':').collect();
+    let [host, port, database, user, password] = fields[..] else { return Err(end) };
+    let is_name = |field: &str| field == "*" || !field.is_empty() && field.bytes().all(is_ident_char);
+    let is_port = port == "*" || PORT_DIGITS.contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    // An address of IPv6 has such fields too.
+    let is_address = text[at..end].bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+    // On macOS `/etc/passwd` has `*` for the password, before the numbers of the user and group.
+    let is_number = |field: &str| field.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit());
+    let is_account = port == "*" && is_number(database) && is_number(user);
+    let is_entry = is_port && !is_address && !is_account && [host, database, user].into_iter().all(is_name) && !names_a_source_file(host.as_bytes());
+    if is_entry && !is_placeholder(password) { Ok((end - password.len(), end)) } else { Err(end) }
+}
+
+/// The password joined to the `-p` of a client of MySQL or MariaDB: `mysql -u root -p<password>`.
+/// Other programs have a `-p` too, so the option must belong to the same command.
+fn mysql_password(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    const MAX_PORT_DIGITS: usize = 5;
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let name_end = run_end(bytes, at, is_ident_char);
+    let name = &bytes[at..name_end];
+    let is_client = (name.starts_with(b"mysql") || name.starts_with(b"mariadb")) && !name.contains(&b'.');
+    if !is_client || !matches!(bytes.get(name_end), Some(b' ' | b'\t')) {
+        return Err(name_end);
+    }
+    let option = option_before(&text[..at]);
+    if matches!(option, "--name" | "-name" | "-iname") {
+        return Err(name_end);
+    }
+    // `docker run --network mysql -p3306`: a port.
+    let is_host = matches!(option, "-h" | "--hostname" | "--link" | "--net" | "--network" | "--network-alias");
+    let is_port = |value: &str| is_host && value.len() <= MAX_PORT_DIGITS && value.bytes().all(|b| b.is_ascii_digit());
+    let mut quote = None;
+    let mut pos = name_end;
+    while pos < bytes.len() {
+        #[cfg(test)]
+        crate::test_cost::charge(1);
+        match bytes[pos] {
+            b'\n' => break,
+            // Also a line that goes on below.
+            b'\\' => pos += 1,
+            b if quote == Some(b) => quote = None,
+            b @ (b'"' | b'\'') if quote.is_none() => quote = Some(b),
+            b';' | b'|' | b'&' if quote.is_none() => break,
+            b' ' | b'\t' if quote.is_none() && bytes[pos + 1..].starts_with(b"-p") => {
+                let start = pos + b" -p".len();
+                let (start, end) = shell_word(bytes, start);
+                if is_mysql_password(text, start, end) && !is_port(&text[start..end]) {
+                    return Ok((start, end));
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    Err(pos.min(bytes.len()))
+}
+
+/// The option whose value can be the word that starts or goes on behind `before`:
+/// `docker run --name mysql`, `--name=mysql`. Empty without one.
+fn option_before(before: &str) -> &str {
+    let word_start = before.rfind(|c: char| c.is_ascii_whitespace()).map_or(0, |at| at + 1);
+    let previous = before[..word_start].trim_end_matches([' ', '\t']);
+    let previous = previous.rsplit(|c: char| c.is_ascii_whitespace()).next().unwrap_or_default();
+    #[cfg(test)]
+    crate::test_cost::charge(before.len() - word_start + previous.len());
+    let option = before[word_start..].strip_suffix('=').unwrap_or(previous);
+    if option.starts_with('-') { option } else { "" }
+}
+
+/// The text in the quotes at `start`, or the word of a shell there.
+fn shell_word(bytes: &[u8], start: usize) -> (usize, usize) {
+    let quote = bytes.get(start).copied().filter(|b| matches!(b, b'"' | b'\''));
+    let start = start + usize::from(quote.is_some());
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        let is_end = match quote {
+            Some(quote) => b == quote || b == b'\n',
+            None => b.is_ascii_whitespace() || b"\"'`;|&()<>".contains(&b),
+        };
+        if is_end {
+            break;
+        }
+        // An escaped character belongs to the word.
+        end += if b == b'\\' && quote != Some(b'\'') && bytes.get(end + 1).is_some_and(u8::is_ascii) { 2 } else { 1 };
+    }
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    (start, end)
+}
+
+/// Whether the text at `start..end` behind `-p` is a password: no variable, no ports as for
+/// `docker run`, and no option of `find`.
+fn is_mysql_password(text: &str, start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    let is_variable = value.starts_with('$') && !text[..start].ends_with('\'');
+    let is_ports = value.contains(':') && is_position(value);
+    value.chars().nth(MIN_SECRET_CHARS - 1).is_some()
+        && !is_variable
+        && !is_ports
+        && !is_placeholder(value)
+        && !matches!(value, "rint" | "rint0" | "rintf" | "rune")
 }
 
 /// Replaces the value that `find` returns for the start and end of a name.
@@ -1902,8 +2581,8 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     if has_digit || is_alone { Some((start, end)) } else { joined_secret_end(text, start).map(|end| (start, end)) }
 }
 
-const SECRET_KEYWORDS: [&[u8]; 10] = [
-    b"password", b"passwd", b"secret", b"token", b"apikey", b"api_key", b"api-key", b"accesskey", b"access_key", b"access-key",
+const SECRET_KEYWORDS: [&[u8]; 11] = [
+    b"password", b"passwd", b"passphrase", b"secret", b"token", b"apikey", b"api_key", b"api-key", b"accesskey", b"access_key", b"access-key",
 ];
 
 fn has_secret_keyword(ident: &[u8]) -> bool {
@@ -4174,7 +4853,7 @@ mod tests {
                 1,
             ),
             ("https://host/?token=abcd&secret=efgh next", "https://host/?token=[REDACTED:secret] next", 1),
-            ("https://bob:FAKEPASS@host/ next", "https://bob:FAKEPASS@host/ next", 0),
+            ("https://bob:FAKEPASS@host/ next", "https://bob:[REDACTED:secret]@host/ next", 1),
             ("secret: tokens: 5", "secret: [REDACTED:secret] 5", 1),
         ]);
     }
@@ -4233,6 +4912,25 @@ mod tests {
         let (out, n) = clean("x\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1r");
         assert_eq!(out, "x\n[REDACTED:private-key]");
         assert_eq!(n, 1);
+    }
+
+    /// PGP writes `BLOCK` behind the name of the key.
+    #[test]
+    fn a_pgp_private_key_block_is_replaced() {
+        const BEGIN: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+        const END: &str = "-----END PGP PRIVATE KEY BLOCK-----";
+        let whole = format!("before\n{BEGIN}\nComment: x\n\nFAKEBODY\n=FAKE\n{END}\nafter");
+        let truncated = format!("before\n{BEGIN}\n\nFAKEBODY");
+        check(&[
+            (&whole, "before\n[REDACTED:private-key]\nafter", 1),
+            (&truncated, "before\n[REDACTED:private-key]", 1),
+        ]);
+        let cut = format!("FAKEBODY\n=FAKE\n{END}\nafter");
+        assert_eq!(clean(&restore_key_start(&cut)), ("[REDACTED:private-key]\nafter".into(), 1));
+        for label in ["PGP PUBLIC KEY BLOCK", "PGP MESSAGE", "PRIVATE KEY BLOCKS", "PRIVATE BLOCK"] {
+            let text = format!("-----BEGIN {label}-----\nbody\n-----END {label}-----\nafter");
+            assert_eq!(clean(&text), (text.clone(), 0));
+        }
     }
 
     #[test]
@@ -4999,6 +5697,513 @@ mod tests {
             ("API key: https://bob:FAKE_0123@host/v2 x", "API key: [REDACTED:secret] x", 1),
             ("API key: https://host/v2?token=FAKE_0123 x", "API key: https://host/v2?token=[REDACTED:secret] x", 1),
         ]);
+    }
+
+    /// `<S>` in the output of a row stands for the marker.
+    fn check_forms(rows: &[(&str, &str)]) {
+        for (text, expected) in rows {
+            check(&[(text, &expected.replace("<S>", SECRET_MARKER), expected.matches("<S>").count())]);
+        }
+    }
+
+    fn check_kept(texts: &[&str]) {
+        for text in texts {
+            assert_eq!(clean(text), ((*text).into(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_url_is_covered() {
+        for (before, long) in [("", "fake".repeat(64)), ("ey", "JFAKE-fake_".repeat(80)), ("", "FAKE/".repeat(200))] {
+            let (out, hits) = clean(&format!("x https://user:{before}{long}@h.example/ y"));
+            assert_eq!((out.replace(LONG_MARKER, SECRET_MARKER), hits), (format!("x https://user:{SECRET_MARKER}@h.example/ y"), 1));
+        }
+        check_forms(&[
+            ("git clone https://bob:FAKEPASS@host/x.git y", "git clone https://bob:<S>@host/x.git y"),
+            ("DATABASE_URL=\"postgres://app:FAKE1234@db:5432/app\"", "DATABASE_URL=\"postgres://app:<S>@db:5432/app\""),
+            ("redis://:FAKE1234@cache:6379/0", "redis://:<S>@cache:6379/0"),
+            // Up to the last `@`, also behind characters that should be encoded.
+            ("https://bob:FAKE@é:1234@host:443/p?a=b@c", "https://bob:<S>@host:443/p?a=b@c"),
+            ("mysql://u:FAKE/12#34?5@db/x", "mysql://u:<S>@db/x"),
+            ("mongodb://u:FAKE1234@h1:27017,h2:27017/x", "mongodb://u:<S>@h1:27017,h2:27017/x"),
+            ("http://a:FAKE1@h http://b:FAKE2@h", "http://a:<S>@h http://b:<S>@h"),
+            ("(https://bob:1234@host)", "(https://bob:<S>@host)"),
+        ]);
+        check_kept(&[
+            "https://host:8080/",
+            "https://host:8080/@scope/pkg@1.2.3",
+            "http://[::1]:8080/a@b",
+            "https://host/a:bcde@f",
+            "https://host/?next=a:bcde@f",
+            "https://bob@host:8443/x",
+            "ssh://git@github.com:22/a/b.git",
+            "git@github.com:org/repo.git",
+            "npm i pkg@npm:other@1.2.3",
+            "https://bob:@host/",
+            "https://bob:abc@host/",
+            "https://bob:$DB_PASS@host/",
+            "https://bob:${DB_PASS}@host/",
+            "postgres://{user}:{password}@{host}/{db}",
+            "https://<user>:<password>@host/",
+            "https://bob:****@host/",
+            // No `@` behind a long word.
+            &format!("https://host:{}", "a".repeat(600)),
+            "f\"{scheme}://{a}:{b}@{c}\"",
+            "http://localhost:3000 and bob@example.com",
+        ]);
+    }
+
+    #[test]
+    fn basic_credentials_and_cookies_are_covered() {
+        check_forms(&[
+            // `FAKE_USER:FAKE_PASS`
+            (concat!("curl -H 'Authorization: Basic ", "RkFLRV9VU0VSOkZBS0VfUEFTUw==' x"), "curl -H 'Authorization: Basic <S>' x"),
+            (concat!("> proxy-authorization: basic ", "RkFLRV9VU0VSOkZBS0VfUEFTUw==\r\nx"), "> proxy-authorization: basic <S>\r\nx"),
+            (concat!(r#"{"Authorization": "Basic "#, r#"RkFLRV9VU0VSOkZBS0VfUEFTUw=="}"#), r#"{"Authorization": "Basic <S>"}"#),
+            (concat!(r#"auth = "Basic "#, r#"RkFLRV9VU0VSOkZBS0VfUEFTUw==""#), r#"auth = "Basic <S>""#),
+            // Cut, or not of this form: only behind the name of the header.
+            ("Authorization: Basic FAKEfake1234", "Authorization: Basic <S>"),
+            ("Cookie: sid=FAKE1234; theme=dark\nHost: x", "Cookie: sid=<S>\nHost: x"),
+            ("curl -H 'cookie: sid=FAKE1234; b=\"x y\"' https://host/", "curl -H 'cookie: sid=<S>' https://host/"),
+            (r#"{"Cookie": "sid=FAKE1234", "n": 1}"#, r#"{"Cookie": "sid=<S>", "n": 1}"#),
+            (r#"-d "{\"Cookie\": \"sid=FAKE1234\"}""#, r#"-d "{\"Cookie\": \"sid=<S>\"}""#),
+            ("< Set-Cookie: sid=FAKE1234; Path=/; HttpOnly", "< Set-Cookie: sid=<S>; Path=/; HttpOnly"),
+            ("set-cookie: sid=FAKE1234\r\nserver: x", "set-cookie: sid=<S>\r\nserver: x"),
+        ]);
+        let (out, _) = clean("Cookie: a_token=FAKE1; sid=FAKE2; b=FAKE3");
+        assert!(!out.contains("FAKE"), "{out}");
+        check_kept(&[
+            "Authorization: Basic auth is required",
+            "Authorization: Basic authentication",
+            "Basic information: see below",
+            "Basic Usage1234567",
+            "WWW-Authenticate: Basic realm=\"site 1234\"",
+            "Authorization: Basic $CREDENTIALS",
+            "BasicBlock bb12345678",
+            "cookie: true",
+            "cookie: string;",
+            "Cookie: a small file that a site stores",
+            "cookies: [a=bcde]",
+            "document.cookie = \"lang=english\"",
+            "Set-Cookie: a=; Max-Age=0",
+            "cookie: a == bcde",
+        ]);
+    }
+
+    #[test]
+    fn tokens_with_the_prefix_of_a_vendor_are_covered() {
+        // In parts, so that no scanner takes them for real ones.
+        let tokens = [
+            concat!("sk", "-FAKEfake0123FAKEfake0123"),
+            concat!("sk", "-proj-FAKE_fake0123-FAKEfake0123"),
+            concat!("sk", "-ant-api03-FAKEfake0123FAKEfake"),
+            concat!("sk", "-0123456789abcdef0123456789abcdef"),
+            concat!("sk", "_live_FAKEfake0123FAKEfake"),
+            concat!("rk", "_test_FAKEfake0123FAKEfake"),
+            concat!("xo", "xb-0123456789-FAKEfake0123"),
+            concat!("xo", "xp-0123456789-FAKEfake0123"),
+            concat!("gl", "pat-FAKEfake0123FAKE_fake"),
+            concat!("gl", "pat-FAKEfake0123FAKEfake.01.0a1b2c3d4"),
+            concat!("npm", "_FAKEfake0123FAKEfake0123FAKEfake0123"),
+            concat!("py", "pi-AgEIFAKEfake0123FAKE-fake_0123"),
+            concat!("AI", "zaFAKEfake0123FAKE-fake0123FAKEfake012"),
+            concat!("hv", "s.FAKEfake0123FAKEfake0123"),
+            concat!("ey", "JhbGciOiJub25lIn0.", "ey", "JzdWIiOiJGQUtFIn0.FAKE_fake-0123"),
+            // Without a signature.
+            concat!("ey", "JhbGciOiJub25lIn0.", "ey", "JzdWIiOiJGQUtFIn0."),
+        ];
+        for token in tokens {
+            for (text, expected) in [
+                ("T", "<S>"),
+                ("x T, y", "x <S>, y"),
+                ("login --with 'T'", "login --with '<S>'"),
+                ("{\"a\":\"T\"}", "{\"a\":\"<S>\"}"),
+                ("https://T@host/", "https://<S>@host/"),
+                ("éTé", "é<S>é"),
+            ] {
+                let (out, hits) = clean(&text.replace('T', token));
+                // The dot behind a token can be the end of a sentence.
+                let expected = if token.ends_with('.') { expected.replace("<S>", "<S>.") } else { expected.into() };
+                assert_eq!((out.clone(), hits), (expected.replace("<S>", SECRET_MARKER), 1), "{text} {token}");
+                assert_eq!(clean(&out), (out, 0));
+            }
+        }
+        check_kept(&[
+            "task-0123456789abcdef0123456789",
+            "risk-Assessment-2024-Report-Final",
+            "sk-learn",
+            "sk-learn-compatible-estimators-2",
+            "class=\"sk-toggleable__content-fitted-2\"",
+            "sk_live_",
+            "sk_live_...",
+            "xoxb-your-token",
+            "npm_config_registry npm_package_dependencies_react_version_18",
+            "pypi-attestations-for-publishing-2",
+            "AIzawa",
+            "hvs.length",
+            concat!("gl", "pat-xxxxxxxxxxxxxxxxxxxx"),
+            "eyJhbGciOi...",
+            "eyJ.a.b",
+        ]);
+    }
+
+    #[test]
+    fn values_of_names_that_end_in_pass_or_key_are_covered() {
+        check_forms(&[
+            ("DB_PASS=FAKEhorse", "DB_PASS=<S>"),
+            ("export DB_PASS='FAKE one' x", "export DB_PASS='<S>' x"),
+            ("DB_PASS: 4711", "DB_PASS: <S>"),
+            ("docker run -e MYSQL_PASS=FAKEhorse mysql", "docker run -e MYSQL_PASS=<S> mysql"),
+            ("$db_pass = 'FAKEhorse';", "$db_pass = '<S>';"),
+            (r#"{"dbPass": "FAKEhorse"}"#, r#"{"dbPass": "<S>"}"#),
+            (r#"-d "{\"dbPass\": \"FAKEhorse\"}""#, r#"-d "{\"dbPass\": \"<S>\"}""#),
+            ("smtp.pass = FAKE1234", "smtp.pass = <S>"),
+            ("let db_pass: &str = \"FAKEhorse\";", "let db_pass: &str = \"<S>\";"),
+            ("define('DB_PASS', 'FAKEhorse');", "define('DB_PASS', '<S>');"),
+            ("os.environ[\"DB_PASS\"] = \"FAKEhorse\"", "os.environ[\"DB_PASS\"] = \"<S>\""),
+            ("STRIPE_KEY=FAKE1234abcd", "STRIPE_KEY=<S>"),
+            ("ENCRYPTION_KEY: \"FAKE+1234/abcd==\"", "ENCRYPTION_KEY: \"<S>\""),
+            // Base64 can start with a `/`.
+            ("ENCRYPTION_KEY: \"/FAKE1234abcd==\"", "ENCRYPTION_KEY: \"<S>\""),
+            ("private_key = 'FAKE1234abcd'", "private_key = '<S>'"),
+            (r#"{"encryptionKey": "FAKE1234abcd"}"#, r#"{"encryptionKey": "<S>"}"#),
+            ("signing-key: FAKE1234abcd # x", "signing-key: <S> # x"),
+            ("SIGNING_KEY=FAKE-horse-42", "SIGNING_KEY=<S>"),
+            ("x;AccountKey=FAKE1234abcd==", "x;AccountKey=<S>"),
+        ]);
+        check_kept(&[
+            "PASS: test_parse_1234",
+            "pass=true 1234abcd",
+            "bypass: abcd1234",
+            "compass = 'north 1'",
+            "let render_pass = encoder.begin_render_pass(&desc1234);",
+            "first_pass = \"some text\"",
+            "renderPass: 'main1234'",
+            "TEST_PASS: 1234 of 1250",
+            "db_pass: str",
+            "DB_PASS: string;",
+            "db_pass = load(path1234)",
+            "DB_PASS=$OTHER_PASS",
+            "DB_PASS=${OTHER_PASS}",
+            "DB_PASS=$(cat file1234)",
+            "DB_PASS = os.getenv(\"NAME_12345\")",
+            "connect(db_pass=self.db_pass, 1)",
+            "type SigningKey = ecdsa::SigningKey<NistP256>;",
+            "f(private_key: pkcs8::KeyInfo1<'_>)",
+            "sha2_pass: &Output<Sha512>, b",
+            "generate_private_key: x25519_generate_private_key,",
+            "DB_PASS=<your password>",
+            "DB_PASS=abc",
+            "DB_PASS=",
+            "DB_PASS:\n  - some_text",
+            "if db_pass == other1234 {",
+            "f(\"Enter DB_PASS:\"); g(\"some text\")",
+            "https://host/?a=b&key=abcd1234efgh",
+            "keyboard: qwerty12345",
+            "monkey_key = abcd1234",
+            "primary_key: id",
+            "PRIMARY_KEY=user_id_1234",
+            "SSH_PUBLIC_KEY=\"abcd1234efgh\"",
+            "CACHE_KEY=linux-node-18-abc",
+            "key: abcd1234",
+            "SORT_KEY=created_at",
+            "const STORAGE_KEY = 'app-settings-v2';",
+            "HOT_KEY=ctrl+alt+f12",
+            "session_key = \"user_12345\"",
+            "SIGNING_KEY=/etc/keys/site1234.pem",
+            "const SIGNING_KEY: &str = load();",
+            "private_key: Option<[u8; 32]>,",
+            "event.KEY=abcd1234",
+        ]);
+    }
+
+    #[test]
+    fn the_value_beside_a_secret_name_is_covered() {
+        check_forms(&[
+            (
+                "env:\n- name: DB_PASSWORD\n  value: FAKE1234\n- name: MODE\n  value: some text",
+                "env:\n- name: DB_PASSWORD\n  value: <S>\n- name: MODE\n  value: some text",
+            ),
+            ("- name: \"API_TOKEN\"\r\n  value: \"FAKE one\" # x\r\n", "- name: \"API_TOKEN\"\r\n  value: \"<S>\" # x\r\n"),
+            ("- name: DB_PASS\n  value: FAKE one # x", "- name: DB_PASS\n  value: <S> # x"),
+            ("- name: DB_PASSWORD # db\n  value: FAKEhorse", "- name: DB_PASSWORD # db\n  value: <S>"),
+            ("- name: DB_PASSWORD # DB_PASS=FAKEhorse", "- name: DB_PASSWORD # DB_PASS=<S>"),
+            ("- name: DB_PASSWORD # DB_PASS=FAKE1\n  value: FAKE2", "- name: DB_PASSWORD # DB_PASS=<S>\n  value: <S>"),
+            ("- name: \"DB_PASSWORD\"  #\r\n  value: 'FAKE one'", "- name: \"DB_PASSWORD\"  #\r\n  value: '<S>'"),
+            ("- name: db_pass\n  value: FAKEhorse", "- name: db_pass\n  value: <S>"),
+            ("- name: STRIPE_KEY\n  value: FAKE1234abcd", "- name: STRIPE_KEY\n  value: <S>"),
+            ("- {name: API_TOKEN, value: FAKE1234}", "- {name: API_TOKEN, value: <S>}"),
+            (r#"{"name": "API_TOKEN", "value": "FAKE1234"}"#, r#"{"name": "API_TOKEN", "value": "<S>"}"#),
+            (r#"-p "{\"name\":\"API_TOKEN\",\"value\":\"FAKE1234\"}""#, r#"-p "{\"name\":\"API_TOKEN\",\"value\":\"<S>\"}""#),
+            ("{\n  \"Name\": \"API_TOKEN\",\n  \"Value\": \"FAKE1234\"\n}", "{\n  \"Name\": \"API_TOKEN\",\n  \"Value\": \"<S>\"\n}"),
+        ]);
+        check_kept(&[
+            "- name: API_TOKEN\n  valueFrom:\n    secretKeyRef: x",
+            "- name: MAX_TOKENS\n  value: \"4096\"",
+            "- name: HAS_TOKEN\n  value: \"true\"",
+            "- name: TOKEN_FILE\n  value: /run/token.txt",
+            "- name: TOKEN_URL\n  value: https://host/oauth",
+            "- name: API_TOKEN\n  value: $(OTHER)",
+            "- name: API_TOKEN\n  value: \"{{ .Values.api }}\"",
+            "- name: API_TOKEN\n  value: abc",
+            "- name: SORT_KEY\n  value: created_at",
+            "- name: SORT_KEY\n- name: x\n  value: abcd1234",
+            "name: my-token value: some",
+            "- name: MODE # token\n  value: abcd1234",
+            "- name: API_TOKEN # value: abcd1234",
+            "- name: MODE\n  value: abcd1234",
+        ]);
+    }
+
+    /// The forms in which only a passphrase goes to the end of its line.
+    #[test]
+    fn a_passphrase_is_covered_to_the_end_of_its_line() {
+        for (text, expected) in [
+            ("GPG_PASSPHRASE=FAKE horse battery staple\nA=b", "GPG_PASSPHRASE=<S>\nA=b"),
+            ("PASSPHRASE=FAKEhorse battery\r\nA=b", "PASSPHRASE=<S>\r\nA=b"),
+            ("  export GPG_PASSPHRASE=FAKE #horse it's \"x\"", "  export GPG_PASSPHRASE=<S>"),
+            ("declare -x PASSPHRASE=FAKE horse", "declare -x PASSPHRASE=<S>"),
+            ("MY_PASSPHRASE=FAKE1 ./deploy.sh", "MY_PASSPHRASE=<S>"),
+            ("ssh_passphrase: FAKE horse battery # x", "ssh_passphrase: <S> # x"),
+            ("a:\n  - passphrase: FAKE horse battery\n    b: c", "a:\n  - passphrase: <S>\n    b: c"),
+            ("GPG_PASSPHRASE=true, FAKE battery", "GPG_PASSPHRASE=<S>"),
+            ("GPG_PASSPHRASE=<horse> FAKE", "GPG_PASSPHRASE=<S>"),
+            (
+                "secrets:\n  a: 1\n  signing_passphrase: FAKE horse battery staple\nb: c",
+                "secrets:\n  a: 1\n  signing_passphrase: <S>\nb: c",
+            ),
+            ("secrets:\n  signing_passphrase: FAKE horse battery staple\nb: c", "secrets:\n  <S> <S>\nb: c"),
+            ("secrets:\n  - passphrase: FAKE horse # x", "secrets:\n  - passphrase: <S> # x"),
+            // One word, as after `password`.
+            ("wpa_passphrase=FAKEhorse battery", "wpa_passphrase=<S> battery"),
+            ("docker run -e PASSPHRASE=FAKEhorse img", "docker run -e PASSPHRASE=<S> img"),
+            ("gpg --passphrase=FAKEhorse -d file", "gpg --passphrase=<S> -d file"),
+            ("Enter passphrase: FAKEhorse battery", "Enter passphrase: <S> battery"),
+            // A string ends itself.
+            ("PASSPHRASE=\"FAKE horse\" ./run", "PASSPHRASE=<S> ./run"),
+            ("passphrase: 'FAKE horse' x", "passphrase: <S> x"),
+        ] {
+            assert_eq!(clean(text).0, expected.replace("<S>", SECRET_MARKER), "{text}");
+            check_second_pass(text);
+        }
+        assert_eq!(clean("PASSPHRASE=FAKE horse battery").1, 1);
+        check_kept(&[
+            "GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}",
+            "passphrase: {{ .Values.passphrase }}",
+            "passphrase: {{ vault_pass }} # x y",
+            "if (passphrase == other) { return foo }",
+            "if (passphrase === other) { return foo }",
+            "if passphrase == confirm:",
+            "passphrase_required: true # for all",
+            "    passphrase: Option<String>, // from the user",
+            "passphrase:",
+            "Enter passphrase (empty for no passphrase): ",
+            "Enter passphrase for key '/Users/x/id': ",
+            "a passphrase is like a password",
+        ]);
+    }
+
+    /// `passphrase` is a word like `password` for every rule, so what one form hides or keeps
+    /// after the one name it does after the other.
+    #[test]
+    fn a_passphrase_is_treated_like_a_password() {
+        // `true` when the value must go.
+        let forms: [(&str, bool); 58] = [
+            ("\"N\": \"hunter2horse", true),
+            ("'N': 'hunter2horse", true),
+            (r#"{\"N\": \"hunter2horse"#, true),
+            ("N: Xk9(aB2!qRt", true),
+            ("wpa_N=aB3xY9(zQ7wR2", true),
+            ("N: aB3xY9[zQ7wR2", true),
+            ("wpa_N=aB3xY9::zQ7wR2", true),
+            ("--N=aB3xY9zQ7wR2[", true),
+            ("N: #hunter2horse", true),
+            ("GPG_N=/horsebattery", true),
+            ("GPG_N=$ECRETHORSE", true),
+            ("const N: &[u8] = b\"hunter2 horse\";", true),
+            ("N = \"\"\"hunter\n2horse\"\"\"", true),
+            ("Ns:\n  - hunter2horse", true),
+            ("Ns:\n  a: hunter2horse", true),
+            ("`N`: `hunter2 horse`", true),
+            ("N:\n  hunter2horse", true),
+            ("**N**: hunter2horse", true),
+            ("**N:** hunter2horse", true),
+            ("N: |\n  hunter2 horse", true),
+            ("x 'N: |\n  hunter2 horse'", true),
+            ("N: [\n  hunter2horse\n]", true),
+            ("tokens: x, N: [ # a\n  \"hunter2 horse\"\n]", true),
+            ("N=\\\nhunter2horse", true),
+            ("N!: string = 'hunter2 horse';", true),
+            ("N: str = (b\"hunter2 horse\")", true),
+            ("cfg['N'] = 'hunter2 horse'", true),
+            ("define('N', 'hunter2 horse')", true),
+            ("N := \"hunter2 horse\"", true),
+            (":N => 'hunter2 horse'", true),
+            ("N=hunter2\\ horse", true),
+            ("N=$(echo hunter2 horse)", true),
+            ("N='it\\'s hunter2'", true),
+            ("curl -d 'a=b&N=hunter2horse' https://host/", true),
+            ("{secrets: {N:\"hunter2 horse\"}}", true),
+            ("Bearer N=hunter2horse", true),
+            ("- name: DB_N\n  value: hunter2 horse", true),
+            ("N: 4711", true),
+            ("secrets:\n  a: 1\n  N: hunter2horse", true),
+            ("N = prompt_N()?;", true),
+            ("if (N == other) { return foo }", false),
+            ("if (N === other) { return foo }", false),
+            ("if N == confirm:", false),
+            ("GPG_N: ${{ secrets.GPG_N }}", false),
+            ("N: {{ .Values.N }}", false),
+            ("N: {{ vault_pass }}", false),
+            ("\"N\": null", false),
+            ("N: abc", false),
+            ("N_required: true", false),
+            ("N_length = 4096", false),
+            ("fn f(N: &str, n: u32) {", false),
+            ("pub N: Option<String>,", false),
+            ("Enter N: ", false),
+            ("read -p \"N: \" x", false),
+            ("println!(\"The N: {}\", some_text);", false),
+            ("src/N.rs:12:5", false),
+            ("the N is long", false),
+            ("N\n", false),
+        ];
+        for (form, is_hidden) in forms {
+            for (password, passphrase) in [("password", "passphrase"), ("PASSWORD", "PASSPHRASE"), ("dbPassword", "dbPassphrase")] {
+                let like_password = clean(&form.replace('N', password));
+                let text = form.replace('N', passphrase);
+                let (out, hits) = clean(&text);
+                assert_eq!((out.replace(passphrase, password), hits), like_password, "{text}");
+                if text.contains(".PASSPHRASE") || passphrase == "dbPassphrase" {
+                    continue;
+                }
+                assert!(if is_hidden { hits > 0 && !out.contains("hunter2") } else { out == text }, "{text} -> {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn password_files_are_covered() {
+        check_forms(&[
+            ("machine host.example login bob password FAKE1234", "machine host.example login bob password <S>"),
+            ("machine api\n  login bob\n  password FAKE1234\n\nmachine b", "machine api\n  login bob\n  password <S>\n\nmachine b"),
+            ("machine a.b password 'FAKE one' x", "machine a.b password '<S>' x"),
+            ("default login bob password FAKEhorse", "default login bob password <S>"),
+            ("echo \"machine a.b login c password FAKE1234\" >> f", "echo \"machine a.b login c password <S>\" >> f"),
+            ("localhost:5432:app:bob:FAKE1234\nx", "localhost:5432:app:bob:<S>\nx"),
+            ("*:*:*:bob:FAKE:1234", "*:*:*:bob:<S>"),
+            ("echo 'db.example:5432:*:bob:FAKE1234' > ~/.pgpass", "echo 'db.example:5432:*:bob:<S>' > ~/.pgpass"),
+        ]);
+        check_kept(&[
+            "On this machine the password policy is strict",
+            "every machine needs login and password access",
+            "machine learning password reset",
+            "the default login page asks for a password again",
+            "machine a.b login bob",
+            "root:x:0:0:root:/root:/bin/sh",
+            // As on macOS.
+            "root:*:0:0:System Administrator:/var/root:/bin/sh",
+            "nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false",
+            "src/main.rs:12:5:error:something",
+            "main.rs:1234:5:error:something",
+            "a.rs:1234:use a::b::cdef",
+            "00:1b:44:11:3a:b7 2001:4860:4860:0:0:0:0:8888",
+            "127.0.0.1:5432:5432",
+        ]);
+    }
+
+    #[test]
+    fn a_password_joined_to_the_option_of_mysql_is_covered() {
+        check_forms(&[
+            ("mysql -u root -pFAKEhorse app", "mysql -u root -p<S> app"),
+            ("mysqldump -uroot -p'FAKE one' app > x", "mysqldump -uroot -p'<S>' app > x"),
+            ("/usr/bin/mariadb -p\"FAKE1234\"", "/usr/bin/mariadb -p\"<S>\""),
+            ("docker exec -it mysql mysql -pFAKE1234", "docker exec -it mysql mysql -p<S>"),
+            ("kubectl exec db -- mysql -pFAKE1234", "kubectl exec db -- mysql -p<S>"),
+            ("ssh h \"mysql -uroot -pFAKE1234\" x", "ssh h \"mysql -uroot -p<S>\" x"),
+            ("mysql -u root \\\n  -pFAKE1234", "mysql -u root \\\n  -p<S>"),
+            ("mysql -e 'a; b' -pFAKE1234; ls", "mysql -e 'a; b' -p<S>; ls"),
+            ("mysql -p123456", "mysql -p<S>"),
+            ("docker exec db sh -c 'mysql -uroot -pFAKE1234 app'", "docker exec db sh -c 'mysql -uroot -p<S> app'"),
+            ("bash -c \"mysqldump -uroot -pFAKE1234 app\" x", "bash -c \"mysqldump -uroot -p<S> app\" x"),
+            ("run:\n  - mysql -uroot -pFAKE1234 app", "run:\n  - mysql -uroot -p<S> app"),
+            ("sudo -E mysql -uroot -pFAKE1234", "sudo -E mysql -uroot -p<S>"),
+            ("sudo -n mysql -uroot -pFAKE1234", "sudo -n mysql -uroot -p<S>"),
+            ("mysql -uroot -p12345", "mysql -uroot -p<S>"),
+            ("mysqldump -h mysql -p12345 app", "mysqldump -h mysql -p<S> app"),
+            ("docker run --network mysql -pFAKE1 app", "docker run --network mysql -p<S> app"),
+            ("time -p mysql -uroot -pFAKE1234", "time -p mysql -uroot -p<S>"),
+        ]);
+        check_kept(&[
+            "mkdir -parents x",
+            "mysql -u root -p some_db",
+            "mysql -u root -p$DB_PASS",
+            "mysql -u root -p\"$db_pass\"",
+            "mysql -u root; ssh -p2222 host",
+            "mysql -u root\nssh -p2222 host",
+            "mysqldump a | ssh -p2222 host",
+            "docker run --name mysql -p3306:3306 mysql:8",
+            "docker run --name mysql -p3306:3306/tcp mysql:8",
+            "docker run -d mysql -p127.0.0.1:3306:3306",
+            "docker run --network mysql -p3306 app",
+            "docker run --network=mysql -p3306 app",
+            "docker run -h mysql -p3306 app",
+            "docker run --link mysql -p3306 app",
+            "find . -name mysql -print",
+            "find /var/lib/mysql -print",
+            "mysql: error -pabcd",
+            "mysql -pabc",
+            "ps -print",
+        ]);
+    }
+
+    /// Every pair and triple of what the last rules look for, joined in the ways that text has.
+    #[test]
+    fn the_last_rules_never_panic_and_settle() {
+        let token = concat!("sk", "-FAKEfake0123FAKEfake0123");
+        let parts = [
+            "", " ", "\n", "\\", "\\n", "\"", "'", "é", "\u{1f511}", "@", ":", "=", "/", ";", ",", "$", "(", "-p", "abcd1234", "://", "https://u:",
+            "Basic ", "Authorization: ", "Cookie: a=", "Set-Cookie: a=", token, "DB_PASS", "MY_KEY=", "name: ", "value: ", "machine a.b ",
+            "login ", "password ", "h:5432:d:u:", "mysql ", "[REDACTED:secret]", "[REDACTED:keep-",
+        ];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    for text in [format!("{a}{b}{c}"), format!("{a}{b}é1234{c}é1234")] {
+                        let (once, hits) = clean(&text);
+                        assert!(hits > 0 || once == text, "{text}");
+                        // A second pass only hides more.
+                        let twice = clean(&once).0;
+                        assert!(without_markers(&twice).chars().count() <= without_markers(&once).chars().count(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cost_of_the_last_rules_stays_linear() {
+        const REPEATS: usize = 2_000;
+        const MARGIN: u64 = 2_000;
+        for unit in [
+            "a://", "a://b:", "a://b:c", "a://b:c@", "a://[REDACTED:", "a://b:cdef/", "basic ", "Basic abcd", "Authorization: Basic ", "Basic\t \t",
+            "Cookie: ", "Cookie: a=", "Cookie: a=b", "Set-Cookie: a=b;", "\"Cookie: a=", "Cookie:a=\\",
+            concat!("sk", "-"), concat!("sk", "-a-"), concat!("ey", "J-"), concat!("ey", "J."), concat!("hv", "s."), "npm_", "xoxb-", "AIza-",
+            "A_KEY=", "A_KEY=(", "A_KEY=a,", "A_PASS=", "A_PASS=f(", "A_PASS=\"", "A_PASS='\\", "A_PASS ", "a_pass: a = ", "a_pass=", "'A_PASS':",
+            "a://b:c/", "a://b/@", "a://1:2/a@", "a://b:$A@", "name: token # ", "name: token #\n",
+            "passphrase", "passphrase: ", "passphrase: a b\n", "secrets:\n  passphrase: abcd e\n", "A_PASSPHRASE=abcd e\n", "- - passphrase: ", "passphrase=", "passphrase=f(", "passphrase: a, ", "\"passphrase: ", "passphrase: $A ", "-passphrase=a ",
+            "passphrase: {}\", ", "passphrase: a<b>, ", "passphrase: null # ",
+            "name:", "name: token\n", "name: token,", "name: token,value:", "name: token\nvalue: abc\n", "name: token\nvalue: $(", "name: token,value: *",
+            "machine ", "machine a.b ", "machine a.b login ", "machine login ", "default login ", "password ", "a:1234:", "a:1234:b:c:", "*:",
+            "mysql ", "mysql -p", "mysql -p$", "mysql -p'", "mysql -p\"", "mysql -e '", "mysql \\", "/mysql", "-- mysql ", "mysql -pa ",
+        ] {
+            let cost = |repeats: usize| {
+                let text = unit.repeat(repeats);
+                crate::test_cost::measure(|| redact(&text).1).1
+            };
+            let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+            assert!(once > REPEATS as u64 && twice <= 2 * once + MARGIN, "{unit:?}: {once}, then {twice}");
+        }
     }
 
     /// The guide names these as not covered.

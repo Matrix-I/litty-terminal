@@ -31,9 +31,9 @@ You see a reply and its suggested command unfiltered. The model later sees its o
 
 Covered:
 
-- **Keys and tokens:** PEM private key blocks (a truncated block is cut to the end of its text; in terminal output, an end line without a start line before it also removes everything back to the previous key or the start of the output), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
+- **Keys and tokens:** PEM and PGP private key blocks (a truncated block is cut to the end of its text; in terminal output, an end line without a start line before it also removes everything back to the previous key or the start of the output), AWS access key ids, GitHub tokens and `Bearer` tokens. After the word `bearer`, also on the next line, a word of eight or more characters is taken for the token; when a `:` or a spaced `=` follows it, as in `access_token: ...`, the value after that is replaced too.
 - **The other half of a key pair:** text joined to an AWS key id or a GitHub token by `:` or `=` without a space (`AKIA...:secret`, and in a URL up to the `@`), except numbers of up to five digits such as ports and line numbers, and paths that start with `/`, `./`, `../` or `~/`; and a string with the shape of an AWS secret access key that follows after spaces, quotes, `:`, `=`, `,` or `|`, or that stands before the AWS key id in the same way. One name can stand between the two (`<secret> aws_access_key_id=AKIA...`). In a URL, `%3A` counts as `:`, and the text up to the next `&` or line break goes, also an encoded one (`\n`).
-- **Named values** of at least four characters, when the name contains password, passwd, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line. A string in triple quotes can span lines.
+- **Named values** of at least four characters, when the name contains password, passwd, passphrase, secret, token, `api_key` or `access_key` (also written with `-`, or as one word) and is followed by `=` or `:`. An unquoted value ends at the first space, but `\ `, `$(...)` and a string inside it (`abcd"..."`, `{db:"..."`) belong to it. A quote that is never closed hides the rest of the line, unless a stray quote of the same kind stands before it on that line. A string in triple quotes can span lines.
 - **Names with a space:** `API key`, `access key` and `secret key`: quoted values, and unquoted ones that look generated, except addresses (`https://...` without a user name, `arn:...`).
 - **Names with a type** in code (`password: str = "..."`, `const TOKEN: &[u8] = b"..."`): quoted values, and unquoted ones that look generated. Strings also after `password!:` and `password?:` (TypeScript), after a name with a space (`API key: str = "..."`), and behind `(` or `*` (`password: str = (b"...")`).
 - **Names in bold, italics or backticks** in Markdown (`**password:** ...`, `**password**: ...`, ``**`password`** = ...``, `` `password`: ... ``, `` `password:` ... ``): values in quotes or backticks, and a single word that holds a digit or stands alone on its line.
@@ -47,6 +47,15 @@ Covered:
 - **`:=` and `=>`:** quoted values, and unquoted ones that look generated: eight or more characters with a letter and a digit, and no bracket or `$`.
 - **Quoted names**, as in JSON (`"api_key": "..."`, also with the quotes escaped inside a shell string), that consist of letters, digits, `_`, `.` or `-`: quoted values, and unquoted ones that look generated. The name can also be an index (`config['password'] = ...`) or the first argument of `define(`, `setenv(` or `putenv(`.
 - **Compaction:** when a long chat is summarized, a private key without its end line is removed to the end of its message, and so is every later message with a line that looks like part of a key (40 or more characters of base64). Such later messages also go after a whole key that was removed.
+- **Tokens with a known start**, when the rest looks random: `sk-` (OpenAI, Anthropic), `sk_live_`, `sk_test_`, `rk_live_`, `rk_test_` (Stripe), `xoxb-` and its relatives, `xapp-` (Slack), `glpat-`, `gldt-`, `glrt-` (GitLab), `npm_`, `pypi-`, `AIza` (Google), `hvs.`, `hvb.`, `hvr.` (Vault), and JWTs (`eyJ...`).
+- **Passwords in a URL** (`https://user:...@host`), up to the last `@`.
+- **HTTP headers:** `Basic` credentials; in `Cookie:` everything after the first `name=`, and in `Set-Cookie:` the value of the cookie.
+- **Passphrases with spaces:** when the first word of an unquoted passphrase is replaced, the rest of its line goes too, in two forms: `GPG_PASSPHRASE=...` in capitals at the start of a line, also after `export` or `declare -x`, and `passphrase: ...` at the start of a line, also after `- `, up to a comment. In `MY_PASSPHRASE=... ./deploy.sh` this takes the command as well.
+- **Names that end in `pass`** behind another word (`DB_PASS`, `dbPass`), except steps and results such as `render_pass` and `TEST_PASS`: any value after a name in capitals with `_`, otherwise values in quotes and ones that look generated.
+- **Names that end in `key`:** values that look generated, after names such as `private_key`, `encryption_key` and `SIGNING_KEY`, and if they also look random after other names in capitals with `_` (`STRIPE_KEY`), except names such as `PUBLIC_KEY`, `PRIMARY_KEY` and `CACHE_KEY`.
+- **`name:` with `value:`** on the next line or after a comma, as for the variables of a Kubernetes container: the value, when the name is one of those above.
+- **Password files:** the password of an entry of `.netrc` (`machine ... login ... password ...`) and of `.pgpass` (`host:port:database:user:...`, with a port of four or five digits or `*`).
+- **MySQL and MariaDB clients:** the password joined to `-p` (`mysql -u root -p...`).
 - **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
 
 Kept, although the name contains one of these words:
@@ -61,12 +70,19 @@ Otherwise, and except in YAML below a name, such values are replaced, since a PI
 
 Not covered, among others:
 
-- other secret shapes, short values, and values passed as `--flag value`
+- other secret shapes, short values, and values passed as `--flag value`, also `curl -u user:...`, `curl -b ...` and `sshpass -p ...`
+- a token given as the user name of a URL (`https://<token>@host`) if it has no known start, and a password in a URL that holds a space, a quote, `<` or `>`, or that starts with digits and then has `/`, `?` or `#` (`https://user:12/ab@host`), which looks like a port
+- `Basic` credentials that are written out before they are encoded (`$(echo -n user:... | base64)`), other schemes than `Basic` and `Bearer`, and cookies outside of these headers
+- `value:` that stands before its `name:`, or whose value is a YAML block (`value: |`)
+- names that end in `pass` or `key` in Markdown (`**DB_PASS:** ...`), as the first line of a list or a block, or with more behind the word (`DB_PASS_1`), the names `pass` and `key` alone, and after a name that ends in `pass` and is not in capitals with `_` (`db_pass`, `db-pass`) a value without quotes that does not look generated: shorter than eight characters, without a letter or a digit (`db-pass: aHVudGVyMg==`), or with a bracket or `$`
+- the words after the first one of an unquoted passphrase in other forms (`wpa_passphrase=two words`), and all of it when its first word has less than four characters
+- a password joined to `-p` behind a quote inside the word (`mysql -pab"cd"`), and the command as a list of strings (`["mysql", "-p..."]`)
+- entries of `.netrc` in one string with a literal `\n`, and of `.pgpass` with a `\:`, a user with an `@`, a socket directory or a port of up to three digits
 - a piece from the middle of a private key, with neither its first nor its last line, and a key without its first line in a typed or recorded command or in a reply
 - when a long chat is compacted, a later message that holds only a short last line of a truncated private key
 - reasoning that a provider returns as plain text (`reasoning_content`)
 - quoted names with other characters (`"vault/password"`), and their values without quotes when these are only letters or only digits
-- the value of a name without one of these words, except in YAML below a name that has one, and the cells of a table
+- the value of a name without one of these words or endings, except in YAML below a name that has one, and the cells of a table
 - in YAML below such a name: a value that holds a quote, a backtick, a backslash or one of the words above with `=` or `:` (`db: "a\"b"`), several words after a member whose own name has one of these words (`password: my horse`), a value on the line below its member (also after `|` or `>`), the member below a line that ends in one of these words and `:` or `=` (`prompt: Enter password:`), list items of plain words, members that are commented out or whose name holds a space, the strings of a list that starts with a comment if it is the first member, and values such as `*x` and `{{a}}x{{b}}`, which look like an alias or a template
 - YAML below a name with an anchor or a tag (`secrets: &default`), and in the output of `diff` (`+secrets:`)
 - when a long chat is compacted, the rest of a message after a private key, if its only line that looks like a part of the key was replaced before by another rule than the one for YAML (`token: <60 characters>`): without that line the message is not taken for a part of the key
@@ -95,7 +111,7 @@ Not covered, among others:
 - text between two markers in one word after an AWS key id
 - after a bold name, and when a long chat is compacted: text joined to the end of an AWS secret access key by anything but `_`, `-`, `:` or `=` (`<secret>,more`, `<secret>.more`, `<secret>@more`), and a joined word that holds the keyword of a secret name (`<secret>_mytoken1`)
 
-More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, after a name in bold or backticks a type or another single word alone on its line, and anything in backticks (`` - `token`: string ``, `` - `secret`: `string` (required) ``), and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
+More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, after a name in bold or backticks a type or another single word alone on its line, and anything in backticks (`` - `token`: string ``, `` - `secret`: `string` (required) ``), a number in code after a constant that ends in `_PASS`, and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
 Network errors such as a failed name lookup, a timeout while connecting or a dropped connection are retried with backoff (10 attempts in all). An answer has 10 minutes to arrive and is not asked for again after that; when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 
