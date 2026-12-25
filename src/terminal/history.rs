@@ -573,7 +573,8 @@ fn strip_zsh_timestamp(line: &str) -> Option<&str> {
     let (times, command) = line.strip_prefix(": ")?.split_once(';')?;
     let (start, duration) = times.split_once(':')?;
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    (is_number(start) && is_number(duration)).then_some(command)
+    // The duration is negative when the clock was set back meanwhile.
+    (is_number(start) && is_number(duration.strip_prefix('-').unwrap_or(duration))).then_some(command)
 }
 
 /// Reverse fish's history escaping in one pass: `\\` is a backslash and `\n`
@@ -2154,6 +2155,18 @@ mod tests {
         ] {
             assert!(!may_be_part_of_a_command(whole), "{whole}");
         }
+    }
+
+    #[test]
+    fn a_zsh_timestamp_with_a_negative_duration_belongs_to_its_command() {
+        // zsh writes this when the clock was set back while the command ran.
+        let path = temp_history(".zsh_history", b": 1798172552:-5;cmd\n: 1798172553:0;ls\n: 5:-;x\n: 5:--1;x\n");
+        let mut out = Vec::new();
+        parse_history_file(&path, &mut out);
+        assert_eq!(out, [": 5:--1;x", ": 5:-;x", "ls", "cmd"]);
+        assert!(remove_command_from_file(&path, "cmd").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b": 1798172553:0;ls\n: 5:-;x\n: 5:--1;x\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
