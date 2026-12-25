@@ -106,7 +106,7 @@ pub(crate) const HELP: &str = concat!(
     "  +list-themes              List the bundled themes\n",
     "  +check-update             Check whether a newer release is available\n",
     "  +update [--force|-f]      Download and install the newest release\n",
-    "  +bench-ram                Measure idle memory with windows and tabs\n",
+    "  +bench-ram                Check idle memory and CPU; ends with all windows closed\n",
     "  +bench-all                Run the latency, render and feature benchmarks, then +bench-ram\n",
     "  +bench-perf               Run the latency, render and feature benchmarks\n",
     "  +bench-stress [LINES]     Render stress benchmark\n",

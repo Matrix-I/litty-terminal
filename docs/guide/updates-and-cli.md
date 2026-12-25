@@ -105,7 +105,7 @@ These are for development; run them on a release build. See
 
 | Command | What it runs |
 | :--- | :--- |
-| `+bench-ram` | Idle memory with windows and tabs |
+| `+bench-ram` | Idle memory with windows and tabs, and idle CPU time with one window and with none; ends with every window closed |
 | `+bench-all` | The latency, render and feature benchmarks, then `+bench-ram` |
 | `+bench-perf` | The latency, render and feature benchmarks |
 | `+bench-stress [LINES]` | Render stress benchmark |

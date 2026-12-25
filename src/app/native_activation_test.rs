@@ -124,6 +124,9 @@ impl Lifecycle {
 }
 
 impl EventHandler<AppEvent> for Lifecycle {
+    fn exiting(&mut self) {
+        LIFECYCLE_EXITED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     fn cycle_started(&mut self, _: bool) {}
     fn resumed(&mut self, ctx: &LoopCtx) {
         window::assert_hidpi_config_size_reaches_the_window(ctx);
@@ -267,6 +270,19 @@ impl ConfigBox {
         self.app.user_event(ctx, AppEvent::WakeUp);
         assert!(self.app.closed_searches.is_empty(), "{how}: the result was not read");
         assert_eq!(std::fs::read(&histfile).expect("history file"), b"pwd\n", "{how}");
+    }
+
+    /// Quitting waits for a deletion made in a window that is still open.
+    fn assert_quitting_waits_for_a_windows_deletion(&mut self) {
+        let histfile = self.home.join(".zsh_history");
+        let (search, go, _wakes) = history_ui::search_with_pending_deletion(&histfile);
+        self.app.windows[0].history_search = search;
+        let worker = std::thread::spawn(move || go.send(()));
+        let mut reports = Vec::new();
+        self.app.report_deletions_at_exit(Duration::from_secs(10), |_, text| reports.push(text.to_string()));
+        worker.join().expect("releaser").expect("the worker waits");
+        assert_eq!(reports, Vec::<String>::new());
+        assert_eq!(std::fs::read(&histfile).expect("history file"), b"pwd\n", "quit did not wait");
     }
 
     fn assert_closed_windows_leave_their_deletions(&mut self, ctx: &LoopCtx) {
@@ -644,6 +660,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_a_double_click_in_the_history_ends_there(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);
         self.assert_closed_windows_leave_their_deletions(ctx);
+        self.assert_quitting_waits_for_a_windows_deletion();
         self.assert_held_shortcuts(ctx);
         ctx.exit();
     }
@@ -670,6 +687,10 @@ fn registry() -> PathBuf {
 
 /// Set in the processes `assert_terminate_keeps_the_exec_status` starts.
 const TERMINATE_CHILD: &str = "LITTY_TERMINATE_CHILD_STATUS";
+/// Set in the process `assert_terminate_calls_exiting` starts.
+const HOOK_CHILD: &str = "LITTY_TERMINATE_HOOK_CHILD";
+/// Set once the event loop of `Lifecycle` has called `exiting`.
+static LIFECYCLE_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set in the process `assert_an_exec_run_ends_with_its_program` starts.
 const EXEC_CHILD: &str = "LITTY_EXEC_CHILD";
 /// Set to a throwaway home in the process `assert_the_config_box_lifecycle` starts.
@@ -719,6 +740,35 @@ fn terminate_with_status(recorded: &str) -> ! {
     platform::register_reopen_handler(Arc::new(|_| {}));
     platform::macos::terminate_for_test();
     panic!("terminate: returned");
+}
+
+/// A Dock Quit or logout never returns to the loop, so `terminate:` itself
+/// must call `exiting`, where pending work is reported.
+fn assert_terminate_calls_exiting() {
+    let status = child_status(HOOK_CHILD, "1");
+    assert_eq!(status.code(), Some(7), "terminate: skipped `exiting`: {status:?}");
+}
+
+/// A handler that is terminated from outside its calls.
+struct Terminated {
+    scheduled: bool,
+}
+
+impl EventHandler<AppEvent> for Terminated {
+    fn cycle_started(&mut self, _: bool) {}
+    fn resumed(&mut self, _: &LoopCtx) {
+        platform::register_reopen_handler(Arc::new(|_| {}));
+    }
+    fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}
+    fn window_event(&mut self, _: &LoopCtx, _: WindowId, _: WindowEvent) {}
+    fn about_to_wait(&mut self, _: &LoopCtx) {
+        if !std::mem::replace(&mut self.scheduled, true) {
+            platform::macos::terminate_soon_for_test();
+        }
+    }
+    fn exiting(&mut self) {
+        std::process::exit(7);
+    }
 }
 
 /// `litty -e` ends with its program although a normal run would stay in the
@@ -774,6 +824,12 @@ pub(crate) fn run() {
     if let Ok(recorded) = std::env::var(TERMINATE_CHILD) {
         terminate_with_status(&recorded);
     }
+    if std::env::var_os(HOOK_CHILD).is_some() {
+        platform::capture_startup_activation();
+        platform::macos::set_notification_startup_for_test(Some(true));
+        platform::gui::run(|_| Terminated { scheduled: false });
+        panic!("terminate: did not end the process");
+    }
     if std::env::var_os(EXEC_CHILD).is_some() {
         exec_child();
     }
@@ -809,6 +865,7 @@ pub(crate) fn run() {
     });
     platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
     assert_terminate_keeps_the_exec_status();
+    assert_terminate_calls_exiting();
     assert_an_exec_run_ends_with_its_program();
     assert_the_config_box_lifecycle();
     platform::capture_startup_activation();
@@ -817,10 +874,11 @@ pub(crate) fn run() {
         app: new_app(proxy),
         endpoint: None,
     });
+    assert!(LIFECYCLE_EXITED.load(std::sync::atomic::Ordering::SeqCst), "the loop ended without `exiting`");
     platform::macos::set_notification_startup_for_test(None);
     done.send(()).expect("watchdog completion");
     watchdog.join().expect("watchdog");
     // Every endpoint was removed on shutdown, so the registry must be empty.
     std::fs::remove_dir(&private).expect("private activation registry left entries behind");
-    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems, held shortcuts, deletions of closed windows");
+    println!("PASS: one cold-start window/PTY, stale pane ignored, menu window/service, hidden-tab pane activation, missing-dir rejection, benchmark exclusions, shutdown cleanup, -e status through terminate:, -e run ends with its program, box of config problems, held shortcuts, deletions of closed windows and at quit, exiting after the loop and in terminate:");
 }

@@ -928,15 +928,34 @@ fn replace_named_values(
             if let Some((start, end)) = aws_secret_after_value(bytes, start, end) {
                 add_replacement(&mut spans, (start, end, None));
             }
-            // A bare value can hold a name whose value starts behind it. No name in another
-            // value is looked at, which keeps the scan linear.
+            // A bare value can hold a name whose value starts behind it. In another value
+            // only the last name is looked at, which keeps the scan linear.
             if !is_bare(bytes, start) {
-                i = end;
+                i = last_name_start(bytes, start, end).unwrap_or(end);
             }
         }
     }
 
     replace_all(text, &spans)
+}
+
+/// Start of the last secret name in the value at `start..end`. Its own value can go on
+/// behind that one: `` `token`: `password`: hunter2 ``.
+fn last_name_start(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let mut rest_end = end;
+    while let Some(last) = bytes[start..rest_end].iter().rposition(|&b| is_ident_char(b)) {
+        let word_end = start + last + 1;
+        let word_start = bytes[start..word_end].iter().rposition(|&b| !is_ident_char(b)).map_or(start, |at| start + at + 1);
+        // A marker holds the word `secret` or `token` too.
+        let is_marker = bytes[..word_start].ends_with(b"[REDACTED:");
+        if !is_marker && has_secret_keyword(&bytes[word_start..word_end]) || is_spaced_key(bytes, word_start, word_end) {
+            return Some(word_start);
+        }
+        rest_end = word_start;
+    }
+    None
 }
 
 /// Whether `other_value` reads the value at `start` as a word.
@@ -1230,26 +1249,31 @@ fn skip_string_prefix(bytes: &[u8], start: usize) -> usize {
     if is_prefix { end } else { start }
 }
 
-/// The value of a name in bold or italics, as in Markdown: `**password:** ...`,
-/// `**password**: ...` or ``**`password`** = ...``. Prose often follows such a name, so a
-/// bare word goes only if it holds a digit or stands alone on its line.
+/// The value of a name in bold, italics or backticks, as in Markdown: `**password:** ...`,
+/// `**password**: ...`, ``**`password`** = ...``, `` `password`: ... `` or
+/// `` `password:` ... ``. Prose often follows such a name, so a bare word goes only if it
+/// holds a digit or stands alone on its line.
 fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unread: usize) -> Option<(usize, usize)> {
     const MAX_MARKS: usize = 3;
     let bytes = text.as_bytes();
     let marks = |at: usize| bytes[at..].iter().take(MAX_MARKS).take_while(|b| matches!(b, b'*' | b'_')).count();
-    let name_end = key_end + usize::from(bytes.get(key_end) == Some(&b'`'));
+    let is_code = bytes.get(key_end) == Some(&b'`');
+    let name_end = key_end + usize::from(is_code);
     let before = marks(name_end);
     let marks_end = name_end + before;
-    let blanks = if before > 0 { bytes[marks_end..].iter().take_while(|&&b| b == b' ').count() } else { 0 };
+    let blanks = if is_code || before > 0 { bytes[marks_end..].iter().take_while(|&&b| b == b' ').count() } else { 0 };
+    #[cfg(test)]
+    crate::test_cost::charge(blanks + 1);
     let separator = marks_end + blanks;
     // `token *= 2` is code.
-    if !(bytes.get(separator) == Some(&b':') || bytes.get(separator) == Some(&b'=') && before > 1) {
+    if !(bytes.get(separator) == Some(&b':') || bytes.get(separator) == Some(&b'=') && (is_code || before > 1)) {
         return None;
     }
-    let after = if before == 0 { marks(separator + 1) } else { 0 };
+    let is_colon_in_code = before == 0 && bytes.get(separator + 1) == Some(&b'`');
+    let after = if is_colon_in_code { 1 } else if before == 0 { marks(separator + 1) } else { 0 };
     let blank = separator + 1 + after;
     // The blank also ends the word before the next name, which keeps this linear.
-    if before + after == 0 || !bytes.get(blank).is_some_and(u8::is_ascii_whitespace) {
+    if !is_code && before + after == 0 || !bytes.get(blank).is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
     let start = skip_whitespace(bytes, blank);
@@ -1263,10 +1287,28 @@ fn emphasized_name_value(text: &str, key_start: usize, key_end: usize, first_unr
     if bytes.get(start) == Some(&b'`') {
         let end = closing_quote(bytes, start + 1, start + 1);
         #[cfg(test)]
-        crate::test_cost::charge(end.unwrap_or(bytes.len()) - start);
+        crate::test_cost::charge(end.unwrap_or_else(|| line_end(bytes, start)) - start);
+        if end.is_none() {
+            // The value of a word in the code span can have taken the closing backtick with it:
+            // `` `mytoken=[REDACTED:secret] ``.
+            let end = start + text[start..line_end(bytes, start)].find(SECRET_MARKER)?;
+            return is_long_enough(&bytes[start..end]).then_some((start, end));
+        }
         return end.filter(|end| text[start + 1..end - 1].chars().nth(3).is_some()).map(|end| (start, end));
     }
     let end = parse_assignment_value(text, start).filter(|&end| !is_code_value(text, (key_start, key_end), start, end))?;
+    // A name below a heading in backticks (`**password**:`) keeps its place: a marker there
+    // would hide it from the next form of a compacted chat.
+    let is_only_code = before + after == 0;
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    if is_only_code
+        && let Some((b':' | b'=', word)) = bytes[start..end].split_last()
+        && word.iter().all(|&b| is_ident_char(b) || matches!(b, b'*' | b'`'))
+        && has_secret_keyword(word)
+    {
+        return None;
+    }
     // A number can be behind a marker for code.
     let has_digit = bytes[start..end].iter().any(u8::is_ascii_digit) || text[start..end].contains(CODE_MARKER);
     let after = end + bytes[end..].iter().take_while(|&&b| b == b' ').count();
@@ -3424,6 +3466,126 @@ mod tests {
             "token*= 12345",
         ] {
             assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_value_after_a_name_in_backticks_is_covered() {
+        check(&[
+            ("- `API_TOKEN`: FAKE1234", "- `API_TOKEN`: [REDACTED:secret]", 1),
+            ("`API_TOKEN`: `FAKE1234` (old)", "`API_TOKEN`: [REDACTED:secret] (old)", 1),
+            ("`API_TOKEN` = FAKE1234", "`API_TOKEN` = [REDACTED:secret]", 1),
+            ("`API_TOKEN` : FAKE1234 for all", "`API_TOKEN` : [REDACTED:secret] for all", 1),
+            ("* `password`: correcthorse\r\nnext", "* `password`: [REDACTED:secret]\r\nnext", 1),
+            ("SET `password` = 'FAKE VALUE' WHERE", "SET `password` = [REDACTED:secret] WHERE", 1),
+            ("`config.api_token`: FAKE1234", "`config.api_token`: [REDACTED:secret]", 1),
+            ("`export TOKEN`: FAKE1234", "`export TOKEN`: [REDACTED:secret]", 1),
+            ("`API key`: FAKE1234", "`API key`: [REDACTED:secret]", 1),
+            ("- `API_TOKEN:` FAKE1234 (old)", "- `API_TOKEN:` [REDACTED:secret] (old)", 1),
+            ("`API key:` `FAKE one`", "`API key:` [REDACTED:secret]", 1),
+            ("- `API_TOKEN:` FAKEsecret123=", "- `API_TOKEN:` [REDACTED:secret]", 1),
+            ("`token`: FAKEé1ü", "`token`: [REDACTED:secret]", 1),
+            // As after a bold name, a type alone on its line cannot be told from a password.
+            ("- `token`: string", "- `token`: [REDACTED:secret]", 1),
+            ("**token**: `FAKE8x token=[REDACTED:secret] b", "**token**: [REDACTED:secret][REDACTED:secret] b", 1),
+            ("`token`: `curl -u FAKEuser1 -H token=FAKE1234`", "`token`: [REDACTED:secret][REDACTED:secret]", 2),
+            // A value that ends like a name.
+            ("`password`: FAKE1234=", "`password`: [REDACTED:secret]", 1),
+            ("**`password`**: mysecret123=", "**`password`**: [REDACTED:secret]", 1),
+            // A name in the value of another one has its own value.
+            ("`token`:\n`password`: FAKE1234", "`token`:\n[REDACTED:secret]: [REDACTED:secret]", 2),
+            ("`token`: ` **password:** `FAKE1234`", "`token`: [REDACTED:secret]", 1),
+            ("`token`: `API key`: FAKE1234", "`token`: [REDACTED:secret]: [REDACTED:secret]", 2),
+        ]);
+        // A string after the name can hold another name, whose value goes on behind it. The
+        // marker of rule 5 in `password: string` is no name.
+        for text in ["`token`: \"**password**: \"FAKE VALUE\"", "`token`: 'password: string = 'FAKE VALUE'"] {
+            let (out, _) = clean(text);
+            assert!(!out.contains("FAKE") && !out.contains("VALUE"), "{text} -> {out}");
+        }
+        for text in [
+            "- `token`: the access token to use",
+            "- `token` (string): FAKE1234",
+            "`token:` the access token to use",
+            "`max_tokens:` 4096",
+            "`max_tokens`: 4096",
+            "`has_token`: true",
+            "`export TOKEN`: sets it",
+            "x=`get_token`: done now",
+            "`token`: `id` is short",
+            "`token`: `id[REDACTED:secret] b",
+            "`token`:\n```bash\nls\n```",
+            "`token` == 12345",
+            "`API key`: https://platform.example.com/keys/v2",
+            "`token`, `password`: see below",
+            "`token`: é",
+        ] {
+            assert_eq!(clean(text), (text.into(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_backticks_below_a_heading_keeps_its_own_value_hidden() {
+        for heading in ["Secrets:\n\n", "## API tokens:\n", "**Secrets:**\n\n", "`tokens`:\r\n", "password:\n  "] {
+            for entry in [
+                "- `API_TOKEN`: FAKE1234\n- `DB_TOKEN`: `FAKE abcd`",
+                "- `API_TOKEN`: `a`\n- `DB_TOKEN`: FAKE1234",
+                "`API_TOKEN`: FAKE1234\n`DB_TOKEN` = \"FAKE abcd\"\n`password`: FAKEhorse",
+                "`token`:\n`password`: FAKE1234",
+                "`token`:\n**password**: FAKE1234",
+                "`token`:\n\npassword: str = \"FAKE one\"",
+                "**token**:\n`password`: FAKE1234",
+                "`token`: `password`: FAKE1234",
+                "`token:`\n`password:` FAKE1234",
+                // The name at the end of the code span does not keep the text before it.
+                "**token**: `FAKE1234 password: `",
+                "`token`: `FAKE1234 API key: `",
+                // A value that looks like a name.
+                "**API_TOKEN**: `FAKE8xTokenQ9==`",
+                "**API key**: `FAKE8xTokenQ9==`",
+                "**API_TOKEN**: `FAKE-token-1:`",
+                "**API_TOKEN**: `FAKE8xTokenQ9=`, **password**: `FAKE5token=`",
+                "**API_TOKEN:** `FAKE one FAKEmysecret=`",
+                "**API_TOKEN**: `X-Auth-Token:`, _password:_ `FAKEhorse5`",
+                "**API_TOKEN**: `DB_PASSWORD=`, **password:** \"`FAKEhorse5`\"",
+                "**API_TOKEN**: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`",
+                "`API_TOKEN`: `FAKE8xTokenQ9==` for AKIAIOSFODNN7EXAMPLE see `docs`",
+                "**API_TOKEN**: `FAKE8xTokenQ9=`, password: str = `FAKE5horse`",
+                "access key: `FAKEmysecret123=`",
+                "token: str = `FAKE8xTokenQ9=`",
+                "setenv(\"token\", `FAKE8xTokenQ9=`)",
+            ] {
+                let text = format!("{heading}{entry}\nend");
+                let out = clean(&text).0;
+                assert!(!out.contains("FAKE") && out.ends_with("end"), "{text}\n-> {out}");
+                check_second_pass(&text);
+            }
+        }
+        // Names that are left where they are, see `emphasized_name_value`.
+        check(&[("`tokens`:\n**password**:\n\nFAKE1234", "`tokens`:\n**password**:\n\n[REDACTED:secret]", 1)]);
+    }
+
+    /// Repeated without and with blanks, and below a heading.
+    #[test]
+    fn the_cost_of_names_in_backticks_stays_linear() {
+        const REPEATS: usize = 1_000;
+        let units = [
+            "`token`:", "`token`:a", "`token`=", "`token`", "`token`: ", "`token`: a", "`token`: a ", "`token` = ", "`token` ",
+            "`token`      ", "`token`: `", "`token`: ` ", "`token`: `a ", "`token`: a1`token`:", "`token`: \"a ", "`token`: 'a\\' ",
+            "`token`:\n", "- `token`: a\n", "`token`:\n**token**:\n",
+            "`token:` ", "`token:` a ", "`token:`\n", "`token`: `token: `\n", "`token`: `api key: `\n", "`token`: `token=a1b2`\n",
+            "**token**: `token==`", "**token**: `token: `\n", "api key: `token=` \\` ", "**token**: `token=`a",
+            "**token**: `[REDACTED:secret] token: `", "**token**: `abcd[REDACTED:secret]\n",
+        ];
+        for heading in ["", "Secrets:\n\n", "`tokens`:\n"] {
+            for unit in units {
+                let cost = |repeats: usize| {
+                    let text = format!("{heading}{}", unit.repeat(repeats));
+                    crate::test_cost::measure(|| redact(&text).1).1
+                };
+                let (once, twice) = (cost(REPEATS), cost(2 * REPEATS));
+                assert!(once > REPEATS as u64 && twice <= 2 * once + 200, "{heading:?} {unit:?}: {once}, then {twice}");
+            }
         }
     }
 

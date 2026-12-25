@@ -37,17 +37,19 @@ pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_
     Some((x0, y0, popup_w, popup_h, visible_rows))
 }
 
-/// Whether the user can read any of the notice on the popup's separator. The
-/// inspector, `(x0, y0, w, h)` cells and drawn later, hides all of it in a
-/// small window.
+/// Whether the user can read all of `notice` that the popup's separator shows:
+/// a notice too long for the popup is cut there. The inspector, `(x0, y0, w, h)`
+/// cells and drawn later, can cover it in a small window.
 pub(in crate::render::renderer) fn notice_seen(
     popup: (usize, usize, usize, usize, usize),
+    notice: &str,
     inspector: Option<(usize, usize, usize, usize)>,
 ) -> bool {
     let (x0, y0, popup_w, _, _) = popup;
     // After the border, one separator cell and a space.
-    let (left, right, row) = (x0 + 3, x0 + popup_w - 1, y0 + 2);
-    !inspector.is_some_and(|(x, y, w, h)| x <= left && right <= x + w && (y..y + h).contains(&row))
+    let (left, row) = (x0 + 3, y0 + 2);
+    let right = left + notice.chars().count().min(popup_w - 4);
+    !inspector.is_some_and(|(x, y, w, h)| x < right && left < x + w && (y..y + h).contains(&row))
 }
 
 /// Whether the user can read the selected command in the list, up to the
@@ -421,19 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_under_the_inspector_is_not_seen() {
+    fn a_notice_is_seen_only_when_the_inspector_covers_none_of_it() {
         let popup = geometry(48, 0, 14).unwrap();
         assert_eq!(popup, (1, 1, 46, 12, 8), "its notice starts at column 4 of row 3");
-        assert!(notice_seen(popup, None));
-        assert!(!notice_seen(popup, Some((2, 2, 46, 12))), "all of it is covered");
-        assert!(!notice_seen(popup, Some((4, 3, 44, 11))));
-        assert!(notice_seen(popup, Some((5, 2, 43, 12))), "its first column shows");
-        assert!(notice_seen(popup, Some((2, 4, 46, 10))), "the inspector starts below it");
+        let short = "Not found";
+        let seen = |popup, inspector| notice_seen(popup, short, inspector);
+        assert!(seen(popup, None));
+        assert!(!seen(popup, Some((2, 2, 46, 12))), "all of it is covered");
+        assert!(!seen(popup, Some((5, 2, 43, 12))), "only its first column shows");
+        assert!(!seen(popup, Some((12, 2, 36, 12))), "its last column is covered");
+        assert!(seen(popup, Some((13, 2, 35, 12))), "the inspector starts after it");
+        assert!(seen(popup, Some((2, 4, 46, 10))), "the inspector starts below it");
+        // One too long for the popup is cut there: what the popup shows is enough.
+        let long = "x".repeat(60);
+        assert!(notice_seen(popup, &long, None));
+        assert!(!notice_seen(popup, &long, Some((45, 2, 3, 12))), "the last column drawn is covered");
+        assert!(notice_seen(popup, &long, Some((46, 2, 2, 12))), "only the border is covered");
         // Bands push the popup down, and a short window cuts it: the notice stays on its third row.
         for total_rows in [14, 7] {
             let popup = geometry(48, 2, total_rows).unwrap();
-            assert!(!notice_seen(popup, Some((2, 4, 46, total_rows - 4))), "{total_rows} rows: on row 4");
-            assert!(notice_seen(popup, Some((2, 5, 46, total_rows - 5))), "{total_rows} rows: above the inspector");
+            assert!(!seen(popup, Some((2, 4, 46, total_rows - 4))), "{total_rows} rows: on row 4");
+            assert!(seen(popup, Some((2, 5, 46, total_rows - 5))), "{total_rows} rows: above the inspector");
         }
     }
 
