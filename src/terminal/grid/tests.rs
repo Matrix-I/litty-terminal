@@ -252,7 +252,9 @@ fn precise_scroll_moves_each_pixel_and_only_rebuilds_at_row_boundaries() {
         g.all_dirty = false;
         assert!(g.scroll_pixels(1.0, 24.0));
         assert!((g.display_offset as f64 - g.scroll_fraction - step as f64 / 24.0).abs() < 1e-9);
-        assert_eq!(g.all_dirty, step == 1);
+        // At both ends the row below the viewport comes or goes, and with it
+        // the divider that the last row draws only on a whole row.
+        assert_eq!(g.all_dirty, step == 1 || step == 24, "step {step}");
         assert!(g.viewport_dirty);
         // The extra row is backed by real newer content, never an empty strip.
         if g.scroll_fraction > 0.0 { assert_eq!(g.display_row(g.rows)[0].codepoint, b'f' as u32); }
@@ -260,6 +262,20 @@ fn precise_scroll_moves_each_pixel_and_only_rebuilds_at_row_boundaries() {
     assert_eq!(g.scroll_fraction, 0.0);
     assert!(g.scroll_pixels(-24.0, 24.0));
     assert_eq!((g.display_offset, g.scroll_fraction), (0, 0.0));
+}
+
+#[test]
+fn leaving_and_reaching_a_whole_row_rebuilds_the_pane() {
+    let mut g = Grid::new(8, 3);
+    feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
+    g.scroll_display(2);
+    // Down by parts of a row and back up: the first row in view stays the same.
+    for (pixels, fraction, rebuilt) in [(-6.0, 0.25, true), (-6.0, 0.5, false), (6.0, 0.25, false), (6.0, 0.0, true)] {
+        g.all_dirty = false;
+        assert!(g.scroll_pixels(pixels, 24.0));
+        assert_eq!((g.display_offset, g.scroll_fraction), (2, fraction));
+        assert_eq!(g.all_dirty, rebuilt, "scrolled by {pixels} to {fraction}");
+    }
 }
 
 #[test]

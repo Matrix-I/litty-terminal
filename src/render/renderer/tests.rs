@@ -1489,6 +1489,34 @@ mod custom_shader_pixels {
             panic!("the fallback fonts never settle");
         }
 
+        /// The frame that rebuilds every row draws again only the glyphs that
+        /// lost their slot to a new one, not each glyph the rows show.
+        #[test]
+        fn a_rebuild_keeps_the_glyphs_of_unchanged_rows() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let count = stage.cols / 2 * (stage.rows - 1);
+            let text: String = (0..count).map(|i| char::from_u32(0x4E00 + i as u32).expect("a CJK character")).collect();
+            let panes = stage.full_pane(&format!("\x1b[?25l\x1b[2;1H{text}"));
+            let search = SearchBar::new();
+            assert!(render(&mut stage, &panes, &search, &[]));
+            draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+            fill_atlas(&mut stage.renderer);
+            let keys = |renderer: &Renderer| -> Vec<u32> {
+                let atlas = &renderer.atlas;
+                (0..atlas.slots_per_row * (atlas.size / atlas.cell_h)).map(|slot| atlas.key_in(slot as u16)).collect()
+            };
+            let before = keys(&stage.renderer);
+
+            feed(&mut panes[0].grid.lock(), &format!("\x1b[1;1H{}", new_glyph(0)));
+            assert!(render(&mut stage, &panes, &search, &[]));
+            let after = keys(&stage.renderer);
+            assert_eq!(after.len(), before.len(), "the atlas grew");
+            let drawn = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            // Two halves of the new glyph, and of the one it replaced.
+            assert_eq!(drawn, 4, "slots drawn in the rebuild frame, {count} wide glyphs on screen");
+        }
+
         /// New glyphs take every slot of the atlas, twice over, from a pane
         /// or from the find box: after each frame, the rows that did not change
         /// (another pane and the tab strip) still show their own glyphs.
@@ -1552,6 +1580,31 @@ mod custom_shader_pixels {
             let got = stage.redraw(&panes, Shown::default());
             let want = stage.draw(&panes, Shown::default());
             assert!(got == want, "the row below the pane is not the next line");
+        }
+
+        /// Back on a whole row, the last row of the upper split draws the line
+        /// between the panes again.
+        #[test]
+        fn scrolling_back_to_a_whole_row_draws_the_divider_below_the_pane() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let half = stage.rows / 2;
+            let text: String = (0..stage.rows * 2).map(|i| format!("line {i}\r\n")).collect();
+            let panes = [(1, 0, half), (2, half, stage.rows - half)].map(|(id, row, rows)| {
+                let mut grid = Grid::new(stage.cols, rows);
+                feed(&mut grid, &text);
+                let rect = PaneRect { id, col: 0, row, cols: stage.cols, rows, has_border_right: false, has_border_bottom: id == 1 };
+                RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 1 }
+            });
+            let cell_height = f64::from(stage.renderer.cell_size().1);
+            panes[0].grid.lock().scroll_display(5);
+            stage.redraw(&panes, Shown::default());
+            for part in [-0.5, 0.5] {
+                assert!(panes[0].grid.lock().scroll_pixels(part * cell_height, cell_height));
+                let got = stage.redraw(&panes, Shown::default());
+                let want = stage.draw(&panes, Shown::default());
+                assert!(got == want, "scrolled by {part} rows: not the frame of a full redraw");
+            }
         }
 
         /// The find box draws a glyph a full atlas has no room for, while the

@@ -515,6 +515,8 @@ impl Renderer {
         let hovered_link = ctx.hovered_link;
         let tab_bar = ctx.tab_bar;
         let active_rect = ctx.active_rect;
+        // The low 16 bits of `glyph` are the slot.
+        self.atlas.keep_slots(self.instances.as_slice()[..ctx.layout.grid_cells].iter().map(|i| i.glyph as u16));
             for _ in 0..3 {
                 let _ = self.atlas.grow_if_needed(&self.device, &self.queue);
                 self.atlas.begin_all_rows();

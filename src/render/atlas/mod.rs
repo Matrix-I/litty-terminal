@@ -536,6 +536,21 @@ impl Atlas {
         self.full_frame = self.frame;
     }
 
+    /// Take the slots that unchanged rows show last, before those rows are
+    /// built again: they are the oldest, so each glyph that lost its slot would
+    /// take that of the next one, and all of them would be drawn again.
+    pub fn keep_slots(&mut self, shown: impl Iterator<Item = u16>) {
+        for s in shown {
+            let i = s as usize;
+            // Skips slots used in this frame, the blank one and those a cluster
+            // or shaper reset emptied.
+            if self.slot_cp.get(i).is_some_and(|&key| key != 0) && self.slot_used[i] != self.frame {
+                self.slot_used[i] = self.frame;
+                self.lru_touch(s);
+            }
+        }
+    }
+
     /// True if a slot a row may show was recycled since the last call.
     pub fn take_evicted(&mut self) -> bool {
         std::mem::take(&mut self.evicted)

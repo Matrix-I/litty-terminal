@@ -364,6 +364,39 @@ fn only_a_slot_used_since_every_row_was_built_makes_rows_stale() {
 }
 
 #[test]
+fn kept_slots_are_taken_last_and_emptied_ones_first() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    let key = |i: u32| 0x2500 + i;
+    let slots = atlas.n_slots;
+    for i in 0..slots {
+        atlas.slot(&queue, key(i));
+    }
+    let (reused, kept) = (atlas.lru_head, atlas.lru_next[atlas.lru_head as usize]);
+    let kept_key = atlas.slot_cp[kept as usize];
+
+    atlas.begin_frame();
+    assert_eq!(atlas.slot(&queue, key(slots)), reused);
+    // Rows show a slot another glyph took in this frame, the blank one, one of
+    // a larger atlas before a font change, and one that is only old.
+    atlas.keep_slots([reused, BLANK_SLOT, u16::MAX, kept].into_iter());
+    for i in slots + 1..2 * slots - 2 {
+        assert!(![reused, kept].contains(&atlas.slot(&queue, key(i))), "glyph {i} took a kept slot");
+    }
+    assert_eq!((atlas.slot_cp[reused as usize], atlas.slot_cp[kept as usize]), (key(slots), kept_key));
+
+    // A slot emptied as a cluster or shaper reset does it is the next one taken.
+    let emptied = kept;
+    atlas.map.remove(&kept_key);
+    atlas.slot_cp[emptied as usize] = 0;
+    atlas.slot_used[emptied as usize] = 0;
+    atlas.lru_touch_head(emptied);
+    atlas.begin_frame();
+    atlas.keep_slots([emptied].into_iter());
+    assert_eq!(atlas.slot(&queue, key(2 * slots)), emptied, "an emptied slot was kept");
+}
+
+#[test]
 fn synthesized_line_metrics_give_a_sane_cell_height() {
     let lm = synthesized_line_metrics(20.0);
     assert!(lm.ascent > 0.0 && lm.descent < 0.0);
