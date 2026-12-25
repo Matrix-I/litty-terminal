@@ -60,10 +60,23 @@ build that pins the new key, so rotate it only with a release planned for it.
    - `resources/Info.plist` → `CFBundleShortVersionString` and `CFBundleVersion`
    - `Cargo.lock` (run `cargo check` to refresh it)
    - `README.md` → the **version** badge
-3. Update `ROADMAP.md`: mark completed items, move unfinished ones to the next
+3. Check that each default model in `Provider::defaults` (`src/ai/config.rs`) is
+   still served: a retired one makes `yo` fail unless `ai-model` is set. Look for
+   the exact name, and for a retirement date, on the vendors' pages:
+   [Anthropic](https://platform.claude.com/docs/en/about-claude/model-deprecations),
+   [OpenAI](https://developers.openai.com/api/docs/deprecations),
+   [OpenRouter](https://openrouter.ai/api/v1/models),
+   [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing),
+   [Kimi](https://platform.kimi.ai/docs/models),
+   [Qwen](https://www.alibabacloud.com/help/en/model-studio/model-pricing),
+   [Z.ai](https://docs.z.ai/guides/overview/pricing) and
+   [Ollama](https://ollama.com/library/qwen3). For a new default, also check
+   which thinking fields it accepts (`src/ai/provider.rs`), and update the names
+   in `docs/guide/ai-assistant.md` and in the test `no_default_model_is_retired`.
+4. Update `ROADMAP.md`: mark completed items, move unfinished ones to the next
    milestone.
-4. Draft release notes in `dist/vX.Y.Z/RELEASE_NOTES.md` (template below).
-5. Commit: `chore(release): prepare vX.Y.Z`. Stage files explicitly; the
+5. Draft release notes in `dist/vX.Y.Z/RELEASE_NOTES.md` (template below).
+6. Commit: `chore(release): prepare vX.Y.Z`. Stage files explicitly; the
    release commit must not contain unrelated working-tree changes.
 
 The release commit lands on `main` (an exception to the branch rule for

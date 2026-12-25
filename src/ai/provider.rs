@@ -253,7 +253,12 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
                 }
             }
             req.set("messages", J::Arr(messages));
-            if let Some(effort) = reasoning(c) {
+            if c.provider == Provider::DeepSeek && is_off(&c.thinking) {
+                // On unless told otherwise.
+                req.set("thinking", obj([("type", "disabled".into())]));
+            } else if c.provider == Provider::Kimi && !c.model.contains("k2") {
+                req.set("reasoning_effort", kimi_effort(&c.thinking).into());
+            } else if let Some(effort) = reasoning(c) {
                 match c.provider {
                     Provider::OpenRouter => req.set("reasoning", obj([("effort", effort.into())])),
                     Provider::DeepSeek | Provider::Kimi | Provider::Zai => {
@@ -302,13 +307,24 @@ fn reasoning(c: &Config) -> Option<&str> {
             other => other,
         });
     }
-    if off {
+    if off && c.provider == Provider::OpenRouter && c.model.contains("claude") && thinking_form(&c.model) == Thinking::Always {
+        Some("low")
+    } else if off {
         None
     } else {
         Some(match c.thinking.as_str() {
             "max" => "high",
             other => other,
         })
+    }
+}
+/// Kimi K3 and later always think, at the highest effort unless told otherwise. They
+/// take an effort instead of `thinking`, and not all of them take "medium".
+fn kimi_effort(thinking: &str) -> &'static str {
+    match thinking {
+        "medium" | "high" => "high",
+        "max" => "max",
+        _ => "low",
     }
 }
 fn mark_cache(message: &mut J) {
@@ -642,6 +658,29 @@ mod tests {
             for model in models {
                 assert_eq!(thinking_form(model), form, "{model}");
             }
+        }
+    }
+    #[test]
+    fn chat_providers_get_the_thinking_form_of_their_model() {
+        for (provider, model, thinking, expected) in [
+            // On unless told otherwise.
+            (Provider::DeepSeek, "deepseek-flash", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::DeepSeek, "deepseek-flash", "high", r#"{"thinking":{"type":"enabled"}}"#),
+            // Always on, at the highest effort unless told otherwise, and without `thinking`.
+            (Provider::Kimi, "kimi-k3.1-pro", "off", r#"{"reasoning_effort":"low"}"#),
+            (Provider::Kimi, "kimi-k3.1-pro", "medium", r#"{"reasoning_effort":"high"}"#),
+            (Provider::Kimi, "kimi-k3.1-pro", "max", r#"{"reasoning_effort":"max"}"#),
+            (Provider::Kimi, "kimi-k2.6", "off", "{}"),
+            (Provider::Kimi, "kimi-k2.6", "high", r#"{"thinking":{"type":"enabled"}}"#),
+            (Provider::OpenRouter, "anthropic/claude-sonnet-5.6", "off", r#"{"reasoning":{"effort":"low"}}"#),
+            (Provider::OpenRouter, "anthropic/claude-sonnet-4.5", "off", "{}"),
+            (Provider::OpenRouter, "qwen/qwen3", "high", r#"{"reasoning":{"effort":"high"}}"#),
+            (Provider::Zai, "glm-4.7", "off", "{}"),
+        ] {
+            let c = Config { model: model.into(), thinking: thinking.into(), ..c(provider) };
+            let J::Obj(fields) = build(&c, "system", &[message("user", "hi")], true) else { panic!("no object") };
+            let sent = fields.into_iter().filter(|(key, _)| ["thinking", "reasoning", "reasoning_effort"].contains(&key.as_str()));
+            assert_eq!(J::Obj(sent.collect()).encode(), expected, "{model}, {thinking}");
         }
     }
     #[test]
