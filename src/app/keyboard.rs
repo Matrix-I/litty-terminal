@@ -1,7 +1,7 @@
 //! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key -> bytes lives in `crate::keymap`.
 
 use super::actions::run_action;
-use super::ai_bridge::handle_ai_requests;
+use super::ai_bridge::{ai_display, handle_ai_requests};
 use super::search_ui::{HistoryKey, handle_history_search_key};
 use super::search_ui::handle_search_key;
 use super::search_ui::paste_into_history;
@@ -184,7 +184,25 @@ pub(super) fn handle_key(
         let cancel = keymap::ai_cancel(&key.logical, m);
         if cancel {
             ai.cancel_request();
-            if ai.authorized.take().is_some() {
+            let (line_dropped, by_chord) = {
+                let g = pane.grid.lock();
+                (g.ai.line_dropped, g.ai.by_chord())
+            };
+            // The request is `authorized` until the shell next says something,
+            // which after a dropped line may be never.
+            let waiting = ai.submitted.take().is_some() || (line_dropped && ai.authorized.take().is_some());
+            if waiting {
+                // No prompt to start at yet, and none may come: a hung shell
+                // hook, or an editor that took the abort key for something
+                // else and still holds the line. End here and send the key, so
+                // that the next Enter does not run the line. A repeat on its
+                // own could interrupt a prompt hook.
+                write_pty(pane, ai::abort_keys::abort_line(by_chord));
+                pane.grid.lock().ai.request = None;
+                ai.busy = false;
+                ai.status.clear();
+                ai_display(&pane.grid, "\r\x1b[2KCancelled\r\n");
+            } else if ai.authorized.take().is_some() {
                 // A canceled bridge must not leave input waiting for a worker
                 // that was never started (including a malformed OSC payload).
                 {
@@ -192,7 +210,6 @@ pub(super) fn handle_key(
                     g.ai.armed = false;
                     g.ai.request = None;
                 }
-                ai.submitted = None;
                 ai.result = Some(ai::Outcome {
                     session: ai.session.take().unwrap_or_default(),
                     command: None,
@@ -219,12 +236,29 @@ pub(super) fn handle_key(
         }
         return;
     }
-    let is_enter =
-        ev.logical == Key::Named(NamedKey::Enter) && !m.alt && !m.ctrl && !m.shift && !m.sup;
+    // An Enter without modifiers is intercepted whatever it encodes to (Kitty
+    // flags a shell turned on), and so is any other that the shell gets as a
+    // return and would submit the line with.
+    let is_enter = ev.logical == Key::Named(NamedKey::Enter)
+        && !m.sup
+        && (!(m.alt || m.ctrl || m.shift) || {
+            let (app_cursor, kitty_flags, modify_other_keys) = {
+                let g = pane.grid.lock();
+                (g.modes.app_cursor, g.kitty_keyboard_flags(), g.modes.modify_other_keys)
+            };
+            let locks = lock_state(s.locks, kitty_flags);
+            encode_terminal_key(ev, m, locks, app_cursor, kitty_flags, modify_other_keys).is_some_and(|bytes| bytes == b"\r")
+        });
     if is_enter {
         let trigger = s.config.ai.trigger().to_owned();
         let trigger = trigger.as_str();
-        let decision = inspect_enter(&mut pane.grid.lock(), s.ai.contains_key(&pane_id), trigger);
+        let (decision, empty_line_settles) = {
+            let mut g = pane.grid.lock();
+            // Without an input mark the grid cannot read the line a suggestion
+            // was typed on: an empty reading settles nothing, OSC 133 C does.
+            let settles = s.ai.get(&pane_id).is_some_and(|ai| ai.suggestion.is_none() || g.prompt_ready());
+            (inspect_enter(&mut g, settles, trigger), settles)
+        };
         let EnterDecision { input, epoch, intercept } = decision;
         if let Some(Intercept { query, direct }) = intercept {
             let ai = s.ai.entry(pane_id).or_default();
@@ -236,16 +270,17 @@ pub(super) fn handle_key(
             ai.busy = true;
             ai.prompt_epoch = epoch;
             if direct {
-                // Clear Readline/Reedline's buffer and submit an empty line. The
-                // natural language is never parsed or executed by the shell.
-                ai.display_query = Some(input.clone());
+                // Throw the line away, never submit it: no key clears it in
+                // every editor mode, and an Enter would then run the query. The
+                // shell opens a new prompt below it.
                 s.history_search.add_session_command(&input);
-                write_pty(pane, b"\x05\x15\r");
+                let by_chord = pane.grid.lock().ai.by_chord();
+                write_pty(pane, ai::abort_keys::abort_line(by_chord));
                 consume_key(s, ev);
                 return;
             }
         } else if let Some(ai) = s.ai.get_mut(&pane_id) {
-            if input.trim().is_empty() {
+            if input.trim().is_empty() && empty_line_settles {
                 ai.submitted("", trigger);
             }
             ai.prompt_epoch = epoch;
@@ -332,36 +367,42 @@ fn shortcut_key<'a>(
 
 /// An Enter at a prompt that the AI bridge takes over.
 #[derive(Debug, PartialEq, Eq)]
-struct Intercept {
-    query: String,
+pub(super) struct Intercept {
+    pub(super) query: String,
     /// The shell never sees the text: the buffer is cleared and an empty line submitted.
-    direct: bool,
+    pub(super) direct: bool,
 }
 
-struct EnterDecision {
-    input: String,
-    epoch: u64,
-    intercept: Option<Intercept>,
+pub(super) struct EnterDecision {
+    pub(super) input: String,
+    pub(super) epoch: u64,
+    pub(super) intercept: Option<Intercept>,
 }
 
 /// Longest query that may still travel through the shell's own line editor.
 const MAX_SHELL_MEDIATED_QUERY: usize = 4096;
 
+/// Whether Litty throws a `yo` line away itself instead of leaving it to the
+/// shell's Enter binding: the shell has none, a blank in front keeps the line
+/// from it, or the query is longer than the shell's report may be.
+pub(super) fn litty_drops_line(shell_direct: bool, line: &str, query: &str) -> bool {
+    shell_direct || line.starts_with(char::is_whitespace) || query.len() > MAX_SHELL_MEDIATED_QUERY
+}
+
 /// Inspect the prompt and update the grid's AI state in one critical section, so
 /// the request, the epoch and the input always describe the same prompt. Taking
 /// `&mut Grid` makes that the only way to call it; the caller drops the lock
 /// before touching UI state, history or the PTY.
-fn inspect_enter(g: &mut Grid, has_ai_state: bool, trigger: &str) -> EnterDecision {
+pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
     let query = (g.prompt_ready() && g.ai.available)
         .then(|| ai::query(&input, trigger))
         .flatten();
     let intercept = query.map(|query| {
-        let direct = g.ai.direct
-            || input.starts_with(char::is_whitespace)
-            || query.len() > MAX_SHELL_MEDIATED_QUERY;
+        let direct = litty_drops_line(g.ai.direct, &input, query);
         g.ai.track = false;
+        g.ai.line_dropped = direct;
         if direct {
             g.ai.request = Some(query.into());
         } else {
@@ -369,7 +410,7 @@ fn inspect_enter(g: &mut Grid, has_ai_state: bool, trigger: &str) -> EnterDecisi
         }
         Intercept { query: query.into(), direct }
     });
-    if intercept.is_none() && has_ai_state && input.trim().is_empty() {
+    if intercept.is_none() && empty_line_settles && input.trim().is_empty() {
         g.ai.track = false;
     }
     EnterDecision { input, epoch, intercept }
@@ -630,6 +671,24 @@ mod tests {
         held.run(&w, keymap::Action::CloseTab, || true);
         assert!(!held.swallows(&w), "a fresh press of the same key");
         assert!(!held.swallows(&KeyInput { repeat: true, ..w }), "and its repeats");
+    }
+
+    #[test]
+    fn the_status_of_a_dropped_line_is_not_the_last_exit_status() {
+        let prompt = "\x1b]133;A\x07P> \x1b]133;B\x07";
+        let mut g = Grid::new(80, 8);
+        // Bash 3.2: a command that failed, the next prompt and the typed line.
+        g.feed_local(&format!("\x1b]778;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
+        assert!(inspect_enter(&mut g, true, "yo").intercept.is_some_and(|i| i.direct));
+        // What it prints for Litty's Ctrl+C.
+        g.feed_local(&format!("^C\r\n\x1b]133;D;1\x07{prompt}"));
+        assert_eq!(g.last_exit, Some(7));
+        // The next command that runs is reported again, also when the shell
+        // said nothing about a dropped line.
+        g.feed_local("yo again");
+        assert!(inspect_enter(&mut g, true, "yo").intercept.is_some());
+        g.feed_local("\r\n\x1b]133;C\x07\x1b]133;D;3\x07");
+        assert_eq!(g.last_exit, Some(3));
     }
 
     #[test]

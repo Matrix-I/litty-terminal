@@ -1213,9 +1213,67 @@ Found in the fixes and reviews of 2026-12-24:
   Fixed 2026-12-24 (#319), a fault in the test only: fish's `grep` function
   colours the match, and the codes split the bytes the test looks for. Checked on
   arm64 Linux with fish 4.0.2.
-- [ ] **RV-147** (Low, S, run) — in `tests/yo_shells.rs`, `run()` checks that the
+- [x] **RV-147** (Low, S, run) — in `tests/yo_shells.rs`, `run()` checks that the
   output does not hold `command not found`. That check cannot fail for fish, which
   says `Unknown command` (seen with 4.0.2). Found while fixing RV-146.
+  Fixed (#320): the check looks for the words of every shell the tests run.
+- [x] **RV-148** (Medium, S-M, run) — nushell's prompt repaint erased the end of
+  an AI answer: Litty left no room for the prompt rows nushell takes back. Fixed
+  (#324): nushell repaints on SIGWINCH and the answer is padded by those rows,
+  counted again after a resize. Left: narrowing the pane while the AI works
+  erases the typed `yo` line (0.110.0, 0.118.0) or leaves part of a wrapped
+  prompt above the answer; 0.101.0 leaves a blank row below it.
+- [x] **RV-149** (Low, S, run) — where the shell clears the typed `yo` line
+  itself, the test did not check that the line was not run as well. Fixed (#324):
+  it runs one more command and looks at everything printed up to its end.
+- [x] **RV-150** (Medium, S-M, run) — three gaps the reviews of RV-148 left. The
+  wait for the prompt after an answer had no bound, so without that prompt the
+  pane only queued keys and Ctrl+C did not end it. The answer held after a resize
+  had none either. A quoted or continued request was padded by 8 rows at most.
+  Fixed 2026-12-25 (`fix/ai-prompt-wait`): both waits end after 2 s or on
+  Ctrl+C, and the padding takes all rows. Ctrl+C also ends the wait for the
+  first prompt (no time bound there). When the redraw does not come, the queued
+  input is dropped with a notice, and a suggestion run afterwards is still
+  recorded. The repaint chord and the `yo` hook are bound in the vi keymaps of
+  zsh, Bash and fish too, and macOS Bash 3.2 no longer errors on the chord.
+  The chord leaves vi command mode, so a suggestion is typed as text. A keymap
+  the user deleted is skipped without an error.
+- [x] **RV-152** (High, S, run) — on the direct path (nushell, Bash 3.2, a `yo`
+  line that starts with a space or exceeds 4096 bytes) Litty cleared the line
+  with `Ctrl+E Ctrl+U` and sent Enter. Where the keys do not clear it (vi
+  command mode; also vi insert mode with the cursor inside the line, and nushell
+  vi insert mode anywhere) the shell ran the query as a command. Fixed 2026-12-25
+  (`fix/ai-prompt-wait`): Litty sends Ctrl+C, or a private chord in fish, and
+  never Enter. The status the shell reports for the dropped line is ignored.
+  With a pending key in vi command mode or a history search no new prompt may
+  open; the request waits, and Ctrl+C ends it and sends the key again. An Enter
+  with Shift or Ctrl held that reaches the shell as a return is intercepted too,
+  and a `yo` line from the history search that Litty would intercept is not run.
+  Left: a shell that traps and ignores INT keeps the line, and the next Enter
+  runs it. With `r` pending, nushell 0.118.0 takes the Ctrl+C as the replacement
+  character and redraws the prompt with the line still in it: the request does
+  not wait, and the next Enter can run the line. Returns that are still not
+  intercepted: Ctrl+M, Ctrl+J, a `text:` binding with `\r`, and an unbracketed
+  paste that ends in a newline.
+- [x] **RV-153** (Medium, S, run) — a second `yo ...` line typed with Enter
+  while the AI works is queued as input and was written to the shell as it was.
+  No request started, and Bash 3.2 and nushell parsed the line as shell syntax:
+  of `yo why; touch Q` they ran `touch Q`, as did Bash 5 with a newline for the
+  Enter. Fixed 2026-12-25 (`fix/ai-prompt-wait`): such a line is put on the
+  prompt without its Enter and what follows it is discarded with a notice, so
+  that the user's Enter is intercepted. Where Litty drops `yo` lines itself, a
+  queued line that cannot be read from its bytes (editing keys, a paste) loses
+  its Enter too. Behind a suggestion a queued `yo` line is discarded whole.
+  Left: Ctrl+O (Bash `operate-and-get-next`) enters a line and is not counted
+  as an Enter; in zsh, Bash 5 and fish a queued `yo` line entered with
+  a carriage return is not run, but its question is still lost without a
+  notice. On those shells an unreadable line is written as before, so a pasted
+  line that starts with a space runs as a command. Ctrl+J or Ctrl+M encoded as
+  a letter (Kitty, modifyOtherKeys) is not counted as an Enter.
+- [ ] **RV-154** (High, S-M, run) — in nushell 0.101.0 and 0.110.0 with a
+  prompt indicator such as `> `, Litty reads the indicator as a part of the
+  line, so no typed `yo` Enter is intercepted and nushell runs the line.
+  0.118.0 is not affected.
 
 ## 13. Improvements
 

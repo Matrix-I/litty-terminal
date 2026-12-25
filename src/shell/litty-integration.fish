@@ -80,8 +80,29 @@ function __litty_yo_accept
     end
     commandline -f execute
 end
-bind \r __litty_yo_accept
-bind \n __litty_yo_accept
-bind \e\[24\;8~ repaint
+# What Litty types next is text, not vi commands; only the vi bindings have an
+# insert mode to go to.
+function __litty_insert_mode
+    if contains -- "$fish_key_bindings" fish_vi_key_bindings fish_hybrid_key_bindings
+        set fish_bind_mode insert
+    end
+end
+function __litty_repaint
+    __litty_insert_mode
+    commandline -f repaint
+end
+# Throws away a line that Litty takes over at Enter. fish's own Ctrl+C clears it
+# without a new prompt, which Litty waits for.
+function __litty_abort_line
+    __litty_insert_mode
+    commandline -f cancel-commandline
+end
+# Vi mode has its own maps, and `bind` alone binds only the default one.
+for mode in default insert visual
+    bind -M $mode \r __litty_yo_accept
+    bind -M $mode \n __litty_yo_accept
+    bind -M $mode \e\[24\;8~ __litty_repaint
+    bind -M $mode \e\[24\;7~ __litty_abort_line
+end
 
-printf '\e]778;init\a'
+printf '\e]778;init;abort-chord\a'

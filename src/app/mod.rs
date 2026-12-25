@@ -35,7 +35,7 @@ mod winch;
 pub(crate) use gui_bench::{run_first_frame_child, run_input_latency, run_throughput_gui};
 
 use actions::run_action;
-use ai_bridge::handle_ai_requests;
+use ai_bridge::{end_overdue_waits, handle_ai_requests};
 use gui_bench::BenchState;
 use state::State;
 use tabs::confirm_close;
@@ -575,6 +575,10 @@ impl EventHandler<AppEvent> for App {
             }
             if let Some(sync) = held_frame_deadline(s.sync_pending, s.occluded, now) {
                 deadline = Some(deadline.map_or(sync, |d| d.min(sync)));
+            }
+            // An AI request stops waiting for a prompt that does not come.
+            if let Some(until) = end_overdue_waits(s, &self.waker, now) {
+                deadline = Some(deadline.map_or(until, |d| d.min(until)));
             }
             if s.occluded { continue; }
             // An animated custom shader: about 60 frames per second.

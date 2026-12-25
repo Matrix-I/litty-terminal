@@ -87,7 +87,7 @@ Run the automated bundling script:
 This will:
 1. Build Litty with aggressive LTO and size stripping.
 2. Generate `Litty.app` signed with ad-hoc certificates.
-3. Install `Litty.app` to `~/Applications/Litty.app`.
+3. Install `Litty.app` to `/Users/Shared/Litty.app`.
 4. Create an installable drag-and-drop disk image: `dist/Litty.dmg`.
 5. Bake the release public key (`resources/minisign.pub`, or
    `LITTY_MINISIGN_PUBKEY` if set) into the binary so it can self-update.

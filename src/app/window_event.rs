@@ -17,6 +17,7 @@ use super::tab_tearoff::{ping_drag, tear_off_if_dragged_out};
 use super::tabs::begin_tab_drag;
 use super::tabs::drag_tab;
 use super::tabs::end_tab_drag;
+use super::search_ui::history_payload;
 use super::terminal_io::write_pane_input;
 use super::terminal_io::write_pty;
 use super::window::apply_system_appearance;
@@ -33,7 +34,7 @@ use crate::platform;
 use crate::platform::gui::{ButtonState, MouseButton, PhysicalPosition, ScrollDelta, Theme, TouchPhase, WindowEvent, WindowId};
 
 use crate::terminal::grid::Selection;
-use crate::paste::{history_insert_payload, paste_payload, shell_quote};
+use crate::paste::{paste_payload, shell_quote};
 use crate::platform::clipboard::{copy_to_clipboard, copy_to_primary, paste_from_primary};
 use crate::platform::process::open_target;
 use crate::render::renderer::{TabBarAction, WindowControl};
@@ -355,8 +356,8 @@ impl App {
                                     // The next click is the first one in the pane.
                                     s.pointer.last_click_time = None;
                                     if let Some(pane) = s.tabs[s.active].active_pane() {
-                                        let bracketed = pane.grid.lock().modes.bracketed_paste;
-                                        write_pane_input(pane,&mut s.ai,&history_insert_payload(&cmd, true, bracketed));
+                                        let payload = history_payload(&cmd, true, s.config.ai.trigger(), &pane.grid.lock());
+                                        write_pane_input(pane,&mut s.ai,&payload);
                                     }
                                 }
                                 s.renderer.invalidate();

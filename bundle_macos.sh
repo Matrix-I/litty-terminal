@@ -12,6 +12,7 @@ case "${1:-}" in
 esac
 
 APP_NAME="Litty.app"
+INSTALL_DIR="/Users/Shared"
 DIST_DIR="$DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 CONTENTS="$APP_DIR/Contents"
@@ -58,12 +59,12 @@ touch "$APP_DIR"
 
 echo "==> $APP_NAME created at $APP_DIR"
 
-if [ "$INSTALL" = true ] && [ -d "$HOME/Applications" ]; then
-    echo "==> Installing to $HOME/Applications/$APP_NAME..."
-    rm -rf "$HOME/Applications/$APP_NAME" 2>/dev/null || true
-    cp -R "$APP_DIR" "$HOME/Applications/" 2>/dev/null || true
-    codesign --force --deep --sign - "$HOME/Applications/$APP_NAME" 2>/dev/null || true
-    touch "$HOME/Applications/$APP_NAME" 2>/dev/null || true
+if [ "$INSTALL" = true ] && [ -d "$INSTALL_DIR" ]; then
+    echo "==> Installing to $INSTALL_DIR/$APP_NAME..."
+    rm -rf "$INSTALL_DIR/$APP_NAME"
+    cp -R "$APP_DIR" "$INSTALL_DIR/"
+    codesign --force --deep --sign - "$INSTALL_DIR/$APP_NAME"
+    touch "$INSTALL_DIR/$APP_NAME"
 fi
 
 # Also package a convenient drag-and-drop DMG for distribution
