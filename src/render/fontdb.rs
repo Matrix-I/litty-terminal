@@ -6,52 +6,93 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
-static FONT_FILES_CACHE: RwLock<Option<Arc<[PathBuf]>>> = RwLock::new(None);
-static FACE_CACHE: RwLock<Option<HashMap<PathBuf, Arc<[FaceName]>>>> = RwLock::new(None);
-static FAMILY_CACHE: RwLock<Option<HashMap<String, Option<FaceRef>>>> = RwLock::new(None);
+use parking_lot::Mutex;
+
+type Faces = HashMap<PathBuf, Arc<[FaceName]>>;
+
+/// The installed fonts, read on the first lookup by name.
+static DB: LazyLock<Mutex<FontDb>> = LazyLock::new(|| Mutex::new(FontDb::new(font_dirs())));
+
+/// Font files under `roots` and the names read from them so far.
+struct FontDb {
+    roots: Vec<PathBuf>,
+    /// `None` until a family is looked up by name.
+    scan: Option<Scan>,
+    faces: Faces,
+    families: HashMap<String, FaceRef>,
+}
+
+/// One walk of the font directories.
+#[derive(Default)]
+struct Scan {
+    files: Vec<PathBuf>,
+    /// Every directory walked, and each root, with its modification time then;
+    /// `None` for a missing one. Adding or removing a font changes it.
+    dirs: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl Scan {
+    /// Whether a font was added or removed since. A few dozen `stat` calls.
+    fn is_outdated(&self) -> bool {
+        self.dirs.iter().any(|(dir, then)| modified(dir) != *then)
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl FontDb {
+    fn new(roots: Vec<PathBuf>) -> Self {
+        Self { roots, scan: None, faces: HashMap::new(), families: HashMap::new() }
+    }
+
+    fn forget(&mut self) {
+        self.scan = None;
+        self.faces.clear();
+        self.families.clear();
+    }
+
+    /// See [`find_family`]. Walks the directories again when a font was added
+    /// or removed since the last lookup.
+    fn find(&mut self, family: &str) -> Option<FaceRef> {
+        if self.scan.as_ref().is_some_and(Scan::is_outdated) {
+            self.forget();
+        }
+        if let Some(face) = self.families.get(family) {
+            return Some(face.clone());
+        }
+        let scan = self.scan.get_or_insert_with(|| {
+            let mut scan = Scan::default();
+            for dir in &self.roots {
+                collect_font_files(dir, 0, &mut scan);
+            }
+            scan
+        });
+        let face = resolve_family(&scan.files, &mut self.faces, family)?;
+        self.families.insert(family.to_string(), face.clone());
+        Some(face)
+    }
+}
 
 /// Clear all cached font directory scans and parsed metadata, forcing next lookup to re-scan.
 #[allow(dead_code)]
 pub fn invalidate_font_cache() {
-    if let Ok(mut lock) = FONT_FILES_CACHE.write() {
-        *lock = None;
-    }
-    if let Ok(mut lock) = FACE_CACHE.write() {
-        *lock = None;
-    }
-    if let Ok(mut lock) = FAMILY_CACHE.write() {
-        *lock = None;
-    }
+    DB.lock().forget();
 }
 
-fn get_font_files() -> Arc<[PathBuf]> {
-    if let Ok(lock) = FONT_FILES_CACHE.read()
-        && let Some(files) = lock.as_ref() {
-            return Arc::clone(files);
-        }
-    let mut files = Vec::new();
-    for dir in font_dirs() {
-        collect_font_files(&dir, 0, &mut files);
+/// The faces of the file at `path`. One that cannot be read is tried again next
+/// time: it may still be being copied.
+fn cached_faces(cache: &mut Faces, path: &Path) -> Arc<[FaceName]> {
+    if let Some(faces) = cache.get(path) {
+        return Arc::clone(faces);
     }
-    let arc: Arc<[PathBuf]> = files.into();
-    if let Ok(mut lock) = FONT_FILES_CACHE.write() {
-        *lock = Some(Arc::clone(&arc));
-    }
-    arc
-}
-
-fn get_cached_faces(path: &Path) -> Arc<[FaceName]> {
-    if let Ok(lock) = FACE_CACHE.read()
-        && let Some(cache) = lock.as_ref()
-            && let Some(faces) = cache.get(path) {
-                return Arc::clone(faces);
-            }
     let parsed: Arc<[FaceName]> = read_faces(path).unwrap_or_default().into();
-    if let Ok(mut lock) = FACE_CACHE.write() {
-        let map = lock.get_or_insert_with(HashMap::new);
-        map.insert(path.to_path_buf(), Arc::clone(&parsed));
+    if !parsed.is_empty() {
+        cache.insert(path.to_path_buf(), Arc::clone(&parsed));
     }
     parsed
 }
@@ -69,35 +110,23 @@ pub fn find_family(family: &str) -> Option<FaceRef> {
     if family.contains('/') {
         return Path::new(family).is_file().then(|| FaceRef { path: family.to_string(), index: 0 });
     }
-    if let Ok(lock) = FAMILY_CACHE.read()
-        && let Some(cache) = lock.as_ref()
-            && let Some(res) = cache.get(family) {
-                return res.clone();
-            }
-    let res = resolve_family(family);
-    if let Ok(mut lock) = FAMILY_CACHE.write() {
-        let map = lock.get_or_insert_with(HashMap::new);
-        map.insert(family.to_string(), res.clone());
-    }
-    res
+    DB.lock().find(family)
 }
 
-fn resolve_family(family: &str) -> Option<FaceRef> {
+fn resolve_family(files: &[PathBuf], faces: &mut Faces, family: &str) -> Option<FaceRef> {
     let want = normalize(family);
     if want.is_empty() {
         return None;
     }
-    let files = get_font_files();
-
     // 1. Exact match attempt with full name
-    if let Some(face) = search_files(&files, &want) {
+    if let Some(face) = search_files(files, faces, &want) {
         return Some(face);
     }
 
     // 2. If the user asked for "<Name> Nerd Font" / "<Name> NF", strip the suffix and retry
     // (Ghostty style: base font for text + automatic Nerd Font symbol fallback)
     if let Some(base) = strip_nerd_font_suffix(&want)
-        && let Some(face) = search_files(&files, base) {
+        && let Some(face) = search_files(files, faces, base) {
             return Some(face);
         }
 
@@ -106,7 +135,7 @@ fn resolve_family(family: &str) -> Option<FaceRef> {
     {
         if want == "sfmono" || want.starts_with("sfmono") || want == "sfnsmono" || want.starts_with("ligasfmono") {
             for alias in ["ligasfmono", "sfmono", "sfnsmono"] {
-                if let Some(face) = search_files(&files, alias) {
+                if let Some(face) = search_files(files, faces, alias) {
                     return Some(face);
                 }
             }
@@ -135,18 +164,18 @@ fn strip_nerd_font_suffix(want: &str) -> Option<&str> {
     None
 }
 
-fn search_files(files: &[PathBuf], want: &str) -> Option<FaceRef> {
+fn search_files(files: &[PathBuf], faces: &mut Faces, want: &str) -> Option<FaceRef> {
     let (likely, rest): (Vec<_>, Vec<_>) = files.iter().partition(|p| {
         let stem = p.file_stem().and_then(|s| s.to_str()).map(normalize).unwrap_or_default();
         stem.starts_with(want) || want.starts_with(&stem)
     });
-    best_match(&likely, want).or_else(|| best_match(&rest, want))
+    best_match(&likely, faces, want).or_else(|| best_match(&rest, faces, want))
 }
 
-fn best_match(files: &[&PathBuf], want: &str) -> Option<FaceRef> {
+fn best_match(files: &[&PathBuf], cache: &mut Faces, want: &str) -> Option<FaceRef> {
     let mut best: Option<(u8, FaceRef)> = None;
     for &path in files {
-        let faces = get_cached_faces(path);
+        let faces = cached_faces(cache, path);
         for face in faces.iter() {
             let fam_norm = normalize(&face.family);
             let ps_norm = normalize(&face.postscript);
@@ -224,10 +253,12 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn collect_font_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+fn collect_font_files(dir: &Path, depth: u32, out: &mut Scan) {
     if depth > 4 {
         return;
     }
+    // Taken before the walk, so that a font added meanwhile shows later.
+    out.dirs.push((dir.to_path_buf(), modified(dir)));
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -236,7 +267,7 @@ fn collect_font_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
             collect_font_files(&p, depth + 1, out);
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str())
             && matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
-                out.push(p);
+                out.files.push(p);
             }
     }
 }
@@ -406,6 +437,55 @@ mod tests {
     #[test]
     fn unknown_family_is_none() {
         assert!(find_family("Definitely Not A Real Font 12345").is_none());
+    }
+
+    /// A font file with nothing but the family name `family`.
+    fn named_font(family: &str) -> Vec<u8> {
+        let text: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut name = Vec::new();
+        // One record: Windows, Unicode, English, family, at the string storage.
+        for v in [0, 1, 18, 3, 1, 0x0409, 1, text.len() as u16, 0] {
+            name.extend(v.to_be_bytes());
+        }
+        name.extend(text);
+        let mut font = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        font.extend(b"name\0\0\0\0");
+        font.extend(28u32.to_be_bytes());
+        font.extend((name.len() as u32).to_be_bytes());
+        font.extend(name);
+        font
+    }
+
+    /// A font installed after a lookup, into a directory that may not have been
+    /// there, is found, and a removed one is not; nothing is read again while
+    /// the directories stay as they are.
+    #[test]
+    fn a_font_installed_later_is_found() {
+        let root = std::env::temp_dir().join(format!("litty-fontdb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut db = FontDb::new(vec![root.clone()]);
+        assert_eq!(db.find("First Mono"), None);
+        std::fs::create_dir_all(root.join("later")).unwrap();
+        std::fs::write(root.join("first.ttf"), named_font("First Mono")).unwrap();
+        let first = db.find("First Mono").expect("installed into a new directory");
+        assert_eq!(first.path, root.join("first.ttf").to_string_lossy());
+
+        // A better match than the font found so far, in a directory below.
+        assert_eq!(db.find("First Mono Nerd Font"), Some(first), "the font without its symbols");
+        std::fs::write(root.join("later/nerd.ttf"), named_font("First Mono Nerd Font")).unwrap();
+        assert!(db.find("First Mono Nerd Font").is_some_and(|f| f.path.ends_with("nerd.ttf")));
+
+        // Half copied: the directory does not change again when it is complete.
+        let copied = root.join("copied.ttf");
+        std::fs::write(&copied, [0]).unwrap();
+        assert_eq!(db.find("Copied Mono"), None);
+        std::fs::write(&copied, named_font("Copied Mono")).unwrap();
+        assert!(db.find("Copied Mono").is_some());
+
+        assert!(!db.scan.as_ref().unwrap().is_outdated());
+        std::fs::remove_file(&copied).unwrap();
+        assert_eq!(db.find("Copied Mono"), None, "removed");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

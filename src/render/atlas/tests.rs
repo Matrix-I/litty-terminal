@@ -312,6 +312,25 @@ fn macos_coretext_fallback_renders_missing_menlo_glyphs() {
     assert!(buf.iter().any(|&b| b > 0));
 }
 
+/// The font set of a missing family is loaded anew once the font is there, and
+/// kept as long as nothing changed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_font_installed_later_is_loaded() {
+    // Its settings drop the cached set.
+    let _features = FEATURES_LOCK.lock();
+    let path = std::env::temp_dir().join(format!("litty-later-{}.ttf", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let families = [path.to_string_lossy().into_owned()];
+    let advance = |set: &FontSet| set.primary.advance_width('M', 100.0);
+    let before = advance(&load_font(&families));
+    std::fs::copy("/System/Library/Fonts/Supplemental/Arial.ttf", &path).unwrap();
+    let after = advance(&load_font(&families));
+    std::fs::remove_file(&path).unwrap();
+    assert_ne!(after, before, "still the fallback font");
+    assert_eq!(advance(&load_font(&families)), before, "removed again");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn loads_sfmono_nerd_font_successfully() {

@@ -27,7 +27,7 @@ Litty reads its configuration from:
 | | `window-padding-balance` | `true`, `false` | `false` | Spread leftover window margin pixels evenly around the grid |
 | | `macos-native-tabs` | `true`, `false` | `false` | Use macOS native NSWindow tab bar instead of built-in GPU tab bar |
 | | `title` | String | Shell CWD / Title | Force a fixed window title instead of the running program's |
-| **Fonts & Typography** | `font-family` | String (name or file path) | System monospace | Monospace font family. Repeatable to define fallback chain in priority order |
+| **Fonts & Typography** | `font-family` | String (name or file path) | System monospace | Monospace font family. Repeatable to define fallback chain in priority order. A font installed while Litty runs is found when the next window opens or a changed font setting is reloaded |
 | | `font-size` | Float `6.0` .. `72.0` | `14.0` | Base font size in points (<kbd>Cmd+0</kbd> resets to this size) |
 | | `adjust-cell-width` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell width metric; resulting raster cell width is clamped to 1–2,048 pixels |
 | | `adjust-cell-height` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell height / line spacing; resulting raster cell height is clamped to 1–2,048 pixels |
