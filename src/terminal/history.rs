@@ -809,62 +809,108 @@ fn is_line_of_a_longer_entry(entries: &[RawEntry], cmd: &str) -> bool {
         })
 }
 
-/// Whether `line` leaves something open or closes what it did not open: a quote,
-/// a bracket, a compound command, a here-document or an operator. A word such as
-/// `do` counts wherever it stands, so the answer can be a wrong yes.
-fn may_be_part_of_a_command(line: &str) -> bool {
-    const PAIRS: [(&str, &str); 4] = [("if", "fi"), ("case", "esac"), ("do", "done"), ("[[", "]]")];
-    let mut words = vec![String::new()];
-    let mut quote = None;
-    let mut chars = line.chars().peekable();
+/// `line` with everything quoted or escaped replaced by `"`, so that `'done'`
+/// is no keyword. `None` if a quote or a bracket stays open, or a `}` closes
+/// none. Quotes and brackets nest: the first `"` in `"$(echo "a")"` ends inside.
+fn mask_quoted(line: &str) -> Option<String> {
+    /// Marks an open `$'...'` string, which has escapes, unlike `'...'`.
+    const ANSI_QUOTE: char = '$';
+    /// Marks an open `(` that is not part of `$(`.
+    const SUBSHELL: char = '(';
+    let mut masked = String::with_capacity(line.len());
+    // What closes each open quote and bracket, or its mark above.
+    let mut open: Vec<char> = Vec::new();
     let mut previous = ' ';
+    let mut chars = line.chars();
     while let Some(c) = chars.next() {
-        // What is quoted is left out, so that `'done'` is no keyword.
-        let kept = match quote {
-            // `$'it\'s'` is one string, `'it\'` is another one.
-            Some((close, escapes)) => {
-                if c == '\\' && escapes {
-                    chars.next();
-                } else if c == close {
-                    quote = None;
-                }
-                '"'
+        let within = open.last().copied();
+        let mut kept = '"';
+        match (within, c) {
+            (Some('\''), '\'') | (Some(ANSI_QUOTE), '\'') | (Some('"'), '"') | (Some('`'), '`') => {
+                open.pop();
             }
-            None => match c {
-                '\\' if chars.next().is_none() => return true,
-                '\\' => '"',
-                '\'' => {
-                    quote = Some((c, previous == '$'));
-                    '"'
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next()?;
+            }
+            (Some(ANSI_QUOTE), _) => {}
+            (_, '`') => open.push('`'),
+            // Within `"`, only `$(` and `${` start something.
+            (Some('"'), '(' | '{') if previous != '$' => {}
+            (_, '(' | '{') => {
+                open.push(match c {
+                    '{' => '}',
+                    _ if previous == '$' => ')',
+                    _ => SUBSHELL,
+                });
+                kept = c;
+            }
+            (Some('"'), _) => {}
+            (_, '"') => open.push('"'),
+            (_, '\'') => open.push(if previous == '$' { ANSI_QUOTE } else { '\'' }),
+            (_, ')') => {
+                // One that closes nothing ends a pattern of `case`, or is text.
+                if matches!(within, Some(')' | SUBSHELL)) {
+                    open.pop();
                 }
-                '"' | '`' => {
-                    quote = Some((c, true));
-                    '"'
+                masked.push(c);
+                // What follows a `$(...)` is an argument, not a new command.
+                kept = if within == Some(')') { '"' } else { ' ' };
+            }
+            (_, '}') => {
+                open.pop().filter(|&close| close == '}')?;
+                kept = c;
+            }
+            _ => kept = c,
+        }
+        previous = if c == '\\' { '"' } else { c };
+        masked.push(kept);
+    }
+    open.is_empty().then_some(masked)
+}
+
+/// The keywords in `masked` (see `mask_quoted`) that stand where a command starts.
+fn keywords(masked: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for command in masked.split([';', '&', '|', '(', ')', '\n']) {
+        // These can have an option or a name before the command.
+        let mut anywhere = false;
+        for word in command.split_whitespace() {
+            match word {
+                "if" | "fi" | "case" | "esac" | "for" | "while" | "until" | "select" | "do" | "done" | "{" | "}" => found.push(word),
+                "then" | "elif" | "else" | "!" => {}
+                "time" | "coproc" | "function" => {
+                    found.push(word);
+                    anywhere = true;
                 }
-                _ => c,
-            },
-        };
-        previous = c;
-        if kept.is_whitespace() || kept == ';' {
-            words.push(String::new());
-        } else if let Some(word) = words.last_mut() {
-            word.push(kept);
+                _ if anywhere => {}
+                _ => break,
+            }
         }
     }
-    words.retain(|word| !word.is_empty());
-    let count = |name: &str| words.iter().filter(|word| *word == name).count();
-    let chars = |wanted: char| words.iter().flat_map(|word| word.chars()).filter(|&c| c == wanted).count();
+    found
+}
+
+/// Whether `line` leaves something open or closes what it did not open: a quote,
+/// a bracket, a compound command, a here-document or an operator. When it is hard
+/// to tell the answer is yes.
+fn may_be_part_of_a_command(line: &str) -> bool {
+    let Some(masked) = mask_quoted(line) else { return true };
+    let keywords = keywords(&masked);
+    let count = |name: &str| keywords.iter().filter(|&&word| word == name).count();
+    let tests = |bracket: &str| masked.split([';', '&', '|', '(', ')', ' ', '\t', '\n']).filter(|&word| word == bracket).count();
     let loops: usize = ["for", "while", "until", "select"].into_iter().map(count).sum();
-    let last = words.last().map_or("", String::as_str);
-    quote.is_some()
-        || PAIRS.iter().any(|(open, close)| count(open) != count(close))
+    let end = masked.trim_end();
+    count("if") != count("fi")
+        || count("case") != count("esac")
         || loops != count("do")
-        || chars('(') != chars(')')
-        || chars('{') != chars('}')
-        || (chars('{') == 0 && (last.ends_with("()") || count("function") > 0))
-        || words.iter().any(|word| word.replace("<<<", "").contains("<<"))
-        || last.ends_with('|')
-        || last.ends_with("&&")
+        || loops != count("done")
+        || count("{") != count("}")
+        || tests("[[") != tests("]]")
+        || (count("case") == 0 && masked.contains(";;"))
+        || (!masked.contains('{') && (end.ends_with("()") || count("function") > 0))
+        || masked.replace("<<<", "").contains("<<")
+        || ["|", "|&", "&&"].iter().any(|operator| end.ends_with(operator))
 }
 
 /// Whether the history file at `path` with these `bytes` has an entry `cmd`.
@@ -2103,6 +2149,26 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_a_bash_entry_with_nested_quotes_is_not_cut_out() {
+        // As written by Bash 3.2.
+        let content = b"#1\nx=\"$(echo \"p\nq\")\"\n#2\ngit commit -m \"$(printf \"subject\nbody\")\"\n#3\nls\n";
+        for cmd in ["x=\"$(echo \"p", "q\")\"", "git commit -m \"$(printf \"subject", "body\")\""] {
+            let path = temp_history(".bash_history", content);
+            assert!(remove_command_from_file(&path, cmd).is_err(), "{cmd}");
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{cmd}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn harmless_words_do_not_block_the_commands_around_them() {
+        let path = temp_history(".bash_history", b"#1\necho :)\nmake do\ngit log for me\necho secret\n");
+        assert!(remove_command_from_file(&path, "echo secret").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"#1\necho :)\nmake do\ngit log for me\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn an_entry_next_to_a_multiline_bash_entry_is_deleted_with_its_timestamp() {
         let path = temp_history(".bash_history", BASH_MULTILINE);
         assert!(remove_command_from_file(&path, "echo last").unwrap());
@@ -2145,6 +2211,8 @@ mod tests {
             "for i in 1 2; do", "for i in 1 2", "done", "while true", "if x; then", "fi", "case $x in", "a) echo;;", "esac",
             "f() {", "f()", "}", "function f", "(cd /", "echo $(ls", "cat <<EOF", "cat <<-'EOF'", "echo \"a", "echo 'a", "echo `ls",
             "a=(1", "ls |", "make &&", "make ||", "[[ -f a &&", "[[ -f a", "echo $'it\\'s", "echo a \\",
+            "x=\"$(echo \"p", "echo \"$(ls", "echo \"`echo \"p", "echo \"${x:-\"p", "echo \"$(case x in a) echo \"p", "ls |&", "ls; if x",
+            "a && while b", "f() if x", "! for i in 1", "time if x", "time -p if x", "f() { ls }", "while a; do echo $(ls) done", "coproc x while y", "{ if x", "if a; then if b; then c; fi",
         ] {
             assert!(may_be_part_of_a_command(part), "{part}");
         }
@@ -2152,6 +2220,9 @@ mod tests {
             "ls", "echo \"a b\" 'c d'", "for i in 1 2; do echo $i; done", "if x; then y; else z; fi", "f() { ls; }", "echo $(ls) ${HOME}",
             "case x in (x) ls;; esac", "sleep 1 &", "a && b || c | d", "[[ -f a ]]", "cat <<< word", "echo it\\'s", "echo $'it\\'s'",
             "echo \"it's\"", "echo '\"'", "echo 'done'", "dofoo", "echo \"a\\\"b\"",
+            "x=\"$(echo \"p q\")\"", "echo \"$(echo \"$(echo ')')\")\"", "echo \"`echo \"a\"`\"", "echo \"${x:-\"a b\"}\"",
+            "echo :)", "make do", "git log for me", "echo if", "case x in a) ls;; esac", "if a; then if b; then c; fi fi",
+            "(if x; then y; fi)", "echo $(for i in 1; do ls; done)", "for ((i=0;i<3;i++)); do ls; done", "while a; do { b; } done",
         ] {
             assert!(!may_be_part_of_a_command(whole), "{whole}");
         }
