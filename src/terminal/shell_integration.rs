@@ -39,8 +39,10 @@ pub struct ShellFeatures {
 /// that its marks carry (empty = none of them is trusted).
 pub type ShellSetup = (ShellIntegration, ShellFeatures, String, String);
 
-/// Hands the pane's token to the scripts, which take it out of the environment
-/// before they start a program.
+/// Hands the pane's token to the scripts, which take it out of the environment.
+/// Zsh and Bash run them before the user's startup files. Fish runs `conf.d`
+/// files that sort earlier first, and nushell its `env.nu` and `config.nu`: these,
+/// and the programs that they start, can see it.
 const TOKEN_ENV: &str = "LITTY_PANE_TOKEN";
 
 const ZSHENV: &str = include_str!("../shell/zshenv");
