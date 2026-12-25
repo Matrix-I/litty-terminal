@@ -656,6 +656,53 @@ fn a_replaced_start_hook_keeps_the_start_mark_zsh() {
     run_start_mark("zsh", &changes);
 }
 
+/// Bash with `rc` in the startup file: every command is marked as started once
+/// (not where `marked` says so), nothing starts between the announcement and the
+/// end of a prompt, and `expected` is printed for each command from the second on:
+/// what the first prompt installs is complete at the next one.
+fn run_debug_trap(rc: &str, marked: bool, expected: Option<&str>) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    for env in [&[][..], &features] {
+        let Some((mut session, initial)) = launch_with("bash", env, rc) else { return };
+        let mut prompt = initial;
+        for number in 0..5 {
+            let announced = find(&prompt, b"778;t0k;prompt\x07").unwrap_or_else(|| panic!("{rc}: {number}: {}", text(&prompt)));
+            assert!(!has(&prompt[announced..], b"\x1b]133;C"), "{rc}: {number}: {}", text(&prompt));
+            // An empty line starts nothing, and leaves the hook waiting.
+            session.write(if number == 2 { b"\n" } else { b"echo RUN\n" });
+            prompt = session.read_until("the next prompt", |data| {
+                find(data, b"778;t0k;prompt\x07").is_some_and(|announced| has(&data[announced..], b"\x1b]133;B"))
+            });
+            if number != 2 {
+                let started = count(&prompt, b"\x1b]133;C");
+                assert_eq!(started, usize::from(marked), "{rc}: {number}: {}", text(&prompt));
+                assert!(number == 0 || expected.is_none_or(|expected| has(&prompt, expected.as_bytes())), "{rc}: {number}: {}", text(&prompt));
+            }
+        }
+    }
+}
+
+/// A tool that takes the DEBUG trap over at the first prompt, and whose last
+/// prompt hook means that the next command is the user's.
+#[test]
+fn a_debug_trap_installed_at_the_first_prompt_works_bash() {
+    let old = which("bash").is_some_and(|bash| !has_ps0(&bash));
+    // `$1` runs for every command, with what the tool found in the trap.
+    let tool = |before: &str| format!(
+        "own_ready=\n\
+         own_trap() {{\n{before}\n[ -n \"$own_ready\" ] || return 0\nown_ready=\n\
+         case $'\\n'\"$PROMPT_COMMAND\"$'\\n' in *$'\\n'\"$BASH_COMMAND\"$'\\n'*) return 0;; esac\n\
+         printf 'OWN[%s]' \"$BASH_COMMAND\"\n}}\n\
+         own_last() {{ own_ready=1; }}\n\
+         own_install() {{ PROMPT_COMMAND=\"${{PROMPT_COMMAND/$own_string/:}}\"$'\\n'own_last; }}\n\
+         own_string=$'trap own_trap DEBUG\\nown_install'\n\
+         PROMPT_COMMAND=$own_string\n"
+    );
+    run_debug_trap(&tool(""), !old, Some("OWN[echo RUN]"));
+    // It calls the trap that it found: in newer Bash there was none.
+    run_debug_trap(&tool("if type _litty_debug >/dev/null 2>&1; then _litty_debug; fi"), true, Some("OWN[echo RUN]"));
+}
+
 /// The user's hooks see the status of the command, and all of them run.
 #[test]
 fn prompt_command_hooks_see_the_status_bash() {

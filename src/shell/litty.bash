@@ -66,6 +66,8 @@ _litty_yo_query=
 _litty_ps0=
 # What has to stay the last hook, for Bash before 4.4.
 _litty_arm_last=
+# Whether the DEBUG trap called Litty's function, not another one that does.
+_litty_own_trap=
 
 _litty_prompt_command() {
   local ret=$?
@@ -84,10 +86,12 @@ _litty_prompt_command() {
   _litty_has title && printf '\e]2;%s\a' "${_litty_pwd/#${HOME-}/\~}"
   _litty_has cursor && printf '\e[5 q'
   _litty_unmark_prompt
-  if [[ -n $_litty_arm_last && ${PROMPT_COMMAND-} != *"$_litty_arm_last" ]]; then
-    # A hook added behind it would count as the user's first command.
+  if [[ -n $_litty_own_trap && ${PROMPT_COMMAND-} != *"$_litty_arm_last" ]]; then
+    # A hook added behind it would count as the user's first command. Not where
+    # a tool has the DEBUG trap: its own last hook may have to stay the last.
     PROMPT_COMMAND="${PROMPT_COMMAND//"$_litty_arm_last"/:}"$'\n'"$_litty_arm_last"
   fi
+  _litty_own_trap=
   if [[ -n $_litty_yo_pending ]]; then
     # Emit the query only now, after the prompt Readline redrew for the
     # abandoned `yo` line is erased, so the next prompt-ready mark is the real one.
@@ -172,9 +176,20 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     cmd="${cmd#"${cmd%%[![:space:]]*}"}"
     builtin printf '\e]2;%s\a' "${cmd//[[:cntrl:]]/}"
   }
+  # Whether the command is a hook behind Litty's last one.
+  _litty_in_hook() {
+    local hooks="${PROMPT_COMMAND-}"
+    hooks=" ${hooks##*"$_litty_arm_last"} "
+    [[ $hooks == *[!A-Za-z0-9_./-]"$BASH_COMMAND"[!A-Za-z0-9_./-]* ]]
+  }
   _litty_debug() {
+    if [[ $BASH_COMMAND == _litty_prompt_command* ]]; then
+      [[ -n ${FUNCNAME[1]-} ]] || _litty_own_trap=1
+      return 0
+    fi
     # Nor the repaint chord's function, which the user did not run.
-    [[ -n $_litty_armed && $BASH_COMMAND != _litty_prompt_command* && $BASH_COMMAND != _litty_ai_repaint ]] || return 0
+    [[ -n $_litty_armed && $BASH_COMMAND != _litty_ai_repaint ]] || return 0
+    ! _litty_in_hook || return 0
     _litty_armed=
     _litty_has cursor && printf '\e[0 q'
     printf '\e]133;C\a'
