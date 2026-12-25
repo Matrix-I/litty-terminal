@@ -549,7 +549,8 @@ fn prompt_input_keeps_the_blanks_of_skipped_cells() {
 /// when the shell starts the command.
 fn entered(typed: &str) -> Option<String> {
     let mut g = Grid::new(30, 8);
-    feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07{typed}"));
+    g.ai.set_token("t0k");
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07\x1b]133;A\x07$ \x1b]133;B\x07{typed}"));
     g.note_entered_line();
     // The shell goes to the end of the line first.
     feed(&mut g, "\x1b[8;1H\r\n\x1b]133;C\x07");
@@ -590,7 +591,8 @@ fn a_command_the_screen_does_not_show_for_certain_is_not_recorded() {
 /// when the shell starts the command.
 fn entered_then_started(typed: &str, started: &str) -> Option<String> {
     let mut g = Grid::new(60, 8);
-    feed(&mut g, &format!("\x1b]133;A\x07prompt $ \x1b]133;B\x07{typed}"));
+    g.ai.set_token("t0k");
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07\x1b]133;A\x07prompt $ \x1b]133;B\x07{typed}"));
     g.note_entered_line();
     feed(&mut g, &format!("{started}\r\n\x1b]133;C\x07"));
     g.ai.entered.take()
@@ -615,6 +617,18 @@ fn only_an_enter_at_a_prompt_is_recorded() {
     feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07login\r\n\x1b]133;C\x07API key: hunter2");
     g.note_entered_line();
     feed(&mut g, "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07");
+    assert_eq!(g.ai.entered, None);
+}
+
+/// A question that a program marks as a prompt is not one: the answer can be a
+/// password.
+#[test]
+fn an_enter_at_a_prompt_that_the_shell_did_not_announce_is_not_recorded() {
+    let mut g = Grid::new(30, 8);
+    g.ai.set_token("t0k");
+    feed(&mut g, "\x1b]133;A\x07key: \x1b]133;B\x07hunter2");
+    g.note_entered_line();
+    feed(&mut g, "\r\n\x1b]133;C\x07");
     assert_eq!(g.ai.entered, None);
 }
 

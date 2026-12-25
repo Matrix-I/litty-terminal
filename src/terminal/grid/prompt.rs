@@ -362,11 +362,11 @@ impl Grid {
         PromptInput { text, certain, before_cursor }
     }
 
-    /// Enter was pressed. At a prompt its line is one for the history, once the
+    /// Enter was pressed. At the shell's prompt its line is one for the history, once the
     /// shell starts it: until then the row can show more than was typed, and at
     /// a program's question it never does.
     pub fn note_entered_line(&mut self) {
-        self.ai.entered_line = self.prompt_ready().then(|| {
+        self.ai.entered_line = self.shell_prompt_ready().then(|| {
             let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
             EnteredLine { text, before_cursor }
         });
