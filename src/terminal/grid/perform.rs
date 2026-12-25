@@ -31,6 +31,19 @@ impl Grid {
             _ => b,
         }
     }
+
+    /// DECSC and `CSI s`.
+    fn save_cursor(&mut self) {
+        self.saved = Cursor { wrap_pending: self.wrap_pending, ..self.cur };
+    }
+
+    /// DECRC and `CSI u`.
+    fn restore_cursor(&mut self) {
+        self.cur = Cursor { wrap_pending: false, ..self.saved };
+        self.clamp_cursor();
+        // A wider screen since the save has room after the cursor again.
+        self.wrap_pending = self.saved.wrap_pending && self.cur.col + 1 == self.cols;
+    }
 }
 
 impl Perform for Grid {
@@ -108,7 +121,12 @@ impl Perform for Grid {
             self.repeat_previous(arg(0, 1));
             return;
         }
-        self.wrap_pending = false;
+        // As in xterm, the wrap a full row leaves pending ends where the cursor
+        // moves or text is erased, shifted or scrolled. Anything else, such as
+        // a mode, a report or a save, leaves it.
+        if matches!(action, '@' | 'A'..='H' | 'I'..='M' | 'P' | 'S' | 'T' | 'X' | 'Z' | '`' | 'a' | 'd' | 'e' | 'f' | 'r') {
+            self.wrap_pending = false;
+        }
 
         match action {
             'A' => self.cursor_up(arg(0, 1)),
@@ -229,11 +247,8 @@ impl Perform for Grid {
                     self.cur.col = 0;
                 }
             }
-            's' if !private => self.saved = self.cur,
-            'u' if intermediates.is_empty() => {
-                self.cur = self.saved;
-                self.clamp_cursor();
-            }
+            's' if !private => self.save_cursor(),
+            'u' if intermediates.is_empty() => self.restore_cursor(),
             // Kitty keyboard protocol: query, push, pop and set the flags.
             'u' => {
                 let kb = &mut self.modes.kitty_keyboard[self.alt_active as usize];
@@ -265,6 +280,7 @@ impl Perform for Grid {
                             self.cur.origin_mode = on;
                             self.cur.row = if on { self.scroll_top } else { 0 };
                             self.cur.col = 0;
+                            self.wrap_pending = false;
                         }
                         7 => self.modes.autowrap = on,
                         9 | 1000 => self.modes.mouse_tracking = if on { MouseTracking::Click } else { MouseTracking::Off },
@@ -585,23 +601,26 @@ impl Perform for Grid {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         self.ground = true;
         match (intermediates, byte) {
-            ([], b'7') => self.saved = self.cur,
-            ([], b'8') => {
-                self.cur = self.saved;
-                self.clamp_cursor();
+            ([], b'7') => self.save_cursor(),
+            ([], b'8') => self.restore_cursor(),
+            ([], b'D') => {
+                self.linefeed();
+                self.wrap_pending = false;
             }
-            ([], b'D') => self.linefeed(),
             ([], b'E') => {
                 self.cur.col = 0;
                 self.linefeed();
+                self.wrap_pending = false;
             }
-            ([], b'M') => self.reverse_index(),
+            ([], b'M') => {
+                self.reverse_index();
+                self.wrap_pending = false;
+            }
             ([], b'c') => self.full_reset(),
             ([], b'H') => self.tab_stops.set(self.cur.col, true),
             ([b'('], b'0') => self.cur.line_drawing = true,
             ([b'('], b'B') => self.cur.line_drawing = false,
             _ => {}
         }
-        self.wrap_pending = false;
     }
 }

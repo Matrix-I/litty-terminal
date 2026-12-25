@@ -120,6 +120,9 @@ pub struct Cursor {
     pub pen: Pen,
     pub line_drawing: bool,
     pub origin_mode: bool,
+    /// Only in a saved cursor: the wrap that was pending when DECSC saved it.
+    /// The live state is `Grid::wrap_pending`.
+    pub wrap_pending: bool,
 }
 
 /// Kitty keyboard protocol flags for one screen: the active flags plus the

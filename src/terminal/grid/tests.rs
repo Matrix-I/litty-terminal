@@ -512,6 +512,65 @@ fn unicode_widths_follow_east_asian_and_emoji_tables() {
     assert_eq!(g.display_row(0)[2].codepoint, 'x' as u32);
 }
 
+/// The first two rows of a 5 column grid after `tail` follows a filled row
+/// and `between`, byte by byte and in batches.
+fn wrapped_after(between: &str, tail: &str) -> [(String, String); 2] {
+    [false, true].map(|batched| {
+        let (mut g, mut p) = (Grid::new(5, 3), vte::Parser::new());
+        feed_all(&mut g, &mut p, format!("abcde{between}").as_bytes(), batched);
+        feed_all(&mut g, &mut p, tail.as_bytes(), batched);
+        (line(&g, 0), line(&g, 1))
+    })
+}
+
+/// The wrap a full row leaves pending lasts until the cursor moves or text is
+/// erased, as in xterm.
+#[test]
+fn a_pending_wrap_outlives_sequences_that_leave_the_cursor() {
+    let wrapped = ("abcde".to_string(), "fghij".to_string());
+    for between in [
+        "\x1b]8;;https://e.test\x1b\\",
+        "\x1b]133;C\x1b\\",
+        "\x1b]0;title\x07",
+        "\x1bP+q544e\x1b\\",
+        "\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\",
+        "\x1b(B\x1b[m",
+        "\x1b=\x1b>\x1bH",
+        "\x1b[0m",
+        "\x1b[?25l\x1b[?2026h\x1b[?2026l\x1b[4l\x1b[?1049l",
+        "\x1b[6n\x1b[c\x1b[18t\x1b[?2004$p\x1b[2 q\x1b[>1u\x1b[g\x1b[s",
+        "\x1b7",
+        "\x1b7\x1b[H\x1b8",
+        "\x1b[s\x1b[H\x1b[u",
+    ] {
+        for (batched, rows) in wrapped_after(between, "fghij").into_iter().enumerate() {
+            assert_eq!(rows, wrapped, "{between:?}, mode {batched}");
+        }
+    }
+}
+
+#[test]
+fn a_pending_wrap_ends_with_a_cursor_movement_or_an_erase() {
+    for between in ["\x1b[C", "\x1b[5G", "\x1b[1;5H", "\x1b[K", "\x1b[1K", "\x1b[X", "\x1b[1P", "\x1b[1@"] {
+        for rows in wrapped_after(between, "Z") {
+            assert!(rows.0.ends_with('Z') && rows.1.trim().is_empty(), "{between:?}: {rows:?}");
+        }
+    }
+    // DECRC restores what DECSC saved, a wrap not pending too.
+    for rows in wrapped_after("\x1b[2;1H\x1b7\x1b[1;5He\x1b8", "Z") {
+        assert_eq!(rows.1.trim(), "Z");
+    }
+}
+
+#[test]
+fn a_wrap_saved_at_a_narrower_width_is_not_pending_after_a_resize() {
+    let mut g = Grid::new(5, 3);
+    feed(&mut g, "\x1b[?1049habcde\x1b7");
+    g.resize(10, 3);
+    feed(&mut g, "\x1b8Z");
+    assert_eq!((line(&g, 0), line(&g, 1)), ("abcdZ".to_string(), String::new()));
+}
+
 #[test]
 fn print_and_wrap() {
     let mut g = Grid::new(5, 3);
