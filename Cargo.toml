@@ -87,7 +87,7 @@ strip = true
 # Keeps the Linux binary under its 5,000,000-byte budget; naga runs only when a
 # custom shader is loaded, so it can trade speed for size.
 [profile.release.package.naga]
-opt-level = "s"
+opt-level = "z"
 
 [profile.fast-release]
 inherits = "release"
