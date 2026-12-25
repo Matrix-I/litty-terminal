@@ -97,7 +97,7 @@ Not covered, among others:
 
 More than the secret can go too: in `secret: secretName: my-tls` both `secretName:` and `my-tls` are replaced, after a name in bold or backticks a type or another single word alone on its line, and anything in backticks (`` - `token`: string ``, `` - `secret`: `string` (required) ``), and a private key start line that is only mentioned hides the rest of its message, in a compaction also all messages up to an end line mentioned later. This is a bounded safety net, so do not rely on it for sensitive output.
 
-Network errors such as a failed name lookup, a timeout or a dropped connection are retried with backoff (10 attempts in all); when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
+Network errors such as a failed name lookup, a timeout while connecting or a dropped connection are retried with backoff (10 attempts in all). An answer has 10 minutes to arrive and is not asked for again after that; when the endpoint cannot be connected to at all (for example nothing listens on that port), `yo` fails at once with curl's own error.
 
 ---
 

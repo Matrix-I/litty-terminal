@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use crate::curl_config::{failure_reason, quote};
 
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+/// For a whole answer. A slow local model can need minutes; Ctrl+C ends a wait sooner.
+const TIME_LIMIT: Duration = Duration::from_secs(600);
 pub struct Reply {
     pub status: u16,
     pub body: String,
@@ -53,6 +55,7 @@ fn once(
     url: &str,
     headers: &[String],
     body: Option<&str>,
+    limit: Duration,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Reply, Failure> {
     cancelled(cancel).map_err(|e| fatal(&e))?;
@@ -70,6 +73,7 @@ fn once(
     } else {
         "curl"
     };
+    let started = Instant::now();
     // No redirects: credentials must never follow a redirect to another origin.
     let mut child = Command::new(bin)
         .args([
@@ -79,7 +83,7 @@ fn once(
             "--connect-timeout",
             "10",
             "--max-time",
-            "180",
+            &limit.as_secs().to_string(),
             "--max-filesize",
             "8388608",
             "--proto",
@@ -140,11 +144,14 @@ fn once(
     let errors = errors.join().ok().and_then(Result::ok).unwrap_or_default();
     cancelled(cancel).map_err(|e| fatal(&e))?;
     if !status.success() || written.is_err() {
+        // The next attempt would run out of time as well, and a paid one costs again.
+        // An earlier timeout is the one for connecting.
+        let used_up_its_time = status.code() == Some(28) && started.elapsed() >= limit;
         // curl exiting 0 while its stdin config could not be written is not a curl error.
         let reason = if status.success() { "cannot send the request to curl".to_string() } else { failure_reason(status, &errors) };
         return Err(Failure {
             message: format!("AI transport failed: {reason}"),
-            retry: transient_curl_exit(status.code()),
+            retry: transient_curl_exit(status.code()) && !used_up_its_time,
         });
     }
     if bytes.len() as u64 > MAX_RESPONSE {
@@ -165,9 +172,20 @@ pub fn request(
     status: &impl Fn(String),
     last: &mut String,
 ) -> Result<String, String> {
+    request_within(TIME_LIMIT, url, headers, body, cancel, status, last)
+}
+fn request_within(
+    limit: Duration,
+    url: &str,
+    headers: &[String],
+    body: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    status: &impl Fn(String),
+    last: &mut String,
+) -> Result<String, String> {
     for attempt in 0..10 {
         cancelled(cancel)?;
-        let result = once(url, headers, body, cancel);
+        let result = once(url, headers, body, limit, cancel);
         let error = match result {
             Ok(reply) => {
                 *last = reply.body.clone();
@@ -231,7 +249,7 @@ mod cancellation_tests {
             let _ = released.recv();
         });
         let (done_tx, done) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done_tx.send(once(&url, &[], Some("{}"), &cancel).err().map(|f| f.message)));
+        std::thread::spawn(move || done_tx.send(once(&url, &[], Some("{}"), TIME_LIMIT, &cancel).err().map(|f| f.message)));
         // Far below curl's `--max-time`, far above what a loaded machine needs.
         let error = done.recv_timeout(Duration::from_secs(60)).expect("cancel does not stop curl");
         assert_eq!(error.as_deref(), Some("Cancelled"));
@@ -285,7 +303,7 @@ mod body_tests {
                 .unwrap_or_default()
         });
         let cancel = Arc::new(AtomicBool::new(false));
-        let reply = once(&url, &[], Some(payload), &cancel).unwrap();
+        let reply = once(&url, &[], Some(payload), TIME_LIMIT, &cancel).unwrap();
         assert_eq!(reply.status, 200);
         server.join().unwrap()
     }
@@ -358,6 +376,31 @@ mod retry_tests {
         assert!(statuses.lock().unwrap().is_empty(), "a retry was announced: {:?}", statuses.lock().unwrap());
     }
 
+    #[test]
+    fn a_request_that_used_up_its_time_is_not_repeated() {
+        // Takes the connection and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let statuses = std::sync::Mutex::new(Vec::new());
+        let result = request_within(
+            Duration::from_secs(1),
+            &url,
+            &[],
+            Some("{}"),
+            &cancel,
+            &|text| {
+                statuses.lock().unwrap().push(text);
+                // A retry would wait for seconds; cancel so unfixed code fails fast.
+                cancel.store(true, Ordering::Release);
+            },
+            &mut String::new(),
+        );
+        let error = result.err().unwrap();
+        assert!(statuses.lock().unwrap().is_empty(), "a retry was announced: {:?}", statuses.lock().unwrap());
+        assert!(error.starts_with("AI transport failed: (28) "), "{error}");
+    }
+
     /// A local URL where nothing listens: connecting is refused at once.
     fn refused_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -369,7 +412,7 @@ mod retry_tests {
     #[test]
     fn transport_failure_shows_curls_error() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let message = once(&refused_url(), &[], None, &cancel).err().unwrap().message;
+        let message = once(&refused_url(), &[], None, TIME_LIMIT, &cancel).err().unwrap().message;
         assert!(message.starts_with("AI transport failed: (7) Failed to connect to 127.0.0.1"), "{message}");
         assert!(!message.contains("Some("), "{message}");
     }
