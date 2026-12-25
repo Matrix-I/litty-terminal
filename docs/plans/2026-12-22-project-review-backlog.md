@@ -374,9 +374,6 @@ was not checked.
   - text that a comma joins behind an AWS secret: it can be the next column of a
     CSV file
   - text between two markers after a key id, which needs typed markers
-  - in the new forms, 40 or more characters of base64: `hide_private_keys` drops a
-    later message in which it sees such a run, and without the run the other
-    values in that message would be sent
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
@@ -417,7 +414,8 @@ was not checked.
   Left, in the guide: names in double backticks, in HTML tags or in brackets,
   other characters around the name inside the backticks, `` `NAME` (string): x ``,
   `` "`NAME`": x ``, no blank after the `:` or `=`, values in double backticks,
-  and a value that looks like the next name (`` `API_TOKEN`: mysecret123= ``).
+  and a value that looks like the next name (`` `API_TOKEN`: mysecret123: ``;
+  with `=` at its end it is hidden since RV-133, except before a quote).
   Hides less than before:
   - text with unbalanced quotes or backticks, or glued to a code span
   - a second value that was hidden only by accident, since the wrong name or

@@ -77,7 +77,7 @@ Not covered, among others:
 - strings in a call or an index (`token = decode("...")`), also a string right behind a marker (`password=[REDACTED:secret]"..."`), which looks the same, and unquoted list items after the first on one line
 - a block inside the quoted value of a secret name (`SECRET_YAML="password: |`), below its first line
 - items of plain words in a list or an array over several lines, and in code the strings of a tuple (`tokens = (`)
-- in the lists and blocks on lines of their own, behind a line continuation, and in the strings after `password!:`, `API key: str =` or `(`: 40 or more characters of base64, since a compaction needs to see them (see above), and a value that holds a quote, a backslash or a name with `:` or `=`
+- in the lists and blocks on lines of their own, behind a line continuation, and in the strings after `password!:`, `API key: str =` or `(`: a value that holds a quote, a backslash or a name with `:` or `=`
 - the later lines of a quoted value that spans several lines
 - other names with a space, such as `Token value: ...`, and letters only after `API key:`
 - names in an index without quotes (`$config[password] = ...`), and names in other calls, such as `set("token", "...")`

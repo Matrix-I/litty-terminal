@@ -24,7 +24,7 @@ type Replacement = (usize, usize, Option<NameSpan>);
 
 const BEARER_MARKER: &str = "[REDACTED:bearer]";
 const SECRET_MARKER: &str = "[REDACTED:secret]";
-/// Rule 9 leaves this for a value that looks like a line of a private key, so that
+/// Rules 9 to 11 leave this for a value that looks like a line of a private key, so that
 /// [`holds_key_line`] still knows its text by it.
 const LONG_MARKER: &str = "[REDACTED:long-secret]";
 const AWS_MARKER: &str = "[REDACTED:aws-key]";
@@ -978,9 +978,14 @@ fn redact_members(text: &str, original: &str) -> Option<(String, usize)> {
             (list_end, read_end) = add_strings(text, next_line, &mut spans);
         }
     }
+    replace_late(text, &spans)
+}
+
+/// `text` with a marker for each of `spans`, which rules 9 to 11 found, and how many they are.
+fn replace_late(text: &str, spans: &[Replacement]) -> Option<(String, usize)> {
     let mut out = String::with_capacity(text.len());
     let mut last_copy = 0;
-    for &(start, end, _) in &spans {
+    for &(start, end, _) in spans {
         out.push_str(&text[last_copy..start]);
         out.push_str(if holds_key_line(&text[start..end]) { LONG_MARKER } else { SECRET_MARKER });
         last_copy = end;
@@ -1252,7 +1257,7 @@ fn redact_lines_below(text: &str) -> Option<(String, usize)> {
         }
         line_start = line_end;
     }
-    replace_all(text, &spans)
+    replace_late(text, &spans)
 }
 
 /// Adds what rule 10 finds in `text` from `next_line` on, in lines that end in `line_break`.
@@ -1299,14 +1304,9 @@ fn add_value(text: &str, start: usize, len: usize, spans: &mut Vec<Replacement>)
 }
 
 /// Whether rules 10 and 11 can take `value` out of the text without showing more of the rest
-/// when a chat is compacted: no other rule starts in it, also not rule 11 (`password!: `), and
-/// it is not what tells `hide_private_keys` that the rest of a key stands in this message.
+/// when a chat is compacted: no other rule starts in it, also not rule 11 (`password!: `).
 fn can_go(value: &str) -> bool {
-    value.chars().nth(3).is_some()
-        && is_inert(value)
-        && !value.contains("!:")
-        && !value.contains("?:")
-        && !holds_key_line(value)
+    value.chars().nth(3).is_some() && is_inert(value) && !value.contains("!:") && !value.contains("?:")
 }
 
 /// Whether `line` ends in a secret name and the start of a list: `tokens: [`, or `TOKENS=(` in a
@@ -1401,7 +1401,22 @@ fn add_first_word(text: &str, at: usize, spans: &mut Vec<Replacement>) {
 /// `password!: string = "..."`, `API key: str = "..."`, `password: str = (b"...")`. It only
 /// adds, like rule 10.
 fn redact_typed_strings(text: &str) -> Option<(String, usize)> {
-    replace_named_values(text, |key_start, key_end| typed_string(text, key_start, key_end))
+    let bytes = text.as_bytes();
+    let mut spans: Vec<Replacement> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let word_end = at + bytes[at..].iter().take_while(|&&b| is_ident_char(b)).count();
+        if word_end > at
+            && at_word_start(bytes, at)
+            && let Some((start, end)) = typed_string(text, at, word_end)
+        {
+            spans.push((start, end, None));
+            at = end;
+        } else {
+            at = word_end.max(at + 1);
+        }
+    }
+    replace_late(text, &spans)
 }
 
 fn typed_string(text: &str, key_start: usize, key_end: usize) -> Option<(usize, usize)> {
@@ -3695,15 +3710,19 @@ mod tests {
         }
     }
 
-    /// See `can_go`: a name in it keeps its own value hidden in a compacted chat, and so does the
-    /// rest of a private key.
+    /// A name in a value keeps its own value hidden in a compacted chat (`can_go`), and a line of
+    /// a private key hides the rest of its message.
     #[test]
     fn the_last_rules_leave_what_a_compaction_needs() {
-        let key_line = "FAKEbod1".repeat(5);
-        for value in ["FAKE's1234", "FAKE\\1234", "FAKEtoken=", "FAKE password!: string", "FAKE password?: string", &key_line] {
+        for value in ["FAKE's1234", "FAKE\\1234", "FAKEtoken=", "FAKE password!: string", "FAKE password?: string"] {
             for text in [format!("x 'token: |\n  {value}\nend"), format!("password: str = (\"{value}\")")] {
                 assert!(clean(&text).0.contains(value), "{text} -> {}", clean(&text).0);
             }
+        }
+        // A line of a key leaves a marker that `holds_key_line` knows.
+        let key_line = "FAKEbod1".repeat(5);
+        for text in [format!("x 'token: |\n  {key_line}\nend"), format!("password: str = (\"{key_line}\")")] {
+            assert!(!clean(&text).0.contains("FAKE") && holds_key_line(&clean(&text).0), "{text} -> {}", clean(&text).0);
         }
     }
 
