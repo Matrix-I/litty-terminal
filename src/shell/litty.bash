@@ -221,8 +221,18 @@ _litty_yo_emit() {
 _litty_trigger=${LITTY_AI_TRIGGER-yo}
 [[ $_litty_trigger =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || _litty_trigger=
 [[ -n ${_litty_token:+x} ]] || _litty_trigger=
-if [[ -n $_litty_trigger ]]; then
+# Before Bash 4 Litty takes the line over before it is entered. One that gets
+# here was entered where Litty did not know that the shell was at its prompt.
+_litty_yo_not_taken() {
+  builtin printf '%s: Litty did not take this question. Press Ctrl+C, then ask again.\n' "$_litty_trigger" >&2
+  return 1
+}
+if [[ -z $_litty_trigger ]]; then
+  :
+elif (( BASH_VERSINFO[0] >= 4 )); then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
+else
+  eval "$_litty_trigger() { _litty_yo_not_taken; }"
 fi
 _litty_yo_accept() {
   if [[ -z $_litty_trigger ]]; then

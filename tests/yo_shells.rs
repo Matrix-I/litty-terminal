@@ -869,12 +869,15 @@ fn a_trace_from_the_start_does_not_show_the_token() {
             output.extend(session.read_until("a traced prompt", next_prompt));
             // Not each shell reports a status for a question.
             session.write(b"yo hello\r");
+            // Bash before 4 leaves the question to Litty.
+            let direct = has(&output, b"\x1b]778;t0k;init;direct");
+            let asked: &[u8] = if direct { b"Litty did not take" } else { b"\x1b]778;t0k;yo;" };
             output.extend(session.read_until("the question and a prompt", |data| {
-                find(data, b"\x1b]778;t0k;yo;").is_some_and(|asked| has(&data[asked..], b"\x1b]778;t0k;prompt\x07"))
+                find(data, asked).is_some_and(|asked| has(&data[asked..], b"\x1b]778;t0k;prompt\x07"))
             }));
             session.write(b"echo \"FLAGS=[$-]\"\n");
             output.extend(session.read_until("a traced prompt", next_prompt));
-            assert!(has(&output, b"\x1b]778;t0k;yo;") && has(&output, b"\x1b]778;t0k;init"), "{shell}: {}", text(&output));
+            assert!(has(&output, b"\x1b]778;t0k;init"), "{shell}: {}", text(&output));
             let shown = strip_ansi(&output);
             assert!(!has(&shown, TOKEN.as_bytes()), "{shell} {typed}: {}", text(&shown));
             let shown = text(&shown);
@@ -1173,6 +1176,21 @@ fn abort_a_typed_line(shell: &str, rc: &str, command_mode: bool) {
     let next = session.read_command();
     assert!(has(command_span(&next), b"LITTY_NEXT"), "{shell}: {}", text(&next));
     assert!(!session.home.join("RAN_ANYWAY").exists(), "{shell}: the query ran");
+}
+
+/// Where Litty takes the line over itself, the `yo` function runs only for a line
+/// that it did not take: the user is told, and nothing is sent.
+#[test]
+fn a_question_that_litty_did_not_take_is_told_bash() {
+    for (trigger, line) in [("yo", "yo why"), ("ai", "ai why")] {
+        let Some((mut session, initial)) = launch("bash", &[("LITTY_AI_TRIGGER", Path::new(trigger))]) else { return };
+        session.write(format!("{line}\n").as_bytes());
+        let output = session.read_command();
+        let direct = has(&initial, b"778;t0k;init;direct");
+        let told = format!("{trigger}: Litty did not take this question. Press Ctrl+C, then ask again.");
+        assert_eq!(has(&output, told.as_bytes()), direct, "{}", text(&output));
+        assert_eq!(has(&output, b"778;t0k;yo;"), !direct, "{}", text(&output));
+    }
 }
 
 /// `abort_a_typed_line` with emacs keys, vi insert mode and vi command mode.
