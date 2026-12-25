@@ -13,6 +13,7 @@ impl ConfigBox {
         self.assert_leaving_a_zoomed_split_resizes_its_pane(ctx);
         self.assert_a_torn_off_tab_leaves_the_find_box_behind(ctx);
         self.assert_a_failed_open_is_shown_in_the_window(ctx);
+        self.assert_a_new_pane_knows_its_cell_size();
         // Closes the last window.
         self.assert_a_torn_off_tab_keeps_secure_keyboard_entry(ctx);
     }
@@ -213,6 +214,14 @@ impl ConfigBox {
             assert_eq!(self.app.windows.len(), left);
             assert_eq!(Self::secure(), (false, false), "{left} windows left");
         }
+    }
+
+    /// Else its first layout would look like a change and signal the program.
+    fn assert_a_new_pane_knows_its_cell_size(&self) {
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        let pane = window::spawn_pane(crate::next_id(), 80, 24, (8, 16), None, None, &self.app.waker).expect("spawn cat");
+        assert_eq!(pane.grid.lock().cell_px, (8, 16));
+        assert_eq!(pane.pty.size_for_test(), [80, 24, 640, 384]);
     }
 
     fn assert_leaving_a_zoomed_split_resizes_its_pane(&mut self, ctx: &LoopCtx) {
