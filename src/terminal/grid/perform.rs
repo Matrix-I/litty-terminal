@@ -587,8 +587,7 @@ impl Perform for Grid {
     fn put(&mut self, byte: u8) {
         let limit = if matches!(self.dcs, Some(DcsRequest::Sixel(_))) { MAX_IMAGE_STRING } else { 1024 };
         if self.dcs.is_some() {
-            let timed_out = (self.dcs_buf.len() & 0x03ff == 0)
-                && self.dcs_start.is_some_and(|t| t.elapsed() > STRING_TIMEOUT);
+            let timed_out = self.dcs_buf.len().is_multiple_of(STRING_CHECK_BYTES) && string_stalled(&mut self.dcs_start);
             if !timed_out && self.dcs_buf.len() < limit {
                 self.dcs_buf.push(byte);
             } else {

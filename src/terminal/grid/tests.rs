@@ -158,6 +158,40 @@ fn osc_timeout_cancels_clipboard_without_dispatching_a_prefix() {
     assert_eq!(g.clipboard_request.as_deref(), Some("abc"));
 }
 
+/// The time limit of a string runs from the bytes it last got: a transfer
+/// that is slow but live outlasts it many times over.
+#[test]
+fn a_slow_string_that_keeps_arriving_is_not_timed_out() {
+    let pause = std::time::Duration::from_secs(3);
+    let back = |start: &mut Option<std::time::Instant>| *start = start.map(|t| t - pause);
+    for (opening, piece, closing) in [
+        ("\x1b]52;c;", "YWJj".repeat(64), "\x07"),
+        ("\x1bPq", "~".repeat(256), "\x1b\\"),
+        ("\x1b_Ga=T,f=24,s=1,v=1,q=2;", "A".repeat(256), "\x1b\\"),
+    ] {
+        let (mut g, mut p) = (Grid::new(80, 24), vte::Parser::new());
+        g.defer_images = true;
+        feed_all(&mut g, &mut p, opening.as_bytes(), false);
+        for _ in 0..4 {
+            back(&mut g.osc_start);
+            back(&mut g.dcs_start);
+            back(&mut g.apc_start);
+            feed_all(&mut g, &mut p, piece.as_bytes(), false);
+        }
+        match opening.as_bytes()[1] {
+            b']' => assert!(g.osc_start.is_some() && !g.osc_discard, "{opening:?}"),
+            b'P' => assert!(g.dcs.is_some(), "{opening:?}"),
+            _ => assert!(g.apc_start.is_some() && !g.apc_discard, "{opening:?}"),
+        }
+        feed_all(&mut g, &mut p, closing.as_bytes(), false);
+        match opening.as_bytes()[1] {
+            b']' => assert_eq!(g.clipboard_request.as_deref(), Some("abc".repeat(256).as_str())),
+            b'P' => assert!(g.image_job.is_some(), "the sixel is decoded"),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn kitty_composition_overflow_returns_protocol_error_through_grid() {
     let mut g = Grid::new(80, 24);
