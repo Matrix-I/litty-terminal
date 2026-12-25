@@ -341,13 +341,19 @@ was not checked.
   Fixed 2026-12-24 (`fix/history-small`): records are read whole, and the command
   numbers between them are skipped. The format was checked against what macOS'
   `/bin/ksh` (93u+) writes. Left: mksh files are still read line by line.
-- [ ] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
+- [x] **RV-132** (Low, M, run) — AI redaction, what RV-104 and RV-87 leave.
   These are sent: `API key: str = "..."` (spaced name with a type),
   `password!: string = '...'` (TypeScript), `password: str = (b"...")` and
   `= *b"..."`, and the value in `password=[REDACTED:secret]"..."`, which was
   sent before RV-104 too (`src/ai/redact.rs`). No test tells `redact_first`
   from the next step in `redact_texts` (`src/ai/mod.rs`).
-- [ ] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
+  Fixed 2026-12-25 (`fix/redact-older-forms`): a last rule hides the string in
+  the first four forms, also after `password?:`. It only adds to what the others
+  hide. A test tells `redact_first` from the next step. Left, in the guide: the
+  string behind a marker, which looks like the argument of a call whose name was
+  hidden (`token = [REDACTED:secret]"NAME")`). Hiding it took harmless strings of
+  code, and values that a compaction hides were sent.
+- [x] **RV-133** (Low, M, run) — AI redaction, older forms that are sent also
   outside compaction, found in the reviews of RV-125 and RV-126: a YAML block indented
   with a tab; a block whose name is not first on its line (`-p 'token: |`);
   lists and blocks written with a literal `\n` in a string (`printf`,
@@ -357,6 +363,20 @@ was not checked.
   words in a YAML sequence below its name; a value after a shell line continuation (`--token=\`). A made-up case:
   after an AWS key id, text between two `[REDACTED:...]` markers in one word
   is kept (`src/ai/redact.rs`).
+  Fixed 2026-12-25 (`fix/redact-older-forms`): one last rule for the lines below a
+  name covers blocks indented with tabs or behind a quote (`-p 'token: |`), lists
+  and bash arrays over several lines, line continuations, and the same with a
+  literal `\n`. Left, in the guide:
+  - a block inside the quoted value of a secret name: that value is replaced to
+    the end of its line, and the name in it goes too
+  - items of plain words in lists, arrays and sequences, which can be names of
+    secrets; those that look generated are hidden (RV-143)
+  - text that a comma joins behind an AWS secret: it can be the next column of a
+    CSV file
+  - text between two markers after a key id, which needs typed markers
+  - in the new forms, 40 or more characters of base64: `hide_private_keys` drops a
+    later message in which it sees such a run, and without the run the other
+    values in that message would be sent
 - [x] **RV-141** (Medium, S, run) — a heading that ends in a secret name takes
   the name below it for its value, and the real value is sent, in live text too:
   `Secrets:`, an empty line and `**API_TOKEN**: FAKE1234` become
@@ -417,7 +437,7 @@ was not checked.
   arguments: `redact_replay` cleans each reply before it is stored, arguments
   that are no valid JSON end the turn, and a session is only kept in memory.
   Three attempts to cover it each made live text be sent that main hides.
-- [ ] **RV-134** (Low, S-M, unconfirmed) — AI redaction, what RV-125 leaves in a
+- [x] **RV-134** (Low, S-M, closed) — AI redaction, what RV-125 leaves in a
   compacted chat (`fix/redact-compact`): a value below `name:` in the arguments
   of a tool call is sent when its line also holds a secret name with a value of
   its own, and an empty line, a carriage return or a line break written as
@@ -432,6 +452,14 @@ was not checked.
   indented with spaces itself, and hidden when it is not. In replies and input
   objects too: `os.environ["TOKEN"] = "..."`, and `**password:** \"...\"` with
   escaped quotes.
+  Closed 2026-12-25, not reachable in the app, no code changed: each form leaks
+  only from text that was never redacted, and `compact` gets none. All that enters
+  the history is redacted first: replies and tool calls by `redact_replay`, before
+  they are stored (`src/ai/mod.rs`), the query, scrollback, recorded commands and
+  summaries by `redact`. Live, all of the forms are hidden, and they stay hidden
+  when the chat is compacted: `values_below_a_heading_in_a_tool_call_never_reach_the_provider`
+  sends them through a mocked provider, the history and a compaction, and fails
+  when `redact_replay` leaves the arguments as they came.
 - [x] **RV-104** (Low, S, run) — two more forms of a named secret are sent: after
   a Python type annotation (`password: str = "..."`) and after a bold name in
   Markdown (`**password:** ...`). Found in the review of the RV-88 fix.
