@@ -2878,6 +2878,44 @@ fn full_reset_empties_scrollback_instead_of_blanking_it() {
     assert_eq!(g.display_offset, 0, "nothing to scroll back to after RIS");
 }
 
+/// The lock is held while output is parsed: a flood of clears must not give
+/// the same pages back to the system each time.
+#[test]
+fn repeated_scrollback_clears_release_its_pages_once() {
+    for clear in ["\x1b[3J", "\x1bc", "\n\x1b[3J"] {
+        for batched in [false, true] {
+            let feed = |g: &mut Grid, s: &str| if batched { feed_fast(g, s.as_bytes()) } else { feed(g, s) };
+            let mut g = Grid::new(80, 24);
+            let output = "line\r\n".repeat(3000);
+            feed(&mut g, &output);
+            feed(&mut g, &clear.repeat(200));
+            assert_eq!(g.page_releases, 1, "{clear:?}");
+            assert!(g.history <= 1);
+            // As much output again is worth another release.
+            feed(&mut g, &output);
+            feed(&mut g, &clear.repeat(2));
+            assert_eq!(g.page_releases, 2, "{clear:?}");
+            // A resize lays the rows out anew.
+            g.resize(70, 24);
+            feed(&mut g, clear);
+            assert_eq!(g.page_releases, 3, "{clear:?} after a resize");
+        }
+    }
+}
+
+/// A reset leaves no text, so it need not look for links in the scrollback.
+#[test]
+fn a_reset_reads_no_scrollback() {
+    let mut g = Grid::new(80, 24);
+    let link = "\x1b]8;;https://a.test\x1b\\link\x1b]8;;\x1b\\\r\n";
+    feed(&mut g, &link.repeat(3000));
+    let ((), cost) = crate::test_cost::measure(|| feed(&mut g, "\x1bc"));
+    assert!(cost <= 24 * 80, "{cost} cells read");
+    assert_eq!(g.extras.len(), 1);
+    let ((), cost) = crate::test_cost::measure(|| feed(&mut g, &"\x1bc".repeat(100)));
+    assert_eq!(cost, 0, "there is nothing left to look for");
+}
+
 #[test]
 fn clear_screen_and_history_trims_extras() {
     let mut g = Grid::new(20, 5);

@@ -203,6 +203,12 @@ pub struct Grid {
     /// `NO_WITNESS`. Only a hint: a slot counts as used while that cell is live
     /// and still refers to it, so a stale entry just means a scan.
     extras_witness: [u32; 256],
+    /// `lines_pushed` when the unused pages of the ring were last given back:
+    /// only rows pushed since then can hold more of them. 0 after a resize.
+    pages_released_at: usize,
+    /// Times that was done; tests bound it.
+    #[cfg(test)]
+    page_releases: usize,
     /// Times `collect_extras` walked the cells; tests bound it.
     #[cfg(test)]
     extras_full_scans: usize,
@@ -312,6 +318,9 @@ impl Grid {
             extras_dirty: true,
             extras_full: false,
             extras_witness: [links::NO_WITNESS; 256],
+            pages_released_at: 0,
+            #[cfg(test)]
+            page_releases: 0,
             #[cfg(test)]
             extras_full_scans: 0,
             clusters: ClusterTable::default(),
@@ -886,15 +895,7 @@ impl Grid {
                         let top = self.lines_pushed;
                         self.graphics.delete_lines(top..top + rows, self.alt_active);
                     }
-                    3 => {
-                        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
-                        self.history = 0;
-                        self.display_offset = 0;
-                        self.scroll_fraction = 0.0;
-                        self.graphics.prune(self.lines_pushed);
-                        self.release_scrollback_pages();
-                        self.all_dirty = true;
-                    }
+                    3 => self.erase_scrollback(),
                     _ => {}
                 }
             }
@@ -1348,7 +1349,6 @@ impl Grid {
         self.clusters.texts.clear();
         self.clusters.ids.clear();
         self.clear_rows(0, self.rows);
-        self.trim_extras();
         self.apc_state = 0;
         self.apc_buf.clear();
         self.apc_buf.shrink_to_fit();
@@ -1358,6 +1358,7 @@ impl Grid {
         self.dcs_buf.shrink_to_fit();
         self.dcs_start = None;
         // Drop the history length with the pages; releasing them alone leaves blank lines.
+        // The extras no cell uses any more go with it.
         self.clear_history();
     }
 

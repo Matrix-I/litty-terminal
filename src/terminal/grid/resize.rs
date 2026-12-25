@@ -301,6 +301,7 @@ impl Grid {
         self.dirty.fill_ones(rows);
         self.all_dirty = true;
         self.extras_dirty = true;
+        self.pages_released_at = 0;
         if !self.graphics.virtuals.is_empty() {
             self.prune_dead_virtuals();
         }

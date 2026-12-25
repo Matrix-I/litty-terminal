@@ -10,6 +10,10 @@ use super::*;
 /// keeps the cost of re-wrapping the scrollback independent of the width.
 pub const SCROLLBACK_BYTES_DEFAULT: usize = 10_000_000;
 
+/// Rows pushed since the last release that are worth another one, in bytes:
+/// the call costs time for the whole ring, also where nothing was written.
+const RELEASE_MIN_BYTES: usize = 256 * 1024;
+
 /// Upper bound for a configured scrollback, whatever its byte size.
 pub(super) const MAX_SCROLLBACK: usize = 1_000_000;
 
@@ -374,13 +378,37 @@ impl Grid {
         }
     }
 
+    /// ED 3 (`CSI 3 J`): drop the scrollback and keep the screen.
+    pub(super) fn erase_scrollback(&mut self) {
+        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
+        // Without scrollback no image can be in it.
+        if self.history > 0 {
+            self.graphics.prune(self.lines_pushed);
+        }
+        self.history = 0;
+        self.display_offset = 0;
+        self.scroll_fraction = 0.0;
+        self.release_scrollback_pages();
+        self.all_dirty = true;
+    }
+
     /// Release physical OS pages backing scrollback rows outside the visible screen
     /// (`top .. top + rows` in the ring) using `madvise` (`MADV_FREE` on macOS,
     /// `MADV_DONTNEED` on Linux) so clearing scrollback immediately frees dirty RAM
-    /// without reallocating `self.cells`.
+    /// without reallocating `self.cells`. A few rows written since the last time
+    /// are left for the next.
     pub(super) fn release_scrollback_pages(&mut self) {
         if self.cols == 0 || self.cap <= self.rows || self.cells.is_empty() {
             return;
+        }
+        let written = (self.lines_pushed - self.pages_released_at) * self.cols * std::mem::size_of::<Cell>();
+        if written < RELEASE_MIN_BYTES {
+            return;
+        }
+        self.pages_released_at = self.lines_pushed;
+        #[cfg(test)]
+        {
+            self.page_releases += 1;
         }
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {

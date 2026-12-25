@@ -281,6 +281,8 @@ impl Grid {
             // Newest rows first: the cell recorded for each slot is then the one
             // that stays in the scrollback longest.
             for k in (0..active_rows).rev() {
+                #[cfg(test)]
+                crate::test_cost::charge(c);
                 let row_start = (start_row + k) % self.cap * c;
                 for (i, cell) in self.cells[row_start..row_start + c].iter().enumerate() {
                     if ((cell.fg & FG_EXTRA) | (cell.bg & BG_EXTRA)) == 0 {
@@ -341,7 +343,10 @@ impl Grid {
 
     /// Reclaim unused extra slots and shrink trailing empty entries.
     pub(super) fn trim_extras(&mut self) {
-        self.collect_extras();
+        // An empty table needs no scan.
+        if self.extras.len() > 1 {
+            self.collect_extras();
+        }
         while self.extras.len() > 1 && self.extras.last().is_some_and(Option::is_none) {
             self.extras.pop();
         }

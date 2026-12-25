@@ -191,15 +191,7 @@ impl Perform for Grid {
                         let top = self.lines_pushed;
                         self.graphics.delete_lines(top..top + rows, self.alt_active);
                     }
-                    3 => {
-                        self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
-                        self.history = 0;
-                        self.display_offset = 0;
-                        self.scroll_fraction = 0.0;
-                        self.graphics.prune(self.lines_pushed);
-                        self.release_scrollback_pages();
-                        self.all_dirty = true;
-                    }
+                    3 => self.erase_scrollback(),
                     _ => {}
                 }
             }
