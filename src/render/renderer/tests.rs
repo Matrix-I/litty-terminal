@@ -1510,6 +1510,29 @@ mod custom_shader_pixels {
             }
         }
 
+        /// The line through struck text goes on over an emoji, also in the text
+        /// layer of a frame with an image under the text.
+        #[test]
+        fn a_struck_emoji_shows_its_line() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            for under in ["", &unseen(1, 0, 1, 1, -1)] {
+                let mut stage = Stage::new();
+                let panes = stage.full_pane(&format!("\x1b[?25l{under}\x1b[2;1H\x1b[38;2;250;120;10;9m  🔔  \x1b[0m"));
+                let search = SearchBar::new();
+                assert!(render(&mut stage, &panes, &search, &[]));
+                draw_until_settled(&mut stage, &|stage| assert!(render(stage, &panes, &search, &[])));
+                let _ = read_back(&mut stage.renderer, WIDTH, HEIGHT);
+                let frame = stage.draw(&panes, Shown::default());
+                let cw = stage.renderer.cell_size().0 as usize;
+                let (x, y) = stage.renderer.cell_origin_px(1, 0, 0);
+                let y = (y as f32 + stage.renderer.atlas.decoration_offsets().1) as usize;
+                let line = &frame[(y * WIDTH + x as usize) * 4..][..6 * cw * 4];
+                assert_ne!(line[..3], frame[..3], "the line is drawn");
+                let broken: Vec<_> = (0..6 * cw).filter(|x| line[x * 4..][..3] != line[..3]).collect();
+                assert!(broken.is_empty(), "the line breaks at pixels {broken:?}, layered {}", !under.is_empty());
+            }
+        }
+
         /// A rebuild of every row pays for many new glyphs, not for one.
         #[test]
         fn new_glyphs_on_a_full_atlas_rarely_rebuild_every_row() {

@@ -607,7 +607,8 @@ fragment float4 fs_main(
     }
     float2 px = local * u.cell;
     float thickness = max(1.0f, floor(u.cell.y / 14.0f));
-    if ((v.flags & 8u) != 0u && abs(px.y - u.strike_y) <= thickness * 0.5f) {
+    bool struck = (v.flags & 8u) != 0u && abs(px.y - u.strike_y) <= thickness * 0.5f;
+    if (struck) {
         a = 1.0f;
     }
     if (u.layer == 1u) {
@@ -626,7 +627,7 @@ fragment float4 fs_main(
         float3 cell_lin = mix(bg_lin, fg_lin, a);
         cell_color = linear_to_srgb(cell_lin);
     }
-    if (is_color && a > 0.0f) {
+    if (is_color && !struck && a > 0.0f) {
         cell_color = (u.layer == 2u) ? (emoji.rgb / a) : (emoji.rgb + base_bg * (1.0f - a));
     }
 

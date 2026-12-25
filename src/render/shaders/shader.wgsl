@@ -607,7 +607,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     }
     let px = local * u.cell;
     let thickness = max(1.0, floor(u.cell.y / 14.0));
-    if (((v.flags & 8u) != 0u) & (abs(px.y - u.strike_y) <= thickness * 0.5)) {
+    let struck = ((v.flags & 8u) != 0u) & (abs(px.y - u.strike_y) <= thickness * 0.5);
+    if (struck) {
         a = 1.0;
     }
     if (u.layer == 1u) {
@@ -628,7 +629,7 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let cell_lin = mix(bg_lin, fg_lin, a);
         cell_color = linear_to_srgb(cell_lin);
     }
-    if (is_color & (a > 0.0)) {
+    if (is_color & !struck & (a > 0.0)) {
         // Premultiplied over the background; the text layer blends it itself.
         cell_color = select(emoji.rgb + base_bg * (1.0 - a), emoji.rgb / a, u.layer == 2u);
     }
