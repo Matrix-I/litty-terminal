@@ -5471,6 +5471,70 @@ fn linefeeds_over_a_history_of_placeholders_do_not_rescan_it_each_time() {
     }
 }
 
+/// A placeholder whose image is gone costs the scan no more than any cell: the
+/// lock is held for it, on the UI thread at each step of a resize.
+#[test]
+fn a_scan_over_placeholders_of_deleted_images_reads_each_cell_once() {
+    const HISTORY: usize = 200;
+    for live in [1, 1000] {
+        let mut g = placeholder_grid(HISTORY, &[]);
+        g.graphics.insert(0x0A_0000, 1, 1, vec![0; 4]);
+        // Another deleted image in each row.
+        feed(&mut g, &(0..HISTORY + PH_ROWS).map(|i| placeholder_line(1 + i as u32 % 250).replace("\u{10EEEE}", &"\u{10EEEE}".repeat(9))).collect::<String>());
+        let cells = (g.history + g.rows) * g.cols;
+        for pid in 0..live {
+            g.place_virtual(0x0A_0000, 1, 1, 0, pid);
+        }
+        assert_eq!(g.graphics.virtuals.len(), live as usize);
+        let compared = super::images::COLORS_COMPARED.get();
+        let ((), cost) = crate::test_cost::measure(|| g.prune_dead_virtuals());
+        assert!(cost <= cells as u64, "{live} placements: {cost} of {cells} cells read");
+        let compared = super::images::COLORS_COMPARED.get() - compared;
+        assert_eq!(compared, 0, "{live} placements: the palette is searched for each cell");
+        assert!(g.graphics.virtuals.is_empty(), "nothing shows it");
+    }
+}
+
+/// The scan keeps exactly the placements that `placeholder_ids`, which finds
+/// the image to draw, returns for some cell.
+#[test]
+fn a_scan_keeps_the_placements_that_some_placeholder_shows() {
+    let mut r = crate::test_rng::Rng::new(0x5CA_0214);
+    // Ids below 256 are also reached by a palette color; 0x0100_0005 needs its
+    // high byte. 0xCD0000 is the color of index 1 set below, and 9 shares it.
+    const IDS: [u32; 7] = [1, 5, 9, 200, 0x0100_0005, 0xCD_0000, 0x0212_3456];
+    let mut kept = 0;
+    for round in 0..crate::test_rng::rounds(300) {
+        let mut g = Grid::new(10, PH_ROWS);
+        feed(&mut g, "\x1b]4;1;#cd0000;9;#cd0000\x07");
+        for _ in 0..1 + r.below(6) {
+            let id = *r.pick(&IDS);
+            if g.graphics.image(id).is_none() {
+                g.graphics.insert(id, 1, 1, vec![0; 4]);
+            }
+            g.place_virtual(id, 1, 1, 0, r.below(3) as u32);
+        }
+        for i in 0..r.below(12) {
+            let id = *r.pick(&IDS);
+            let msb = char::from_u32(crate::terminal::graphics::PLACEHOLDER_DIACRITICS[(id >> 24) as usize]).unwrap();
+            let color = match id & 0xFF_FFFF {
+                low @ 0..=255 if r.below(2) == 0 => format!("38;5;{low}"),
+                low => format!("38;2;{};{};{}", low >> 16, low >> 8 & 0xFF, low & 0xFF),
+            };
+            let under = ["59", "58;2;0;0;1", "58;2;0;0;2"][r.below(3)];
+            let marks = if id >> 24 == 0 && r.below(2) == 0 { String::new() } else { format!("\u{305}\u{305}{msb}") };
+            feed(&mut g, &format!("\x1b[{color};{under}m\u{10EEEE}{marks}\x1b[0m{}", ["", "\r\n", "\x1b[m\u{10EEEE}"][i % 3]));
+        }
+        let shown: Vec<(u32, u32)> = g.cells.iter().filter(|c| c.codepoint & PH_FLAG != 0).filter_map(|c| g.placeholder_ids(c)).collect();
+        let mut want = g.graphics.virtuals.clone();
+        want.retain(|v| shown.iter().any(|&(id, pid)| id == v.image_id && (pid == v.placement_id || pid == 0 || v.placement_id == 0)));
+        g.prune_dead_virtuals();
+        assert_eq!(g.graphics.virtuals, want, "round {round}, shown {shown:x?}");
+        kept += want.len();
+    }
+    assert!(kept > 0);
+}
+
 #[test]
 fn a_placement_outliving_a_recent_scan_is_released_within_one_history() {
     const HISTORY: usize = 20;
