@@ -643,6 +643,32 @@ fn auto_id_image_pruning() {
     assert!(store.image(id).is_none(), "auto-assigned image must be removed when placements are gone");
 }
 
+/// Images with a number outlive their placements, so only the store's limits
+/// bound a program that never places or deletes them.
+#[test]
+fn numbered_images_are_evicted_at_the_store_limits() {
+    let mut store = Store::default();
+    for n in 1..=3 * MAX_IMAGES {
+        run(&mut store, &format!("Ga=t,f=24,s=1,v=1,I={n};/wAA"));
+        store.prune_dead_auto_ids();
+        assert!(store.images.len() <= MAX_IMAGES);
+    }
+    assert_eq!((store.images.len(), store.order.len(), store.bytes), (MAX_IMAGES, MAX_IMAGES, MAX_IMAGES * 4));
+    let found = |store: &mut Store, n: usize| run(store, &format!("Ga=p,I={n}")).unwrap().ends_with(";OK");
+    assert!(!found(&mut store, 2 * MAX_IMAGES), "the oldest go first");
+    assert!(found(&mut store, 2 * MAX_IMAGES + 1) && found(&mut store, 3 * MAX_IMAGES));
+
+    // And by their size: four of these fill the store.
+    let mut store = Store::default();
+    let cmd = KittyCommand { action: b't', number: 5, ..Default::default() };
+    for _ in 0..6 {
+        let rgba: Arc<[u8]> = vec![0; STORE_LIMIT / 4].into();
+        store.finish_kitty(cmd.clone(), Ok(KittyPixels::Image(2048, 2048, rgba)), false);
+        store.prune_dead_auto_ids();
+    }
+    assert_eq!((store.images.len(), store.bytes), (4, STORE_LIMIT));
+}
+
 #[test]
 fn explicit_high_image_ids_survive_pruning() {
     let mut store = Store::default();

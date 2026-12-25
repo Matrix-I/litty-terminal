@@ -4284,12 +4284,43 @@ fn alt_screen_scrolls_without_removal_do_not_rescan_images() {
 #[test]
 fn next_scroll_frees_an_image_inserted_without_placement() {
     let (mut g, shown) = full_grid_with_image();
-    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,I=1,q=2;/wAA\x1b\\");
+    feed(&mut g, "\x1b_Ga=t,f=24,s=1,v=1,q=2;/wAA\x1b\\");
     // Auto ids count down, and this one was never placed.
     assert!(g.graphics.image(shown - 1).is_some());
     feed(&mut g, "\r\n");
     assert!(g.graphics.image(shown - 1).is_none());
     assert!(g.graphics.image(shown).is_some());
+}
+
+/// A program can name an image by its number (`I=`) as by its id: it stays
+/// until it is deleted, though nothing shows it.
+#[test]
+fn a_numbered_image_stays_until_it_is_deleted() {
+    let send = |g: &mut Grid, cmd: &str| {
+        feed(g, &format!("\x1b_G{cmd}\x1b\\"));
+        String::from_utf8(std::mem::take(&mut g.response)).unwrap()
+    };
+    let id_of = |reply: &str| reply.strip_prefix("\x1b_Gi=").and_then(|r| r.split(',').next()).unwrap().parse::<u32>().unwrap();
+    for lose in ["\r\n", "\x1b[2J", "\x1b[2J\x1b[3J", "\x1b[?1049h\x1b[?1049l"] {
+        let (mut g, shown) = full_grid_with_image();
+        let older = id_of(&send(&mut g, "a=t,f=24,s=1,v=1,I=5;/wAA"));
+        let newer = id_of(&send(&mut g, "a=t,f=24,s=1,v=1,I=5;AP8A"));
+        feed(&mut g, lose);
+        assert_eq!(send(&mut g, "a=p,I=5"), format!("\x1b_Gi={newer},I=5;OK\x1b\\"), "{lose:?}");
+        assert_eq!(send(&mut g, &format!("a=p,i={older}")), format!("\x1b_Gi={older};OK\x1b\\"), "{lose:?}");
+        assert_eq!(g.graphics.placements.iter().filter(|p| p.image_id != shown).count(), 2, "{lose:?}");
+
+        // No longer shown, they can still be placed again.
+        feed(&mut g, "\x1b[2J\r\n");
+        assert!(g.graphics.image(newer).is_some() && g.graphics.image(older).is_some(), "{lose:?}");
+        // Once the newer one is deleted, the number is the older one's.
+        send(&mut g, &format!("a=d,d=I,i={newer}"));
+        assert!(g.graphics.image(newer).is_none());
+        assert_eq!(send(&mut g, "a=p,I=5"), format!("\x1b_Gi={older},I=5;OK\x1b\\"), "{lose:?}");
+
+        feed(&mut g, "\x1bc");
+        assert_eq!(send(&mut g, "a=p,I=5"), "\x1b_Gi=0,I=5;ENOENT:image not found\x1b\\");
+    }
 }
 
 #[test]
