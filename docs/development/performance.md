@@ -110,6 +110,10 @@ limits differ by platform; every other limit is the same on both:
 | 64 KB read | ≤ 1 ms | ≤ 3 ms |
 | 1 MB read | ≤ 5 ms | ≤ 40 ms |
 
+The shell spawn, BiDi, find, history search and split checks also fail when the
+work itself goes wrong (a shell that does not start, a wrong number of
+matches), however fast it was.
+
 Since 2026-12-24 the benchmarks feed output the way the app's reader thread
 does (64 KB reads, parsed in 8 KB pieces under the grid lock), and their lines
 end in `\r\n`, as a PTY delivers them. Before, lines/s and read times measured
