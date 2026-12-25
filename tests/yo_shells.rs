@@ -26,9 +26,12 @@ const QUIET_MS: i32 = 200;
 // A deadline bounds a stalled shell; protocol markers determine completion.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
-/// Reply to a cursor-position query (`ESC [ 6 n`) as a real terminal would.
-const CURSOR_QUERY: &[u8] = b"\x1b[6n";
-const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
+/// The token Litty gives a pane's shell, as the marks below spell it.
+const TOKEN: &str = "t0k";
+/// What a shell asks its terminal, and what Litty replies: the cursor position,
+/// and the device attributes, which fish 4 waits ten seconds for.
+const QUERIES: [(&[u8], &[u8]); 3] =
+    [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62;4;22c"), (b"\x1b[0c", b"\x1b[?62;4;22c")];
 
 /// An interactive shell attached to a fresh PTY, killed and cleaned up on drop.
 struct Session {
@@ -91,6 +94,17 @@ impl Session {
         self.master.as_mut().expect("open PTY master").write_all(data).expect("write to pty");
     }
 
+    /// Replies to the queries that end in `data[scanned..]`; one can span two
+    /// reads. Returns how far the data is looked at.
+    fn reply_to_queries(&mut self, data: &[u8], scanned: usize) -> usize {
+        for end in scanned + 1..=data.len() {
+            if let Some((_, reply)) = QUERIES.iter().find(|(query, _)| data[..end].ends_with(query)) {
+                self.write(reply);
+            }
+        }
+        data.len()
+    }
+
     /// Signal the foreground job as `Pty::resignal_winch` does.
     fn resignal_winch(&self) {
         let master = self.master.as_ref().expect("open PTY master").as_raw_fd();
@@ -121,12 +135,7 @@ impl Session {
             let Ok(n @ 1..) = master.read(&mut buf) else { return };
             assert!(data.len() + n <= MAX_CAPTURE_BYTES, "a shell that does not fall silent");
             data.extend_from_slice(&buf[..n]);
-            while scanned + CURSOR_QUERY.len() <= data.len() {
-                if data[scanned..].starts_with(CURSOR_QUERY) {
-                    self.write(CURSOR_REPLY);
-                }
-                scanned += 1;
-            }
+            scanned = self.reply_to_queries(&data, scanned);
         }
     }
 
@@ -171,12 +180,7 @@ impl Session {
                         "excess output waiting for {description}"
                     );
                     data.extend_from_slice(&buf[..n]);
-                    while scanned + CURSOR_QUERY.len() <= data.len() {
-                        if data[scanned..].starts_with(CURSOR_QUERY) {
-                            self.write(CURSOR_REPLY);
-                        }
-                        scanned += 1;
-                    }
+                    scanned = self.reply_to_queries(&data, scanned);
                 }
             }
         }
@@ -281,12 +285,20 @@ fn strip_ansi(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// How many prompts Litty takes to be ready: an end mark straight behind another
+/// one is at the same place. fish 4 prints its own behind the integration's.
+fn prompts_ready(data: &[u8]) -> usize {
+    let mark = b"\x1b]133;B";
+    let twice = |end: &[u8]| count(data, &[mark, end, mark].concat());
+    count(data, mark) - twice(b"\x07") - twice(b"\x1b\\")
+}
+
 fn text(data: &[u8]) -> String {
     String::from_utf8_lossy(data).into_owned()
 }
 
 fn ai_query_ready(data: &[u8]) -> bool {
-    let marker = b"\x1b]778;yo;";
+    let marker = b"\x1b]778;t0k;yo;";
     let Some(start) = data.windows(marker.len()).position(|w| w == marker) else {
         return false;
     };
@@ -353,7 +365,8 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
 
     let data_dirs = home.join("data");
     let config_home = home.join(".config");
-    let mut extra_env: Vec<(&str, &Path)> = env.to_vec();
+    let mut extra_env: Vec<(&str, &Path)> = vec![("LITTY_PANE_TOKEN", Path::new(TOKEN))];
+    extra_env.extend(env);
     let args: Vec<String> = match shell {
         "zsh" => {
             let script = shell_quote(&root.join("src/shell/litty-integration.zsh"));
@@ -382,8 +395,10 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
         }
         _ => {
             if !rc.is_empty() {
-                // Over the prompt of /etc/profile, which runs first.
-                fs::write(home.join(".bash_profile"), format!("PS1='test> '\n{rc}")).expect("write .bash_profile");
+                // Over the prompt of /etc/profile, which runs first, and without the
+                // hooks of the host: in an array of them, a plain assignment in `rc`
+                // replaces the first one only.
+                fs::write(home.join(".bash_profile"), format!("unset PROMPT_COMMAND PS0\nPS1='test> '\n{rc}")).expect("write .bash_profile");
                 extra_env.push(("LITTY_BASH_INJECT", Path::new("1")));
             }
             vec![
@@ -397,10 +412,9 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
 
     let mut session = Session::spawn(&binary, &args, &home, &extra_env);
     let initial = session.read_until("integration startup and prompt", |data| {
-        (has(data, b"778;init\x07") || has(data, b"778;init;abort-chord\x07") || has(data, b"778;init;direct\x07") || has(data, b"778;init;direct;winch\x07"))
-            && has(data, b"133;B")
+        find(data, b"778;t0k;init").is_some_and(|init| data[init..].contains(&0x07)) && has(data, b"133;B")
     });
-    assert!(has(&initial, b"778;init"), "{shell}: {}", text(&initial));
+    assert!(has(&initial, b"778;t0k;init"), "{shell}: {}", text(&initial));
     Some((session, initial))
 }
 
@@ -409,16 +423,21 @@ fn run(shell: &str) {
 }
 
 fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
-    let Some((mut session, initial)) = launch_with(shell, env, rc) else { return };
+    let Some((session, initial)) = launch_with(shell, env, rc) else { return };
+    run_round(shell, session, &initial);
+}
 
+/// A question, the repaint after its answer, the suggestion with an edit, and a
+/// plain command. `initial` is what the shell printed when it started.
+fn run_round(shell: &str, mut session: Session, initial: &[u8]) {
     let query = "find files > 100MB; echo SHOULD_NOT_EXECUTE";
-    let direct = has(&initial, b"778;init;direct");
+    let direct = has(initial, b"778;t0k;init;direct");
     let output = if direct {
         session.write(format!("yo {query}").as_bytes());
         session.read_until("typed query", |data| has(&strip_ansi(data), query.as_bytes()));
         session.settle();
         // What Litty sends when it takes the line over at Enter.
-        session.write(abort_keys::abort_line(has(&initial, b"778;init;abort-chord")));
+        session.write(abort_keys::abort_line(has(initial, b"778;t0k;init;abort-chord")));
         session.read_until("a new prompt", |data| new_prompt(shell, data));
         session.write(b"echo LITTY_CLEAR_DONE\r");
         let output = session.read_command();
@@ -433,7 +452,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
         // arrived yet, so look at everything up to the end of one more command.
         let everything = [output.as_slice(), &after, &session.read_past_barrier()].concat();
         assert!(!has(&everything, b"SHOULD_NOT_EXECUTE\r\n"), "{shell}: typed line was run: {}", text(&everything));
-        let marker: &[u8] = b"\x1b]778;yo;";
+        let marker: &[u8] = b"\x1b]778;t0k;yo;";
         let start = output
             .windows(marker.len())
             .position(|window| window == marker)
@@ -444,7 +463,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
         assert_eq!(text(&decoded).trim(), query, "{shell}: {}", text(&output));
         // A second prompt-ready mark makes Litty draw `Thinking...` on a prompt the
         // shell is about to replace, leaving duplicate prompts on screen.
-        assert_eq!(count(rest, b"133;B"), 1, "{shell}: {}", text(&output));
+        assert_eq!(prompts_ready(rest), 1, "{shell}: {}", text(&output));
         if shell == "zsh" {
             // The empty prompt zsh redraws for the abandoned `yo` line is erased
             // (one row for this test's single-line prompt) before the real one.
@@ -462,7 +481,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     // Ask for a new prompt the way Litty does once the AI has answered: the
     // private chord, or SIGWINCH for a shell that asks for it. Either must
     // emit prompt-ready and run nothing.
-    if has(&initial, b"778;init;direct;winch") {
+    if has(initial, b"778;t0k;init;direct;winch") {
         session.resignal_winch();
     } else {
         session.write(b"\x1b[24;8~");
@@ -471,7 +490,7 @@ fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
     assert_clean_repaint(shell, &repaint);
 
     // Prefill alone cannot execute. An explicit Enter executes after edits.
-    if has(&initial, b"?2004h") {
+    if has(initial, b"?2004h") {
         session.write(b"\x1b[200~printf AI_TEST\x1b[201~");
     } else {
         session.write(b"printf AI_TEST");
@@ -495,6 +514,419 @@ fn a_startup_file_keeps_the_test_prompt_bash() {
     let plain = strip_ansi(&initial);
     let prompt = plain.rsplit(|&byte| byte == b'\n').next().unwrap_or(&plain);
     assert_eq!(text(prompt).trim_start_matches('\r'), "test> ");
+}
+
+/// The prompt after a finished command has both marks, once each and around
+/// the prompt's text, and no hook failed.
+fn assert_marked_prompt(output: &[u8], what: &str) {
+    let done = find(output, b"133;D").expect("command end mark");
+    let prompt = &output[done..];
+    assert_eq!((count(prompt, b"133;A"), count(prompt, b"133;B")), (1, 1), "{what}: {}", text(output));
+    let shown = strip_ansi(&prompt[find(prompt, b"133;A").expect("start mark")..find(prompt, b"133;B").expect("end mark")]);
+    assert!(has(&shown, b"test> "), "{what}: marks not around the prompt: {}", text(output));
+    assert!(!has(output, b"syntax error") && !has(output, b"command not found"), "{what}: {}", text(output));
+}
+
+/// Hooks in `PROMPT_COMMAND`, a string or an array, that build the prompt anew
+/// each time, leave it alone, or add to its end; also with a `;`, a comment or
+/// a line break at the end.
+#[test]
+fn prompt_command_hooks_keep_the_marks_bash() {
+    for hooks in [
+        r#"PROMPT_COMMAND='PS1="test> "'"#,
+        r#"PROMPT_COMMAND='PS1="test> ";'"#,
+        r#"PROMPT_COMMAND='PS1="test> " ; # git prompt'"#,
+        "PROMPT_COMMAND='PS1=\"test> \"\n'",
+        "PROMPT_COMMAND='true; '",
+        r#"PROMPT_COMMAND=('PS1="test> ";')"#,
+        r#"PROMPT_COMMAND='[[ $PS1 == *"+ " ]] || PS1="$PS1+ "'"#,
+        r#"PROMPT_COMMAND='[[ $PS1 == "(venv) "* ]] || PS1="(venv) $PS1"'"#,
+    ] {
+        let Some((mut session, initial)) = launch_with("bash", &[], &format!("{hooks}\n")) else { return };
+        assert!(!has(&initial, b"syntax error"), "{hooks}: {}", text(&initial));
+        for _ in 0..3 {
+            session.write(b"true\n");
+            assert_marked_prompt(&session.read_command(), hooks);
+        }
+        session.write(b"echo LEN=${#PS1}\n");
+        let first = text(&strip_ansi(command_span(&session.read_command())));
+        session.write(b"echo LEN=${#PS1}\n");
+        let second = text(&strip_ansi(command_span(&session.read_command())));
+        assert_eq!(first, second, "{hooks}: the marks pile up");
+    }
+}
+
+/// Where an unset variable is an error, set in a startup file or typed at the
+/// prompt: nothing of the integration fails, with the variables that it reads
+/// gone too, and the user's setting stays.
+fn run_with_unset_an_error(shell: &str, startup: &[&str], option: &str) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    let complains = |data: &[u8]| ["unbound variable", "parameter not set"].iter().any(|error| has(data, error.as_bytes()));
+    let check = |mut session: Session, initial: &[u8], what: &str| {
+        assert!(!complains(initial), "{shell} {what:?}: {}", text(initial));
+        session.write(b"echo \"FLAGS=[$-]\"\n");
+        let output = session.read_command();
+        let shown = text(&strip_ansi(command_span(&output)));
+        let flags = shown.rsplit("FLAGS=[").next().and_then(|rest| rest.split(']').next()).unwrap_or_default();
+        assert!(flags.contains('u') && !complains(&output), "{shell} {what:?}: {}", text(&output));
+        assert!(has(&output, b"133;D;0") && has(&output, b"778;t0k;prompt\x07") && has(&output, b"133;A"), "{shell} {what:?}: {}", text(&output));
+        // An empty line, which the Enter binding looks at too.
+        session.write(b"\r");
+        let output = session.read_until("the prompt after an empty line", |data| {
+            find(data, b"778;t0k;prompt\x07").is_some_and(|announced| has(&data[announced..], b"133;B"))
+        });
+        assert!(!complains(&output), "{shell} {what:?}: {}", text(&output));
+        run_round(shell, session, initial);
+    };
+    for env in [&[][..], &features] {
+        for rc in startup {
+            let Some((session, initial)) = launch_with(shell, env, rc) else { return };
+            check(session, &initial, rc);
+        }
+        let Some((mut session, initial)) = launch_with(shell, env, "") else { return };
+        session.write(format!("{option}\n").as_bytes());
+        let output = session.read_command();
+        assert!(!complains(&output), "{shell}: {}", text(&output));
+        check(session, &initial, "typed");
+    }
+}
+
+#[test]
+fn unset_variables_are_an_error_bash() {
+    let startup = [
+        "set -u\n",
+        "set -u\nPROMPT_COMMAND='true'\n",
+        "set -u\nPROMPT_COMMAND=()\n",
+        "set -u\nunset HOSTNAME HOME PS0 PROMPT_COMMAND\n",
+    ];
+    run_with_unset_an_error("bash", &startup, "set -u");
+}
+
+#[test]
+fn unset_variables_are_an_error_zsh() {
+    // The script loads before these lines, so load it once more after them.
+    let script = shell_quote(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell/litty-integration.zsh"));
+    let again = format!("setopt no_unset\nunset _litty_loaded LITTY_SHELL_INTEGRATION_FEATURES\nsource {script}\n");
+    run_with_unset_an_error("zsh", &["setopt no_unset\n", &again], "setopt no_unset");
+}
+
+/// A command is marked as started once, also after the user has replaced what
+/// Litty's mark is printed from, and the user's own part is kept.
+fn run_start_mark(shell: &str, changes: &[&str]) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    for env in [&[][..], &features] {
+        for change in changes {
+            let Some((mut session, _)) = launch(shell, env) else { return };
+            session.write(format!("{change}\n").as_bytes());
+            session.read_command();
+            for _ in 0..2 {
+                session.write(b"echo STARTED\n");
+                let output = session.read_until("the next prompt", |data| {
+                    find(data, b"133;D;0").is_some_and(|done| has(&data[done..], b"133;B"))
+                });
+                assert_eq!(count(&output, b"\x1b]133;C"), 1, "{shell}: {change}: {}", text(&output));
+                assert!(!change.contains("OWN") || has(&output, b"OWN-START"), "{shell}: {change}: {}", text(&output));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replaced_start_hook_keeps_the_start_mark_bash() {
+    let Some(bash) = which("bash") else { return };
+    let changes: &[&str] = if has_ps0(&bash) { &["PS0=", "unset PS0", "PS0='OWN-START;'", "PS0=\"OWN-START;$PS0\"", "PS0+='OWN-START;'"] } else { &["PS0="] };
+    run_start_mark("bash", changes);
+}
+
+fn has_ps0(bash: &Path) -> bool {
+    let test = "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))";
+    Command::new(bash).args(["-c", test]).status().is_ok_and(|status| status.success())
+}
+
+#[test]
+fn a_replaced_start_hook_keeps_the_start_mark_zsh() {
+    let changes = [
+        "preexec_functions=()", "unset preexec_functions", "add-zsh-hook -d preexec _litty_preexec",
+        "own() { print -n 'OWN-START;' }; preexec_functions=(own)", "own() { print -n 'OWN-START;' }; preexec_functions+=(own)",
+    ];
+    run_start_mark("zsh", &changes);
+    // Options and variables that change how an array is read or joined.
+    let changes = [
+        "setopt ksh_arrays; preexec_functions=()", "setopt no_unset; unset preexec_functions",
+        "IFS=:; own() { print -n 'OWN-START;' }; preexec_functions=(own _litty_preexec own)",
+    ];
+    run_start_mark("zsh", &changes);
+}
+
+/// Bash with `rc` in the startup file: every command is marked as started once
+/// (not where `marked` says so), nothing starts between the announcement and the
+/// end of a prompt, and `expected` is printed for each command from the second on:
+/// what the first prompt installs is complete at the next one.
+fn run_debug_trap(rc: &str, marked: bool, expected: Option<&str>) {
+    let features = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("title,cursor"))];
+    for env in [&[][..], &features] {
+        let Some((mut session, initial)) = launch_with("bash", env, rc) else { return };
+        let mut prompt = initial;
+        for number in 0..5 {
+            let announced = find(&prompt, b"778;t0k;prompt\x07").unwrap_or_else(|| panic!("{rc}: {number}: {}", text(&prompt)));
+            assert!(!has(&prompt[announced..], b"\x1b]133;C"), "{rc}: {number}: {}", text(&prompt));
+            // An empty line starts nothing, and leaves the hook waiting.
+            session.write(if number == 2 { b"\n" } else { b"echo RUN\n" });
+            prompt = session.read_until("the next prompt", |data| {
+                find(data, b"778;t0k;prompt\x07").is_some_and(|announced| has(&data[announced..], b"\x1b]133;B"))
+            });
+            if number != 2 {
+                let started = count(&prompt, b"\x1b]133;C");
+                assert_eq!(started, usize::from(marked), "{rc}: {number}: {}", text(&prompt));
+                assert!(number == 0 || expected.is_none_or(|expected| has(&prompt, expected.as_bytes())), "{rc}: {number}: {}", text(&prompt));
+            }
+        }
+    }
+}
+
+/// A tool that takes the DEBUG trap over at the first prompt, and whose last
+/// prompt hook means that the next command is the user's.
+#[test]
+fn a_debug_trap_installed_at_the_first_prompt_works_bash() {
+    let old = which("bash").is_some_and(|bash| !has_ps0(&bash));
+    // `$1` runs for every command, with what the tool found in the trap.
+    let tool = |before: &str| format!(
+        "own_ready=\n\
+         own_trap() {{\n{before}\n[ -n \"$own_ready\" ] || return 0\nown_ready=\n\
+         case $'\\n'\"$PROMPT_COMMAND\"$'\\n' in *$'\\n'\"$BASH_COMMAND\"$'\\n'*) return 0;; esac\n\
+         printf 'OWN[%s]' \"$BASH_COMMAND\"\n}}\n\
+         own_last() {{ own_ready=1; }}\n\
+         own_install() {{ PROMPT_COMMAND=\"${{PROMPT_COMMAND/$own_string/:}}\"$'\\n'own_last; }}\n\
+         own_string=$'trap own_trap DEBUG\\nown_install'\n\
+         PROMPT_COMMAND=$own_string\n"
+    );
+    run_debug_trap(&tool(""), !old, Some("OWN[echo RUN]"));
+    // It calls the trap that it found: in newer Bash there was none.
+    run_debug_trap(&tool("if type _litty_debug >/dev/null 2>&1; then _litty_debug; fi"), true, Some("OWN[echo RUN]"));
+}
+
+/// Functions, command substitutions and subshells fire the trap too.
+#[test]
+fn an_inherited_debug_trap_marks_only_the_users_commands_bash() {
+    for option in ["set -T", "shopt -s extdebug"] {
+        for more in ["", "PS1='$(true)test> '\n", "hook() { true; }; PROMPT_COMMAND=hook\n"] {
+            run_debug_trap(&format!("{option}\n{more}"), true, None);
+        }
+    }
+}
+
+/// The user's hooks see the status of the command, and all of them run.
+#[test]
+fn prompt_command_hooks_see_the_status_bash() {
+    let rc = "PROMPT_COMMAND='printf \"HOOK=%s;\" $?;'\n";
+    let Some((mut session, _)) = launch_with("bash", &[], rc) else { return };
+    session.write(b"sh -c 'exit 7'\n");
+    let output = session.read_command();
+    assert!(has(&output, b"HOOK=7;") && has(&output, b"133;D;7\x07"), "{}", text(&output));
+    session.write(b"echo STATUS=$?\n");
+    let output = session.read_command();
+    assert!(has(command_span(&output), b"STATUS=7"), "{}", text(&output));
+}
+
+/// Whether the shell sees `yo` as a question or as an unknown command.
+fn run_without_token(shell: &str) {
+    let Some(binary) = which(shell) else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stub = StubYo::new(&format!("{shell}-no-token"));
+    let path = stub.path_with_stub_first();
+    let env = [("PATH", path.as_path())];
+    let home = std::env::temp_dir().join(format!("litty-yo-no-token-{shell}-{}", std::process::id()));
+    fs::create_dir_all(&home).expect("create home");
+    let args: Vec<String> = if shell == "zsh" {
+        let script = shell_quote(&root.join("src/shell/litty-integration.zsh"));
+        fs::write(home.join(".zshrc"), format!("PROMPT='test> '\nsource {script}\n")).expect("write .zshrc");
+        vec!["-i".into()]
+    } else {
+        vec!["--noprofile".into(), "--rcfile".into(), root.join("src/shell/litty.bash").to_string_lossy().into_owned(), "-i".into()]
+    };
+    let mut session = Session::spawn(&binary, &args, &home, &env);
+    let initial = session.read_until("first prompt", |data| has(data, b"133;B"));
+    session.write(b"yo hi\r");
+    let output = [initial, session.read_command()].concat();
+    assert!(!has(&output, b"\x1b]778;"), "{shell}: {}", text(&output));
+    assert!(has(&output, b"STUB_YO_RECEIVED hi"), "{shell}: {}", text(&output));
+}
+
+/// A shell that Litty did not start, with the script loaded by hand: prompt
+/// marks as ever, and `yo` is an ordinary command.
+#[test]
+fn without_a_token_only_the_assistant_is_off() {
+    run_without_token("zsh");
+    run_without_token("bash");
+}
+
+/// Programs the shell starts, shells among them, do not get the token, and it
+/// is not on screen where the prompt variable or the variables are listed.
+fn run_token_stays_in_the_shell(shell: &str, nested: &str, listing: &str) {
+    // Exported on purpose, as some startup files do.
+    let Some((mut session, _)) = launch_with(shell, &[], "export PS1\n") else { return };
+    for command in ["env | cat -v", nested, "history | cat -v", listing] {
+        session.write(format!("{command}\n").as_bytes());
+        let output = session.read_command();
+        let printed = command_span(&output);
+        assert!(has(printed, b"PS1") || !command.starts_with("env"), "{shell}: {}", text(&output));
+        assert!(!has(&strip_ansi(printed), TOKEN.as_bytes()), "{shell}: {command}: {}", text(&output));
+    }
+    // The shell itself still has it, for each prompt.
+    session.write(b"true\n");
+    let output = session.read_command();
+    assert!(has(&output, b"778;t0k;prompt\x07"), "{shell}: {}", text(&output));
+}
+
+#[test]
+fn the_token_stays_in_the_shell_zsh() {
+    run_token_stays_in_the_shell("zsh", "zsh -f -i -c 'print -rP -- \"$PS1\" | cat -v; typeset | cat -v'", "typeset -p PS1 | cat -v; typeset | cat -v; set | cat -v");
+}
+
+#[test]
+fn the_token_stays_in_the_shell_bash() {
+    run_token_stays_in_the_shell("bash", "bash --norc -i -c 'set; echo \"$PS1\"' | cat -v", "declare -p PS1 | cat -v");
+}
+
+/// A program that any of the shells starts finds no token in its environment.
+#[test]
+fn programs_do_not_inherit_the_token() {
+    for shell in ["zsh", "bash", "fish", "nu"] {
+        let Some((mut session, initial)) = launch(shell, &[]) else { continue };
+        assert!(has(&initial, b"778;t0k;prompt\x07"), "{shell}: {}", text(&initial));
+        session.write(b"sh -c 'echo T=[$LITTY_PANE_TOKEN]'\r");
+        let output = session.read_command();
+        assert!(has(&strip_ansi(command_span(&output)), b"T=[]"), "{shell}: {}", text(&output));
+    }
+}
+
+/// As Litty starts zsh: its `.zshenv` takes the token away before the user's own
+/// startup files run.
+#[test]
+fn startup_files_do_not_see_the_token_zsh() {
+    let Some(zsh) = which("zsh") else { return };
+    let home = StubYo::new("zshenv");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell");
+    let ours = home.0.join("litty/zsh");
+    fs::create_dir_all(&ours).expect("create script dir");
+    fs::copy(scripts.join("zshenv"), ours.join(".zshenv")).expect("copy zshenv");
+    fs::copy(scripts.join("litty-integration.zsh"), ours.join("litty-integration.zsh")).expect("copy script");
+    fs::write(home.0.join(".zshenv"), "setopt all_export\nsh -c 'echo ENV=[$LITTY_PANE_TOKEN]'\n").expect("write .zshenv");
+    fs::write(home.0.join(".zshrc"), "PROMPT='test> '\n").expect("write .zshrc");
+    let dir = home.0.join("litty");
+    let env = [
+        ("ZDOTDIR", ours.as_path()), ("LITTY_ZDOTDIR", home.0.as_path()),
+        ("LITTY_SHELL_INTEGRATION_DIR", dir.as_path()), ("LITTY_PANE_TOKEN", Path::new(TOKEN)),
+    ];
+    let mut session = Session::spawn(&zsh, &["-i".into()], &home.0, &env);
+    let initial = session.read_until("first prompt", |data| has(data, b"778;t0k;prompt\x07") && has(data, b"133;B"));
+    assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init\x07"), "{}", text(&initial));
+    session.write(b"env | grep -c t0k\n");
+    let output = session.read_command();
+    assert!(has(&strip_ansi(command_span(&output)), b"0\r\n"), "{}", text(&output));
+}
+
+/// Loading the startup files again keeps the token and the marks.
+#[test]
+fn a_script_loaded_twice_keeps_the_token() {
+    for (shell, script) in [("zsh", "litty-integration.zsh"), ("bash", "litty.bash")] {
+        let Some((mut session, _)) = launch(shell, &[]) else { continue };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell").join(script);
+        session.write(format!("source {}\n", shell_quote(&script)).as_bytes());
+        session.read_command();
+        session.write(b"true\n");
+        let output = session.read_command();
+        assert_eq!((count(&output, b"778;t0k;prompt\x07"), count(&output, b"133;B")), (1, 1), "{shell}: {}", text(&output));
+        session.write(b"yo hi\r");
+        if shell == "zsh" {
+            session.read_ai_query();
+        }
+    }
+}
+
+/// Prompts without expansion are announced too.
+#[test]
+fn a_prompt_without_expansion_is_announced_bash() {
+    let Some((mut session, _)) = launch_with("bash", &[], "shopt -u promptvars\n") else { return };
+    session.write(b"true\n");
+    let output = session.read_command();
+    assert!(has(&output, b"778;t0k;prompt\x07") && has(&output, b"133;B\x07"), "{}", text(&output));
+}
+
+/// The same from the start of the script on, and for the question itself.
+#[test]
+fn a_trace_from_the_start_does_not_show_the_token() {
+    for (shell, script) in [("zsh", "litty-integration.zsh"), ("bash", "litty.bash")] {
+        let script = shell_quote(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell").join(script));
+        // Loaded a second time in zsh, where the script comes before these lines.
+        let again = format!("export LITTY_PANE_TOKEN={TOKEN}\nunset _litty_loaded\nset -x\nsource {script}\n");
+        let rc = if shell == "zsh" { again.as_str() } else { "set -x\n" };
+        for typed in [false, true] {
+            let Some((mut session, initial)) = launch_with(shell, &[], if typed { "" } else { rc }) else { continue };
+            let mut output = initial;
+            let next_prompt = |data: &[u8]| {
+                find(data, b"\x1b]133;D").is_some_and(|done| has(&data[done..], b"\x1b]133;B"))
+            };
+            session.write(b"set -x\n");
+            output.extend(session.read_until("a traced prompt", next_prompt));
+            // Not each shell reports a status for a question.
+            session.write(b"yo hello\r");
+            // Bash before 4 leaves the question to Litty.
+            let direct = has(&output, b"\x1b]778;t0k;init;direct");
+            let asked: &[u8] = if direct { b"Litty did not take" } else { b"\x1b]778;t0k;yo;" };
+            output.extend(session.read_until("the question and a prompt", |data| {
+                find(data, asked).is_some_and(|asked| has(&data[asked..], b"\x1b]778;t0k;prompt\x07"))
+            }));
+            session.write(b"echo \"FLAGS=[$-]\"\n");
+            output.extend(session.read_until("a traced prompt", next_prompt));
+            assert!(has(&output, b"\x1b]778;t0k;init"), "{shell}: {}", text(&output));
+            let shown = strip_ansi(&output);
+            assert!(!has(&shown, TOKEN.as_bytes()), "{shell} {typed}: {}", text(&shown));
+            let shown = text(&shown);
+            let mut flags = shown.split("FLAGS=[").skip(1).filter_map(|rest| rest.split(']').next());
+            assert!(flags.any(|flags| !flags.contains('$') && flags.contains('x')), "{shell}: the trace goes on: {shown}");
+        }
+    }
+}
+
+/// `set -x` prints each command that a prompt hook runs, but not the token.
+#[test]
+fn a_trace_does_not_show_the_token() {
+    for shell in ["zsh", "bash"] {
+        let Some((mut session, _)) = launch(shell, &[]) else { continue };
+        // The trace names the marks too, but without the escape character.
+        let next_prompt = |data: &[u8]| {
+            find(data, b"\x1b]133;D").is_some_and(|done| has(&data[done..], b"\x1b]133;B"))
+        };
+        session.write(b"set -x\n");
+        session.read_until("a traced prompt", next_prompt);
+        session.write(b"true\n");
+        let output = session.read_until("a traced prompt", next_prompt);
+        assert!(has(&output, b"778;t0k;prompt\x07"), "{shell}: {}", text(&output));
+        assert!(has(&output, b"+") && !has(&strip_ansi(&output), TOKEN.as_bytes()), "{shell}: {}", text(&output));
+        session.write(b"echo FLAGS=$-\n");
+        let output = session.read_until("a traced prompt", next_prompt);
+        let shown = text(&strip_ansi(&output));
+        let flags = shown.split("FLAGS=").skip(1).filter_map(|rest| rest.lines().next()).find(|flags| !flags.starts_with('$')).unwrap_or_default();
+        assert!(flags.contains('x'), "{shell}: the trace goes on: {shown}");
+    }
+}
+
+/// Old Bash with a DEBUG trap of the user's: no mark says that a command starts,
+/// so its output could not be told from the prompt.
+#[test]
+fn a_foreign_debug_trap_turns_the_assistant_off_in_old_bash() {
+    let rc = "trap 'true' DEBUG\nprintf 'OLD=%s;' $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404 ))\n";
+    let home = StubYo::new("debug-trap");
+    fs::write(home.0.join(".bash_profile"), format!("PS1='test> '\n{rc}")).expect("write .bash_profile");
+    let Some(bash) = which("bash") else { return };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell/litty.bash").to_string_lossy().into_owned();
+    let env = [("LITTY_BASH_INJECT", Path::new("1")), ("LITTY_PANE_TOKEN", Path::new(TOKEN))];
+    let mut session = Session::spawn(&bash, &["--noprofile".into(), "--rcfile".into(), script, "-i".into()], &home.0, &env);
+    let initial = session.read_until("first prompt", |data| has(data, b"133;B"));
+    if has(&initial, b"OLD=1;") {
+        assert!(!has(&initial, b"\x1b]778;") && !has(&initial, b"t0k"), "{}", text(&initial));
+    }
 }
 
 #[test]
@@ -580,7 +1012,7 @@ fn leave_insert_mode(shell: &str, session: &mut Session) {
 fn run_vi_command_mode(shell: &str, rc: &str) {
     let Some((session, initial)) = launch_with(shell, &[], rc) else { return };
     // Bash before 4 leaves the interception to Litty.
-    check_vi_command_mode(shell, session, !has(&initial, b"778;init;direct"));
+    check_vi_command_mode(shell, session, !has(&initial, b"778;t0k;init;direct"));
 }
 
 fn check_vi_command_mode(shell: &str, mut session: Session, hooked: bool) {
@@ -641,9 +1073,9 @@ fn run_suggestion_in_command_mode(shell: &str, rc: &str) -> Option<Vec<u8>> {
     session.write(b"\x1b[24;8~");
     let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
     assert_clean_repaint(shell, &repaint);
-    // Bash before 4 has no bracketed paste.
+    // As Litty types it: only a shell that asks for bracketed paste gets one.
     let command = "printf 'SUG[%s]\\n' vim mv";
-    if has(&initial, b"778;init;direct") {
+    if !has(&initial, b"\x1b[?2004h") {
         session.write(format!("\x05\x15{command} too\r").as_bytes());
     } else {
         session.write(format!("\x05\x15\x1b[200~{command}\x1b[201~ too\r").as_bytes());
@@ -738,7 +1170,7 @@ fn abort_a_typed_line(shell: &str, rc: &str, command_mode: bool) {
     }
     // Litty sends its keys at an Enter typed after the line has been drawn.
     session.settle();
-    session.write(abort_keys::abort_line(has(&initial, b"778;init;abort-chord")));
+    session.write(abort_keys::abort_line(has(&initial, b"778;t0k;init;abort-chord")));
     let aborted = session.read_until("a new prompt", |data| new_prompt(shell, data));
     assert!(!has(&aborted, b"133;C"), "{shell}: the line was submitted: {}", text(&aborted));
     // The next line starts empty, ready for text.
@@ -746,6 +1178,21 @@ fn abort_a_typed_line(shell: &str, rc: &str, command_mode: bool) {
     let next = session.read_command();
     assert!(has(command_span(&next), b"LITTY_NEXT"), "{shell}: {}", text(&next));
     assert!(!session.home.join("RAN_ANYWAY").exists(), "{shell}: the query ran");
+}
+
+/// Where Litty takes the line over itself, the `yo` function runs only for a line
+/// that it did not take: the user is told, and nothing is sent.
+#[test]
+fn a_question_that_litty_did_not_take_is_told_bash() {
+    for (trigger, line) in [("yo", "yo why"), ("ai", "ai why")] {
+        let Some((mut session, initial)) = launch("bash", &[("LITTY_AI_TRIGGER", Path::new(trigger))]) else { return };
+        session.write(format!("{line}\n").as_bytes());
+        let output = session.read_command();
+        let direct = has(&initial, b"778;t0k;init;direct");
+        let told = format!("{trigger}: Litty did not take this question. Press Ctrl+C, then ask again.");
+        assert_eq!(has(&output, told.as_bytes()), direct, "{}", text(&output));
+        assert_eq!(has(&output, b"778;t0k;yo;"), !direct, "{}", text(&output));
+    }
 }
 
 /// `abort_a_typed_line` with emacs keys, vi insert mode and vi command mode.
@@ -815,13 +1262,13 @@ fn run_without_yo_trigger(shell: &str, trigger: &str) {
     session.write(b"yo generator\r");
     let output = session.read_command();
     assert!(has(&output, b"STUB_YO_RECEIVED generator"), "{shell}/{trigger:?}: {}", text(&output));
-    assert!(!has(&output, b"778;yo;"), "{shell}/{trigger:?}: {}", text(&output));
+    assert!(!has(&output, b"778;t0k;yo;"), "{shell}/{trigger:?}: {}", text(&output));
 
     // Shells that edit the line themselves also honour the renamed word.
-    if !trigger.is_empty() && !has(&initial, b"778;init;direct") {
+    if !trigger.is_empty() && !has(&initial, b"778;t0k;init;direct") {
         session.write(format!("{trigger} list files\r").as_bytes());
         let (output, _) = session.read_ai_query();
-        let marker: &[u8] = b"\x1b]778;yo;";
+        let marker: &[u8] = b"\x1b]778;t0k;yo;";
         let start = output
             .windows(marker.len())
             .position(|window| window == marker)
@@ -877,7 +1324,7 @@ fn ai_capture_includes_a_late_duplicate_prompt() {
     let home = StubYo::new("capture");
     // The second prompt is withheld until the harness sends its barrier.
     // This forces it into a later read without sleeps or scheduler assumptions.
-    let script = "stty -echo; printf '\\033]778;yo;eA==\\007\\033]133;B\\007'; read -r barrier; printf '\\033]133;B\\007\\033]133;C\\007\\033]133;D;0\\007\\033]133;B\\007'";
+    let script = "stty -echo; printf '\\033]778;t0k;yo;eA==\\007\\033]133;B\\007'; read -r barrier; printf '\\033]133;B\\007\\033]133;C\\007\\033]133;D;0\\007\\033]133;B\\007'";
     let mut session = Session::spawn(Path::new("/bin/sh"), &["-c".into(), script.into()], &home.0, &[]);
     let (output, _) = session.read_ai_query();
     assert_eq!(count(&output, b"133;B"), 2, "{}", text(&output));
@@ -983,8 +1430,21 @@ fn accept_hook_status_is_zero_without_title() {
     assert!(has(&output, b"hook-status=0\r"), "non-zero hook status: {}", text(&output));
 }
 
+/// The path of an OSC 7 report, as Litty decodes it.
+fn percent_decode(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some((&byte, after)) = rest.split_first() {
+        let hex = after.get(..2).filter(|_| byte == b'%').and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        out.push(hex.unwrap_or(byte));
+        rest = if hex.is_some() { &after[2..] } else { after };
+    }
+    out
+}
+
 /// The OSC 7 report must encode what the terminal would otherwise decode or
-/// split (`%`, `;`, space) and leave every other byte alone.
+/// split (`%`, `;`, space). Which other bytes are encoded is the shell's choice:
+/// fish 4 sends a report of its own after Litty's.
 fn run_directory_report(shell: &str) {
     let Some((mut session, _)) = launch(shell, &[]) else { return };
     fs::create_dir(session.home.join("a%41 %;b &c \u{e9}")).expect("create directory");
@@ -997,9 +1457,10 @@ fn run_directory_report(shell: &str) {
         .windows(marker.len())
         .rposition(|window| window == marker)
         .unwrap_or_else(|| panic!("{shell}: {}", text(&output)));
-    let report = output[start + marker.len()..].split(|&byte| byte == 0x07).next().unwrap_or_default();
-    let expected = "/a%2541%20%25%3Bb%20&c%20\u{e9}";
-    assert!(report.ends_with(expected.as_bytes()), "{shell}: {}", text(report));
+    let report = output[start + marker.len()..].split(|&byte| byte == 0x07 || byte == 0x1b).next().unwrap_or_default();
+    assert!(!report.contains(&b';') && !report.contains(&b' '), "{shell}: {}", text(report));
+    let path = percent_decode(report);
+    assert!(path.ends_with("/a%41 %;b &c \u{e9}".as_bytes()), "{shell}: {}", text(report));
 }
 
 #[test]

@@ -308,9 +308,10 @@ impl Config {
         }
     }
 
-    /// Shell integration settings for a new pane, including the AI trigger word.
+    /// Shell integration settings for a new pane, including the AI trigger word;
+    /// the pane's token is for whoever opens it to add.
     pub fn shell_setup(&self) -> crate::terminal::shell_integration::ShellSetup {
-        (self.shell_integration, self.shell_integration_features, self.ai.trigger().to_owned())
+        (self.shell_integration, self.shell_integration_features, self.ai.trigger().to_owned(), String::new())
     }
 
     /// Load the config file. A missing file yields defaults; malformed lines

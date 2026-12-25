@@ -1,7 +1,7 @@
 //! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key -> bytes lives in `crate::keymap`.
 
 use super::actions::run_action;
-use super::ai_bridge::{ai_display, handle_ai_requests};
+use super::ai_bridge::{REPORT_WAIT, ai_display, handle_ai_requests};
 use super::search_ui::{HistoryKey, handle_history_search_key};
 use super::search_ui::handle_search_key;
 use super::search_ui::paste_into_history;
@@ -269,6 +269,7 @@ pub(super) fn handle_key(
             ai.cancel = Arc::new(AtomicBool::new(false));
             ai.busy = true;
             ai.prompt_epoch = epoch;
+            ai.wait_until = (!direct).then(|| std::time::Instant::now() + REPORT_WAIT);
             if direct {
                 // Throw the line away, never submit it: no key clears it in
                 // every editor mode, and an Enter would then run the query. The
@@ -317,10 +318,7 @@ pub(super) fn handle_key(
                 }
             }
             Key::Named(NamedKey::Enter) => {
-                let cmd = if g.alt_active { String::new() } else { g.current_prompt_input() };
-                if !cmd.is_empty() {
-                    s.history_search.add_session_command(&cmd);
-                }
+                g.note_entered_line();
                 None
             }
             _ => None,
@@ -329,9 +327,7 @@ pub(super) fn handle_key(
         (app_cursor, kitty_flags, modify_other_keys, ctrl_u_bytes)
     };
 
-    // Unbound Cmd/Super combinations only reach applications that speak the Kitty
-    // protocol (which can encode Super); a shell would just see the bare key.
-    if m.sup && !is_modifier && kitty_flags == 0 {
+    if !is_modifier && drops_super_chord(m, kitty_flags) {
         consume_key(s, ev);
         return;
     }
@@ -396,12 +392,13 @@ pub(super) fn litty_drops_line(shell_direct: bool, line: &str, query: &str) -> b
 pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
-    let query = (g.prompt_ready() && g.ai.available)
+    let query = (g.shell_prompt_ready() && g.ai.available)
         .then(|| ai::query(&input, trigger))
         .flatten();
     let intercept = query.map(|query| {
         let direct = litty_drops_line(g.ai.direct, &input, query);
         g.ai.track = false;
+        g.mark_question();
         g.ai.line_dropped = direct;
         if direct {
             g.ai.request = Some(query.into());
@@ -428,6 +425,13 @@ fn encoded_key(ev: &KeyInput, m: keymap::Mods, kitty_flags: u8) -> Cow<'_, KeyIn
     latin.map_or(Cow::Borrowed(ev), Cow::Owned)
 }
 
+/// Whether a Cmd/Super chord without a binding is Litty's to drop: only programs
+/// that speak the Kitty protocol can be told of the modifier, and a shell would
+/// just see the bare key.
+fn drops_super_chord(m: keymap::Mods, kitty_flags: u8) -> bool {
+    m.sup && kitty_flags == 0
+}
+
 /// Encode queued input with the same protocol and modifiers as immediate input.
 pub(super) fn encode_terminal_key(
     ev: &KeyInput,
@@ -437,6 +441,9 @@ pub(super) fn encode_terminal_key(
     kitty_flags: u8,
     modify_other_keys: u8,
 ) -> Option<Vec<u8>> {
+    if drops_super_chord(m, kitty_flags) {
+        return None;
+    }
     let m = keymap::typed_mods(ev, m);
     let key = encoded_key(ev, m, kitty_flags);
     let ev = key.as_ref();
@@ -589,7 +596,8 @@ mod tests {
 
     fn prompt_with(input: &str) -> Grid {
         let mut g = Grid::new(80, 8);
-        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B\x07{input}"));
+        g.ai.set_token("t0k");
+        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]778;t0k;prompt\x07\x1b]133;B\x07{input}"));
         g.ai.available = true;
         g.ai.track = true;
         g
@@ -675,10 +683,11 @@ mod tests {
 
     #[test]
     fn the_status_of_a_dropped_line_is_not_the_last_exit_status() {
-        let prompt = "\x1b]133;A\x07P> \x1b]133;B\x07";
+        let prompt = "\x1b]133;A\x07P> \x1b]778;t0k;prompt\x07\x1b]133;B\x07";
         let mut g = Grid::new(80, 8);
+        g.ai.set_token("t0k");
         // Bash 3.2: a command that failed, the next prompt and the typed line.
-        g.feed_local(&format!("\x1b]778;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
+        g.feed_local(&format!("\x1b]778;t0k;init;direct\x07\x1b]133;D;7\x07{prompt}yo why"));
         assert!(inspect_enter(&mut g, true, "yo").intercept.is_some_and(|i| i.direct));
         // What it prints for Litty's Ctrl+C.
         g.feed_local(&format!("^C\r\n\x1b]133;D;1\x07{prompt}"));
@@ -759,6 +768,45 @@ mod tests {
         assert_eq!(d.intercept, None);
         assert_eq!(d.input, "ls -la");
         assert!(g.ai.track && !g.ai.armed && g.ai.request.is_none());
+    }
+
+    /// A prompt that the pane's own shell did not mark: another machine's, or
+    /// what a program printed. The line goes where every other one goes.
+    #[test]
+    fn enter_at_a_prompt_that_is_not_the_shells_is_not_intercepted() {
+        for direct in [true, false] {
+            let mut g = prompt_with("exit");
+            g.ai.direct = direct;
+            feed(&mut g, "\r\n\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;B\x07yo hi");
+            let d = inspect_enter(&mut g, true, "yo");
+            assert_eq!((d.input.as_str(), d.intercept), ("yo hi", None));
+            assert!(!g.ai.armed && g.ai.request.is_none() && !g.ai.line_dropped);
+        }
+    }
+
+    /// What goes to the model after a suggested command: from the question on.
+    #[test]
+    fn the_text_for_the_next_step_starts_at_the_question() {
+        let prompt = "\x1b]133;A\x07$ \x1b]778;t0k;prompt\x07\x1b]133;B\x07";
+        let ran = |line: &str, output: &str| format!("{line}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07{prompt}");
+        let mut g = prompt_with("");
+        feed(&mut g, &ran("cat notes", "PRIVATE\r\n"));
+        feed(&mut g, "yo old question");
+        inspect_enter(&mut g, true, "yo");
+        feed(&mut g, &format!("\r\nold answer\r\n{prompt}yo fix it"));
+        inspect_enter(&mut g, true, "yo");
+        feed(&mut g, &format!("\r\nanswer\r\n{prompt}{}", ran("make", "failed\r\n")));
+        let expected = "$ yo fix it\nanswer\n$ make\nfailed\n";
+        assert_eq!(g.extract_since_question(200), expected);
+        assert_eq!(g.extract_since_question(2), "$ make\nfailed\n", "still at most the newest lines");
+        // The question moves with its line.
+        g.resize(9, 8);
+        assert_eq!(g.extract_since_question(200), expected);
+        // Cleared and written over: only the last command.
+        g.resize(80, 8);
+        feed(&mut g, &format!("\x1b[H\x1b[2J\x1b[3J{prompt}"));
+        feed(&mut g, &ran("ls", "a b\r\n"));
+        assert_eq!(g.extract_since_question(200), "$ ls\na b\n");
     }
 
     #[test]
@@ -848,6 +896,22 @@ mod tests {
         let ev = press(crate::input::KeyCode::KeyC, "\u{441}", "\u{441}");
         assert_eq!(shortcut_key(&bind, &ev, ctrl).0.logical, Key::Character("\u{441}".into()));
         assert_eq!(shortcut_key(&[], &ev, ctrl).0.logical, Key::Character("c".into()));
+    }
+
+    /// A shell would only see the bare key, so an unbound Cmd chord is no input,
+    /// neither at once nor in the queue of a pane whose assistant works.
+    #[test]
+    fn an_unbound_super_chord_types_nothing_in_a_shell() {
+        let cmd = keymap::Mods { sup: true, ..Default::default() };
+        let s = press(crate::input::KeyCode::KeyS, "s", "s");
+        for mods in [cmd, keymap::Mods { shift: true, ..cmd }, keymap::Mods { ctrl: true, ..cmd }] {
+            assert_eq!(legacy_bytes(&s, mods), None, "{mods:?}");
+            assert_eq!(encode_terminal_key(&s, mods, 0, false, 0, 2), None, "modifyOtherKeys, {mods:?}");
+        }
+        assert_eq!(legacy_bytes(&s, Default::default()).as_deref(), Some(&b"s"[..]));
+        // A program that can be told of the modifier is.
+        let kitty = encode_terminal_key(&s, cmd, 0, false, keymap::KITTY_DISAMBIGUATE, 0);
+        assert_eq!(kitty.as_deref(), Some(&b"\x1b[115;9u"[..]));
     }
 
     fn option_press(physical: crate::input::KeyCode, ch: &str, unshifted: &str) -> KeyInput {

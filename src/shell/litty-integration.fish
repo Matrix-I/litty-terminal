@@ -1,6 +1,15 @@
 # Litty shell integration for fish, loaded from vendor_conf.d through the
 # XDG_DATA_DIRS entry Litty adds: OSC 133 prompt / command marks, OSC 7
 # working directory and, per LITTY_SHELL_INTEGRATION_FEATURES, a bar cursor.
+
+# The pane's token tells this shell's marks from those that a program prints.
+# Taken out of the environment, and not exported. Without one, in a shell that
+# Litty did not start, the AI assistant stays off.
+if set -q LITTY_PANE_TOKEN
+    set -gu __litty_token "$LITTY_PANE_TOKEN"
+    set -e LITTY_PANE_TOKEN
+end
+set -q __litty_token; or set -gu __litty_token ''
 status is-interactive; or exit 0
 set -q __litty_loaded; and exit 0
 set -g __litty_loaded 1
@@ -39,6 +48,8 @@ function __litty_prompt_start --on-event fish_prompt
     set _litty_pwd (string replace -a ';' '%3B' -- $_litty_pwd)
     printf '\e]7;file://%s%s\a' (string replace -ra '[[:cntrl:]]' '' -- (prompt_hostname)) $_litty_pwd
     __litty_has cursor; and printf '\e[5 q'
+    # The marks from here until the next command starts (`133;C`) are this shell's.
+    test -n "$__litty_token"; and printf '\e]778;%s;prompt\a' "$__litty_token"
     printf '\e]133;A\a'
 end
 
@@ -48,7 +59,8 @@ function __litty_preexec --on-event fish_preexec
     set -g __litty_running 1
 end
 
-# Mark the end of the prompt (start of the command input) after fish_prompt.
+# Mark the end of the prompt (start of the command input) after fish_prompt, as
+# fish itself does from version 4.
 if functions -q fish_prompt; and not functions -q __litty_original_fish_prompt
     functions -c fish_prompt __litty_original_fish_prompt
     function fish_prompt
@@ -60,12 +72,13 @@ end
 
 function __litty_yo_emit
     set -l payload (printf '%s' "$argv[1]" | command base64 | string join '')
-    printf '\e]778;yo;%s\a' "$payload"
+    printf '\e]778;%s;yo;%s\a' "$__litty_token" "$payload"
 end
 # The trigger word comes from the `ai-trigger` config key; empty means off.
 set -g __litty_trigger yo
 set -q LITTY_AI_TRIGGER; and set __litty_trigger "$LITTY_AI_TRIGGER"
 string match -rq '^[A-Za-z_][A-Za-z0-9_-]*$' -- "$__litty_trigger"; or set __litty_trigger ''
+test -n "$__litty_token"; or set __litty_trigger ''
 if test -n "$__litty_trigger"
     function $__litty_trigger
         __litty_yo_emit (string join ' ' -- $argv)
@@ -105,4 +118,6 @@ for mode in default insert visual
     bind -M $mode \e\[24\;7~ __litty_abort_line
 end
 
-printf '\e]778;init;abort-chord\a'
+if test -n "$__litty_token"
+    printf '\e]778;%s;init;abort-chord\a' "$__litty_token"
+end

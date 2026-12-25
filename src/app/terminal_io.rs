@@ -15,6 +15,12 @@ use crate::platform::process::play_sound;
 /// Surface rejected input instead of silently dropping it. Enqueues are
 /// atomic, so a failed paste is reported as a whole rather than truncated.
 pub(super) fn write_pty(pane: &Pane, bytes: &[u8]) {
+    // Before the write: the shell can answer at once.
+    if let Some(end) = super::ai_bridge::first_line_end(bytes) {
+        pane.grid.lock().line_entered(end < bytes.len());
+    } else if bytes == b"\x03" {
+        pane.grid.lock().interrupt_sent();
+    }
     if let Err(error) = pane.pty.write(bytes) {
         eprintln!("litty: {error}");
         let mut g = pane.grid.lock();

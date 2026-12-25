@@ -268,25 +268,190 @@ fn line(g: &Grid, r: usize) -> String {
         .to_string()
 }
 
+/// What a program prints is not taken for the shell's word: only an announcement
+/// with the pane's token makes a prompt where the AI bridge reads a question.
+#[test]
+fn only_marks_with_the_token_of_the_pane_are_trusted() {
+    let messages = ["init;direct;winch", "yo;aGVsbG8=", "indicator;PiA=", "prompt"];
+    for token in ["", "other", "t0", "t0kk"] {
+        let mut g = Grid::new(20, 6);
+        g.ai.set_token("t0k");
+        g.ai.armed = true;
+        for message in messages {
+            feed(&mut g, &format!("\x1b]778;{token};{message}\x07\x1b]778;{message}\x07"));
+        }
+        assert!(!g.ai.available && !g.ai.direct && !g.ai.repaint_on_winch && g.ai.armed, "{token:?}");
+        assert!(g.ai.request.is_none() && g.ai.indicators.is_empty(), "{token:?}");
+        feed(&mut g, &format!("\x1b]133;A\x07$ \x1b]133;B;{token}\x07ls"));
+        // Still good for selecting and jumping.
+        assert!(g.prompt_ready() && !g.shell_prompt_ready(), "{token:?}");
+        assert_eq!(g.full_prompt_input(), "ls");
+        feed(&mut g, "\r\x1b]133;B;t0k\x07");
+        assert!(!g.shell_prompt_ready(), "a mark alone, whatever it carries");
+        feed(&mut g, "\r\x1b]778;t0k;prompt\x07$ \x1b]133;B\x07");
+        assert!(g.shell_prompt_ready());
+    }
+    // A pane without a token trusts none, and an empty one is none.
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("");
+    feed(&mut g, "\x1b]778;;init\x07\x1b]133;B;\x07");
+    assert!(!g.ai.available && !g.shell_prompt_ready());
+}
+
+/// A shell says that it prints its prompt, and that holds for every redraw until
+/// a command starts.
+#[test]
+fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("t0k");
+    let prompt = "\r\x1b]133;A\x07> \x1b]133;B\x07";
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07{prompt}"));
+    assert!(g.shell_prompt_ready());
+    feed(&mut g, prompt);
+    assert!(g.shell_prompt_ready());
+    feed(&mut g, "ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+    feed(&mut g, prompt);
+    assert!(g.prompt_ready() && !g.shell_prompt_ready());
+}
+
+/// A shell that cannot say that each command starts: an entered line ends its
+/// prompt, also one that was typed before the prompt came.
+#[test]
+fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
+    let prompt = "\r\n\x1b]778;t0k;prompt\x07\x1b]133;A\x07> \x1b]133;B\x07";
+    let shell = |options: &str| {
+        let mut g = Grid::new(20, 6);
+        g.ai.set_token("t0k");
+        feed(&mut g, &format!("\x1b]778;t0k;init{options}\x07{prompt}"));
+        assert!(g.shell_prompt_ready());
+        g
+    };
+    // Elsewhere an Enter can pick from a menu, and the same prompt goes on.
+    let mut g = shell(";direct");
+    g.line_entered(false);
+    assert!(g.shell_prompt_ready());
+
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered(false);
+    // Not even a mark brings it back, nor one that is printed next.
+    feed(&mut g, "ls\r\n\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07yo b");
+    assert!(g.prompt_ready() && !g.shell_prompt_ready());
+    feed(&mut g, prompt);
+    // Nothing was typed ahead: a list of completions, then the prompt again.
+    feed(&mut g, "l\r\nls  ln\r\n\x1b]133;A\x07> \x1b]133;B\x07l");
+    assert!(g.shell_prompt_ready());
+
+    // Two lines typed while `ls` runs: the shell reads each at its own prompt.
+    g.line_entered(false);
+    g.line_entered(false);
+    g.line_entered(false);
+    for line in ["one", "two that takes more than a row"] {
+        feed(&mut g, prompt);
+        assert!(g.shell_prompt_ready(), "{line}");
+        feed(&mut g, line);
+        assert!(g.shell_prompt_ready(), "{line}");
+        feed(&mut g, "\r\n\x1b]133;A\x07\x1b]133;B\x07yo b");
+        assert!(!g.shell_prompt_ready(), "{line}");
+    }
+    // Still so after an Enter at a prompt: an earlier line may be unread.
+    feed(&mut g, prompt);
+    g.line_entered(false);
+    feed(&mut g, prompt);
+    feed(&mut g, "\r\n");
+    assert!(!g.shell_prompt_ready());
+    // Ctrl+C at the prompt drops what is unread, from the next prompt on.
+    feed(&mut g, prompt);
+    g.interrupt_sent();
+    feed(&mut g, "\r\n");
+    assert!(!g.shell_prompt_ready(), "a line had started");
+    feed(&mut g, prompt);
+    feed(&mut g, "l\r\nls  ln\r\n\x1b]133;A\x07> \x1b]133;B\x07l");
+    assert!(g.shell_prompt_ready());
+    // Not so what is sent after it, nor when a command runs, nor away from the prompt.
+    for case in ["entered behind", "started", "not at the prompt"] {
+        let mut g = shell(";direct;enter-ends-prompt");
+        g.line_entered(true);
+        if case != "not at the prompt" {
+            feed(&mut g, prompt);
+        }
+        g.interrupt_sent();
+        match case {
+            "entered behind" => g.line_entered(false),
+            "started" => feed(&mut g, "\r\n\x1b]133;C\x07"),
+            _ => {}
+        }
+        feed(&mut g, prompt);
+        assert!(g.shell_prompt_ready(), "{case}");
+        feed(&mut g, "\r\n");
+        assert!(!g.shell_prompt_ready(), "{case}");
+    }
+    // The line feed of a repaint that Litty asked for, but no second one.
+    for (feeds, ready) in [("\r\n", true), ("\r\n\r\n", false)] {
+        let mut g = shell(";direct;enter-ends-prompt");
+        g.line_entered(true);
+        feed(&mut g, prompt);
+        g.ai.repaint_asked = true;
+        feed(&mut g, &format!("{feeds}\x1b]133;A\x07> \x1b]133;B\x07"));
+        assert_eq!(g.shell_prompt_ready(), ready, "{feeds:?}");
+        feed(&mut g, "\r\n");
+        assert!(!g.shell_prompt_ready(), "{feeds:?}: only until the new mark");
+    }
+    // Several lines sent at once: only the first is read at this prompt.
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered(true);
+    feed(&mut g, prompt);
+    feed(&mut g, "two\r\n");
+    assert!(!g.shell_prompt_ready());
+
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered(false);
+    g.line_entered(false);
+    feed(&mut g, prompt);
+    // Wrapped input, with the cursor going to its start and back.
+    feed(&mut g, "yo what is in this file\x1b[A\r\n");
+    assert!(g.shell_prompt_ready());
+    // The answer that Litty draws has line breaks of its own.
+    g.feed_local("\r\nAnswer\r\n");
+    assert!(g.shell_prompt_ready());
+}
+
+/// fish 4 prints the end mark after Litty's own; a repaint starts with `133;A`
+/// or draws the prompt somewhere else.
+#[test]
+fn a_second_end_mark_in_the_same_place_is_no_new_prompt() {
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("t0k");
+    let prompt = "\x1b]133;A\x07> \x1b]133;B\x07";
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07{prompt}"));
+    let epoch = g.prompt_epoch;
+    feed(&mut g, "\x1b]133;B\x07");
+    assert!(g.shell_prompt_ready() && g.prompt_epoch == epoch);
+    feed(&mut g, &format!("\r{prompt}"));
+    assert_eq!(g.prompt_epoch, epoch + 1, "drawn anew in place");
+    feed(&mut g, "\r\n> \x1b]133;B\x07");
+    assert_eq!(g.prompt_epoch, epoch + 2, "drawn anew further down");
+}
+
 #[test]
 fn ai_bridge_requires_user_arming_and_bounds_payloads() {
-    let mut g=Grid::new(20,6);
-    feed(&mut g,"\x1b]778;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
-    g.ai.armed=true;feed(&mut g,"\x1b]778;yo;aGVsbG8=\x07");assert_eq!(g.ai.request.take().as_deref(),Some("hello"));assert!(!g.ai.armed);
-    g.ai.armed=true;feed(&mut g,"\x1b]778;yo;%%%\x07");assert!(g.ai.request.is_none());
-    g.ai.armed=true;feed(&mut g,"\x1b[?1049h\x1b]778;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
+    let mut g=Grid::new(20,6);g.ai.set_token("t0k");
+    feed(&mut g,"\x1b]778;t0k;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
+    g.ai.armed=true;feed(&mut g,"\x1b]778;t0k;yo;aGVsbG8=\x07");assert_eq!(g.ai.request.take().as_deref(),Some("hello"));assert!(!g.ai.armed);
+    g.ai.armed=true;feed(&mut g,"\x1b]778;t0k;yo;%%%\x07");assert!(g.ai.request.is_none());
+    g.ai.armed=true;feed(&mut g,"\x1b[?1049h\x1b]778;t0k;yo;aGVsbG8=\x07");assert!(g.ai.request.is_none());
 }
 
 #[test]
 fn ai_init_says_how_the_shell_repaints_its_prompt() {
     let mut g = Grid::new(20, 6);
-    feed(&mut g, "\x1b]778;init;direct;winch\x07");
+    g.ai.set_token("t0k");
+    feed(&mut g, "\x1b]778;t0k;init;direct;winch\x07");
     assert!(g.ai.available && g.ai.direct && g.ai.repaint_on_winch);
     // A shell started in the same pane later answers for itself.
-    feed(&mut g, "\x1b]778;init;direct\x07");
+    feed(&mut g, "\x1b]778;t0k;init;direct\x07");
     assert!(g.ai.direct && !g.ai.repaint_on_winch && !g.ai.abort_by_chord);
     // fish: the shell widget takes the line, Litty only for some lines.
-    feed(&mut g, "\x1b]778;init;abort-chord\x07");
+    feed(&mut g, "\x1b]778;t0k;init;abort-chord\x07");
     assert!(g.ai.available && !g.ai.direct && g.ai.abort_by_chord);
 }
 
@@ -433,6 +598,97 @@ fn prompt_input_keeps_the_blanks_of_skipped_cells() {
     assert_eq!(g.current_prompt_input(), "ls     \u{65e5}     x");
 }
 
+/// What the history gets for `typed`, entered at a prompt of a 30-column pane,
+/// when the shell starts the command.
+fn entered(typed: &str) -> Option<String> {
+    let mut g = Grid::new(30, 8);
+    g.ai.set_token("t0k");
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07\x1b]133;A\x07$ \x1b]133;B\x07{typed}"));
+    g.note_entered_line();
+    // The shell goes to the end of the line first.
+    feed(&mut g, "\x1b[8;1H\r\n\x1b]133;C\x07");
+    g.ai.entered.take()
+}
+
+#[test]
+fn the_history_gets_the_whole_command() {
+    let long = "make all && rm -rf old && echo it is done";
+    assert_eq!(entered(long).as_deref(), Some(long), "wrapped");
+    assert_eq!(entered(&format!("{long}\x1b[D\x1b[D\x1b[A")).as_deref(), Some(long), "with the cursor inside");
+    assert_eq!(entered("echo a  b").as_deref(), Some("echo a  b"));
+    assert_eq!(entered("echo \u{65e5}\u{672c}").as_deref(), Some("echo \u{65e5}\u{672c}"));
+    // Filled to the last column.
+    let full = format!("echo {}", "x".repeat(23));
+    assert_eq!(entered(&full).as_deref(), Some(full.as_str()));
+}
+
+#[test]
+fn a_right_prompt_is_not_part_of_the_command() {
+    for right in ["\x1b[25G12:34", "\x1b[26G12:34", "\x1b[20Gon main ok"] {
+        assert_eq!(entered(&format!("ls -la{right}\x1b[9G")).as_deref(), Some("ls -la"), "{right:?}");
+    }
+    assert_eq!(entered("\x1b[25G12:34\x1b[3G"), None, "nothing entered");
+}
+
+#[test]
+fn a_command_the_screen_does_not_show_for_certain_is_not_recorded() {
+    for typed in [
+        "for i in 1 2; do\r\n> echo $i; done", "echo a \\", "echo a\x1b[15Gb",
+        "ls        \x1b[16G   ok   12:34", "ls                    12:34",
+    ] {
+        assert_eq!(entered(typed), None, "{typed:?}");
+    }
+}
+
+/// What the history gets when the row shows `typed` at the Enter and `started`
+/// when the shell starts the command.
+fn entered_then_started(typed: &str, started: &str) -> Option<String> {
+    let mut g = Grid::new(60, 8);
+    g.ai.set_token("t0k");
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07\x1b]133;A\x07prompt $ \x1b]133;B\x07{typed}"));
+    g.note_entered_line();
+    feed(&mut g, &format!("{started}\r\n\x1b]133;C\x07"));
+    g.ai.entered.take()
+}
+
+#[test]
+fn a_command_read_from_another_column_is_not_recorded() {
+    // The prompt of the entered line was shortened, or made longer.
+    assert_eq!(entered_then_started("true a && true rm -rf old", "\r$ true a && true rm -rf old\x1b[K"), None);
+    assert_eq!(entered_then_started("aaaa aaaa aaaa aaaa", "\r$ aaaa aaaa aaaa aaaa\x1b[K"), None);
+    assert_eq!(entered_then_started("ls", "\r~/some/where $ ls\x1b[K"), None);
+    // A proposed rest behind the cursor is taken off, and a late echo is added.
+    assert_eq!(entered_then_started("git\x1b7 push\x1b8", "\x1b[K").as_deref(), Some("git"));
+    assert_eq!(entered_then_started("git pu", "sh").as_deref(), Some("git push"));
+    // Not what is written behind it once the line has ended.
+    for (echo, output) in [("", "\x1b[16Gsh"), ("sh", "\x1b[18G it")] {
+        assert_eq!(entered_then_started("git pu", &format!("{echo}\r\n\x1b[A{output}")), None, "{output:?}");
+    }
+    // The cursor may be anywhere in the line.
+    assert_eq!(entered_then_started("git push\r", "\x1b[17C").as_deref(), Some("git push"));
+}
+
+#[test]
+fn only_an_enter_at_a_prompt_is_recorded() {
+    let mut g = Grid::new(30, 8);
+    feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07login\r\n\x1b]133;C\x07API key: hunter2");
+    g.note_entered_line();
+    feed(&mut g, "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07");
+    assert_eq!(g.ai.entered, None);
+}
+
+/// A question that a program marks as a prompt is not one: the answer can be a
+/// password.
+#[test]
+fn an_enter_at_a_prompt_that_the_shell_did_not_announce_is_not_recorded() {
+    let mut g = Grid::new(30, 8);
+    g.ai.set_token("t0k");
+    feed(&mut g, "\x1b]133;A\x07key: \x1b]133;B\x07hunter2");
+    g.note_entered_line();
+    feed(&mut g, "\r\n\x1b]133;C\x07");
+    assert_eq!(g.ai.entered, None);
+}
+
 #[test]
 fn delete_before_cursor_reaches_over_the_rows_of_a_wrapped_command() {
     let command = "echo abcdefghijklmnopqrstuvwxyz"; // 31 characters on 4 rows
@@ -460,6 +716,63 @@ fn delete_before_cursor_counts_wide_characters_once_and_a_filled_last_column() {
     let mut g = Grid::new(5, 3);
     feed(&mut g, "\x1b]133;A\x07$ \x1b]133;B\x07abc");
     assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 3]));
+}
+
+/// A prompt that fills its row leaves the cursor on the last character, with a
+/// wrap pending: the input starts behind it, on the next row once that exists.
+#[test]
+fn input_behind_a_prompt_that_fills_the_row_starts_on_the_next() {
+    // The last one ends in a wide character.
+    for prompt in ["~/project$", "12345678\u{65e5}"] {
+        // On the last row the wrap scrolls the prompt up.
+        for above in ["", "\r\n\r\n\r\n\r\n"] {
+            let mut g = Grid::new(10, 4);
+            g.ai.set_token("t0k");
+            feed(&mut g, &format!("{above}\x1b]778;t0k;prompt\x07\x1b]133;A\x07{prompt}\x1b]133;B\x07"));
+            assert!(g.wrap_pending && g.shell_prompt_ready());
+            let state = |g: &Grid| (g.full_prompt_input(), g.current_prompt_input(), g.calculate_delete_before_cursor());
+            assert_eq!(state(&g), (String::new(), String::new(), None), "{prompt}: nothing typed");
+            assert_eq!(g.calculate_cursor_movement_to(g.cur.row, 3), None, "{prompt}: nothing typed");
+
+            feed(&mut g, "yo $ x");
+            assert_eq!(state(&g), ("yo $ x".into(), "yo $ x".into(), Some(vec![0x7f; 6])), "{prompt}");
+            assert_eq!(g.prompt_command_range(), (0, 6), "{prompt}");
+            assert_eq!(g.calculate_cursor_movement_to(g.cur.row, 0), Some(b"\x1b[D".repeat(6)), "{prompt}");
+            // Over a further row.
+            feed(&mut g, " 12345");
+            assert_eq!(g.full_prompt_input(), "yo $ x 12345", "{prompt}");
+            assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 12]), "{prompt}");
+        }
+    }
+}
+
+/// Readline leaves the full row itself, and fish 4 prints a second mark.
+#[test]
+fn a_second_end_mark_behind_a_full_row_is_no_new_prompt() {
+    for between in ["", " \r", "\r\n"] {
+        let mut g = Grid::new(10, 4);
+        feed(&mut g, "\x1b]133;A\x07~/project$\x1b]133;B\x07");
+        let epoch = g.prompt_epoch;
+        feed(&mut g, &format!("{between}\x1b]133;B\x07"));
+        assert_eq!(g.prompt_epoch, epoch, "{between:?}");
+        feed(&mut g, "ls -la xyz");
+        assert_eq!(g.full_prompt_input(), "ls -la xyz", "{between:?}");
+    }
+}
+
+#[test]
+fn a_prompt_that_filled_the_row_is_read_after_a_resize() {
+    for cols in [5, 10, 20] {
+        let mut g = Grid::new(10, 6);
+        let prompt = "\x1b]133;A\x07~/project$\x1b]133;B\x07";
+        feed(&mut g, &format!("{prompt}ls"));
+        g.resize(cols, 5);
+        // No place is known until the shell has drawn its prompt anew.
+        assert!(cols == 10 || !g.prompt_ready());
+        feed(&mut g, &format!("\r\x1b[J{prompt}ls -la"));
+        assert_eq!(g.full_prompt_input(), "ls -la", "{cols} columns");
+        assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 6]), "{cols} columns");
+    }
 }
 
 /// Feed 30 lines of output, then scroll the view 5 lines back.
@@ -1965,12 +2278,14 @@ fn osc_7_over_the_limit_keeps_the_last_directory() {
     assert_eq!(g.reported_cwd.as_deref(), Some("/tmp"));
 }
 
-/// What Litty's own scripts send for `/tmp/a%41 b;c`.
+/// What Litty's own scripts send for `/tmp/a%41 b;c&é`, and what fish 4 does.
 #[test]
 fn osc_7_decodes_an_encoded_percent_sign_once() {
-    let mut g = Grid::new(20, 2);
-    feed(&mut g, "\x1b]7;file:///tmp/a%2541%20b%3Bc\x07");
-    assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a%41 b;c"));
+    for path in ["/tmp/a%2541%20b%3Bc&\u{e9}", "/tmp/a%2541%20b%3Bc%26%C3%A9"] {
+        let mut g = Grid::new(20, 2);
+        feed(&mut g, &format!("\x1b]7;file://{path}\x07"));
+        assert_eq!(g.reported_cwd.as_deref(), Some("/tmp/a%41 b;c&\u{e9}"), "{path}");
+    }
 }
 
 /// A report that names no usable path changes nothing, as before.
@@ -5944,9 +6259,10 @@ fn the_limits_of_a_string_hold_after_local_text() {
 #[test]
 fn a_prompt_indicator_after_the_input_mark_is_not_input() {
     // "> " and "NOR❯ " in base64, as for the two modes of vi.
-    const INDICATORS: &str = "\x1b]778;init;direct;winch\x07\x1b]778;indicator;PiA=;Tk9S4p2vIA==\x07";
+    const INDICATORS: &str = "\x1b]778;t0k;init;direct;winch\x07\x1b]778;t0k;indicator;PiA=;Tk9S4p2vIA==\x07";
     let read = |prompt: &str| {
         let mut g = Grid::new(20, 8);
+        g.ai.set_token("t0k");
         g.feed_local(&format!("{INDICATORS}{prompt}"));
         (g.full_prompt_input(), g.current_prompt_input())
     };
@@ -5966,10 +6282,12 @@ fn a_prompt_indicator_after_the_input_mark_is_not_input() {
     assert_eq!(read("\x1b]133;A\x07CMD NOR❯ \x1b]133;B\x07> yo why"), both("> yo why"));
     // A command takes them away: the next prompt may be another program's.
     let mut g = Grid::new(20, 8);
+    g.ai.set_token("t0k");
     g.feed_local(&format!("{INDICATORS}\x1b]133;C\x07{mark}> yo why"));
     assert_eq!(g.full_prompt_input(), "> yo why");
     // Another shell that starts reports none.
     let mut g = Grid::new(20, 8);
-    g.feed_local(&format!("{INDICATORS}\x1b]778;init\x07{mark}> yo why"));
+    g.ai.set_token("t0k");
+    g.feed_local(&format!("{INDICATORS}\x1b]778;t0k;init\x07{mark}> yo why"));
     assert_eq!(g.full_prompt_input(), "> yo why");
 }

@@ -25,7 +25,7 @@ use linux as imp;
 // on one platform fails that platform's build instead of silently vanishing.
 pub(crate) use activation::{
     ActivationServer, start_activation, reuse_window,
-    NotificationRouter, start_notification_router, notify_pane,
+    NotificationRouter, start_notification_router, notify_pane, random_token,
 };
 pub(crate) use imp::{
     startup_is_notification,

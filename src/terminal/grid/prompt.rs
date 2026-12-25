@@ -6,7 +6,7 @@ use super::*;
 /// Prompts remembered for jump-to-prompt and output selection.
 pub const MAX_PROMPTS: usize = 1000;
 
-/// Shell-integration state for the AI bridge (OSC 778 `init` / `yo`, OSC 133 `C`).
+/// Shell-integration state for the AI bridge (OSC 778, OSC 133 `B` and `C`).
 /// The grid only records it; the AI module and the app decide what it means.
 #[derive(Default)]
 pub struct AiTrack {
@@ -24,12 +24,65 @@ pub struct AiTrack {
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
+    /// The line that Enter was pressed on at a prompt: the command the shell
+    /// starts next is one for the history, and `entered` gets it.
+    pub entered_line: Option<EnteredLine>,
+    pub entered: Option<String>,
+    /// The pane's token, known to its shell alone: what it does not mark with
+    /// it is no word of the shell for the AI bridge. `None` trusts nothing.
+    token: Option<String>,
+    /// The shell said that it prints its prompt, and no command ran since. The
+    /// `133;B` of its prompt does not have the token, as some shells print it
+    /// themselves, and a prompt variable is no place for a secret.
+    pub(super) prompting: bool,
+    /// The shell cannot say for each command that it starts (`133;C`), so the
+    /// entered line ends the prompt: Bash before 4.4, with its DEBUG trap.
+    enter_ends_prompt: bool,
+    /// Such a shell was sent more than it reads at one prompt. A program may have
+    /// read the rest, or it waits for the shell: a later line does not tell.
+    pub(super) typed_ahead: bool,
+    /// Ctrl+C was sent at the prompt, and the terminal dropped what was unread.
+    /// Counts from the next prompt on: a line may just have started before it.
+    pub(super) input_dropped: bool,
+    /// Litty asked for the prompt to be drawn anew. Old Bash starts a row of its
+    /// own for that, so one line feed before the new mark is no entered line.
+    pub repaint_asked: bool,
+    /// Whether the input mark is the shell's own.
+    pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
     /// up to 0.117), as they show on screen.
     pub(super) indicators: Vec<String>,
 }
 
+/// The input at a prompt when Enter was pressed.
+pub struct EnteredLine {
+    text: String,
+    /// The length of what is in front of the cursor. Behind it can be the rest
+    /// of an older line that the shell proposes.
+    before_cursor: usize,
+    /// A line feed came since: the shell has drawn all that was typed.
+    ended: bool,
+}
+
+impl EnteredLine {
+    /// Whether the shell can have started `command` for this line. If the row
+    /// was drawn anew since, with a shorter prompt for one, `command` was read
+    /// from the wrong column.
+    fn can_start(&self, command: &str) -> bool {
+        !self.text.is_empty()
+            && command.starts_with(&self.text[..self.before_cursor])
+            && (self.text.starts_with(command) || !self.ended && self.can_grow_to(command))
+    }
+
+    fn can_grow_to(&self, shown: &str) -> bool {
+        !self.text.is_empty() && shown.starts_with(&self.text)
+    }
+}
+
 const MAX_INDICATOR_BASE64: usize = 512;
+
+/// Longest question a shell reports, in base64.
+const MAX_QUESTION_BASE64: usize = 65536;
 
 /// Longest prompt input read or deleted as a whole.
 const MAX_INPUT: usize = 65536;
@@ -60,6 +113,9 @@ pub struct PromptMark {
     pub prompt: usize,
     /// First output line (OSC 133;C) and the line after the last (OSC 133;D).
     pub output: Option<(usize, Option<usize>)>,
+    /// A question for the AI assistant was entered here. Kept with the line, so
+    /// that a resize moves both.
+    pub asked: bool,
 }
 
 impl AiTrack {
@@ -69,7 +125,17 @@ impl AiTrack {
         self.abort_by_chord && self.line_dropped
     }
 
-    /// The base64 texts of `778;indicator`: emacs has one, vi mode two.
+    pub fn set_token(&mut self, token: &str) {
+        self.token = Some(token).filter(|token| !token.is_empty()).map(str::to_owned);
+    }
+
+    /// Whether `given` is the pane's token. A plain comparison will do: what
+    /// prints a wrong one cannot measure how long it took to be refused.
+    pub(super) fn trusts(&self, given: &[u8]) -> bool {
+        self.token.as_ref().is_some_and(|token| token.as_bytes() == given)
+    }
+
+    /// The base64 texts of `778;<token>;indicator`: emacs has one, vi mode two.
     pub(super) fn set_indicators(&mut self, encoded: &[&[u8]]) {
         self.indicators = encoded
             .iter()
@@ -81,9 +147,114 @@ impl AiTrack {
     }
 }
 
+/// What the screen shows behind the input mark.
+struct PromptInput {
+    text: String,
+    /// Whether that is certain to be what was typed.
+    certain: bool,
+    /// The length of what is in front of the cursor.
+    before_cursor: usize,
+}
+
 impl Grid {
     pub fn prompt_ready(&self) -> bool {
         self.prompt_input_mark.is_some() && !self.alt_active
+    }
+
+    /// `prompt_ready` at the prompt of the pane's own shell. A mark that another
+    /// program printed, a shell on another machine say, is good for selecting
+    /// and jumping, but the AI bridge reads no question there.
+    pub fn shell_prompt_ready(&self) -> bool {
+        self.prompt_ready() && self.ai.at_prompt
+    }
+
+    /// What the integration script tells Litty: `init` with how it handles the
+    /// line, `prompt`, `indicator`, and `yo` with a question.
+    pub(super) fn shell_message(&mut self, message: &[&[u8]]) {
+        let option = |name: &[u8]| message[1..].contains(&name);
+        match message.first().copied().unwrap_or_default() {
+            b"init" => {
+                self.ai.available = true;
+                self.ai.direct = option(b"direct");
+                self.ai.abort_by_chord = option(b"abort-chord");
+                self.ai.repaint_on_winch = option(b"winch");
+                self.ai.enter_ends_prompt = option(b"enter-ends-prompt");
+                self.ai.typed_ahead = false;
+                self.ai.input_dropped = false;
+                self.ai.indicators.clear();
+            }
+            b"prompt" => {
+                self.ai.prompting = true;
+                self.ai.typed_ahead &= !std::mem::take(&mut self.ai.input_dropped);
+            }
+            b"indicator" => self.ai.set_indicators(&message[1..]),
+            b"yo" if self.ai.armed && !self.alt_active => {
+                self.ai.armed = false;
+                if let Some(payload) = message.get(1).filter(|payload| payload.len() <= MAX_QUESTION_BASE64)
+                    && let Some(bytes) = super::control::decode_base64(payload)
+                    && let Ok(question) = String::from_utf8(bytes)
+                {
+                    self.ai.request = Some(question);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Input that enters a line is on its way to the pane's program, with
+    /// `more` behind that line.
+    pub fn line_entered(&mut self, more: bool) {
+        if self.ai.enter_ends_prompt {
+            // What comes in before the end mark, or after a Ctrl+C, can be read
+            // at this prompt or at a later one.
+            let interrupted = std::mem::take(&mut self.ai.input_dropped);
+            self.ai.typed_ahead |= more || interrupted || !self.shell_prompt_ready();
+            self.end_shell_prompt();
+        }
+    }
+
+    /// Ctrl+C is on its way to the pane's program.
+    pub fn interrupt_sent(&mut self) {
+        // At a prompt it is a signal; a program may read it as a key.
+        self.ai.input_dropped |= self.ai.enter_ends_prompt && self.shell_prompt_ready();
+    }
+
+    /// What a line feed tells of the line at the prompt.
+    pub(super) fn line_feed_at_prompt(&mut self) {
+        if self.ai.typed_ahead {
+            self.line_feed_after_typing_ahead();
+        }
+        if self.ai.entered_line.as_ref().is_some_and(|line| !line.ended) {
+            self.end_entered_line();
+        }
+    }
+
+    /// The echo of the last keys can come after the Enter, but not after the
+    /// line feed that ends the line.
+    fn end_entered_line(&mut self) {
+        let shown = self.read_prompt_input().text;
+        if let Some(line) = &mut self.ai.entered_line {
+            line.ended = true;
+            if line.can_grow_to(&shown) {
+                line.text = shown;
+            }
+        }
+    }
+
+    /// A line feed behind the input at a prompt, after a line was typed ahead:
+    /// the shell has read that line, and what follows is its output. Between two
+    /// rows of wrapped input the line editor only moves the cursor.
+    fn line_feed_after_typing_ahead(&mut self) {
+        if self.shell_prompt_ready() && !self.line_wrapped(self.cursor_line()) && !std::mem::take(&mut self.ai.repaint_asked) {
+            self.end_shell_prompt();
+        }
+    }
+
+    /// Nothing shown from here on is input at the shell's prompt, until it says
+    /// that it prints the next one.
+    fn end_shell_prompt(&mut self) {
+        self.ai.prompting = false;
+        self.ai.at_prompt = false;
     }
 
     /// For a redraw that never came: what follows the old mark is not input.
@@ -94,6 +265,17 @@ impl Grid {
     /// Where the typed text starts: at the `133;B` mark, or after the indicator
     /// that the shell printed behind it.
     fn input_start(&self) -> Option<(usize, usize)> {
+        self.typed_from().map(|at| self.past_full_row(at))
+    }
+
+    /// The place behind the last column is the start of the next row, once the
+    /// cursor has gone there.
+    pub(super) fn past_full_row(&self, (line, col): (usize, usize)) -> (usize, usize) {
+        if col >= self.cols && self.cursor_line() > line { (line + 1, 0) } else { (line, col) }
+    }
+
+    /// `input_start`, where a full row still ends behind its last column.
+    fn typed_from(&self) -> Option<(usize, usize)> {
         let (line, col) = self.prompt_input_mark?;
         // Most shells report no indicator: nothing is read or allocated.
         if self.ai.indicators.is_empty() {
@@ -154,18 +336,70 @@ impl Grid {
             .map_or(0, |p| self.cursor_line().saturating_sub(p.prompt))
     }
 
+    /// Where the input ends on a row that does not wrap, `cells` from `first` on,
+    /// and whether that is certain. A right prompt reaches the row's edge, and the
+    /// shell moves the cursor to it: the cells between hold nothing, unlike blanks
+    /// that were typed.
+    fn input_end(&self, line: usize, cells: &[Cell], first: usize) -> (usize, bool) {
+        // The last column stays free in zsh.
+        const EDGE: usize = 2;
+        let Some(last) = cells.iter().rposition(|c| !Self::is_blank(c.codepoint)).filter(|&last| last >= first) else {
+            return (cells.len(), true);
+        };
+        let skipped = |col: usize| {
+            cells[col].codepoint == 0
+                && !(col > 0 && is_wide_cp(cells[col - 1].codepoint) || self.is_wide_wrap_padding(line, col))
+        };
+        let gap_end = (first..last).rev().find(|&col| skipped(col));
+        let Some(gap_end) = gap_end else {
+            // The shell can also have typed blanks over an old line's rest.
+            let blanks = cells[first..last].windows(2).any(|pair| pair.iter().all(|c| c.codepoint == b' ' as u32));
+            return (cells.len(), last + EDGE < cells.len() || !blanks);
+        };
+        if last + EDGE < cells.len() {
+            return (cells.len(), false);
+        }
+        let gap = (first..=gap_end).rev().find(|&col| !skipped(col)).map_or(first, |col| col + 1);
+        (gap, !(first..gap).any(skipped))
+    }
+
     /// Whole editable input, including text after the cursor and soft-wrapped rows.
     pub fn full_prompt_input(&self) -> String {
-        let Some((start, col)) = self.input_start() else {
-            return String::new();
-        };
+        self.read_prompt_input().text
+    }
+
+    /// The command that was entered, as the shell starts it. `None` when the
+    /// screen does not show for certain what it was: over several lines, where a
+    /// line break and the prompt of the next line look like input, or with a gap
+    /// that is no blank. A wrong entry could be run from the history.
+    fn entered_command(&self) -> Option<String> {
+        let PromptInput { text, certain, .. } = self.read_prompt_input();
+        (certain && !text.is_empty() && !text.contains('\n') && !text.ends_with('\\')).then_some(text)
+    }
+
+    /// `full_prompt_input`, and what is known of it.
+    fn read_prompt_input(&self) -> PromptInput {
         let mut text = String::new();
+        let mut before_cursor = 0;
+        let Some((start, col)) = self.input_start() else {
+            return PromptInput { text, certain: false, before_cursor };
+        };
+        let mut certain = true;
         let mut line = start;
         let cursor = self.lines_pushed + self.cur.row;
         while let Some(cells) = self.line_cells(line) {
             let first = if line == start { col } else { 0 };
-            self.push_line_text(line, cells, first, cells.len(), &mut text);
             let wrapped = self.line_wrapped(line);
+            let (end, sure) = if wrapped { (cells.len(), true) } else { self.input_end(line, cells, first) };
+            certain &= sure;
+            if line == cursor {
+                let at = (self.cur.col + usize::from(self.wrap_pending)).clamp(first, end.max(first));
+                self.push_line_text(line, cells, first, at, &mut text);
+                before_cursor = text.len();
+                self.push_line_text(line, cells, at, end, &mut text);
+            } else {
+                self.push_line_text(line, cells, first, end, &mut text);
+            }
             if !wrapped {
                 if line >= cursor {
                     break;
@@ -176,14 +410,57 @@ impl Grid {
             }
             line += 1;
             if line >= self.lines_pushed + self.rows || text.len() > MAX_INPUT {
+                certain &= text.len() <= MAX_INPUT;
                 break;
             }
         }
-        text.trim_end().to_owned()
+        text.truncate(text.trim_end().len());
+        before_cursor = before_cursor.min(text.len());
+        PromptInput { text, certain, before_cursor }
+    }
+
+    /// Enter was pressed. At the shell's prompt its line is one for the history,
+    /// once the shell starts it: until then the row can show more than was typed,
+    /// and at a program's question it never does.
+    pub fn note_entered_line(&mut self) {
+        self.ai.entered_line = self.shell_prompt_ready().then(|| {
+            let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
+            EnteredLine { text, before_cursor, ended: false }
+        });
+    }
+
+    /// Notes the input of the command that the shell starts (`133;C`), when an
+    /// Enter at its prompt asked for that.
+    pub(super) fn record_entered_command(&mut self) {
+        if let Some(line) = self.ai.entered_line.take().filter(|_| !self.alt_active) {
+            self.ai.entered = self.entered_command().filter(|command| line.can_start(command));
+        }
+    }
+
+    /// The user entered a question at the current prompt.
+    pub fn mark_question(&mut self) {
+        if let Some(prompt) = self.prompts.last_mut() {
+            prompt.asked = true;
+        }
+    }
+
+    /// `extract_scrollback_lines`, but nothing from before the last question. If
+    /// its line is gone, or a cleared screen was written over since, that is the
+    /// last command with its output.
+    pub fn extract_since_question(&self, max_lines: usize) -> String {
+        let question = self.prompts.iter().rposition(|p| p.asked);
+        let in_order = |&i: &usize| self.prompts[i..].windows(2).all(|pair| pair[0].prompt <= pair[1].prompt);
+        let from = question.filter(in_order).or_else(|| self.prompts.iter().rposition(|p| p.output.is_some()));
+        from.map_or_else(String::new, |i| self.extract_lines_from(self.prompts[i].prompt, max_lines))
     }
 
     /// A bounded copy of recent logical lines, excluding the current prompt.
     pub fn extract_scrollback_lines(&self, max_lines: usize) -> String {
+        self.extract_lines_from(0, max_lines)
+    }
+
+    /// The last `max_lines` logical lines from absolute line `from` on.
+    fn extract_lines_from(&self, from: usize, max_lines: usize) -> String {
         if self.alt_active || max_lines == 0 {
             return String::new();
         }
@@ -196,9 +473,10 @@ impl Grid {
         let mut start = end;
         let mut count = 0;
         let limit = max_lines.min(1000);
-        while start > self.first_line() && count < limit {
+        let first = self.first_line().max(from);
+        while start > first && count < limit {
             start -= 1;
-            if start == self.first_line() || !self.line_wrapped(start - 1) {
+            if start == first || !self.line_wrapped(start - 1) {
                 count += 1;
             }
             // Bound even a pathological single wrapped logical line.
@@ -250,9 +528,10 @@ impl Grid {
         }
         let r = self.display_row(self.cur.row);
         let cur_col = self.cur.col.min(self.cols);
+        let cursor = cur_col + usize::from(self.wrap_pending);
         let cmd_start = match self.input_start() {
             // Shell integration (OSC 133;B) marked exactly where the input begins.
-            Some((line, col)) if line == self.abs_line(self.cur.row) && col <= cur_col => col,
+            Some((line, col)) if line == self.abs_line(self.cur.row) && col <= cursor => col,
             _ => self.guess_command_start(r, cur_col),
         };
 
@@ -354,6 +633,10 @@ impl Grid {
         // OSC 133;B identifies editable input even across hard line breaks.
         // Without integration, only soft wraps reliably belong to the same input.
         let marked = self.input_start();
+        if marked.is_some_and(|(_, col)| col >= self.cols) {
+            // Nothing is typed yet behind a prompt that fills its row.
+            return None;
+        }
         let input_start = marked.and_then(|(line, col)| {
             line.checked_sub(self.lines_pushed)
                 .filter(|&row| row <= self.cur.row && row < self.rows)
@@ -497,7 +780,7 @@ impl Grid {
                 if self.prompts.len() == MAX_PROMPTS {
                     self.prompts.remove(0);
                 }
-                self.prompts.push(PromptMark { prompt: line, output: None });
+                self.prompts.push(PromptMark { prompt: line, output: None, asked: false });
             }
             Some(b'C') => {
                 if let Some(p) = self.prompts.last_mut() {
