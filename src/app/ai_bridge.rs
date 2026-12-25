@@ -102,8 +102,7 @@ fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool
             at = end.map_or(queue.len(), |end| at + PASTE_START.len() + end + PASTE_END.len());
             continue;
         }
-        // Ctrl+O also enters a line, in zsh and Bash.
-        let ctrl_o = suggested && rest[0] == 0x0f;
+        let ctrl_o = suggested && rest[0] == CTRL_O;
         let Some(len) = enter_len(rest).or(ctrl_o.then_some(1)) else {
             at += 1;
             continue;
@@ -126,6 +125,16 @@ fn entered_yo_line(before: &str, queue: &[u8], trigger: &str, shell_direct: bool
     }
     None
 }
+
+/// Whether `bytes` can enter a line at a shell's prompt: an Enter in any
+/// encoding, a line break of a paste, or Ctrl+O. In a bracketed paste a line
+/// break does not, but which shell reads it is not known here.
+pub(super) fn enters_line(bytes: &[u8]) -> bool {
+    (0..bytes.len()).any(|at| bytes[at] == CTRL_O || enter_len(&bytes[at..]).is_some())
+}
+
+/// Enters a line in zsh and Bash.
+const CTRL_O: u8 = 0x0f;
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -1392,6 +1401,59 @@ mod tests {
         let shell = RealShell::start("zsh", "").expect("zsh");
         shell.run("setopt ksh_arrays");
         assert_eq!((redrawn, shell.at_its_prompt()), (true, true), "(redrawn, ksh_arrays)");
+    }
+
+    /// What a command prints is not read as input at the prompt, whatever the
+    /// command is and whatever the user did to the hooks.
+    #[test]
+    fn a_line_entered_in_bash_ends_the_prompt() {
+        for change in ["", "PROMPT_COMMAND=\"$PROMPT_COMMAND; true\"", "trap - DEBUG", "trap 'true' DEBUG", "unset PROMPT_COMMAND"] {
+            let Some(shell) = RealShell::start("bash", "") else { return };
+            if !change.is_empty() {
+                shell.run(change);
+            }
+            for enter in [b"\r", b"\n"] {
+                shell.send(b"(echo WAITING; read x)");
+                write_pty(&shell.pane, enter);
+                shell.wait_for("output", |g| screen(g).last().is_some_and(|row| row == "WAITING"));
+                shell.quiet();
+                assert!(!shell.at_its_prompt(), "{change:?} {enter:?}");
+                shell.run("");
+            }
+            // At most the first prompt after the change is without the assistant.
+            assert!(shell.at_its_prompt() || change.starts_with("unset"), "{change:?}");
+        }
+    }
+
+    /// The same for lines that were typed while another command still ran.
+    #[test]
+    fn a_line_typed_ahead_in_bash_ends_the_prompt() {
+        let Some(shell) = RealShell::start("bash", "") else { return };
+        // A listing of completions is no entered line.
+        shell.send(b"echo $HO\t\t");
+        assert!(shell.at_its_prompt());
+        shell.send(b"\x15");
+        let go = shell.home.join("GO");
+        shell.send(b"while ! test -e GO; do sleep 0.05; done");
+        // A short relative name keeps the line on one row.
+        shell.send(b"\x01cd; \x05\r");
+        write_pty(&shell.pane, b"true\r(echo WAITING; read x)\r");
+        std::fs::write(go, "").expect("let the shell go on");
+        shell.wait_for("output", |g| screen(g).last().is_some_and(|row| row == "WAITING"));
+        shell.quiet();
+        assert!(!shell.at_its_prompt());
+        shell.run("");
+        assert!(shell.at_its_prompt());
+    }
+
+    #[test]
+    fn every_way_to_enter_a_line_is_known() {
+        for bytes in [&b"\r"[..], b"\n", b"\x0f", b"ls\r", b"\x1b\r", b"\x1bOM", b"\x1b[13u", b"\x1b[27;5;13~", b"\x05\x15a\nb"] {
+            assert!(enters_line(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
+        for bytes in [&b""[..], b"ls", CHORD, b"\x1b[24;7~", b"\x03", b"\t", b"\x1b[A", b"\x1b[13;1:3u", b"\x1b[200~ls\x1b[201~"] {
+            assert!(!enters_line(bytes), "{:?}", String::from_utf8_lossy(bytes));
+        }
     }
 
     #[test]

@@ -46,6 +46,8 @@ _litty_record_title() {
 
 _litty_yo_redraw=
 _litty_yo_query=
+# What has to stay the last hook, for Bash before 4.4.
+_litty_arm_last=
 
 _litty_prompt_command() {
   local ret=$?
@@ -63,6 +65,10 @@ _litty_prompt_command() {
   _litty_has title && printf '\e]2;%s\a' "${_litty_pwd/#$HOME/\~}"
   _litty_has cursor && printf '\e[5 q'
   _litty_unmark_prompt
+  if [[ -n $_litty_arm_last && ${PROMPT_COMMAND-} != *"$_litty_arm_last" ]]; then
+    # A hook added behind it would count as the user's first command.
+    PROMPT_COMMAND="${PROMPT_COMMAND//"$_litty_arm_last"/:}"$'\n'"$_litty_arm_last"
+  fi
   if [[ -n $_litty_yo_pending ]]; then
     # Emit the query only now, after the prompt Readline redrew for the
     # abandoned `yo` line is erased, so the next prompt-ready mark is the real one.
@@ -160,7 +166,8 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     # A non-zero DEBUG trap status skips the command under `shopt -s extdebug`.
     if _litty_has title; then _litty_history_title; fi
   }
-  _litty_wrap_prompt_command _litty_arm
+  _litty_arm_last=_litty_arm
+  _litty_wrap_prompt_command "$_litty_arm_last"
   trap '_litty_debug' DEBUG
 else
   _litty_wrap_prompt_command _litty_prompt_marks
@@ -223,8 +230,12 @@ builtin unset _litty_map
 bind -m vi-command '"\e[24;8~":"i\C-x\C-z"'
 if [[ -z $_litty_token ]]; then
   :
-elif (( BASH_VERSINFO[0] >= 4 )); then
+elif [[ -z $_litty_arm_last ]]; then
   builtin printf '\e]778;%s;init\a' "$_litty_token"
+# The DEBUG trap misses commands, a subshell for one, and the user may replace
+# it: Litty takes the prompt to have ended when a line is entered.
+elif (( BASH_VERSINFO[0] >= 4 )); then
+  builtin printf '\e]778;%s;init;enter-ends-prompt\a' "$_litty_token"
 else
-  builtin printf '\e]778;%s;init;direct\a' "$_litty_token"
+  builtin printf '\e]778;%s;init;direct;enter-ends-prompt\a' "$_litty_token"
 fi

@@ -35,6 +35,12 @@ pub struct AiTrack {
     /// `133;B` of its prompt does not have the token, as some shells print it
     /// themselves, and a prompt variable is no place for a secret.
     pub(super) prompting: bool,
+    /// The shell cannot say for each command that it starts (`133;C`), so the
+    /// entered line ends the prompt: Bash before 4.4, with its DEBUG trap.
+    enter_ends_prompt: bool,
+    /// A line was entered for such a shell while it was not known to be at its
+    /// prompt. A program may have read it, or it waits for the shell to read it.
+    pub(super) typed_ahead: bool,
     /// Whether the input mark is the shell's own.
     pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
@@ -125,13 +131,15 @@ impl Grid {
     /// What the integration script tells Litty: `init` with how it handles the
     /// line, `prompt`, `indicator`, and `yo` with a question.
     pub(super) fn shell_message(&mut self, message: &[&[u8]]) {
-        let option = |i: usize, name: &[u8]| message.get(i).is_some_and(|given| *given == name);
+        let option = |name: &[u8]| message[1..].contains(&name);
         match message.first().copied().unwrap_or_default() {
             b"init" => {
                 self.ai.available = true;
-                self.ai.direct = option(1, b"direct");
-                self.ai.abort_by_chord = option(1, b"abort-chord");
-                self.ai.repaint_on_winch = option(2, b"winch");
+                self.ai.direct = option(b"direct");
+                self.ai.abort_by_chord = option(b"abort-chord");
+                self.ai.repaint_on_winch = option(b"winch");
+                self.ai.enter_ends_prompt = option(b"enter-ends-prompt");
+                self.ai.typed_ahead = false;
                 self.ai.indicators.clear();
             }
             b"prompt" => self.ai.prompting = true,
@@ -147,6 +155,32 @@ impl Grid {
             }
             _ => {}
         }
+    }
+
+    /// Input that enters a line is on its way to the pane's program.
+    pub fn line_entered(&mut self) {
+        if self.ai.enter_ends_prompt {
+            // What comes in before the end mark can be read at this prompt or
+            // at a later one.
+            self.ai.typed_ahead = !self.shell_prompt_ready();
+            self.end_shell_prompt();
+        }
+    }
+
+    /// A line feed behind the input at a prompt, after a line was typed ahead:
+    /// the shell has read that line, and what follows is its output. Between two
+    /// rows of wrapped input the line editor only moves the cursor.
+    pub(super) fn line_feed_after_typing_ahead(&mut self) {
+        if self.shell_prompt_ready() && !self.line_wrapped(self.cursor_line()) {
+            self.end_shell_prompt();
+        }
+    }
+
+    /// Nothing shown from here on is input at the shell's prompt, until it says
+    /// that it prints the next one.
+    fn end_shell_prompt(&mut self) {
+        self.ai.prompting = false;
+        self.ai.at_prompt = false;
     }
 
     /// For a redraw that never came: what follows the old mark is not input.

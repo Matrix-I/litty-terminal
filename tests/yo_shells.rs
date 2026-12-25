@@ -410,8 +410,7 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
 
     let mut session = Session::spawn(&binary, &args, &home, &extra_env);
     let initial = session.read_until("integration startup and prompt", |data| {
-        (has(data, b"778;t0k;init\x07") || has(data, b"778;t0k;init;abort-chord\x07") || has(data, b"778;t0k;init;direct\x07") || has(data, b"778;t0k;init;direct;winch\x07"))
-            && has(data, b"133;B")
+        find(data, b"778;t0k;init").is_some_and(|init| data[init..].contains(&0x07)) && has(data, b"133;B")
     });
     assert!(has(&initial, b"778;t0k;init"), "{shell}: {}", text(&initial));
     Some((session, initial))

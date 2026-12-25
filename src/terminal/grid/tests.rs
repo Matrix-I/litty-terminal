@@ -314,6 +314,54 @@ fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
     assert!(g.prompt_ready() && !g.shell_prompt_ready());
 }
 
+/// A shell that cannot say that each command starts: an entered line ends its
+/// prompt, also one that was typed before the prompt came.
+#[test]
+fn an_entered_line_ends_the_prompt_where_the_shell_asks_for_it() {
+    let prompt = "\r\n\x1b]778;t0k;prompt\x07\x1b]133;A\x07> \x1b]133;B\x07";
+    let shell = |options: &str| {
+        let mut g = Grid::new(20, 6);
+        g.ai.set_token("t0k");
+        feed(&mut g, &format!("\x1b]778;t0k;init{options}\x07{prompt}"));
+        assert!(g.shell_prompt_ready());
+        g
+    };
+    // Elsewhere an Enter can pick from a menu, and the same prompt goes on.
+    let mut g = shell(";direct");
+    g.line_entered();
+    assert!(g.shell_prompt_ready());
+
+    let mut g = shell(";direct;enter-ends-prompt");
+    g.line_entered();
+    // Not even a mark brings it back, nor one that is printed next.
+    feed(&mut g, "ls\r\n\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07yo b");
+    assert!(g.prompt_ready() && !g.shell_prompt_ready());
+    feed(&mut g, prompt);
+    // Nothing was typed ahead: a list of completions, then the prompt again.
+    feed(&mut g, "l\r\nls  ln\r\n\x1b]133;A\x07> \x1b]133;B\x07l");
+    assert!(g.shell_prompt_ready());
+
+    // Two lines typed while `ls` runs: the shell reads each at its own prompt.
+    g.line_entered();
+    g.line_entered();
+    g.line_entered();
+    for line in ["one", "two that takes more than a row"] {
+        feed(&mut g, prompt);
+        assert!(g.shell_prompt_ready(), "{line}");
+        feed(&mut g, line);
+        assert!(g.shell_prompt_ready(), "{line}");
+        feed(&mut g, "\r\n\x1b]133;A\x07\x1b]133;B\x07yo b");
+        assert!(!g.shell_prompt_ready(), "{line}");
+    }
+    feed(&mut g, prompt);
+    // Wrapped input, with the cursor going to its start and back.
+    feed(&mut g, "yo what is in this file\x1b[A\r\n");
+    assert!(g.shell_prompt_ready());
+    // The answer that Litty draws has line breaks of its own.
+    g.feed_local("\r\nAnswer\r\n");
+    assert!(g.shell_prompt_ready());
+}
+
 /// fish 4 prints the end mark after Litty's own; a repaint starts with `133;A`
 /// or draws the prompt somewhere else.
 #[test]
