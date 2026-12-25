@@ -80,8 +80,11 @@ function __litty_yo_accept
     end
     commandline -f execute
 end
-bind \r __litty_yo_accept
-bind \n __litty_yo_accept
-bind \e\[24\;8~ repaint
+# Vi mode has its own maps, and `bind` alone binds only the default one.
+for mode in default insert visual
+    bind -M $mode \r __litty_yo_accept
+    bind -M $mode \n __litty_yo_accept
+    bind -M $mode \e\[24\;8~ repaint
+end
 
 printf '\e]778;init\a'

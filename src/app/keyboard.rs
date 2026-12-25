@@ -1,7 +1,7 @@
 //! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key -> bytes lives in `crate::keymap`.
 
 use super::actions::run_action;
-use super::ai_bridge::handle_ai_requests;
+use super::ai_bridge::{ai_display, handle_ai_requests};
 use super::search_ui::{HistoryKey, handle_history_search_key};
 use super::search_ui::handle_search_key;
 use super::search_ui::paste_into_history;
@@ -184,7 +184,14 @@ pub(super) fn handle_key(
         let cancel = keymap::ai_cancel(&key.logical, m);
         if cancel {
             ai.cancel_request();
-            if ai.authorized.take().is_some() {
+            ai.display_query = None;
+            if ai.submitted.take().is_some() {
+                // No prompt to start at yet, and a hung shell hook may mean
+                // none comes: end here, so the next Ctrl+C reaches the shell.
+                ai.busy = false;
+                ai.status.clear();
+                ai_display(&pane.grid, "\r\x1b[2KCancelled\r\n");
+            } else if ai.authorized.take().is_some() {
                 // A canceled bridge must not leave input waiting for a worker
                 // that was never started (including a malformed OSC payload).
                 {
@@ -192,7 +199,6 @@ pub(super) fn handle_key(
                     g.ai.armed = false;
                     g.ai.request = None;
                 }
-                ai.submitted = None;
                 ai.result = Some(ai::Outcome {
                     session: ai.session.take().unwrap_or_default(),
                     command: None,
@@ -224,7 +230,13 @@ pub(super) fn handle_key(
     if is_enter {
         let trigger = s.config.ai.trigger().to_owned();
         let trigger = trigger.as_str();
-        let decision = inspect_enter(&mut pane.grid.lock(), s.ai.contains_key(&pane_id), trigger);
+        let (decision, empty_line_settles) = {
+            let mut g = pane.grid.lock();
+            // Without an input mark the grid cannot read the line a suggestion
+            // was typed on: an empty reading settles nothing, OSC 133 C does.
+            let settles = s.ai.get(&pane_id).is_some_and(|ai| ai.suggestion.is_none() || g.prompt_ready());
+            (inspect_enter(&mut g, settles, trigger), settles)
+        };
         let EnterDecision { input, epoch, intercept } = decision;
         if let Some(Intercept { query, direct }) = intercept {
             let ai = s.ai.entry(pane_id).or_default();
@@ -245,7 +257,7 @@ pub(super) fn handle_key(
                 return;
             }
         } else if let Some(ai) = s.ai.get_mut(&pane_id) {
-            if input.trim().is_empty() {
+            if input.trim().is_empty() && empty_line_settles {
                 ai.submitted("", trigger);
             }
             ai.prompt_epoch = epoch;
@@ -351,7 +363,7 @@ const MAX_SHELL_MEDIATED_QUERY: usize = 4096;
 /// the request, the epoch and the input always describe the same prompt. Taking
 /// `&mut Grid` makes that the only way to call it; the caller drops the lock
 /// before touching UI state, history or the PTY.
-fn inspect_enter(g: &mut Grid, has_ai_state: bool, trigger: &str) -> EnterDecision {
+fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
     let query = (g.prompt_ready() && g.ai.available)
@@ -369,7 +381,7 @@ fn inspect_enter(g: &mut Grid, has_ai_state: bool, trigger: &str) -> EnterDecisi
         }
         Intercept { query: query.into(), direct }
     });
-    if intercept.is_none() && has_ai_state && input.trim().is_empty() {
+    if intercept.is_none() && empty_line_settles && input.trim().is_empty() {
         g.ai.track = false;
     }
     EnterDecision { input, epoch, intercept }

@@ -86,14 +86,31 @@ fn show_answer(pane: &Pane, ai: &ai::PaneState, mut text: String) {
 
 /// Ends the wait for the prompt that repaints below the answer: what the
 /// answer suggests and what was typed meanwhile go to the shell. A prompt that
-/// has not come when the wait is over is not waited for any longer.
+/// has not come when the wait is over is not waited for any longer, and only
+/// the suggestion goes to the shell then.
 fn finish_repaint_wait(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch: u64, alt: bool, now: Instant) {
     let Some(repaint) = ai.repaint_epoch else { return };
-    if !(ready && epoch != repaint && !alt) {
+    let answered = ready && epoch != repaint && !alt;
+    if !answered {
         if ai.wait_until.is_none_or(|until| now < until) {
             return;
         }
-        pane.grid.lock().forget_prompt_input();
+        let mut g = pane.grid.lock();
+        // A prompt that arrived since `epoch` was read is the next call's.
+        if g.prompt_epoch != epoch {
+            return;
+        }
+        g.forget_prompt_input();
+    }
+    // A shell that did not take the chord may have read it as keys that change
+    // what follows (vi command mode, text on the line), and no prefix undoes
+    // that in every keymap. The queue can hold an Enter, so it is dropped: a
+    // wrong command is worse than typing again.
+    if !answered && !ai.queue.is_empty() {
+        ai.queue.clear();
+        if !alt {
+            ai_display(&pane.grid, "\r\x1b[2KQueued input was discarded: the shell did not redraw its prompt.\r\n");
+        }
     }
     ai.repaint_epoch = None;
     ai.wait_until = None;
@@ -215,7 +232,14 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
                 g.ai.track = false;
                 continue;
             }
-            if let Some(actual) = actual {
+            if let Some(mut actual) = actual {
+                // The grid had no input mark to read the line from: take it to
+                // be the suggested one.
+                if actual.is_empty()
+                    && let Some((command, _)) = &ai.suggestion
+                {
+                    actual.clone_from(command);
+                }
                 ai.executed = Some(actual.clone());
                 if let Some(session) = &mut ai.session {
                     session.record_execution(&actual);
@@ -514,7 +538,58 @@ mod tests {
         shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
         advance(&shell.pane, &mut ai, start + REPAINT_WAIT * 2);
         assert!(shell.pane.grid.lock().prompt_ready());
-        // The suggestion replaces the line (Ctrl+E, Ctrl+U), then the queue.
+        // The suggestion replaces the line (Ctrl+E, Ctrl+U). The queue does not
+        // follow: a chord the shell did not take could turn it into another
+        // command.
+        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"Z\n"].concat());
+    }
+
+    fn notice_shown(pane: &Pane) -> bool {
+        screen(&pane.grid.lock()).iter().any(|row| row.starts_with("Queued input was discarded"))
+    }
+
+    #[test]
+    fn a_notice_tells_that_the_queue_was_dropped_after_the_bound() {
+        for queued in [false, true] {
+            let shell = Listener::new();
+            let mut ai = answered(&shell.pane, false);
+            let start = Instant::now();
+            advance(&shell.pane, &mut ai, start);
+            if queued {
+                ai.enqueue(b"ls\r");
+            }
+            advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
+            assert_eq!(notice_shown(&shell.pane), queued);
+        }
+    }
+
+    #[test]
+    fn the_queue_follows_the_suggestion_when_the_prompt_comes() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, false);
+        let start = Instant::now();
+        advance(&shell.pane, &mut ai, start);
+        ai.enqueue(b"ls\r");
+        shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+        advance(&shell.pane, &mut ai, start);
+        assert!(!ai.busy && !notice_shown(&shell.pane));
+        assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
+    }
+
+    /// The reader thread can feed the prompt between the request loop's look at
+    /// the grid and the end of the wait.
+    #[test]
+    fn a_prompt_that_arrives_as_the_bound_passes_is_kept() {
+        let shell = Listener::new();
+        let mut ai = answered(&shell.pane, false);
+        let start = Instant::now();
+        advance(&shell.pane, &mut ai, start);
+        ai.enqueue(b"ls\r");
+        let seen = shell.pane.grid.lock().prompt_epoch;
+        shell.pane.grid.lock().feed_local(&format!("\r\n{}", tall_prompt(1)));
+        finish_repaint_wait(&shell.pane, &mut ai, false, seen, false, start + REPAINT_WAIT);
+        assert!(shell.pane.grid.lock().prompt_ready(), "the new prompt's mark was dropped");
+        advance(&shell.pane, &mut ai, start + REPAINT_WAIT);
         assert_eq!(shell.heard(), [CHORD, b"\x05\x15echo hi", b"ls\r", b"Z\n"].concat());
     }
 

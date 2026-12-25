@@ -1192,9 +1192,11 @@ Found in the fixes and reviews of 2026-12-24:
   pane only queued keys and Ctrl+C did not end it. The answer held after a resize
   had none either. A quoted or continued request was padded by 8 rows at most.
   Fixed on `fix/ai-prompt-wait`, not merged: both waits end after 2 s or on
-  Ctrl+C, and the padding takes all rows. Left: the wait for the first prompt,
-  before the request starts, has no bound and Ctrl+C does not end it (from the
-  code, not run).
+  Ctrl+C, and the padding takes all rows. Ctrl+C also ends the wait for the
+  first prompt (no time bound there). When the redraw does not come, the queued
+  input is dropped with a notice, and a suggestion run afterwards is still
+  recorded. The repaint chord and the `yo` hook are bound in the vi keymaps of
+  zsh, Bash and fish too, and macOS Bash 3.2 no longer errors on the chord.
 
 ## 13. Improvements
 

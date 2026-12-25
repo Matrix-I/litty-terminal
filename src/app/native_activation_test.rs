@@ -466,6 +466,88 @@ impl ConfigBox {
         self.press(ctx, Key::Character(c.into()), false);
     }
 
+    fn active_pane(&self) -> (u64, std::sync::Arc<parking_lot::Mutex<crate::terminal::grid::Grid>>) {
+        let s = &self.app.windows[0];
+        let pane = s.tabs[s.active].active_pane().expect("pane");
+        (pane.id, pane.grid.clone())
+    }
+
+    fn ai(&mut self, pane: u64) -> &mut crate::ai::PaneState {
+        self.app.windows[0].ai.entry(pane).or_default()
+    }
+
+    /// The event loop ends a wait whose time is over, seen window or not.
+    fn assert_an_overdue_ai_wait_ends(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        // With a wake-up queued the loop polls and ends nothing: none is here.
+        let probe = Waker::new(platform::gui::EventProxy::from_native(mpsc::channel().0));
+        let real = std::mem::replace(&mut self.app.waker, probe);
+        for occluded in [false, true] {
+            let epoch = grid.lock().prompt_epoch;
+            let ai = self.ai(pane);
+            ai.busy = true;
+            ai.repaint_epoch = Some(epoch);
+            ai.wait_until = Some(std::time::Instant::now());
+            ai.result = Some(crate::ai::Outcome {
+                session: Default::default(), command: None, text: "answer".into(), error: false, literal: false,
+            });
+            self.app.windows[0].occluded = occluded;
+            self.app.about_to_wait(ctx);
+            assert!(!self.ai(pane).busy, "the wait did not end, occluded: {occluded}");
+        }
+        self.app.windows[0].occluded = false;
+        self.app.waker = real;
+    }
+
+    fn ctrl_c(&mut self, ctx: &LoopCtx) {
+        self.send(ctx, WindowEvent::ModifiersChanged(Mods { ctrl: true, ..Default::default() }));
+        self.type_char(ctx, "c");
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+    }
+
+    /// A request that waits for its first prompt ends on Ctrl+C, so that the
+    /// next one reaches the shell. `authorized` is one the shell has not yet
+    /// reported.
+    fn assert_ctrl_c_ends_the_wait_for_the_first_prompt(&mut self, ctx: &LoopCtx) {
+        let (pane, _) = self.active_pane();
+        let ai = self.ai(pane);
+        *ai = Default::default();
+        ai.busy = true;
+        ai.submitted = Some("question".into());
+        ai.display_query = Some("yo question".into());
+        self.ctrl_c(ctx);
+        let ai = self.ai(pane);
+        assert!(!ai.busy, "the request still waits");
+        assert_eq!((&ai.submitted, &ai.display_query), (&None, &None));
+        // Only a key that goes to the shell forgets a suggestion.
+        ai.suggestion = Some(("echo hi".into(), false));
+        self.ctrl_c(ctx);
+        assert!(self.ai(pane).suggestion.is_none(), "the next Ctrl+C was held back");
+
+        let ai = self.ai(pane);
+        ai.busy = true;
+        ai.authorized = Some("question".into());
+        ai.display_query = Some("yo question".into());
+        self.ctrl_c(ctx);
+        assert_eq!(self.ai(pane).display_query, None, "the query would be shown by the next request");
+        *self.ai(pane) = Default::default();
+    }
+
+    /// After a wait that ran out the grid cannot read the line, and Enter runs
+    /// the suggestion that was typed there all the same.
+    fn assert_a_suggestion_run_without_an_input_mark_is_recorded(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        grid.lock().forget_prompt_input();
+        grid.lock().ai.track = true;
+        self.ai(pane).suggestion = Some(("echo hi".into(), false));
+        self.press(ctx, Key::Named(NamedKey::Enter), false);
+        assert!(self.ai(pane).suggestion.is_some(), "recorded as skipped before the shell said what ran");
+        grid.lock().feed_local("\x1b]133;C\x07");
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        assert_eq!(self.ai(pane).executed.as_deref(), Some("echo hi"));
+        *self.ai(pane) = Default::default();
+    }
+
     fn pane_count(&self) -> usize {
         let s = &self.app.windows[0];
         s.tabs[s.active].panes.len()
@@ -655,6 +737,10 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.app.bench.ram_mode = false;
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
+
+        self.assert_an_overdue_ai_wait_ends(ctx);
+        self.assert_ctrl_c_ends_the_wait_for_the_first_prompt(ctx);
+        self.assert_a_suggestion_run_without_an_input_mark_is_recorded(ctx);
 
         self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
         self.assert_the_history_selection_is_seen_in_a_low_window(ctx);

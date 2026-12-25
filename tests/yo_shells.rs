@@ -300,6 +300,13 @@ fn base64_decode(input: &[u8]) -> Vec<u8> {
 /// environment; `None` when the shell is not installed. Also returns what the
 /// shell printed during startup.
 fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
+    launch_with(shell, env, "")
+}
+
+/// `launch` with the lines `rc` in the user's startup file. The integration is
+/// loaded when they run, as in Litty: zsh and fish source it first, and Bash
+/// reads them from `.bash_profile` before it installs its hooks.
+fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session, Vec<u8>)> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let Some(binary) = which(shell) else {
         eprintln!("{shell}: skipped (not installed)");
@@ -317,14 +324,14 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
     let args: Vec<String> = match shell {
         "zsh" => {
             let script = shell_quote(&root.join("src/shell/litty-integration.zsh"));
-            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\nsource {script}\n")).expect("write .zshrc");
+            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\nsource {script}\n{rc}")).expect("write .zshrc");
             vec!["-i".into()]
         }
         "fish" => {
             let config = home.join(".config/fish/config.fish");
             fs::create_dir_all(config.parent().expect("config dir")).expect("create fish config dir");
             let script = shell_quote(&root.join("src/shell/litty-integration.fish"));
-            fs::write(&config, format!("source {script}\n")).expect("write config.fish");
+            fs::write(&config, format!("source {script}\n{rc}")).expect("write config.fish");
             vec!["--interactive".into()]
         }
         "nu" => {
@@ -336,12 +343,18 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
             extra_env.push(("XDG_CONFIG_HOME", &config_home));
             Vec::new()
         }
-        _ => vec![
-            "--noprofile".into(),
-            "--rcfile".into(),
-            root.join("src/shell/litty.bash").to_string_lossy().into_owned(),
-            "-i".into(),
-        ],
+        _ => {
+            if !rc.is_empty() {
+                fs::write(home.join(".bash_profile"), rc).expect("write .bash_profile");
+                extra_env.push(("LITTY_BASH_INJECT", Path::new("1")));
+            }
+            vec![
+                "--noprofile".into(),
+                "--rcfile".into(),
+                root.join("src/shell/litty.bash").to_string_lossy().into_owned(),
+                "-i".into(),
+            ]
+        }
     };
 
     let mut session = Session::spawn(&binary, &args, &home, &extra_env);
@@ -354,7 +367,11 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
 }
 
 fn run(shell: &str) {
-    let Some((mut session, initial)) = launch(shell, &[]) else { return };
+    run_with(shell, &[], "");
+}
+
+fn run_with(shell: &str, env: &[(&str, &Path)], rc: &str) {
+    let Some((mut session, initial)) = launch_with(shell, env, rc) else { return };
 
     let query = "find files > 100MB; echo SHOULD_NOT_EXECUTE";
     let direct = has(&initial, b"778;init;direct");
@@ -414,7 +431,7 @@ fn run(shell: &str) {
         session.write(b"\x1b[24;8~");
     }
     let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
-    assert!(!has(&repaint, b"133;C"), "{shell}: {}", text(&repaint));
+    assert_clean_repaint(shell, &repaint);
 
     // Prefill alone cannot execute. An explicit Enter executes after edits.
     if has(&initial, b"?2004h") {
@@ -450,6 +467,114 @@ fn yo_fish() {
 #[test]
 fn yo_nu() {
     run("nu");
+}
+
+#[test]
+fn vi_insert_mode_zsh() {
+    run_with("zsh", &[], "bindkey -v\n");
+}
+
+#[test]
+fn vi_insert_mode_bash() {
+    run_with("bash", &[], "set -o vi\n");
+}
+
+#[test]
+fn vi_insert_mode_fish() {
+    run_with("fish", &[], "fish_vi_key_bindings\n");
+}
+
+/// With `EDITOR=vim` the keymap is the vi one while the integration loads; the
+/// `.zshrc` then picks another.
+#[test]
+fn emacs_keys_chosen_over_a_vi_editor_zsh() {
+    run_with("zsh", &[("EDITOR", Path::new("vim"))], "bindkey -e\n");
+}
+
+#[test]
+fn keymaps_reset_by_the_zshrc_zsh() {
+    run_with("zsh", &[], "bindkey -d\n");
+}
+
+/// Leaves insert mode and waits for the shell to say so: fish shows the mode in
+/// its prompt, and the others step the cursor back.
+fn leave_insert_mode(shell: &str, session: &mut Session) {
+    session.write(b"\x1b");
+    session.read_until("vi command mode", |data| {
+        if shell == "fish" { has(&strip_ansi(data), b"[N]") } else { data.contains(&0x08) }
+    });
+}
+
+/// The yo line accepted and the prompt repainted from vi command mode.
+fn run_vi_command_mode(shell: &str, rc: &str) {
+    let Some((session, initial)) = launch_with(shell, &[], rc) else { return };
+    // Bash before 4 leaves the interception to Litty.
+    check_vi_command_mode(shell, session, !has(&initial, b"778;init;direct"));
+}
+
+fn check_vi_command_mode(shell: &str, mut session: Session, hooked: bool) {
+    if hooked {
+        session.write(b"yo show older files");
+        session.read_until("typed query", |data| has(&strip_ansi(data), b"older files"));
+        leave_insert_mode(shell, &mut session);
+        session.write(b"\r");
+        // fish stays in command mode, where the barrier would not be typed.
+        if shell == "fish" {
+            session.write(b"i");
+        }
+        let (output, after) = session.read_ai_query();
+        // A line that the hook lets through calls the `yo` function, which sends
+        // the same payload: only the command mark tells them apart.
+        assert!(!has(&output, b"133;C"), "{shell}: the line was run: {}", text(&output));
+        assert!(!has(&after[b"133;C".len()..], b"not found"), "{shell}: {}", text(&after));
+    }
+
+    session.write(b"printf AI_TES");
+    session.read_until("typed line", |data| has(&strip_ansi(data), b"AI_TES"));
+    leave_insert_mode(shell, &mut session);
+    session.write(b"\x1b[24;8~");
+    let repaint = session.read_until("repainted prompt", |data| has(data, b"133;B"));
+    assert_clean_repaint(shell, &repaint);
+    // Still in command mode, with the line untouched: append to it and run it.
+    session.write(b"aT\r");
+    let executed = session.read_command();
+    assert!(has(command_span(&executed), b"AI_TEST"), "{shell}: {}", text(&executed));
+    for message in ["not found", "Unknown command"] {
+        assert!(!has(&strip_ansi(&executed), message.as_bytes()), "{shell}: {}", text(&executed));
+    }
+}
+
+#[test]
+fn vi_command_mode_zsh() {
+    run_vi_command_mode("zsh", "bindkey -v\n");
+}
+
+#[test]
+fn vi_command_mode_bash() {
+    run_vi_command_mode("bash", "set -o vi\n");
+}
+
+#[test]
+fn vi_command_mode_fish() {
+    run_vi_command_mode("fish", "fish_vi_key_bindings\n");
+}
+
+/// The repaint ran nothing and printed no complaint. Readline takes a chord it
+/// has no binding for as a count and commands, and redraws the prompt for that
+/// too, so the count's `arg:` tells it from a repaint.
+fn assert_clean_repaint(shell: &str, repaint: &[u8]) {
+    for unwanted in ["133;C", "(arg:", "cannot find keymap"] {
+        assert!(!has(repaint, unwanted.as_bytes()), "{shell}: {unwanted}: {}", text(repaint));
+    }
+}
+
+/// Vi mode turned on after the integration has bound its keys.
+#[test]
+fn vi_mode_turned_on_at_the_prompt_bash() {
+    let Some((mut session, _)) = launch("bash", &[]) else { return };
+    session.write(b"set -o vi\r");
+    session.read_command();
+    check_vi_command_mode("bash", session, false);
 }
 
 /// A directory with an executable `yo` that reports its arguments, like a real
