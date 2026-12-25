@@ -669,7 +669,7 @@ impl App {
         }
         // The waker is left alone: output this draw misses is rendered by the
         // `WakeUp` already queued, or queues one.
-        super::gui_bench::render_observed(s, &mut self.gui_bench, &mut self.gui_bench_result);
+        self.bench.render_observed(s);
     }
 }
 

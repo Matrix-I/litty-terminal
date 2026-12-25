@@ -262,7 +262,9 @@ fn precise_scroll_moves_each_pixel_and_only_rebuilds_at_row_boundaries() {
         g.all_dirty = false;
         assert!(g.scroll_pixels(1.0, 24.0));
         assert!((g.display_offset as f64 - g.scroll_fraction - step as f64 / 24.0).abs() < 1e-9);
-        assert_eq!(g.all_dirty, step == 1);
+        // At both ends the row below the viewport comes or goes, and with it
+        // the divider that the last row draws only on a whole row.
+        assert_eq!(g.all_dirty, step == 1 || step == 24, "step {step}");
         assert!(g.viewport_dirty);
         // The extra row is backed by real newer content, never an empty strip.
         if g.scroll_fraction > 0.0 { assert_eq!(g.display_row(g.rows)[0].codepoint, b'f' as u32); }
@@ -270,6 +272,20 @@ fn precise_scroll_moves_each_pixel_and_only_rebuilds_at_row_boundaries() {
     assert_eq!(g.scroll_fraction, 0.0);
     assert!(g.scroll_pixels(-24.0, 24.0));
     assert_eq!((g.display_offset, g.scroll_fraction), (0, 0.0));
+}
+
+#[test]
+fn leaving_and_reaching_a_whole_row_rebuilds_the_pane() {
+    let mut g = Grid::new(8, 3);
+    feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
+    g.scroll_display(2);
+    // Down by parts of a row and back up: the first row in view stays the same.
+    for (pixels, fraction, rebuilt) in [(-6.0, 0.25, true), (-6.0, 0.5, false), (6.0, 0.25, false), (6.0, 0.0, true)] {
+        g.all_dirty = false;
+        assert!(g.scroll_pixels(pixels, 24.0));
+        assert_eq!((g.display_offset, g.scroll_fraction), (2, fraction));
+        assert_eq!(g.all_dirty, rebuilt, "scrolled by {pixels} to {fraction}");
+    }
 }
 
 #[test]
@@ -1355,6 +1371,45 @@ fn bitset_scans_across_word_edges_and_refills_cleanly() {
     s.fill_default_tabs(9);
     assert_eq!(s.next_set(0, 100), Some(8));
     assert!(!s.get(0) && !s.get(16));
+}
+
+/// Output while the user is scrolled back marks the rows where it is seen.
+#[test]
+fn a_live_row_is_dirty_where_the_scrolled_view_shows_it() {
+    let dirty_rows = |g: &Grid| (0..=g.rows).filter(|&r| g.display_row_dirty(r)).collect::<Vec<_>>();
+    let written = |back: isize, pixels: f64, output: &str| {
+        let mut g = Grid::new(8, 4);
+        feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh");
+        g.scroll_display(back);
+        g.scroll_pixels(pixels, 24.0);
+        g.all_dirty = false;
+        g.dirty.clear();
+        feed(&mut g, output);
+        g
+    };
+    for (back, pixels, live, seen) in [
+        (0, 0.0, 1, vec![1]),
+        (2, 0.0, 0, vec![2]),
+        (2, 0.0, 1, vec![3]),
+        // Below the view, but in the row a partial scroll brings in.
+        (2, 0.0, 2, vec![4]),
+        (2, -12.0, 2, vec![4]),
+        (2, 0.0, 3, vec![]),
+        (4, 0.0, 0, vec![4]),
+    ] {
+        let g = written(back, pixels, &format!("\x1b[{};1HX", live + 1));
+        let case = format!("live row {live}, {back} rows back, {pixels} px");
+        assert!(!g.all_dirty, "{case}: everything rebuilt");
+        assert_eq!(dirty_rows(&g), seen, "{case}");
+        for r in seen {
+            assert_eq!(g.display_row(r)[0].codepoint, u32::from(b'X'), "{case}: shown on row {r}");
+        }
+    }
+    // The alternate screen has no scrollback in view.
+    let mut g = written(2, 0.0, "\x1b[?1049h");
+    g.dirty.clear();
+    feed(&mut g, "\x1b[2;1HX");
+    assert_eq!(dirty_rows(&g), [1]);
 }
 
 #[test]

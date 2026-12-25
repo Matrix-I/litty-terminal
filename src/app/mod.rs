@@ -32,9 +32,11 @@ mod window;
 mod window_event;
 mod winch;
 
-use crate::cli::outln;
+pub(crate) use gui_bench::{run_first_frame_child, run_input_latency, run_throughput_gui};
+
 use actions::run_action;
 use ai_bridge::handle_ai_requests;
+use gui_bench::BenchState;
 use state::State;
 use tabs::confirm_close;
 use tabs::end_tab_drag;
@@ -51,8 +53,7 @@ use window::sync_all_tabs;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use crate::render::frame_metrics;
-use crate::{bench, update};
+use crate::update;
 use crate::platform;
 use crate::{AppEvent, Waker};
 
@@ -72,11 +73,8 @@ struct App {
     windows: Vec<State>,
     /// Deletions of closed windows that are still to be reported.
     closed_searches: history_ui::ClosedSearches,
-    bench_ram_mode: bool,
-    scroll_fps_run: Option<frame_metrics::ScrollRun>,
-    gui_bench: Option<gui_bench::GuiBench>,
-    /// A finished in-app benchmark's report, printed when the loop next idles.
-    gui_bench_result: Option<Result<String, String>>,
+    /// The benchmark this process runs; inactive in a normal run.
+    bench: BenchState,
     /// Config problems the box showed last, in any window.
     shown_config_problems: config_notice::ShownProblems,
     /// Pending release of the heap that dropped images left behind.
@@ -84,15 +82,10 @@ struct App {
 }
 
 impl App {
-    /// A benchmark run: nothing may add work to what it measures.
-    fn is_benchmark(&self) -> bool {
-        self.bench_ram_mode || self.gui_bench.is_some() || self.scroll_fps_run.is_some()
-    }
-
     /// Show what the last config loads found wrong, once per set of problems.
     /// Not in a benchmark, whose every frame would draw the box.
     fn show_config_problems(&mut self) {
-        if self.is_benchmark() {
+        if self.bench.is_active() {
             return;
         }
         // Every window loads the same file, so the last answer is the current one.
@@ -113,7 +106,7 @@ impl App {
     }
 
     fn start_activation_service(&mut self) {
-        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.is_benchmark() {
+        if cfg!(any(target_os = "macos", target_os = "linux")) && self.activation.is_none() && !self.bench.is_active() {
             let proxy = self.waker.proxy.clone();
             let sink = Arc::new(move |request, reply| {
                 if let Err(AppEvent::Activation { reply, .. }) = proxy.send_event(AppEvent::Activation { request, reply })
@@ -350,7 +343,7 @@ impl App {
         self.end_forwarded_drags();
 
         while let Some(pos) = self.windows.iter().position(|s| s.requests.close) {
-            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos"), self.bench_ram_mode) {
+            if exits_on_close(self.windows.len(), self.exec_run, cfg!(target_os = "macos"), self.bench.ram_mode) {
                 event_loop.exit();
                 return;
             }
@@ -411,46 +404,7 @@ impl EventHandler<AppEvent> for App {
         };
         self.windows.push(state);
 
-        if let Some(gui_bench::GuiBench::FirstFrame(run)) = &mut self.gui_bench {
-            run.window_created();
-            platform::install_menu();
-            self.windows[0].window.request_redraw();
-            return;
-        }
-
-        if matches!(self.gui_bench, Some(gui_bench::GuiBench::InputLatency(_) | gui_bench::GuiBench::Throughput { .. })) {
-            let s = &mut self.windows[0];
-            s.window.set_title("Litty — benchmark");
-            s.window.focus_window();
-            platform::activate_app();
-            if let Some(gui_bench::GuiBench::Throughput { find: Some(query) }) = &self.gui_bench {
-                s.search.open();
-                s.search.append_str(query);
-                search_ui::refresh_search(s);
-            }
-            s.window.request_redraw();
-            return;
-        }
-
-        if self.scroll_fps_run.is_some() {
-            let s = &mut self.windows[0];
-            s.window.set_title("Litty — scroll FPS benchmark");
-            s.window.focus_window();
-            platform::activate_app();
-            let pane = s.tabs[s.active].active_pane().unwrap();
-            let mut g = pane.grid.lock();
-            for line in 0..5000 {
-                g.feed_local(&format!("{line:05}  Scroll rendering benchmark: alpha beta gamma 0123456789\r\n"));
-            }
-            g.scroll_display(2000);
-            drop(g);
-            let size = s.window.inner_size();
-            let refresh = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz);
-            outln!("{{\"benchmark\":\"scroll_swapchain\",\"width_px\":{},\"height_px\":{},\"scale_factor\":{},\"monitor_millihz\":{},{},\"custom_shaders\":{},\"warmup_ms\":1000,\"scenario_ms\":5000}}",
-                size.width, size.height, s.window.scale_factor(), refresh.unwrap_or(0), crate::bench::cpu_power_json(), s.config.custom_shaders.len());
-            s.renderer.start_frame_capture(s.occluded);
-            self.scroll_fps_run = Some(frame_metrics::ScrollRun::new());
-            s.window.request_redraw();
+        if self.bench.prepare_window(&mut self.windows[0]) {
             return;
         }
 
@@ -459,7 +413,7 @@ impl EventHandler<AppEvent> for App {
         platform::install_menu();
         // Once per process, not per window: the icon stays set. A RAM run skips
         // it so it measures what bundled users get (their Dock reads Litty.icns).
-        if !self.bench_ram_mode {
+        if !self.bench.ram_mode {
             platform::set_dock_icon();
         }
 
@@ -477,19 +431,8 @@ impl EventHandler<AppEvent> for App {
 
         platform::release_free_memory();
 
-        if self.bench_ram_mode {
-            // Display scale and a small screen still change what is measured.
-            let s = &self.windows[0];
-            if let Some(pane) = s.tabs[s.active].active_pane() {
-                let (cols, rows) = {
-                    let g = pane.grid.lock();
-                    (g.cols, g.rows)
-                };
-                let size = s.window.inner_size();
-                outln!("RAM benchmark window: {cols}x{rows} grid, {}x{} px, scale factor {}",
-                    size.width, size.height, s.window.scale_factor());
-            }
-            bench::run_ram_benchmark_thread(self.waker.proxy.clone());
+        if self.bench.ram_mode {
+            gui_bench::start_ram_benchmark(&self.windows[0], &self.waker);
         }
     }
 
@@ -527,7 +470,7 @@ impl EventHandler<AppEvent> for App {
                     // An occluded window draws again once it is shown (`Occluded(false)`);
                     // one that may not draw yet (Wayland frame pacing) asks for a redraw.
                     if !s.tabs.is_empty() && !s.occluded && s.window.may_redraw() {
-                        gui_bench::render_observed(s, &mut self.gui_bench, &mut self.gui_bench_result);
+                        self.bench.render_observed(s);
                     }
                 }
             }
@@ -573,37 +516,7 @@ impl EventHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &LoopCtx) {
-        if let Some(result) = self.gui_bench_result.take() {
-            finish_gui_bench(event_loop, result);
-            return;
-        }
-        if let Some(run) = &mut self.scroll_fps_run {
-            let now = std::time::Instant::now();
-            let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
-            if now.duration_since(run.start) >= std::time::Duration::from_secs(5) {
-                let (label, hz, _) = frame_metrics::ScrollRun::SCENARIOS[run.scenario];
-                if let Some(report) = s.renderer.finish_frame_capture(label, hz) {
-                    outln!("{report}");
-                }
-                run.scenario += 1;
-                if run.scenario == frame_metrics::ScrollRun::SCENARIOS.len() {
-                    event_loop.exit();
-                    return;
-                }
-                run.start = now;
-                run.next = now;
-                run.ticks = 0;
-                s.renderer.start_frame_capture(s.occluded);
-            }
-            if run.due(now) {
-                let (_, _, pixels) = frame_metrics::ScrollRun::SCENARIOS[run.scenario];
-                if let Some(pane) = s.tabs[s.active].active_pane() {
-                    let direction = if run.ticks % 240 < 120 { 1.0 } else { -1.0 };
-                    pane.grid.lock().scroll_pixels(direction * pixels, s.renderer.cell_size().1 as f64);
-                }
-                s.window.request_redraw();
-            }
-            event_loop.set_flow(Flow::WaitUntil(run.next));
+        if self.bench.before_wait(event_loop, &mut self.windows) {
             return;
         }
         // The find box follows streaming output even while wake-ups keep
@@ -635,19 +548,8 @@ impl EventHandler<AppEvent> for App {
             return;
         }
         let mut deadline: Option<std::time::Instant> = search_due;
-        if let Some(gui_bench::GuiBench::InputLatency(run)) = &mut self.gui_bench {
-            let Some(s) = self.windows.first_mut() else { event_loop.exit(); return };
-            match run.tick(s, &self.waker, now) {
-                gui_bench::Step::Continue(at) => {
-                    if let Some(at) = at {
-                        deadline = Some(deadline.map_or(at, |d| d.min(at)));
-                    }
-                }
-                gui_bench::Step::Done(result) => {
-                    finish_gui_bench(event_loop, result);
-                    return;
-                }
-            }
+        if self.bench.step_latency(event_loop, &mut self.windows, &self.waker, now, &mut deadline) {
+            return;
         }
         for s in &mut self.windows {
             if let Some(next_prune) = s.renderer.prune_idle_images(now) {
@@ -703,7 +605,7 @@ impl EventHandler<AppEvent> for App {
 }
 
 pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
-    run_app(bench_ram_mode, scroll_fps.then(frame_metrics::ScrollRun::new), None, None, false);
+    run_app(BenchState::from_flags(bench_ram_mode, scroll_fps), None, false);
 }
 
 /// `litty -e`: a normal start whose first pane runs `program` with `argv`
@@ -712,37 +614,17 @@ pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
 /// its terminal), else 0 when the user ended it.
 pub(crate) fn run_exec(program: std::path::PathBuf, argv: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>) -> i32 {
     window::set_first_pane_command(window::FirstPaneCommand { program, argv, cwd });
-    run_app(false, None, None, None, true);
+    run_app(BenchState::default(), None, true);
     window::exec_exit_code()
 }
 
-/// `+bench-input-latency`: the first pane runs `echo_child` (argv) instead of a
-/// shell; the app types `samples` keys into it and prints one JSON report line.
-pub(crate) fn run_input_latency(samples: usize, echo_child: Vec<String>) {
-    gui_bench::set_pane_program(echo_child);
-    run_app(false, None, Some(gui_bench::GuiBench::InputLatency(gui_bench::InputLatencyRun::new(samples))), None, false);
-}
-
-/// `+bench-pty-throughput-gui`: the first pane runs `stream_child` (argv), which
-/// writes one generated stream as fast as the app takes it.
-pub(crate) fn run_throughput_gui(stream_child: Vec<String>, find: Option<String>) {
-    gui_bench::set_pane_program(stream_child);
-    run_app(false, None, Some(gui_bench::GuiBench::Throughput { find }), None, false);
-}
-
-/// `+bench-first-frame-child`: a normal startup (shell included, update check
-/// skipped) that prints its stage times once the first frame is complete.
-pub(crate) fn run_first_frame_child(spawn_ns: u64) {
-    run_app(false, None, Some(gui_bench::GuiBench::FirstFrame(gui_bench::FirstFrameRun::new(spawn_ns))), None, false);
-}
-
 /// Every GUI run: start the window-independent setup, then the event loop.
-fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun>, gui_bench: Option<gui_bench::GuiBench>, startup_cwd: Option<String>, exec_run: bool) {
+fn run_app(bench: BenchState, startup_cwd: Option<String>, exec_run: bool) {
     prewarm::start();
     crate::platform::gui::run(|proxy| App {
         waker: Waker { proxy, queued: Arc::new(AtomicBool::new(false)) },
         activation: None,
-        _notification_router: if cfg!(any(target_os = "macos", target_os = "linux")) && !bench_ram_mode && gui_bench.is_none() && scroll_fps_run.is_none() {
+        _notification_router: if cfg!(any(target_os = "macos", target_os = "linux")) && !bench.is_active() {
             match platform::start_notification_router() {
                 Ok(router) => Some(router),
                 Err(error) => { eprintln!("litty: notification router unavailable: {}", error.kind()); None }
@@ -752,26 +634,10 @@ fn run_app(bench_ram_mode: bool, scroll_fps_run: Option<frame_metrics::ScrollRun
         exec_run,
         windows: Vec::new(),
         closed_searches: Default::default(),
-        bench_ram_mode,
-        scroll_fps_run,
-        gui_bench,
-        gui_bench_result: None,
+        bench,
         shown_config_problems: Default::default(),
         image_release: Default::default(),
     });
-}
-
-/// Print a benchmark's report line and stop the event loop; a failed run
-/// prints why and exits with status 1 right away (dropping the PTY children).
-fn finish_gui_bench(event_loop: &LoopCtx, result: Result<String, String>) {
-    match result {
-        Ok(line) => outln!("{line}"),
-        Err(e) => {
-            eprintln!("litty: benchmark failed: {e}");
-            std::process::exit(1);
-        }
-    }
-    event_loop.exit();
 }
 
 #[cfg(test)]
@@ -782,7 +648,7 @@ pub(crate) fn run_reuse() -> std::io::Result<()> {
     let cwd = std::env::current_dir()?;
     let cwd = cwd.to_str().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "reuse directory must be UTF-8"))?;
     if !platform::reuse_window(cwd)? {
-        run_app(false, None, None, Some(cwd.to_owned()), false);
+        run_app(BenchState::default(), Some(cwd.to_owned()), false);
     }
     Ok(())
 }
@@ -805,8 +671,8 @@ mod wake_up_tests {
         let proxy = crate::platform::gui::EventProxy::from_native_linux(tx, -1);
         let app = App {
             waker: Waker::new(proxy), activation: None, _notification_router: None,
-            startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(), bench_ram_mode: false,
-            scroll_fps_run: None, gui_bench: None, gui_bench_result: None,
+            startup_cwd: None, exec_run: false, windows: Vec::new(), closed_searches: Default::default(),
+            bench: Default::default(),
             shown_config_problems: Default::default(),
             image_release: Default::default(),
         };

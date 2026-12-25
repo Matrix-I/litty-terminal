@@ -588,7 +588,7 @@ Take these when working nearby.
   (macOS) and was already clean. Left: the pointer functions have no test
   (`State` needs a window), and `window_event.rs`, `tabs.rs` and `window.rs`
   still build the rectangle list on some events.
-- [ ] **RV-38** (M, code) — with a full glyph atlas, each new glyph rebuilds
+- [x] **RV-38** (M, code) — with a full glyph atlas, each new glyph rebuilds
   all rows (`src/render/renderer/frame.rs:172`).
   Measured 2026-12-24 (release, Apple M6, one pane of ASCII, a frame adding
   one new glyph, 512 px atlas; CPU time from the acquired drawable to the
@@ -596,7 +596,24 @@ Take these when working nearby.
   of 50, range over 2 or 3 runs on a loaded machine): 80x24 takes 13-49 us
   with room left and 19-65 us with a full atlas; 200x60 takes 7-20 us and
   79-186 us. Not measured: CJK, emoji or ligature screens, splits, Linux.
-  Still open.
+  Fixed 2026-12-25 (`fix/atlas-full-rebuild`): a slot no row has used since
+  every row was last built is taken without a rebuild, and a rebuild keeps the
+  glyphs that rows show. 200 frames with one new wide glyph each, on a full
+  atlas (28 px font, one pane): 200 rebuilds before, 0 or 1 after; best frame
+  of 5 runs, before and after: ASCII 80x24 19-38 and 7-12 us, 200x60 82-368
+  and 9-40 us; CJK 80x24 36-58 and 13-16 us, 200x60 131-150 and 17-18 us.
+  Whole lines of new CJK glyphs gain little: drawing them takes most of the
+  time. Also fixed: scrolling by part of a row to or from a whole one left the
+  row below the pane, or the divider there, undrawn. Not measured: emoji,
+  ligatures, splits, Linux.
+- [x] **RV-151** (Medium, S, run) — output that changes a row in place is not
+  redrawn while the user is scrolled back a little: a progress bar still in
+  view keeps its old text. The changed rows are counted on the live screen,
+  but the renderer read them as rows of the view
+  (`src/render/renderer/frame.rs`).
+  Fixed 2026-12-25 (`fix/atlas-full-rebuild`): the renderer allows for the
+  scrolled rows when it reads them (`display_row_dirty`,
+  `src/terminal/grid/storage.rs`). Not tried in the running app.
 - [x] **RV-39** (S, code) — a blocking `is_dir` on the UI thread
   (`src/tab.rs:47`) can freeze the app on a dead network mount.
   Fixed 2026-12-24 (`fix/dead-mount`): the pane directory and hovered paths
@@ -646,9 +663,15 @@ Take these when working nearby.
   `src/terminal/graphics/kitty.rs:336`).
   Fixed 2026-12-24 (#266): one decoder in `src/terminal/base64.rs`; OSC
   payloads keep their 1 MiB cap and reject spaces before it. Nothing left.
-- [ ] **RV-42** (M) — benchmark code sits in the production event loop
+- [x] **RV-42** (M) — benchmark code sits in the production event loop
   (`src/app/mod.rs`), and there is no library target, so
   `tests/native_activation.rs` recompiles every module.
+  Fixed 2026-12-25: the benchmark state, window setup, `about_to_wait` steps
+  and in-app entry points moved to `BenchState` in `src/app/gui_bench.rs`. The
+  library target stays descoped (`docs/plans/0.13.0.md`, "Optional lib
+  target"; `docs/plans/2026-11-01-layered-layout.md`, "not now"), so the test
+  still recompiles every module. Left: the `+bench-ram` scenario actions stay
+  in `src/app/user_event.rs`, and the normal start's `run` in `mod.rs`.
 - [x] **RV-43** (S) — three tests assert wall-clock limits and may flake under
   load: `src/terminal/pty.rs:2111`, `src/platform/clipboard.rs:399`,
   `src/ai/http.rs:242`. None was seen failing.
