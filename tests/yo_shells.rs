@@ -1060,6 +1060,22 @@ fn yo_behind_a_transient_prompt_zsh() {
     run_with("zsh", &[], &(late_theme(TALL_LATE) + finish));
 }
 
+/// A theme that keeps the marks in `precmd()`, with a widget that draws a shorter
+/// prompt without them for the entered line. Litty reads the command from the
+/// mark that the line gets then. The first line shows that it is needed.
+#[test]
+fn a_widget_that_shortens_the_entered_prompt_is_marked_zsh() {
+    let rc = "precmd() { PROMPT='long test> ' }\nfinish() { PROMPT='%# '; zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+    let Some((mut session, _)) = launch_with("zsh", &[], rc) else { return };
+    enter(&mut session, "true");
+    for line in ["echo one", "echo two"] {
+        let output = enter(&mut session, line);
+        let entered = &output[..find(&output, b"\x1b]133;C").expect("command start mark")];
+        let short = entered.windows(2).rposition(|window| window == b"% ").expect("the short prompt");
+        assert!(has(&entered[short..], b"\x1b]133;B"), "{line}: {}", text(&output));
+    }
+}
+
 /// Holds a program in front of a prompt until all keys for it are typed.
 const HOLD: &str = "print READY; read held <go";
 
