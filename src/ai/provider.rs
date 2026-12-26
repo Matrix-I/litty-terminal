@@ -145,6 +145,19 @@ fn thinking_form(model: &str) -> Thinking {
         _ => Thinking::Always,
     }
 }
+/// The Qwen models that think unless told otherwise, also under a dated name such as
+/// `qwen3.7-plus-2026-05-26`. Others may only think, or not know `enable_thinking`.
+fn qwen_thinks_by_default(model: &str) -> bool {
+    ["qwen3.5-plus", "qwen3.6-plus", "qwen3.7-plus"].iter().any(|series| {
+        model.strip_prefix(series).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.len() == "-YYYY-MM-DD".len()
+                    && rest.bytes().zip("-0000-00-00".bytes()).all(|(b, form)| {
+                        if form == b'0' { b.is_ascii_digit() } else { b == form }
+                    })
+        })
+    })
+}
 fn is_off(thinking: &str) -> bool {
     ["off", "none"].contains(&thinking)
 }
@@ -256,6 +269,8 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
             if c.provider == Provider::DeepSeek && is_off(&c.thinking) {
                 // On unless told otherwise.
                 req.set("thinking", obj([("type", "disabled".into())]));
+            } else if c.provider == Provider::Qwen && is_off(&c.thinking) && qwen_thinks_by_default(&c.model) {
+                req.set("enable_thinking", false.into());
             } else if c.provider == Provider::Kimi && !c.model.contains("k2") {
                 req.set("reasoning_effort", kimi_effort(&c.thinking).into());
             } else if let Some(effort) = reasoning(c) {
@@ -676,11 +691,39 @@ mod tests {
             (Provider::OpenRouter, "anthropic/claude-sonnet-4.5", "off", "{}"),
             (Provider::OpenRouter, "qwen/qwen3", "high", r#"{"reasoning":{"effort":"high"}}"#),
             (Provider::Zai, "glm-4.7", "off", "{}"),
+            // These think unless told otherwise, also under a dated name.
+            (Provider::Qwen, "qwen3.5-plus", "off", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.6-plus", "none", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.7-plus", "off", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.5-plus-2026-02-15", "off", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.7-plus-2026-05-26", "off", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.7-plus", "high", r#"{"enable_thinking":true}"#),
+            (Provider::Qwen, "qwen3.7-plus-2026-05-26", "low", r#"{"enable_thinking":true}"#),
+            // Others may only think, or not know the field.
+            (Provider::Qwen, "qwen-plus", "off", "{}"),
+            (Provider::Qwen, "qwen3.7-plus-character", "off", "{}"),
+            (Provider::Qwen, "qwen3.7-plus-2026-05", "off", "{}"),
+            (Provider::Qwen, "qwen3.8-max", "off", "{}"),
+            (Provider::Qwen, "my-model", "off", "{}"),
+            // The field is Qwen's own.
+            (Provider::Ollama, "qwen3.7-plus", "off", "{}"),
         ] {
             let c = Config { model: model.into(), thinking: thinking.into(), ..c(provider) };
             let J::Obj(fields) = build(&c, "system", &[message("user", "hi")], true) else { panic!("no object") };
-            let sent = fields.into_iter().filter(|(key, _)| ["thinking", "reasoning", "reasoning_effort"].contains(&key.as_str()));
+            let sent = fields.into_iter().filter(|(key, _)| ["thinking", "reasoning", "reasoning_effort", "enable_thinking"].contains(&key.as_str()));
             assert_eq!(J::Obj(sent.collect()).encode(), expected, "{model}, {thinking}");
+        }
+    }
+    #[test]
+    fn every_qwen_request_turns_thinking_off() {
+        let c = c(Provider::Qwen);
+        let mut history = vec![message("user", "hi")];
+        let question = build(&c, "system", &history, true);
+        history.extend(tool_results(Style::Chat, vec![("1".into(), "done".into())]));
+        let follow_up = build(&c, "system", &history, true);
+        let summary = build_summary(&c, "system", &history);
+        for request in [question, follow_up, summary] {
+            assert_eq!(request.get("enable_thinking"), Some(&J::Bool(false)), "{}", request.encode());
         }
     }
     #[test]

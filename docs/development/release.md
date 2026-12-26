@@ -68,7 +68,8 @@ build that pins the new key, so rotate it only with a release planned for it.
    [OpenRouter](https://openrouter.ai/api/v1/models),
    [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing),
    [Kimi](https://platform.kimi.ai/docs/models),
-   [Qwen](https://www.alibabacloud.com/help/en/model-studio/model-pricing),
+   [Qwen](https://www.alibabacloud.com/help/en/model-studio/model-depreciation)
+   (its pricing page shows no end dates),
    [Z.ai](https://docs.z.ai/guides/overview/pricing) and
    [Ollama](https://ollama.com/library/qwen3). For a new default, also check
    which thinking fields it accepts (`src/ai/provider.rs`), and update the names
