@@ -24,7 +24,6 @@ pub(super) fn open_fresh_tab(
     waker: &Waker,
 ) {
     s.occluded = false;
-    s.focused = true;
     let sz = s.window.inner_size();
     s.renderer.resize(sz.width, sz.height);
     let (cols, rows) = s.renderer.grid_size_for_tabs(s.bands_for(s.tabs.len() + 1));
@@ -529,7 +528,8 @@ pub(super) struct TabDrag {
     id: u64,
     /// Pointer position at the press; `None` once the drag threshold has been passed.
     start: Option<(f64, f64)>,
-    /// Columns between the tab's left edge and the pointer when it was grabbed.
+    /// Columns between the tab's left edge and the pointer's column at the press, taken
+    /// once the drag starts (`begin_tab_drag` leaves it 0 until then).
     grab_col: f64,
     detach: Detach,
     /// Where the last swap happened, so the opposite swap needs a real retreat.
@@ -554,8 +554,8 @@ enum Detach {
 }
 
 impl TabDrag {
-    fn new(id: u64, at: (f64, f64), grab_col: f64) -> Self {
-        Self { id, start: Some(at), grab_col, detach: Detach::No, swap: None }
+    fn new(id: u64, at: (f64, f64)) -> Self {
+        Self { id, start: Some(at), grab_col: 0.0, detach: Detach::No, swap: None }
     }
 
     /// The drag continues in a window whose tab bar the tab entered, held `grab_col` columns
@@ -654,10 +654,7 @@ fn reorder_target(left: i32, from: usize, n: usize, total: usize, last: Option<S
 
 /// Start tracking a press on tab `index`; it becomes a drag once the pointer moves.
 pub(super) fn begin_tab_drag(s: &mut State, index: usize) {
-    let total = s.renderer.grid_size().0;
-    let (c0, _) = tab_span(total, s.tabs.len(), index);
-    let grab_col = s.renderer.column_at(s.pointer.mouse_pos.0) - c0 as f64;
-    s.pointer.tab_drag = Some(TabDrag::new(s.tabs[index].id, s.pointer.mouse_pos, grab_col));
+    s.pointer.tab_drag = Some(TabDrag::new(s.tabs[index].id, s.pointer.mouse_pos));
 }
 
 /// Finish a drag: the tab slides from where it was dropped into its slot.
@@ -681,6 +678,7 @@ pub(super) fn end_tab_drag(s: &mut State) -> bool {
 pub(super) fn drag_tab(s: &mut State) {
     let Some(drag) = s.pointer.tab_drag.as_mut() else { return };
     let x = s.pointer.mouse_pos.0;
+    let press = drag.start;
     if !drag.update(s.pointer.mouse_pos, s.window.scale_factor()) {
         return;
     }
@@ -688,11 +686,19 @@ pub(super) fn drag_tab(s: &mut State) {
         follow_torn_window(s);
         return;
     }
-    let (id, grab_col) = (drag.id, drag.grab_col);
+    let id = drag.id;
     let Some(from) = s.tabs.iter().position(|tab| tab.id == id) else {
         end_tab_drag(s);
         return;
     };
+    if let Some((press_x, _)) = press {
+        // From where the tab is drawn now, not its slot: one that still slides, or
+        // slid on since the press, must not jump.
+        let (slot, _) = tab_span(s.renderer.grid_size().0, s.tabs.len(), from);
+        let left = slot as f64 + f64::from(s.renderer.drawn_tab_shift(from));
+        drag.grab_col = s.renderer.column_at(press_x) - left;
+    }
+    let grab_col = drag.grab_col;
     s.tab_anim.begin_drag(from);
     if tear_off_while_dragging(s) {
         return;
@@ -771,7 +777,7 @@ mod reorder_tests {
 
     #[test]
     fn a_resumed_drag_is_attached_and_active_at_once() {
-        let mut drag = TabDrag::new(7, (100.0, 10.0), 3.0);
+        let mut drag = TabDrag::new(7, (100.0, 10.0));
         drag.mark_detached();
         assert!(drag.is_detached());
         let mut drag = drag.resume(9.0);
@@ -797,7 +803,7 @@ mod reorder_tests {
 
     #[test]
     fn a_drag_starts_attached_and_follows_only_after_it_is_detached() {
-        let mut drag = TabDrag::new(7, (0.0, 0.0), 0.0);
+        let mut drag = TabDrag::new(7, (0.0, 0.0));
         assert!(!drag.is_detached());
         assert_eq!(drag.follower(), None);
         drag.mark_detached();
@@ -809,7 +815,7 @@ mod reorder_tests {
     fn drag_threshold_scales_and_stays_started_when_returning_to_origin() {
         for scale in [1.0, 2.0] {
             for direction in [-1.0, 1.0] {
-                let mut drag = TabDrag::new(42, (100.0, 20.0), 0.0);
+                let mut drag = TabDrag::new(42, (100.0, 20.0));
                 assert!(!drag.update((100.0 + direction * 4.0 * scale, 20.0), scale));
                 assert!(drag.update((100.0 + direction * 5.0 * scale, 20.0), scale));
                 assert!(drag.update((100.0, 20.0), scale));
@@ -824,7 +830,7 @@ mod reorder_tests {
         // tab could not be torn off.
         for scale in [1.0, 2.0] {
             for direction in [-1.0, 1.0] {
-                let mut drag = TabDrag::new(42, (100.0, 20.0), 0.0);
+                let mut drag = TabDrag::new(42, (100.0, 20.0));
                 assert!(!drag.update((100.0, 20.0 + direction * 4.0 * scale), scale));
                 assert!(drag.update((100.0, 20.0 + direction * 5.0 * scale), scale));
             }
