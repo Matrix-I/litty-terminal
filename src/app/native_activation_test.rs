@@ -364,6 +364,24 @@ impl ConfigBox {
         assert!(!self.app.windows[0].history_search.is_open, "Enter is still ignored after a frame");
     }
 
+    /// A held delete key on a full queue is silent, a new press is not.
+    fn assert_a_held_delete_key_is_told_from_a_press(&mut self, ctx: &LoopCtx) {
+        let (search, _pending) = history_ui::search_with_full_queue();
+        self.app.windows[0].history_search = search;
+        self.send(ctx, WindowEvent::ModifiersChanged(Mods { ctrl: true, ..Default::default() }));
+        history_ui::take_alerts_for_test();
+        let alerts = |this: &mut Self, repeat| {
+            this.press(ctx, Key::Character("d".into()), repeat);
+            history_ui::take_alerts_for_test().len()
+        };
+        assert_eq!(alerts(self, false), 1, "a press");
+        assert_eq!(alerts(self, true), 0, "a repeat");
+        self.send(ctx, WindowEvent::KeyHeldSinceFocus(PhysicalKey::Unidentified(0)));
+        assert_eq!(alerts(self, false), 0, "held since before the focus");
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+        self.app.windows[0].history_search.close();
+    }
+
     /// `draw`, also while the reader holds frames back: the echo of what a test
     /// ran can arrive right after a resize.
     fn draw_held(&mut self, ctx: &LoopCtx) {
@@ -1117,6 +1135,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_a_yo_line_from_the_history_is_not_run(ctx);
 
         self.assert_a_reloaded_history_list_is_drawn_before_it_is_used(ctx);
+        self.assert_a_held_delete_key_is_told_from_a_press(ctx);
         self.assert_the_history_selection_is_seen_in_a_low_window(ctx);
         self.assert_a_double_click_in_the_history_ends_there(ctx);
         self.assert_a_new_window_brings_the_older_ones_up_to_date(ctx);

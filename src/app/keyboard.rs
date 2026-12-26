@@ -51,6 +51,11 @@ impl HeldShortcut {
         self.last == Some((ev.physical, true))
     }
 
+    /// Whether `ev`, the press being handled, continues a hold instead of starting one.
+    fn is_repeat(&self, ev: &KeyInput) -> bool {
+        ev.repeat || self.held_over
+    }
+
     /// Run `action` for `ev`; true when the key is used up. A window that never
     /// saw the press (the shortcut opened it, or closed the one before it) gets
     /// only repeats, and uses them up.
@@ -58,7 +63,7 @@ impl HeldShortcut {
         if action.repeats_while_held() {
             return apply();
         }
-        if ev.repeat || self.held_over {
+        if self.is_repeat(ev) {
             return self.last != Some((ev.physical, false));
         }
         let applied = apply();
@@ -107,7 +112,8 @@ pub(super) fn handle_key(
             consume_key(s, ev);
             return;
         }
-        match handle_history_search_key(s, &key.unshifted, &key.logical, typed) {
+        let is_repeat = s.held_shortcut.is_repeat(ev);
+        match handle_history_search_key(s, &key.unshifted, &key.logical, typed, is_repeat) {
             HistoryKey::Consumed => {
                 consume_key(s, ev);
                 return;
@@ -643,6 +649,19 @@ mod tests {
         assert!(!held.swallows(&n));
         assert!(held.run(&n, keymap::Action::NewWindow, || { runs += 1; true }));
         assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn a_hold_counts_as_repeats_also_when_it_began_before_the_focus() {
+        let first = press(crate::input::KeyCode::KeyD, "d", "d");
+        let repeat = KeyInput { repeat: true, ..first.clone() };
+        let mut held = HeldShortcut::default();
+        let is_repeat = |held: &mut HeldShortcut, ev: &KeyInput| { held.swallows(ev); held.is_repeat(ev) };
+        assert!(!is_repeat(&mut held, &first), "a plain press");
+        assert!(is_repeat(&mut held, &repeat), "marked by the OS");
+        held.held_since_focus(first.physical);
+        assert!(is_repeat(&mut held, &first), "held since before the focus");
+        assert!(!is_repeat(&mut held, &first), "released and pressed again");
     }
 
     #[test]
