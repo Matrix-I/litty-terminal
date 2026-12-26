@@ -117,7 +117,8 @@ pub(super) fn history_payload(cmd: &str, run: bool, trigger: &str, g: &Grid) -> 
 /// Keys while the history search popup is open (paste is handled by the caller).
 /// Keys the popup does not use never reach the shell, apart from a `text:`
 /// binding on an `Alt` or `Cmd` chord (`Pass`). `unshifted` matches keybinds.
-pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Key, m: keymap::Mods) -> HistoryKey {
+/// `is_repeat`: the key is held down.
+pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Key, m: keymap::Mods, is_repeat: bool) -> HistoryKey {
     let visible_rows = s.renderer.history_popup_geometry(&s.history_search.view(), s.bands()).map_or(10, |g| g.4);
     let hs = &mut s.history_search;
     match history_bar_command(key, m) {
@@ -130,7 +131,7 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
         }
         HistoryCmd::Pass => return history_chord(keymap::PLATFORM, &s.config.keybinds, unshifted, key, m),
         HistoryCmd::Shortcut => return HistoryKey::Shortcut,
-        cmd => run_in_history_bar(hs, cmd, key, m, visible_rows),
+        cmd => run_in_history_bar(hs, cmd, key, m, is_repeat, visible_rows),
     }
     s.renderer.invalidate();
     s.window.request_redraw();
@@ -138,11 +139,14 @@ pub(super) fn handle_history_search_key(s: &mut State, unshifted: &Key, key: &Ke
 }
 
 /// Run a command that only changes the bar; the others are the caller's.
-fn run_in_history_bar(hs: &mut HistorySearch, cmd: HistoryCmd, key: &Key, m: keymap::Mods, visible_rows: usize) {
+fn run_in_history_bar(hs: &mut HistorySearch, cmd: HistoryCmd, key: &Key, m: keymap::Mods, is_repeat: bool, visible_rows: usize) {
     // The notice may be about an entry deleted earlier: another deletion keeps it.
     if cmd != HistoryCmd::Delete { hs.dismiss_notice(); }
     match cmd {
         HistoryCmd::Close => hs.close(),
+        HistoryCmd::Delete if is_repeat => {
+            hs.delete_selected_while_held();
+        }
         HistoryCmd::Delete => {
             hs.delete_selected();
         }
@@ -448,7 +452,22 @@ mod tests {
     }
 
     fn press(hs: &mut HistorySearch, key: &Key, m: keymap::Mods) {
-        run_in_history_bar(hs, history_bar_command(key, m), key, m, 5);
+        run_in_history_bar(hs, history_bar_command(key, m), key, m, false, 5);
+    }
+
+    #[test]
+    fn only_a_first_press_of_the_delete_key_says_that_the_queue_is_full() {
+        use super::super::history_ui::{search_with_full_queue, take_alerts_for_test};
+        let (mut hs, _pending) = search_with_full_queue();
+        let (listed, selected) = (hs.view().match_count(), hs.selected_command().map(str::to_string));
+        for (key, m) in [(ch("d"), CTRL), (named(NamedKey::Delete), SHIFT)] {
+            assert_eq!(history_bar_command(&key, m), HistoryCmd::Delete);
+            run_in_history_bar(&mut hs, HistoryCmd::Delete, &key, m, true, 5);
+            assert_eq!(take_alerts_for_test(), Vec::<String>::new(), "{key:?} held");
+            run_in_history_bar(&mut hs, HistoryCmd::Delete, &key, m, false, 5);
+            assert!(matches!(&take_alerts_for_test()[..], [text] if text.contains("busy")), "{key:?} pressed");
+            assert_eq!((hs.view().match_count(), hs.selected_command()), (listed, selected.as_deref()), "nothing is deleted");
+        }
     }
 
     #[test]

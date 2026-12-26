@@ -5,6 +5,8 @@
 use crate::render::HistoryView;
 use crate::terminal::history::{DeletionNotice, HistoryStore, MatchResult, SortMode};
 use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use crate::platform::alert;
 
 /// How long quitting waits for pending history deletions.
 pub(super) const DELETION_EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -12,6 +14,24 @@ pub(super) const DELETION_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// What quitting says of a deletion with no result by then. Never names the
 /// command: it may be a password.
 const UNFINISHED_DELETION: &str = "A history deletion had not finished when Litty quit. The command may still be in your shell history file.";
+
+#[cfg(test)]
+thread_local! {
+    static SHOWN_ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test builds record an alert instead of opening a dialog on the desktop of
+/// whoever runs them.
+#[cfg(test)]
+fn alert(_title: &str, text: &str) {
+    SHOWN_ALERTS.with_borrow_mut(|shown| shown.push(text.to_owned()));
+}
+
+/// The text of each alert this thread would have shown since the last call.
+#[cfg(test)]
+pub(super) fn take_alerts_for_test() -> Vec<String> {
+    SHOWN_ALERTS.take()
+}
 
 /// The text `key` types into the query: a character key or Space without
 /// Ctrl, Cmd or Alt.
@@ -54,14 +74,14 @@ impl HistorySearch {
     pub(super) fn new(waker: crate::Waker) -> Self {
         let mut store = HistoryStore::new();
         if store.set_wake(std::sync::Arc::new(move || waker.wake())).is_err() {
-            crate::platform::alert("History unavailable", "Unable to start the history worker.");
+            alert("History unavailable", "Unable to start the history worker.");
         }
         Self::with_store(store)
     }
 
     fn show_alerts(&mut self) {
         while let Some((title, text)) = self.next_alert() {
-            crate::platform::alert(title, text);
+            alert(title, text);
         }
     }
 
@@ -239,15 +259,27 @@ impl HistorySearch {
     /// Delete the currently selected command from memory and disk history.
     /// Does nothing while a reload has selected what the user has not seen.
     pub(super) fn delete_selected(&mut self) -> Option<String> {
+        let removed = self.take_selected(HistoryStore::remove);
+        self.show_alerts();
+        removed
+    }
+
+    /// `delete_selected` for a key repeat: it does nothing, and says nothing, while
+    /// too many deletions are pending.
+    pub(super) fn delete_selected_while_held(&mut self) -> Option<String> {
+        let removed = self.take_selected(HistoryStore::remove_while_held);
+        self.show_alerts();
+        removed
+    }
+
+    /// Delete the selected command with `remove`, without showing alerts.
+    fn take_selected(&mut self, remove: fn(&mut HistoryStore, usize) -> Option<String>) -> Option<String> {
         if self.selection_unseen {
             return None;
         }
-        let item_idx = self.filtered.get(self.selected)?.item_index;
-        let result = self.store.remove(item_idx);
-        self.show_alerts();
-        let removed_cmd = result?;
+        let removed = remove(&mut self.store, self.filtered.get(self.selected)?.item_index)?;
         self.refilter();
-        Some(removed_cmd)
+        Some(removed)
     }
 
     /// Append a character to the search query and update results.
@@ -416,7 +448,7 @@ impl ClosedSearches {
 
     /// Report what has arrived; call it at every wake-up.
     pub(super) fn poll(&mut self) {
-        self.poll_with(crate::platform::alert);
+        self.poll_with(alert);
     }
 
     #[cfg(test)]
@@ -452,6 +484,20 @@ pub(super) fn search_with_pending_deletion(histfile: &std::path::Path) -> (Histo
     search.refilter();
     assert_eq!(search.delete_selected().as_deref(), Some("echo hi"));
     (search, go, wakes)
+}
+
+/// An open popup that lists `cmd 0..40` less the deletions that fill the queue.
+/// They wait as long as the second value lives.
+#[cfg(test)]
+pub(super) fn search_with_full_queue() -> (HistorySearch, impl FnMut()) {
+    let (mut store, finish_one) = HistoryStore::unanswered();
+    for i in 0..40 { store.add_session_command(&format!("cmd {i}")); }
+    let mut search = HistorySearch::with_store(store);
+    search.is_open = true;
+    search.refilter();
+    while search.take_selected(HistoryStore::remove_while_held).is_some() {}
+    assert!((1..40).contains(&search.filtered.len()), "the queue is full before the list is empty");
+    (search, finish_one)
 }
 
 /// An open popup over the real history file `file`, which another shell has
@@ -584,6 +630,24 @@ mod tests {
         s.delete_selected();
         assert_eq!(s.selected_command(), None);
         assert_eq!(s.delete_selected(), None);
+    }
+
+    #[test]
+    fn a_held_delete_key_waits_for_room_and_shows_no_alert() {
+        let (mut s, mut finish_one) = search_with_full_queue();
+        let (left, selected) = (s.filtered.len(), s.selected_command().map(str::to_string));
+        for _ in 0..3 {
+            assert_eq!(s.take_selected(HistoryStore::remove_while_held), None);
+            assert_eq!(s.next_alert(), None, "a repeat says nothing");
+        }
+        assert_eq!((s.filtered.len(), s.selected_command()), (left, selected.as_deref()), "nothing is deleted");
+        finish_one();
+        assert_eq!(s.take_selected(HistoryStore::remove_while_held), selected, "the next repeat goes on");
+        assert_eq!(s.take_selected(HistoryStore::remove), None);
+        assert!(s.next_alert().is_some_and(|(_, text)| text.contains("busy")), "a new press says why nothing happens");
+        drop(finish_one);
+        assert_eq!(s.take_selected(HistoryStore::remove_while_held), None);
+        assert!(s.next_alert().is_some_and(|(_, text)| text.contains("unavailable")), "waiting would not help");
     }
 
     #[test]

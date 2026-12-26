@@ -17,7 +17,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, mpsc::{self, Receiver, SyncSender}};
 
 /// Maximum number of unique history commands to keep in memory.
@@ -113,8 +113,17 @@ pub struct HistoryStore {
     revision: u64,
     error: Option<&'static str>,
     notice: Option<DeletionNotice>,
-    /// Deletions whose result `poll` has not read yet.
-    pending_deletions: usize,
+    /// Deletions whose result `poll` has not read yet, in the order of their results.
+    pending_deletions: VecDeque<PendingDeletion>,
+}
+
+/// An entry taken off the lists before the worker has deleted it, with its place
+/// there: it comes back if a file still holds it.
+#[derive(Debug)]
+struct PendingDeletion {
+    command: String,
+    item_index: usize,
+    session_index: Option<usize>,
 }
 
 impl HistoryStore {
@@ -143,6 +152,15 @@ impl HistoryStore {
     pub(crate) fn backed_by(wake: Arc<dyn Fn() + Send + Sync>, file: PathBuf) -> Self {
         let read = file.clone();
         Self { worker: Some(HistoryWorker::start_with(wake, move || vec![read.clone()], move || vec![file.clone()]).unwrap()), ..Self::default() }
+    }
+
+    /// A store whose requests wait until the returned function takes the next one,
+    /// without answering it.
+    #[cfg(test)]
+    pub(crate) fn unanswered() -> (Self, impl FnMut()) {
+        let (requests, waiting) = mpsc::sync_channel(HISTORY_QUEUE_CAPACITY);
+        let store = Self { worker: Some(HistoryWorker::client(requests, Arc::new(|| {}))), ..Self::default() };
+        (store, move || { waiting.recv().unwrap(); })
     }
 
     /// Queue the result of a deletion, as the worker does.
@@ -184,36 +202,51 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Hand `request` to the worker, or set the error to show.
     fn enqueue(&mut self, request: HistoryRequest) -> bool {
+        self.try_enqueue(request).map_err(|refused| self.error = Some(refused.text())).is_ok()
+    }
+
+    fn try_enqueue(&mut self, request: HistoryRequest) -> Result<(), Refused> {
         if self.worker.is_none() {
             match HistoryWorker::start(Arc::new(|| {})) {
                 Ok(worker) => self.worker = Some(worker),
-                Err(_) => { self.error = Some("Unable to start the history worker."); return false; }
+                Err(_) => return Err(Refused::NotStarted),
             }
         }
         let worker = self.worker.as_ref().unwrap();
-        match worker.requests.try_send(HistoryOperation { request, results: worker.reply.clone(), wake: worker.wake.clone() }) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.error = Some("History is busy. Try again after pending work finishes.");
-                false
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.error = Some("The history worker is unavailable.");
-                false
-            }
-        }
+        worker.requests.try_send(HistoryOperation { request, results: worker.reply.clone(), wake: worker.wake.clone() }).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => Refused::Busy,
+            mpsc::TrySendError::Disconnected(_) => Refused::Unavailable,
+        })
     }
 
     /// Preserve the selected entry unless its deletion was accepted by the worker.
+    /// `poll` puts it back if the deletion then fails or another file holds it.
     pub fn remove(&mut self, item_index: usize) -> Option<String> {
+        self.try_remove(item_index)?.map_err(|refused| self.error = Some(refused.text())).ok()
+    }
+
+    /// `remove` for a held key: a full queue only leaves the entry there, without an
+    /// error, and the next repeat tries again.
+    pub fn remove_while_held(&mut self, item_index: usize) -> Option<String> {
+        match self.try_remove(item_index)? {
+            Ok(command) => Some(command),
+            Err(Refused::Busy) => None,
+            Err(refused) => { self.error = Some(refused.text()); None }
+        }
+    }
+
+    /// `None`: there is no such entry.
+    fn try_remove(&mut self, item_index: usize) -> Option<Result<String, Refused>> {
         let command = self.items.get(item_index)?.clone();
-        if !self.enqueue(HistoryRequest::Delete(command.clone())) { return None; }
-        self.pending_deletions += 1;
+        if let Err(refused) = self.try_enqueue(HistoryRequest::Delete(command.clone())) { return Some(Err(refused)); }
         self.revision = self.revision.wrapping_add(1);
         self.items.remove(item_index);
-        self.session_commands.retain(|c| c != &command);
-        Some(command)
+        let session_index = self.session_commands.iter().position(|c| c == &command);
+        if let Some(index) = session_index { self.session_commands.remove(index); }
+        self.pending_deletions.push_back(PendingDeletion { command: command.clone(), item_index, session_index });
+        Some(Ok(command))
     }
 
     /// Discovery, metadata and file reads all execute on the ordered worker.
@@ -232,7 +265,7 @@ impl HistoryStore {
 
     /// Whether a deletion's outcome is still to come or was not taken yet.
     pub fn has_unreported_deletion(&self) -> bool {
-        self.pending_deletions > 0 || self.error.is_some() || self.notice.is_some()
+        !self.pending_deletions.is_empty() || self.error.is_some() || self.notice.is_some()
     }
 
     /// Give back a taken notice nobody saw, and wake the consumer to look again.
@@ -255,7 +288,7 @@ impl HistoryStore {
     /// consumer about to end, which gets no more wake-ups.
     pub fn wait_for_deletions(&mut self, deadline: Instant) {
         let mut replaced = None;
-        while self.pending_deletions > 0 {
+        while !self.pending_deletions.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             let Some(Ok(result)) = self.worker.as_ref().map(|w| w.results.recv_timeout(left)) else { return };
             self.apply(result, &mut replaced);
@@ -263,9 +296,7 @@ impl HistoryStore {
     }
 
     fn apply(&mut self, result: HistoryResult, replaced: &mut Option<VecDeque<String>>) {
-        if matches!(result, HistoryResult::Delete(_)) {
-            self.pending_deletions = self.pending_deletions.saturating_sub(1);
-        }
+        let deletion = if matches!(result, HistoryResult::Delete(_)) { self.pending_deletions.pop_front() } else { None };
         match result {
             HistoryResult::Reload(revision, Ok(snapshot)) if revision == self.revision => {
                 if snapshot.read_failed { self.error.get_or_insert("Some shell history files could not be read."); }
@@ -277,9 +308,42 @@ impl HistoryStore {
             }
             // A deletion error is more urgent than a reload error of the same poll.
             HistoryResult::Reload(_, Err(())) => { self.error.get_or_insert("Unable to read shell history."); }
-            HistoryResult::Delete(Err(error)) => self.error = Some(error),
-            HistoryResult::Delete(Ok(notice)) => self.notice = DeletionNotice::merge(self.notice, notice),
+            HistoryResult::Delete(Err(failed)) => {
+                self.error = Some(failed.text);
+                if let Some(deletion) = deletion.filter(|_| failed.may_be_left) {
+                    replaced.get_or_insert_with(|| self.items.clone());
+                    self.put_back(deletion);
+                }
+            }
+            HistoryResult::Delete(Ok(notice)) => {
+                self.notice = DeletionNotice::merge(self.notice, notice);
+                // A reload lists what any file holds, whether or not another one was
+                // changed, but no longer as a command of this session.
+                if let Some(deletion) = deletion
+                    && matches!(notice, Some(DeletionNotice::StillElsewhere | DeletionNotice::LinkedElsewhere)) {
+                        replaced.get_or_insert_with(|| self.items.clone());
+                        self.put_back(PendingDeletion { session_index: None, ..deletion });
+                    }
+            }
             HistoryResult::Reload(_, Ok(_)) => {}
+        }
+    }
+
+    /// Undo what `remove` did to the lists. A command run again meanwhile is there already.
+    fn put_back(&mut self, deletion: PendingDeletion) {
+        let PendingDeletion { command, item_index, session_index } = deletion;
+        // The places of the later deletions were taken without this entry.
+        for later in &mut self.pending_deletions {
+            if later.item_index >= item_index { later.item_index += 1; }
+            if let (Some(later), Some(index)) = (&mut later.session_index, session_index)
+                && *later >= index { *later += 1; }
+        }
+        if let Some(index) = session_index
+            && !self.session_commands.contains(&command) {
+                self.session_commands.insert(index.min(self.session_commands.len()), command.clone());
+            }
+        if !self.items.contains(&command) {
+            self.items.insert(item_index.min(self.items.len()), command);
         }
     }
 
@@ -319,12 +383,32 @@ impl HistoryStore {
 
 const HISTORY_QUEUE_CAPACITY: usize = 16;
 
+/// Why the worker did not take a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused { NotStarted, Busy, Unavailable }
+
+impl Refused {
+    const fn text(self) -> &'static str {
+        match self {
+            Refused::NotStarted => "Unable to start the history worker.",
+            Refused::Busy => "History is busy. Try again after pending work finishes.",
+            Refused::Unavailable => "The history worker is unavailable.",
+        }
+    }
+}
+
 enum HistoryRequest { Reload(u64), Delete(String) }
 enum HistoryResult {
     Reload(u64, Result<HistorySnapshot, ()>),
     /// `Ok(None)`: the command is gone from every file Litty reads.
-    /// `Err`: what to tell the user.
-    Delete(Result<Option<DeletionNotice>, &'static str>),
+    Delete(Result<Option<DeletionNotice>, FailedDeletion>),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailedDeletion {
+    /// What to tell the user.
+    text: &'static str,
+    /// Whether a file may still hold the command.
+    may_be_left: bool,
 }
 #[derive(Clone)]
 struct HistorySnapshot {
@@ -797,6 +881,8 @@ enum NotEditable {
     BinaryKsh,
     /// See `may_hold_another_command`.
     UnclearEntry,
+    /// See `undecodable_parts`.
+    LookAlikes,
 }
 
 impl std::fmt::Display for NotEditable {
@@ -804,6 +890,7 @@ impl std::fmt::Display for NotEditable {
         f.write_str(match self {
             Self::BinaryKsh => "binary ksh history",
             Self::UnclearEntry => "a line of a longer entry",
+            Self::LookAlikes => "different entries that are shown alike",
         })
     }
 }
@@ -815,6 +902,18 @@ impl From<NotEditable> for std::io::Error {
         Self::new(std::io::ErrorKind::InvalidData, reason)
     }
 }
+
+/// The command was deleted, but one that a shell saved at that moment may be lost.
+#[derive(Debug)]
+struct AppendsLost;
+
+impl std::fmt::Display for AppendsLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a command saved during the deletion may be missing")
+    }
+}
+
+impl std::error::Error for AppendsLost {}
 
 /// `entries` cut above each Bash timestamp. What is above the first one has none,
 /// and there each line is an entry. Below one, the lines up to the next can be one
@@ -944,16 +1043,37 @@ fn has_command(path: &Path, bytes: &[u8], cmd: &str) -> bool {
     split_history_entries(path, bytes).iter().any(|entry| entry.command.as_deref() == Some(cmd))
 }
 
-/// Return `bytes` with every entry equal to `cmd` removed (each along with a bash
-/// timestamp comment directly preceding it), or `None` if nothing matched.
+/// The parts of an entry's `raw` bytes that decoding shows as U+FFFD, or that are
+/// one. Different ones can make different commands look alike.
+fn undecodable_parts(raw: &[u8]) -> Vec<&[u8]> {
+    raw.utf8_chunks()
+        .flat_map(|chunk| chunk.valid().matches('\u{FFFD}').map(str::as_bytes).chain([chunk.invalid()]))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Return `bytes` with every entry equal to `cmd` removed (in a Bash file each along
+/// with the timestamp comment above it), or `None` if nothing matched.
 /// The popup lists a command once, so deleting it must leave no copy behind: when
-/// one of them may be a line of a longer Bash entry, none is removed.
+/// one of them may be a line of a longer Bash entry, or is another command that only
+/// looks like `cmd`, none is removed.
 /// All other entries are kept byte-for-byte, so metafied zsh data is never re-encoded.
 fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Result<Option<Vec<u8>>, NotEditable> {
     let entries = split_history_entries(path, bytes);
     // zsh marks the lines of an entry, and fish escapes them.
     let is_marked = is_zsh_history(path) || is_fish_history(path);
     let is_cmd = |entry: &RawEntry| entry.command.as_deref() == Some(cmd);
+    if cmd.contains('\u{FFFD}') {
+        let mut parts = entries.iter().filter(|entry| is_cmd(entry)).map(|entry| {
+            let raw = &bytes[entry.span.clone()];
+            // The paths below the command of a fish entry do not count.
+            let line_end = raw.iter().position(|&b| b == b'\n' && is_fish_history(path));
+            undecodable_parts(&raw[..line_end.unwrap_or(raw.len())])
+        });
+        if parts.next().is_some_and(|first| parts.any(|other| other != first)) {
+            return Err(NotEditable::LookAlikes);
+        }
+    }
     let mut kept: Vec<&RawEntry> = Vec::with_capacity(entries.len());
     let mut removed = false;
     for group in split_at_timestamps(&entries) {
@@ -969,10 +1089,9 @@ fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Result<Option<
             continue;
         }
         for entry in group {
+            // No line above goes along: what looks like a timestamp in a zsh file
+            // is a comment the user typed, and here a Bash entry has none.
             if is_cmd(entry) {
-                if kept.last().is_some_and(|e| e.is_timestamp) {
-                    kept.pop();
-                }
                 removed = true;
                 continue;
             }
@@ -1005,24 +1124,44 @@ struct DeletionFiles {
 /// the other `discover`ed ones, which are only read. One of the latter that is
 /// missing or unreadable does not count as holding the command. The error is the
 /// text to show.
-fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>) -> Result<Option<DeletionNotice>, &'static str> {
+fn delete_command(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>) -> Result<Option<DeletionNotice>, FailedDeletion> {
+    delete_command_using(cmd, files, discover, remove_command_from_file)
+}
+
+/// `remove` deletes the command from one file, as `remove_command_from_file` does.
+fn delete_command_using(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>, remove: impl Fn(&Path, &str) -> std::io::Result<bool>) -> Result<Option<DeletionNotice>, FailedDeletion> {
     let mut removed = false;
-    delete_and_look(cmd, files, discover, &mut removed).map_err(|error| {
-        if removed { PARTLY_DELETED } else { deletion_error_text(&error) }
+    delete_and_look(cmd, files, discover, remove, &mut removed).map_err(|error| {
+        if is_appends_lost(&error) {
+            FailedDeletion { text: APPENDS_LOST, may_be_left: false }
+        } else {
+            FailedDeletion { text: if removed { PARTLY_DELETED } else { deletion_error_text(&error) }, may_be_left: true }
+        }
     })
+}
+
+fn is_appends_lost(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|reason| reason.is::<AppendsLost>())
 }
 
 /// `delete_command`; `removed` is set once the command has left a file, also when
 /// another one fails after that.
-fn delete_and_look(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>, removed: &mut bool) -> std::io::Result<Option<DeletionNotice>> {
+fn delete_and_look(cmd: &str, files: DeletionFiles, discover: impl Fn() -> Vec<PathBuf>, remove: impl Fn(&Path, &str) -> std::io::Result<bool>, removed: &mut bool) -> std::io::Result<Option<DeletionNotice>> {
+    let mut appends_lost = None;
     for path in &files.edit {
-        *removed |= remove_command_from_file(path, cmd)?;
+        match remove(path, cmd) {
+            Err(error) if is_appends_lost(&error) => {
+                *removed = true;
+                appends_lost = Some(error);
+            }
+            result => *removed |= result?,
+        }
     }
     let mut still_linked = false;
     for path in &files.linked {
         still_linked |= has_command(path, &std::fs::read(path)?, cmd);
     }
-    if let Some(error) = files.unknown {
+    if let Some(error) = files.unknown.or(appends_lost) {
         return Err(error);
     }
     let still_elsewhere = discover().iter().filter(|path| !files.edit.contains(path))
@@ -1043,11 +1182,16 @@ const PARTLY_DELETED: &str = "Deleted from one history file. Another one could n
 
 const UNCLEAR_ENTRY: &str = "Nothing was deleted: this line may be part of a longer command in the history file. Edit the file to remove it.";
 
+const LOOK_ALIKES: &str = "Nothing was deleted: different commands in the history file look like this one. Edit the file to remove it.";
+
+const APPENDS_LOST: &str = "The command was deleted, but a shell saved commands at the same moment. They may be missing from the history file.";
+
 /// Never names the command: it may be a password.
 fn deletion_error_text(error: &std::io::Error) -> &'static str {
     match error.get_ref().and_then(|reason| reason.downcast_ref()) {
         Some(NotEditable::BinaryKsh) => "Nothing was deleted: the history file is in ksh's binary format, which Litty cannot edit.",
         Some(NotEditable::UnclearEntry) => UNCLEAR_ENTRY,
+        Some(NotEditable::LookAlikes) => LOOK_ALIKES,
         None => "Unable to save the history deletion. Reopen history to refresh.",
     }
 }
@@ -1062,15 +1206,29 @@ fn is_binary_ksh_history(bytes: &[u8]) -> bool {
 
 /// Remove `cmd` from one history file: write the result to a private temp file in
 /// the same directory and atomically `rename` it over the original. If the shell
-/// appends to the file meanwhile, start over from the newer content; fail if that
-/// keeps happening. `Ok(false)`: the file does not hold `cmd`. The error of a file
-/// that must not be changed holds a `NotEditable`.
+/// appends to the file meanwhile or brings `cmd` back, start over from the newer
+/// content; fail if that keeps happening. `Ok(false)`: the file does not hold `cmd`.
+/// The error of a file that must not be changed holds a `NotEditable`, and one that
+/// came after the deletion an `AppendsLost`.
 fn remove_command_from_file(path: &Path, cmd: &str) -> std::io::Result<bool> {
-    remove_command_from_file_using(path, cmd, || {})
+    remove_command_from_file_using(path, cmd, |_| {})
 }
 
-/// `before_check` runs before each check for a concurrent write.
-fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl FnMut()) -> std::io::Result<bool> {
+/// The moments of a deletion at which another process can get in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeletionStep {
+    /// Before the wait for the rest of a line that is not complete.
+    Unfinished,
+    /// Before each check for a concurrent write.
+    Check,
+    /// Between that check and the rename.
+    Rename,
+    /// After the rename, before the wait for each look for late appends.
+    Look,
+}
+
+/// `before` runs before each step.
+fn remove_command_from_file_using(path: &Path, cmd: &str, mut before: impl FnMut(DeletionStep)) -> std::io::Result<bool> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // Rewrite the real file, not a symlink pointing at it (e.g. dotfiles repos).
@@ -1093,33 +1251,244 @@ fn remove_command_from_file_using(path: &Path, cmd: &str, mut before_check: impl
         }
     }
 
+    let deadline = Instant::now() + LOCK_WAIT;
+    let zsh_lock_paths = if is_zsh_history(format_path) { zsh_lock_paths(format_path, &path)? } else { Vec::new() };
+    let (mut replaced, mut appends_lost) = (false, false);
+    let outcome = |replaced, appends_lost| if appends_lost { Err(std::io::Error::other(AppendsLost)) } else { Ok(replaced) };
     for _ in 0..3 {
-        let before = std::fs::metadata(&path)?;
-        let original = std::fs::read(&path)?;
+        let zsh_locks = zsh_lock_paths.iter().map(|lock| ZshLock::take(lock, deadline)).collect::<std::io::Result<Vec<_>>>()?;
+        let mut source = open_for_deletion(&path, deadline, || {})?;
+        let mut opened = source.metadata()?;
+        let mut original = Vec::new();
+        source.read_to_end(&mut original)?;
+        // A shell can still be writing the last line: to delete the first part of a
+        // command, or to put a line break behind it, would damage it.
+        while original.last().is_some_and(|&last| last != b'\n') {
+            before(DeletionStep::Unfinished);
+            std::thread::sleep(LATE_APPEND_WAIT);
+            let seen = original.len();
+            opened = source.metadata()?;
+            source.read_to_end(&mut original)?;
+            if original.len() == seen || Instant::now() >= deadline {
+                break;
+            }
+        }
         if is_binary_ksh_history(&original) {
             return Err(NotEditable::BinaryKsh.into());
         }
         let Some(updated) = strip_command_entries(format_path, &original, cmd)? else {
-            return Ok(false);
+            return outcome(replaced, appends_lost);
         };
 
         let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut file = std::fs::OpenOptions::new().read(true).append(true).create_new(true).mode(0o600).open(&tmp)?;
         let _cleanup = TempCleanup(&tmp);
+        // Another Litty that opens the new file waits until the late appends are in it.
+        // Without locks on this file system the deletion still works.
+        let _ = file.try_lock();
         file.write_all(&updated)
             .and_then(|_| file.sync_all())
-            .and_then(|_| std::fs::set_permissions(&tmp, before.permissions()))?;
-        drop(file);
+            .and_then(|_| std::fs::set_permissions(&tmp, opened.permissions()))?;
 
-        before_check();
-        let after = std::fs::metadata(&path)?;
-        if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+        before(DeletionStep::Check);
+        let now = std::fs::metadata(&path)?;
+        // Not the length in `opened`: a shell may have appended before the read ended.
+        if !is_same_file(&now, &opened) || now.len() != original.len() as u64 || now.modified().ok() != opened.modified().ok() {
             continue;
         }
+        before(DeletionStep::Rename);
         std::fs::rename(&tmp, &path)?;
-        return Ok(true);
+        replaced = true;
+        // Not held while waiting below: a zsh that follows the lock is not among
+        // those that still write to the replaced file, and its user waits for it.
+        drop(zsh_locks);
+        appends_lost |= save_late_appends(&mut source, &original, &mut file, &path, || before(DeletionStep::Look)).is_err();
+        let now = std::fs::metadata(&path)?;
+        let is_untouched = is_same_file(&now, &file.metadata()?) && now.len() == updated.len() as u64;
+        if is_untouched || !has_command(format_path, &std::fs::read(&path)?, cmd) {
+            return outcome(replaced, appends_lost);
+        }
     }
     Err(std::io::Error::other("the history file kept changing"))
+}
+
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Where zsh locks the history file `configured`, whose links lead to `resolved`:
+/// beside the name in `$HISTFILE`, which can be either. The links first, so that two
+/// processes never wait for each other.
+fn zsh_lock_paths(configured: &Path, resolved: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let dir = configured.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Another way to write the same directory must not give the same lock twice.
+    let configured = std::fs::canonicalize(dir)?.join(configured.file_name().unwrap_or_default());
+    let mut files = vec![configured, resolved.to_owned()];
+    files.dedup();
+    Ok(files.into_iter().map(|file| {
+        let mut lock = file.into_os_string();
+        lock.push(".LOCK");
+        lock.into()
+    }).collect())
+}
+
+/// zsh's lock of a history file (`lockhistfile` in its `hist.c`): a symlink to
+/// nowhere. An exiting zsh holds it while it appends its commands, reads the file
+/// back and renames its own copy over it. Without the lock that copy could lack
+/// commands or hold the deleted one. zsh with `HIST_FCNTL_LOCK` does not use it.
+/// If Litty is killed while it holds the lock, a zsh that starts or exits waits
+/// about 10 s, until the lock is stale.
+#[derive(Debug)]
+struct ZshLock<'a> {
+    path: &'a Path,
+    /// The link this process made. `None`: this place has no lock.
+    link: Option<std::fs::Metadata>,
+}
+
+impl<'a> ZshLock<'a> {
+    /// zsh takes a lock that is this old for one that a dead process left behind.
+    const STALE_SECS: u64 = 10;
+
+    fn take(path: &'a Path, deadline: Instant) -> std::io::Result<Self> {
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+        // zsh does not read the text; its own is `/pid-<number>/host-<name>`.
+        let text = format!("/pid-{}/litty", std::process::id());
+        loop {
+            match std::os::unix::fs::symlink(&text, path) {
+                Ok(()) => return Ok(Self { path, link: Some(std::fs::symlink_metadata(path)?) }),
+                Err(error) if error.kind() == AlreadyExists => {}
+                // zsh does not write its history either where it cannot make the lock.
+                Err(_) => return Ok(Self { path, link: None }),
+            }
+            match std::fs::symlink_metadata(path).and_then(|lock| lock.modified()) {
+                Ok(made) if made.elapsed().is_ok_and(|age| age.as_secs() >= Self::STALE_SECS) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(error) if error.kind() != NotFound => return Err(error),
+                _ => std::thread::sleep(LOCK_RETRY),
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::other("a shell keeps the history file locked"));
+            }
+        }
+    }
+}
+
+impl Drop for ZshLock<'_> {
+    fn drop(&mut self) {
+        // After a long pause another process can have taken it for stale.
+        if let Some(link) = &self.link
+            && std::fs::symlink_metadata(self.path).is_ok_and(|now| is_same_file(&now, link)) {
+                let _ = std::fs::remove_file(self.path);
+            }
+    }
+}
+
+/// How long a deletion waits for other processes that hold the history file.
+const LOCK_WAIT: Duration = Duration::from_millis(300);
+const LOCK_RETRY: Duration = Duration::from_millis(5);
+
+/// Open the history file at `path` and lock it against the deletions of another
+/// Litty. On macOS a zsh 5.9 with `HIST_FCNTL_LOCK` waits for it too; whether other
+/// shells do was not checked. A file system without locks does not prevent the deletion.
+/// `before_lock` runs between opening the file and each try to lock it.
+fn open_for_deletion(path: &Path, deadline: Instant, mut before_lock: impl FnMut()) -> std::io::Result<std::fs::File> {
+    loop {
+        let file = std::fs::File::open(path)?;
+        before_lock();
+        let is_locked_elsewhere = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        // Whoever held the lock may have replaced the file.
+        if !is_locked_elsewhere && is_same_file(&file.metadata()?, &std::fs::metadata(path)?) {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::other("the history file is in use"));
+        }
+        std::thread::sleep(LOCK_RETRY);
+    }
+}
+
+/// How long to wait before looking for late appends. In measurements they came at
+/// most 0.13 ms after the rename. This wait is most of the time a deletion takes, 25
+/// to 35 ms in all. A held delete key can repeat faster than that, so it fills the
+/// queue (see `remove_while_held`), and quitting waits only a second for a full one.
+const LATE_APPEND_WAIT: Duration = Duration::from_millis(20);
+/// How often to look at most while a shell is still writing.
+const LATE_APPEND_LOOKS: usize = 5;
+
+/// A shell that opened the history file before the rename writes to the `replaced`
+/// one, unless it waits for a lock of the deletion. It does so often: the disk flush
+/// of the deletion holds its write back until just before the rename. Add what is
+/// there beyond the content that was `read` to the `new` file at `path`. The error
+/// means that something may be missing there.
+///
+/// Still possible without an error, with a shell that takes neither `ZshLock` nor the
+/// lock of `open_for_deletion`, as Bash:
+/// - What it writes to the replaced file after the last look is lost, or before that
+///   look when Litty is killed first.
+/// - So is what is only in a file that it renames over the history file between the
+///   check and the rename.
+/// - It brings the deleted entry back when it writes its own copy of the history after
+///   the last check of the deletion.
+/// - A command of which it writes the rest more than `LATE_APPEND_WAIT` after the first
+///   part is cut in two.
+/// - Bash 3.2 with a full `HISTFILESIZE` that exits meanwhile can leave a few commands
+///   in the file twice.
+///
+/// And with a zsh that takes one of the locks:
+/// - With `NO_APPEND_HISTORY` it writes all it has in memory at its exit, now or later:
+///   the deleted entry can come back.
+/// - With `HIST_FCNTL_LOCK` the entry can come back too. Commands can be lost when
+///   several of these shells exit together, as also happens without Litty.
+/// - If `$HISTFILE` is a link, an exiting zsh can replace the link by a file while the
+///   deletion waits for the lock: the entry stays in that file.
+fn save_late_appends(replaced: &mut std::fs::File, read: &[u8], new: &mut std::fs::File, path: &Path, mut before_look: impl FnMut()) -> std::io::Result<()> {
+    use std::io::Seek;
+    let mut content = Vec::with_capacity(read.len());
+    for _ in 0..LATE_APPEND_LOOKS {
+        before_look();
+        std::thread::sleep(LATE_APPEND_WAIT);
+        let seen = content.len();
+        content.clear();
+        replaced.rewind()?;
+        replaced.read_to_end(&mut content)?;
+        match content.strip_prefix(read) {
+            Some([]) => return Ok(()),
+            // A long entry can come in several writes, cut anywhere.
+            Some(added) if added.ends_with(b"\n") && content.len() == seen => return append_lines(added, new, path),
+            _ => {}
+        }
+    }
+    // Of a file that a shell wrote anew nothing is taken over: which of its
+    // commands are missing in the new one is not clear.
+    if let Some(added) = content.strip_prefix(read) {
+        append_lines(added, new, path)?;
+    }
+    Err(std::io::Error::other("a shell did not finish writing or wrote the file anew"))
+}
+
+/// Append `lines` to the `file` at `path` in one write: other processes append to it too.
+fn append_lines(lines: &[u8], file: &mut std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut last = *b"\n";
+    if let Some(at) = file.metadata()?.len().checked_sub(1) {
+        file.read_exact_at(&mut last, at)?;
+    }
+    let mut text = Vec::with_capacity(lines.len() + 2);
+    if last != *b"\n" {
+        text.push(b'\n');
+    }
+    text.extend_from_slice(lines);
+    if !lines.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    file.write_all(&text)?;
+    if is_same_file(&file.metadata()?, &std::fs::metadata(path)?) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the history file was replaced meanwhile"))
+    }
 }
 
 /// Whether `shell` keeps its history in `path` when `$HISTFILE` names it. The
@@ -1863,8 +2232,14 @@ mod tests {
         assert_eq!(store.remove(0).as_deref(), Some(command));
         wake_rx.recv().unwrap();
         store.poll();
-        assert!(store.items.is_empty(), "the entry leaves the list whatever the outcome");
+        let is_listed = |store: &HistoryStore| store.items.iter().any(|item| item == command);
+        let listed = is_listed(&store);
         let deleted = Deleted { error: store.take_error(), notice: store.take_notice(), zsh: std::fs::read(&zsh_path).unwrap(), bash: std::fs::read(&bash_path).unwrap() };
+        assert_eq!(listed, deleted.notice == Some(DeletionNotice::StillElsewhere), "the entry stays in the list only while a file still holds it");
+        store.reload();
+        wake_rx.recv().unwrap();
+        assert!(store.poll().is_some());
+        assert_eq!(listed, is_listed(&store), "a reload agrees");
         std::fs::remove_dir_all(zsh_path.parent().unwrap()).unwrap();
         deleted
     }
@@ -1951,7 +2326,7 @@ mod tests {
             for deletion_first in [true, false] {
                 let mut store = HistoryStore::isolated();
                 let reply = store.worker.as_ref().unwrap().reply.clone();
-                let mut results = vec![HistoryResult::Delete(Err(deletion_error_text(&std::io::ErrorKind::PermissionDenied.into()))), HistoryResult::Reload(store.revision, reload.clone())];
+                let mut results = vec![HistoryResult::Delete(Err(FailedDeletion { text: deletion_error_text(&std::io::ErrorKind::PermissionDenied.into()), may_be_left: true })), HistoryResult::Reload(store.revision, reload.clone())];
                 if !deletion_first { results.reverse(); }
                 results.into_iter().for_each(|result| reply.send(result).unwrap());
                 store.poll();
@@ -1970,7 +2345,7 @@ mod tests {
     #[test]
     fn deleting_from_a_file_that_keeps_changing_is_an_error() {
         let path = temp_history(".bash_history", b"echo gone\n");
-        let result = remove_command_from_file_using(&path, "echo gone", || append(&path, b"new\n"));
+        let result = remove_command_from_file_using(&path, "echo gone", |step| if step == DeletionStep::Check { append(&path, b"new\n") });
         assert!(result.is_err(), "the command is still in the file: {result:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"echo gone\nnew\nnew\nnew\n", "the other writer's lines survive");
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file stays behind");
@@ -1980,7 +2355,7 @@ mod tests {
     #[test]
     fn deleting_from_a_file_that_disappears_leaves_no_temp_file() {
         let path = temp_history(".bash_history", b"echo gone\necho kept\n");
-        let result = remove_command_from_file_using(&path, "echo gone", || std::fs::remove_file(&path).unwrap());
+        let result = remove_command_from_file_using(&path, "echo gone", |_| std::fs::remove_file(&path).unwrap());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -1991,10 +2366,410 @@ mod tests {
     fn deleting_retries_after_a_concurrent_append() {
         let path = temp_history(".bash_history", b"echo gone\n");
         let mut appends = 1..=1;
-        let result = remove_command_from_file_using(&path, "echo gone", || if appends.next().is_some() { append(&path, b"new\n") });
+        let result = remove_command_from_file_using(&path, "echo gone", |step| if step == DeletionStep::Check && appends.next().is_some() { append(&path, b"new\n") });
         assert!(result.unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Delete `echo gone` from `before` while another process holds the file open
+    /// and does `act` to it at each step. Returns the result and the file.
+    fn delete_while(before: &[u8], act: impl FnMut(DeletionStep, &mut std::fs::File, &Path)) -> (std::io::Result<bool>, String) {
+        delete_from_while(".bash_history", before, act)
+    }
+
+    fn delete_from_while(name: &str, before: &[u8], mut act: impl FnMut(DeletionStep, &mut std::fs::File, &Path)) -> (std::io::Result<bool>, String) {
+        let path = temp_history(name, before);
+        let mut shell = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let result = remove_command_from_file_using(&path, "echo gone", |step| act(step, &mut shell, &path));
+        let left = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temp file stays behind");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        (result, left)
+    }
+
+    #[test]
+    fn a_command_appended_just_before_the_rename_survives_a_deletion() {
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, _, path| if step == DeletionStep::Rename { append(path, b"new\n") });
+        assert_eq!(left, "echo a\nnew\n");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn a_command_written_to_the_replaced_file_survives_a_deletion() {
+        let mut looks = 0;
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, shell, path| if step == DeletionStep::Look {
+            looks += 1;
+            if looks == 1 {
+                shell.write_all(b"late\n").unwrap();
+                append(path, b"on time\n");
+            }
+        });
+        assert_eq!(left, "echo a\non time\nlate\n");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn a_late_command_is_added_only_when_it_is_complete() {
+        // The second part ends in a line break, but not the entry.
+        let mut parts = ["#1798277972\necho", " b\n", "echo c\n"].into_iter();
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, shell, path| if step == DeletionStep::Look {
+            if let Some(part) = parts.next() { shell.write_all(part.as_bytes()).unwrap(); }
+            assert_eq!(std::fs::read(path).unwrap(), b"echo a\n");
+        });
+        assert_eq!(left, "echo a\n#1798277972\necho b\necho c\n");
+        assert!(result.unwrap());
+    }
+
+    fn assert_appends_lost(result: std::io::Result<bool>) {
+        assert!(is_appends_lost(&result.unwrap_err()));
+    }
+
+    #[test]
+    fn a_late_command_that_stays_cut_off_joins_no_other_and_is_reported() {
+        let mut parts = ["cut o"].into_iter();
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, shell, _| if step == DeletionStep::Look
+            && let Some(part) = parts.next() { shell.write_all(part.as_bytes()).unwrap(); });
+        assert_eq!(left, "echo a\ncut o\n");
+        assert_appends_lost(result);
+    }
+
+    #[test]
+    fn a_late_command_does_not_join_a_last_line_without_a_line_break() {
+        let (result, left) = delete_while(b"echo gone\necho a", |step, _, path| if step == DeletionStep::Rename { append(path, b"\nnew\n") });
+        assert_eq!(left, "echo a\n\nnew\n");
+        assert!(result.unwrap());
+        let (result, left) = delete_while(b"echo gone\necho a", |step, _, path| if step == DeletionStep::Rename { append(path, b"new\n") });
+        assert_eq!(left, "echo a\nnew\n");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn a_file_that_a_shell_writes_anew_during_a_deletion_is_not_mixed_in() {
+        // `history -w` with a smaller HISTFILESIZE: the replaced file is shortened.
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, _, path| if step == DeletionStep::Rename { std::fs::write(path, b"echo a\nnew\nnewer\n").unwrap() });
+        assert_eq!(left, "echo a\n");
+        assert_appends_lost(result);
+        // Without one it only gets longer.
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, _, path| if step == DeletionStep::Rename { std::fs::write(path, b"echo gone\necho a\nnew\n").unwrap() });
+        assert_eq!(left, "echo a\nnew\n");
+        assert!(result.unwrap());
+        // A file renamed over the new one hides the late command.
+        let mut looks = 1..=1;
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, shell, path| if step == DeletionStep::Look && looks.next().is_some() {
+            shell.write_all(b"late\n").unwrap();
+            let trimmed = path.with_extension("new");
+            std::fs::write(&trimmed, b"trimmed\n").unwrap();
+            std::fs::rename(&trimmed, path).unwrap();
+        });
+        assert_eq!(left, "trimmed\n");
+        assert_appends_lost(result);
+    }
+
+    /// What an exiting zsh does with the history file it has read.
+    fn rename_over(path: &Path, content: &[u8]) {
+        let own = path.with_extension("new");
+        std::fs::write(&own, content).unwrap();
+        std::fs::rename(&own, path).unwrap();
+    }
+
+    #[test]
+    fn a_shell_that_brings_the_command_back_is_noticed() {
+        let old = b"echo gone\necho a\n";
+        for in_place in [false, true] {
+            let mut looks = 1..=1;
+            let (result, left) = delete_while(old, |step, _, path| if step == DeletionStep::Look && looks.next().is_some() {
+                if in_place { std::fs::write(path, old).unwrap() } else { rename_over(path, old) }
+            });
+            assert!(result.unwrap());
+            assert_eq!(left, "echo a\n", "in place: {in_place}");
+        }
+        let (result, left) = delete_while(old, |step, _, path| if step == DeletionStep::Look { rename_over(path, old) });
+        assert_eq!(left.as_bytes(), old);
+        assert!(!is_appends_lost(&result.unwrap_err()), "it must not say that the command was deleted");
+    }
+
+    #[test]
+    fn a_shell_that_renames_a_copy_without_the_command_does_not_fail_the_deletion() {
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, _, path| if step == DeletionStep::Look { rename_over(path, b"echo a\nnew\n") });
+        assert_eq!(left, "echo a\nnew\n");
+        assert!(result.unwrap());
+    }
+
+    fn zsh_lock_of(path: &Path) -> PathBuf {
+        path.with_file_name(format!("{}.LOCK", path.file_name().unwrap().to_str().unwrap()))
+    }
+
+    #[test]
+    fn zsh_is_locked_out_from_the_read_to_the_rename_and_no_longer() {
+        for (name, locks) in [(".zsh_history", true), (".bash_history", false), ("fish_history", false)] {
+            let mut steps = Vec::new();
+            let content = if name == "fish_history" { "- cmd: echo gone\n" } else { "echo gone\n" };
+            let (result, _) = delete_from_while(name, content.as_bytes(), |step, _, path| steps.push((step, std::fs::symlink_metadata(zsh_lock_of(path)).is_ok())));
+            assert!(result.unwrap());
+            assert_eq!(steps, [(DeletionStep::Check, locks), (DeletionStep::Rename, locks), (DeletionStep::Look, false)], "{name}");
+        }
+        // Nor does the lock stay when the deletion ends early.
+        let (result, _) = delete_from_while(".zsh_history", b"echo a\n", |_, _, _| {});
+        assert!(!result.unwrap());
+        let (result, _) = delete_from_while(".zsh_history", b"echo gone\n", |step, _, path| if step == DeletionStep::Check { append(path, b"new\n") });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_history_file_behind_a_link_is_locked_under_both_names() {
+        let path = temp_history(".zsh_history", b"echo gone\n");
+        let link = path.with_file_name("zsh_link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        // The directory written in another way is still the same lock.
+        let detour = path.parent().unwrap().join("..").join(path.parent().unwrap().file_name().unwrap());
+        for (configured, both) in [(link.clone(), true), (detour.join("zsh_link"), true), (detour.join(".zsh_history"), false)] {
+            std::fs::write(&path, b"echo gone\n").unwrap();
+            let mut held = Vec::new();
+            let result = remove_command_from_file_using(&configured, "echo gone", |step| if step == DeletionStep::Rename {
+                held = [&link, &path].map(|path| std::fs::symlink_metadata(zsh_lock_of(path)).is_ok()).to_vec();
+            });
+            assert!(result.unwrap());
+            assert_eq!(held, [both, true], "{configured:?}");
+        }
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 2, "no lock stays behind");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_place_where_zsh_cannot_lock_does_not_prevent_the_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_history(".zsh_history", b"echo gone\necho a\n");
+        let dir = path.with_file_name("read-only");
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join(".zsh_history");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = remove_command_from_file(&link, "echo gone");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"echo a\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_a_lock_that_zsh_takes_for_stale_is_removed() {
+        for (age_secs, is_stale) in [(8, false), (11, true), (-60, false)] {
+            let path = temp_history(".zsh_history", b"echo gone\necho a\n");
+            let lock = zsh_lock_of(&path);
+            std::os::unix::fs::symlink("/pid-1/host-other", &lock).unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+            let time = libc::timespec { tv_sec: now - age_secs, tv_nsec: 0 };
+            let name = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), [time, time].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+            let result = remove_command_from_file(&path, "echo gone");
+            assert_eq!(result.is_ok(), is_stale, "{age_secs} s: {result:?}");
+            assert_eq!(std::fs::symlink_metadata(&lock).is_err(), is_stale, "{age_secs} s");
+            assert_eq!(std::fs::read(&path).unwrap() == b"echo a\n", is_stale, "{age_secs} s");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_that_another_process_took_over_stays() {
+        let path = temp_history(".zsh_history", b"echo gone\n");
+        let lock = zsh_lock_of(&path);
+        let result = remove_command_from_file_using(&path, "echo gone", |step| if step == DeletionStep::Rename {
+            let other = path.with_file_name("other");
+            std::os::unix::fs::symlink("/pid-1/host-other", &other).unwrap();
+            std::fs::rename(&other, &lock).unwrap();
+        });
+        assert!(result.unwrap());
+        assert_eq!(std::fs::read_link(&lock).unwrap(), Path::new("/pid-1/host-other"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_line_that_is_still_being_written_is_waited_for() {
+        // The command to delete is also how the unfinished one starts.
+        for before in ["echo gone\necho a\necho gone", "echo a\necho gone\necho b"] {
+            let mut parts = [" -la", " secret\n"].into_iter();
+            let (result, left) = delete_while(before.as_bytes(), |step, shell, _| if step == DeletionStep::Unfinished
+                && let Some(part) = parts.next() { shell.write_all(part.as_bytes()).unwrap(); });
+            let whole = format!("{before} -la secret\n");
+            assert_eq!(left, whole.replacen("echo gone\n", "", 1));
+            assert!(result.unwrap());
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_during_a_deletion_is_read_again() {
+        let mut replacements = 1..=1;
+        let (result, left) = delete_while(b"echo gone\necho a\n", |step, _, path| if step == DeletionStep::Check && replacements.next().is_some() {
+            // The same length and time, as `cp -p` makes them.
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            let other = path.with_extension("new");
+            std::fs::write(&other, b"echo gone\necho b\n").unwrap();
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+            std::fs::rename(&other, path).unwrap();
+        });
+        assert_eq!(left, "echo b\n");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn a_second_litty_cannot_delete_between_the_steps_of_a_deletion() {
+        let mut refused = 0;
+        let (result, left) = delete_while(b"echo gone\necho a\necho b\n", |step, _, path| if step != DeletionStep::Check {
+            assert!(remove_command_from_file(path, "echo a").is_err(), "it would undo the first deletion or be undone");
+            refused += 1;
+        });
+        assert!(result.unwrap());
+        assert_eq!((left.as_str(), refused), ("echo a\necho b\n", 2));
+    }
+
+    #[test]
+    fn a_deletion_waits_for_another_litty_and_takes_the_file_that_one_left() {
+        let path = temp_history(".bash_history", b"old\n");
+        let mut other = Some(std::fs::File::open(&path).unwrap());
+        other.as_ref().unwrap().lock().unwrap();
+        let mut tries = 0;
+        // Only a hang takes that long.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let file = open_for_deletion(&path, deadline, || {
+            tries += 1;
+            // The first try finds the lock taken. The other Litty ends when the old
+            // file has been opened a second time.
+            if tries == 2 {
+                rename_over(&path, b"new\n");
+                other = None;
+            }
+        });
+        let mut content = String::new();
+        file.unwrap().read_to_string(&mut content).unwrap();
+        assert_eq!((content.as_str(), tries), ("new\n", 3));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_deletion_that_may_have_lost_an_append_says_that_the_command_is_deleted() {
+        let path = temp_history(".zsh_history", b"");
+        let other = path.with_file_name(".bash_history");
+        let files = |edit: &[&PathBuf]| DeletionFiles { edit: edit.iter().map(|&path| path.clone()).collect(), ..Default::default() };
+        let remove = |file: &Path, _: &str| if file == path { Err(std::io::Error::other(AppendsLost)) } else { Err(std::io::ErrorKind::PermissionDenied.into()) };
+        assert_eq!(delete_command_using("secret", files(&[&path]), Vec::new, remove), Err(FailedDeletion { text: APPENDS_LOST, may_be_left: false }));
+        assert_eq!(delete_command_using("secret", files(&[&path, &other]), Vec::new, remove), Err(FailedDeletion { text: PARTLY_DELETED, may_be_left: true }), "the other file is tried too");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn fail_deletion(store: &HistoryStore, may_be_left: bool) {
+        store.worker.as_ref().unwrap().reply.send(HistoryResult::Delete(Err(FailedDeletion { text: UNCLEAR_ENTRY, may_be_left }))).unwrap();
+    }
+
+    #[test]
+    fn a_refused_deletion_puts_the_entry_back() {
+        let content = b"#1798277972\nif x; then\necho a\nfi\n#1798277973\nls\n";
+        let path = temp_history(".bash_history", content);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut store = HistoryStore::backed_by(Arc::new(move || { let _ = wake_tx.send(()); }), path.clone());
+        store.reload();
+        wake_rx.recv().unwrap();
+        store.poll();
+        let listed = store.items.clone();
+        assert_eq!(store.remove(2).as_deref(), Some("echo a"));
+        let shown = store.items.clone();
+        wake_rx.recv().unwrap();
+        assert_eq!(store.poll(), Some(shown), "the popup must update what it keeps by index");
+        assert_eq!(store.take_error(), Some(UNCLEAR_ENTRY));
+        assert_eq!(store.items, listed);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_deletions_put_session_commands_back_in_their_order() {
+        let (mut store, _next) = HistoryStore::unanswered();
+        store.items = VecDeque::from(["file".into()]);
+        ["c", "b", "a"].into_iter().for_each(|command| store.add_session_command(command));
+        for command in ["a", "b", "file"] {
+            let at = store.items.iter().position(|item| item == command).unwrap();
+            store.remove(at).unwrap();
+        }
+        assert_eq!(store.items, ["c"]);
+        for _ in 0..3 { fail_deletion(&store, true); }
+        store.poll();
+        assert_eq!(store.items, ["a", "b", "c", "file"]);
+        assert_eq!(store.session_commands, ["a", "b", "c"], "a reload keeps them");
+        assert!(store.pending_deletions.is_empty());
+    }
+
+    #[test]
+    fn an_entry_another_file_holds_comes_back_where_it_was_but_not_as_a_session_command() {
+        for notice in [DeletionNotice::StillElsewhere, DeletionNotice::LinkedElsewhere, DeletionNotice::NotFound] {
+            let (mut store, _next) = HistoryStore::unanswered();
+            ["c", "b", "a"].into_iter().for_each(|command| store.add_session_command(command));
+            store.remove(1).unwrap();
+            store.report_deletion(Some(notice));
+            let replaced = store.poll();
+            if notice == DeletionNotice::NotFound {
+                assert_eq!((replaced, &store.items), (None, &["a".to_string(), "c".into()].into()), "no file has it, so it is gone");
+            } else {
+                assert_eq!(replaced, Some(["a".to_string(), "c".into()].into()), "the popup must update what it keeps by index");
+                assert_eq!(store.items, ["a", "b", "c"], "{notice:?}");
+            }
+            assert_eq!(store.session_commands, ["a", "c"], "the files decide whether a reload lists it: {notice:?}");
+            assert_eq!(store.take_notice(), Some(notice));
+        }
+    }
+
+    #[test]
+    fn a_failed_deletion_does_not_bring_back_what_is_gone_or_there_already() {
+        let (mut store, _next) = HistoryStore::unanswered();
+        store.add_session_command("a");
+        store.remove(0).unwrap();
+        fail_deletion(&store, false);
+        assert!(store.poll().is_none());
+        assert_eq!(store.take_error(), Some(UNCLEAR_ENTRY));
+        assert!(store.items.is_empty() && store.session_commands.is_empty());
+
+        store.add_session_command("a");
+        store.remove(0).unwrap();
+        store.add_session_command("a");
+        fail_deletion(&store, true);
+        store.poll();
+        assert_eq!((store.items, store.session_commands), (["a".to_string()].into(), ["a".to_string()].into()), "run again meanwhile");
+    }
+
+    #[test]
+    fn a_long_number_in_a_zsh_comment_stays_when_the_entry_below_is_deleted() {
+        let path = temp_history(".zsh_history", b"echo a\n#1234567890\necho b\necho c\n");
+        assert!(remove_command_from_file(&path, "echo b").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"echo a\n#1234567890\necho c\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn different_commands_that_look_alike_are_not_deleted_together() {
+        let refused: [(&str, &[u8]); 4] = [
+            (".bash_history", b"rm caf\xe9\nrm caf\xe8\n"),
+            // One of them is the replacement character itself.
+            (".bash_history", b"rm caf\xe9\nrm caf\xef\xbf\xbd\n"),
+            (".zsh_history", b": 1:0;rm caf\xe9\n: 2:0;rm caf\xe8\n"),
+            ("fish_history", b"- cmd: rm caf\xe9\n  when: 1\n- cmd: rm caf\xe8\n  when: 2\n"),
+        ];
+        for (name, content) in refused {
+            let path = temp_history(name, content);
+            let error = remove_command_from_file(&path, "rm caf\u{FFFD}").unwrap_err();
+            assert_eq!(deletion_error_text(&error), LOOK_ALIKES, "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{name}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let same: [(&str, &[u8]); 3] = [
+            (".bash_history", b"rm caf\xe9\nrm caf\xe9 \nls \xe8\n"),
+            (".zsh_history", b": 1:0;rm caf\xe9\n: 2:0;rm caf\xe9\nls \xe8\n"),
+            ("fish_history", b"- cmd: rm caf\xe9\n  when: 1\n  paths:\n    - caf\xe9\n- cmd: rm caf\xe9\n  when: 2\n"),
+        ];
+        for (name, content) in same {
+            let path = temp_history(name, content);
+            assert!(remove_command_from_file(&path, "rm caf\u{FFFD}").unwrap(), "{name}");
+            let kept = if name == "fish_history" { &b""[..] } else { b"ls \xe8\n" };
+            assert_eq!(std::fs::read(&path).unwrap(), kept, "{name}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -2181,7 +2956,7 @@ mod tests {
             let path = temp_history(".bash_history", BASH_MULTILINE);
             let result = delete_command(cmd, DeletionFiles { edit: vec![path.clone()], ..DeletionFiles::default() }, Vec::new);
             assert_eq!(std::fs::read(&path).unwrap(), BASH_MULTILINE, "{cmd}");
-            assert_eq!(result, Err(UNCLEAR_ENTRY), "{cmd}");
+            assert_eq!(result.map_err(|failed| failed.text), Err(UNCLEAR_ENTRY), "{cmd}");
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
     }
@@ -2213,7 +2988,7 @@ mod tests {
             let path = temp_history(".bash_history", content.as_bytes());
             let result = delete_command("echo b", DeletionFiles { edit: vec![path.clone()], ..DeletionFiles::default() }, Vec::new);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-            assert_eq!(result, Err(UNCLEAR_ENTRY));
+            assert_eq!(result.map_err(|failed| failed.text), Err(UNCLEAR_ENTRY));
             assert!(remove_command_from_file(&path, "echo last").unwrap(), "the entry below is not affected");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), entries);
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -2881,7 +3656,7 @@ mod tests {
             }
             let xdg = home.join("xdg").to_str().unwrap().to_string();
             let files = history_files_of("/usr/bin/fish", None, Some(home.to_owned()), Some(xdg));
-            assert_eq!(delete_command("echo hi", files, Vec::new), Err(expected), "{case}");
+            assert_eq!(delete_command("echo hi", files, Vec::new).map_err(|failed| failed.text), Err(expected), "{case}");
             assert_eq!(std::fs::read(good).unwrap(), KEPT, "{case}");
             std::fs::remove_dir_all(home).unwrap();
         }
