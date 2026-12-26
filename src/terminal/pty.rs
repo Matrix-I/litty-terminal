@@ -2462,6 +2462,24 @@ mod tests {
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 
+    /// The text of the first rows, for a script that starts a job (`set -m`).
+    /// Its output is not always on row 0: bash calls `setpgid` for the job in
+    /// both the parent and the child, and macOS now and then fails one of two
+    /// such calls at once. bash then prints "child setpgid (...): Operation not
+    /// permitted" on a line of its own first, and the job runs as usual.
+    fn first_rows(g: &Grid) -> String {
+        (0..3).flat_map(|r| g.display_row(r)).filter_map(|c| char::from_u32(c.codepoint)).collect()
+    }
+
+    /// Whether a frame with `text` arrives within ten seconds.
+    fn frame_shows(frames: &mpsc::Receiver<String>, text: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Ok(frame) = frames.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            if frame.contains(text) { return true; }
+        }
+        false
+    }
+
     #[test]
     fn resignal_winch_reaches_the_foreground_program() {
         // With job control (`set -m`) the inner shell is the foreground job in a
@@ -2473,22 +2491,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let notify_grid = grid.clone();
         pty.spawn_reader(grid, move || {
-            let g = notify_grid.lock();
-            let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
+            let _ = tx.send(first_rows(&notify_grid.lock()));
         }, |_| {})
         .expect("spawn reader");
-        let wait_for = |text: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while let Ok(row) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-                if row.contains(text) {
-                    return true;
-                }
-            }
-            false
-        };
-        assert!(wait_for("READY"), "the trap is installed");
+        assert!(frame_shows(&rx, "READY"), "the script never installed its trap");
         pty.resignal_winch();
-        assert!(wait_for("WINCHED"), "SIGWINCH delivered without a size change");
+        assert!(frame_shows(&rx, "WINCHED"), "SIGWINCH delivered without a size change");
     }
 
     #[test]
@@ -2503,17 +2511,12 @@ mod tests {
         let notify_grid = grid.clone();
         let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
         pty.spawn_reader_using(grid, move || {
-            let g = notify_grid.lock();
-            let _ = tx.send(g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>());
+            let _ = tx.send(first_rows(&notify_grid.lock()));
         }, |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
-        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let until = deadline();
-        while let Ok(row) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
-            if row.contains("READY") { break; }
-        }
+        assert!(frame_shows(&rx, "READY"), "the script never installed its trap");
         pty.resize(100, 30, 8, 16);
-        let until = deadline();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut frames = Vec::new();
         while let Ok(row) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
             let done = row.contains("BOTTOM");
@@ -2541,24 +2544,20 @@ mod tests {
         let script = "set -m; sh -c \"trap 'printf %s%s TO P; sleep 0.2; printf %s%s BOT TOM' WINCH; printf %s%s REA DY; while :; do sleep 0.02; done\"";
         let pty = Pty::spawn_program("/bin/sh", &["sh", "-c", script], &[], (80, 24), (8, 16)).expect("spawn sh");
         let grid = Arc::new(Mutex::new(Grid::new(80, 24)));
-        let row = |g: &Grid| g.display_row(0).iter().filter_map(|c| char::from_u32(c.codepoint)).collect::<String>();
         let (tx, rx) = std::sync::mpsc::channel();
         let notify_grid = grid.clone();
         let batching = OutputBatching { redraw_idle_ms: 2000, redraw_max_ms: 5000 };
-        pty.spawn_reader_using(grid.clone(), move || { let _ = tx.send(row(&notify_grid.lock())); },
+        pty.spawn_reader_using(grid.clone(), move || { let _ = tx.send(first_rows(&notify_grid.lock())); },
             |_| {}, batching, dup_cloexec, |task| std::thread::Builder::new().spawn(task))
         .expect("spawn reader");
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while let Ok(text) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
-            if text.contains("READY") { break; }
-        }
+        assert!(frame_shows(&rx, "READY"), "the script never installed its trap");
         signal(&pty);
         // Watch the grid as a frame would until the redraw completes.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let (mut saw_half_done, mut unheld) = (false, Vec::new());
         loop {
             let g = grid.lock();
-            let text = row(&g);
+            let text = first_rows(&g);
             if text.contains("BOTTOM") {
                 break;
             }
