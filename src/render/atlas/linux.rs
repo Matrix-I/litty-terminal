@@ -182,6 +182,7 @@ struct FcApi {
     config_substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
     default_substitute: unsafe extern "C" fn(*mut c_void),
     font_match: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_int) -> *mut c_void,
+    reinitialize: unsafe extern "C" fn() -> c_int,
 }
 
 unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
@@ -261,6 +262,7 @@ fn fc_api() -> Option<&'static FcApi> {
             config_substitute: load_sym(lib, b"FcConfigSubstitute\0")?,
             default_substitute: load_sym(lib, b"FcDefaultSubstitute\0")?,
             font_match: load_sym(lib, b"FcFontMatch\0")?,
+            reinitialize: load_sym(lib, b"FcInitReinitialize\0")?,
         })
     })
     .as_ref()
@@ -701,6 +703,29 @@ static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<NativeFont, String>>> = Lazy
         has_glyph: |font, ch| font.lookup_glyph_index(ch) != 0,
     }))
 });
+/// Look up again what no font had so far: a font was installed. Fontconfig
+/// reads its font list once, so it is told to read it again.
+pub(super) fn forget_missing_glyphs() {
+    // Held meanwhile, so that no match runs while the list is replaced.
+    let mut faces = FALLBACK_FACES.lock();
+    if let Some(fc) = fc_api() {
+        // SAFETY: takes no arguments; no pattern outlives its match.
+        unsafe { (fc.reinitialize)() };
+    }
+    faces.forget_missing();
+    EMOJI_FONT.forget_missing();
+}
+
+/// What is known of the system fallback for `ch`. For the tests.
+#[cfg(test)]
+pub(super) fn lookup_fallback(ch: char) -> &'static str {
+    match FALLBACK_FACES.lock().lookup(ch) {
+        Lookup::Face(_) => "found",
+        Lookup::NoFace => "missing",
+        Lookup::Pending => "pending",
+    }
+}
+
 thread_local! {
     /// Lookups answered `Pending` on this thread. The atlas compares it around
     /// a rasterization, a synchronous call on its own thread, so only the

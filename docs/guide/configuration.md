@@ -28,7 +28,7 @@ Litty reads its configuration from:
 | | `window-padding-balance` | `true`, `false` | `false` | Spread leftover window margin pixels evenly around the grid |
 | | `macos-native-tabs` | `true`, `false` | `false` | Use macOS native NSWindow tab bar instead of built-in GPU tab bar |
 | | `title` | String | Shell CWD / Title | Force a fixed window title instead of the running program's |
-| **Fonts & Typography** | `font-family` | String (name or file path) | System monospace | Monospace font family. Repeatable to define fallback chain in priority order. A font installed while Litty runs is found when the next window opens or the configuration is reloaded |
+| **Fonts & Typography** | `font-family` | String (name or file path) | System monospace | Monospace font family. Repeatable to define fallback chain in priority order. A font installed while Litty runs is found when the next window opens or the configuration is reloaded, also for characters that had no font until then |
 | | `font-size` | Float `6.0` .. `72.0` | `14.0` | Base font size in points (<kbd>Cmd+0</kbd> resets to this size) |
 | | `adjust-cell-width` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell width metric; resulting raster cell width is clamped to 1–2,048 pixels |
 | | `adjust-cell-height` | Percentage (`10%`) or px (`-1`, `2`) | `None` | Adjust cell height / line spacing; resulting raster cell height is clamped to 1–2,048 pixels |
@@ -62,7 +62,7 @@ Litty reads its configuration from:
 | **Shaders & Effects** | `custom-shader` | Path to GLSL file (repeatable) | None | Shadertoy GLSL post-processing shader pass (chains in file order). `mainImage` gets `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iMouse`, `iDate` and `iChannel0` (the previous pass). A shader that does not compile is reported once on stderr with its path (on Linux also its line in your file) and skipped. On macOS only simple shaders work so far: not yet supported are, among others, `iTime`, `iResolution` or `iChannel0` in a function other than `mainImage`, `mod`, `atan(y, x)`, global constants, `in` parameters other than `vec2`, `out` and `inout` parameters other than `vec4`, and several variables in one declaration (`float a = 1.0, b = 0.5;`) |
 | | `custom-shader-animation` | `true` (focused), `false` (off), `always` | `true` | Animation frame loop policy for custom GLSL shaders |
 | **Keybindings & Actions** | `keybind` | `trigger=action`, `trigger=text:<val>`, `trigger=unbind`, `clear` | Defaults | Custom shortcut mapping (Ghostty syntax) |
-| | `macos-option-as-alt` | `true`, `false`, `left`, `right` | `false` | Option types the layout's character (such as `@` on a German layout). `true` makes both Option keys act as Alt, `left` or `right` only that one (macOS only; no-op on Linux) |
+| | `macos-option-as-alt` | `true`, `false`, `left`, `right` | `false` | Option types the layout's character (such as `@` on a German layout). `true` makes both Option keys act as Alt, `left` or `right` only that one. Without it, Option composes a character, so `Alt+S` in the history bar and `Alt+R` in the find box do not match (macOS only; no-op on Linux) |
 | **Auto Update** | `auto-update` | `check`, `download`, `off` (`false`) | `check` | GitHub self-update checking and downloading policy |
 | | `auto-update-channel` | `stable`, `tip` | `stable` | Update release channel (`tip` includes prereleases) |
 

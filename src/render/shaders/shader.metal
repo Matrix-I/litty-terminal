@@ -76,7 +76,7 @@ struct VsOut {
     float3 bg [[flat]];
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
     uint flags [[flat]];
     uint col [[flat]];
     float3 ul [[flat]];
@@ -86,6 +86,11 @@ struct VsOut {
     float2 origin [[flat]];
     float2 uv0 [[flat]];
     float2 clip_y [[flat]];
+    // Italic glyphs of the left and right neighbours reaching into this cell:
+    // their slot + 1 (0 = none) and text color.
+    uint2 spill [[flat]];
+    float3 spill_l [[flat]];
+    float3 spill_r [[flat]];
 };
 
 static inline int tab_shift(constant Uniforms& u, uint i) {
@@ -257,8 +262,12 @@ vertex VsOut vs_main(
     float2 clip_y = float2(0.0f, u.screen.y);
     uint divider = 0u;
     // The row below a pane scrolled by part of a row. It shares its window row with the pane
-    // below, whose cursor and progress bar are not drawn in it.
+    // below, whose cursor is not drawn in it; the progress bar stays out by the
+    // row's clip rectangle, which ends where that pane starts.
     bool below_pane = false;
+    // The neighbours in the same pane, whose glyphs may reach into this cell.
+    bool has_left = false;
+    bool has_right = false;
     bool is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (uint i = 0u; i < u.pane_count; i++) {
@@ -276,6 +285,8 @@ vertex VsOut vs_main(
             }
             if (extra || (col >= pane.col && col < pane.col + pane.cols && row >= pane.row && row < pane.row + pane.rows)) {
                 shift = pane.shift;
+                has_left = col > pane.col;
+                has_right = col + 1u < pane.col + pane.cols;
                 clip_y = float2(pane.top, pane.bottom);
                 if (shift != 0.0f && (pane.divider & 1u) != 0u) {
                     divider = 2048u | (((pane.divider & 2u) != 0u) ? 64u : 0u);
@@ -352,6 +363,19 @@ vertex VsOut vs_main(
     }
     out.fg = f;
     out.bg = b;
+    // fg bit 4 = a cell of a pane's text, bit 3 = its glyph reaches past it.
+    if (!is_tab_row && (fg & 16u) != 0u) {
+        if (has_left && (instances[ii - 1u].fg & 8u) != 0u) {
+            Instance n = instances[ii - 1u];
+            out.spill.x = (n.glyph & 0xFFFFu) + 1u;
+            out.spill_l = ensure_contrast(u, ((n.fg & 0x80u) == 0u) ? unpack(u.default_fg) : unpack(n.fg), b);
+        }
+        if (has_right && (instances[ii + 1u].fg & 8u) != 0u) {
+            Instance n = instances[ii + 1u];
+            out.spill.y = (n.glyph & 0xFFFFu) + 1u;
+            out.spill_r = ensure_contrast(u, ((n.fg & 0x80u) == 0u) ? unpack(u.default_fg) : unpack(n.fg), b);
+        }
+    }
     uint ul = (glyph >> 19u) & 0xFFFu;
     out.ul = ((glyph >> 31u) != 0u)
         ? (float3(float(ul >> 8u), float((ul >> 4u) & 15u), float(ul & 15u)) / 15.0f)
@@ -362,7 +386,6 @@ vertex VsOut vs_main(
         | (((bg & 64u) != 0u) ? 4096u : 0u)
         | (((fg & 4u) != 0u) ? 8192u : 0u)
         | (is_tab_row ? 128u : 0u)
-        | (below_pane ? 32768u : 0u)
         | (divider_flags << 4u)
         | cursor_flag
         | divider
@@ -615,6 +638,26 @@ fragment float4 fs_main(
         a = 0.0f;
     }
     float3 base_bg = (u.layer == 2u) ? v.fg : v.bg;
+    // A neighbour's overhang lies under this cell's own glyph, over its
+    // background. Its slot holds what comes from the left neighbour in the left
+    // half and what comes from the right one in the right half.
+    float total = a;
+    uint from = (local.x < 0.5f) ? v.spill.x : v.spill.y;
+    if (from != 0u && u.layer != 1u && !(u.layer == 2u && is_color)) {
+        uint slot = from - 1u;
+        float2 sxy = float2(float(slot % u.slots_per_row), float(slot / u.slots_per_row));
+        float s = color_atlas.sample(samp, (sxy + local) * u.cell / u.atlas_size, level(0.0f)).r;
+        if (s > 0.0f) {
+            float3 s_fg = (local.x < 0.5f) ? v.spill_l : v.spill_r;
+            total = a + s * (1.0f - a);
+            if (u.layer == 2u) {
+                base_bg = s_fg;
+                a = a / total;
+            } else {
+                base_bg = linear_to_srgb(mix(srgb_to_linear(v.bg), srgb_to_linear(s_fg), s));
+            }
+        }
+    }
     bool solid = false;
     float3 cell_color;
     if (a <= 0.0f) {
@@ -631,6 +674,8 @@ fragment float4 fs_main(
         cell_color = (u.layer == 2u) ? (emoji.rgb / a) : (emoji.rgb + base_bg * (1.0f - a));
     }
 
+    // How much of the pixel is ink, the overhang included.
+    a = (u.layer == 2u) ? total : max(a, total);
     float ul_cov = 0.0f;
     if (u.layer != 1u) {
         ul_cov = underline_coverage(u, v.flags & 7u, px, thickness);
@@ -684,11 +729,18 @@ fragment float4 fs_main(
         }
     }
 
+    // Placed by pixel, not by cell: the cells of a pane scrolled by part of a
+    // row move under the bar, which stays at the top of the pane.
     uint p_state = u.progress >> 8u;
-    if (p_state != 0u && (v.flags & (128u | 32768u)) == 0u && v.row == u.progress_row
+    uint bands = (u.tab_flags >> 1u) & 3u;
+    if (bands == 0u && (u.tab_info & 0xFFFFu) > 0u) {
+        bands = 1u;
+    }
+    float bar_y = fp.y - (float(u.progress_row + bands) * u.cell.y + u.offset.y);
+    if (p_state != 0u && (v.flags & 128u) == 0u
         && u.progress_cols > 0u
         && v.col >= u.progress_col && v.col < u.progress_col + u.progress_cols
-        && local.y * u.cell.y < max(2.0f, floor(u.cell.y / 8.0f))) {
+        && bar_y >= 0.0f && bar_y < max(2.0f, floor(u.cell.y / 8.0f))) {
         float x = (float(v.col - u.progress_col) + local.x) / float(max(u.progress_cols, 1u));
         bool filled = p_state == 3u || x * 100.0f < float(u.progress & 255u);
         float3 bar = float3(0.36f, 0.56f, 0.98f);

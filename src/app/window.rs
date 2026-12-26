@@ -207,13 +207,17 @@ fn build_window(
         held_shortcut: Default::default(),
         locks: 0,
         cursor_blink_epoch: std::time::Instant::now(),
-        focused: true,
+        // Only the window's focus report sets it: one that opens behind another
+        // app gets none, and must not blink or take bells as seen.
+        focused: false,
         focused_at: None,
         history_search: HistorySearch::new(waker.clone()),
         search: SearchBar::new(),
         first_frame: true,
         ime: ImeState { preedit: String::new(), cursor_area: None },
         sync_pending: false,
+        held_frame_due: None,
+        shader_due: None,
         winch: super::winch::WinchResignal::default(),
         background_resize: super::winch::BackgroundResize::default(),
         resize_overlay: super::resize_overlay::ResizeOverlay::default(),
@@ -995,12 +999,27 @@ fn grid_defers_frame(g: &crate::terminal::grid::Grid) -> bool {
         || g.modes.sync_output && g.modes.sync_started.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
 }
 
+/// The wake-up for the next frame while one is `wanted`, about 60 a second.
+/// `due` keeps it until the timer reaches it ([`take_due_frame`]): counted anew
+/// on each cycle, events arriving faster than a frame would push it back for as
+/// long as they keep coming. One already past ends the next wait at once.
+pub(super) fn frame_deadline(due: &mut Option<std::time::Instant>, wanted: bool, now: std::time::Instant) -> Option<std::time::Instant> {
+    *due = wanted.then(|| due.unwrap_or_else(|| now + std::time::Duration::from_millis(16)));
+    *due
+}
+
+/// The wait reached its deadline and every window that may draw was asked to:
+/// forget a frame that was due, so the next one is counted from now.
+pub(super) fn take_due_frame(due: &mut Option<std::time::Instant>, now: std::time::Instant) {
+    due.take_if(|at| *at <= now);
+}
+
 /// When to look again at a frame held back by [`grid_defers_frame`], if one is.
 /// Never for a covered window: it does not draw, so nothing would clear the
 /// hold and the loop would wake for it until the window is shown, which asks
 /// for a frame itself.
-pub(super) fn held_frame_deadline(held: bool, occluded: bool, now: std::time::Instant) -> Option<std::time::Instant> {
-    (held && !occluded).then(|| now + std::time::Duration::from_millis(16))
+pub(super) fn held_frame_deadline(due: &mut Option<std::time::Instant>, held: bool, occluded: bool, now: std::time::Instant) -> Option<std::time::Instant> {
+    frame_deadline(due, held && !occluded, now)
 }
 
 #[cfg(test)]
@@ -1031,7 +1050,7 @@ mod appearance_tests {
 
 #[cfg(test)]
 mod frame_gate_tests {
-    use super::{grid_defers_frame, held_frame_deadline};
+    use super::{frame_deadline, grid_defers_frame, held_frame_deadline, take_due_frame};
     use crate::terminal::grid::Grid;
 
     #[test]
@@ -1056,13 +1075,43 @@ mod frame_gate_tests {
         assert!(!grid_defers_frame(&g));
     }
 
+    /// Mouse motion on a 120 Hz display ends a wait every 8 ms: a deadline
+    /// counted from each of those cycles is never reached.
+    #[test]
+    fn events_do_not_push_back_a_held_frame() {
+        let start = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut due = None;
+        let first = held_frame_deadline(&mut due, true, false, start);
+        assert_eq!(first, Some(start + ms(16)));
+        for after in [8, 16, 24] {
+            assert_eq!(held_frame_deadline(&mut due, true, false, start + ms(after)), first, "{after} ms later");
+        }
+    }
+
+    /// The custom shader's frames use the same wake-up.
+    #[test]
+    fn a_frame_is_counted_anew_only_once_its_timer_reached_it() {
+        let start = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut due = None;
+        let first = frame_deadline(&mut due, true, start);
+        take_due_frame(&mut due, start + ms(15));
+        assert_eq!(frame_deadline(&mut due, true, start + ms(15)), first, "the timer of another deadline");
+        take_due_frame(&mut due, start + ms(17));
+        assert_eq!(frame_deadline(&mut due, true, start + ms(17)), Some(start + ms(33)));
+        assert_eq!(frame_deadline(&mut due, false, start + ms(18)), None);
+        assert_eq!(frame_deadline(&mut due, true, start + ms(90)), Some(start + ms(106)), "not the dropped one");
+    }
+
     #[test]
     fn a_held_frame_wakes_the_loop_only_while_the_window_shows() {
         let now = std::time::Instant::now();
-        assert!(held_frame_deadline(true, false, now).is_some_and(|at| at > now));
-        assert_eq!(held_frame_deadline(true, true, now), None, "a covered window does not draw it");
-        assert_eq!(held_frame_deadline(false, false, now), None);
-        assert_eq!(held_frame_deadline(false, true, now), None);
+        let deadline = |held, occluded| held_frame_deadline(&mut None, held, occluded, now);
+        assert!(deadline(true, false).is_some_and(|at| at > now));
+        assert_eq!(deadline(true, true), None, "a covered window does not draw it");
+        assert_eq!(deadline(false, false), None);
+        assert_eq!(deadline(false, true), None);
     }
 }
 

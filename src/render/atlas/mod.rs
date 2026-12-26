@@ -219,14 +219,25 @@ pub struct Atlas {
 
     pub texture: crate::render::backend::Texture,
     /// Color glyphs (emoji), premultiplied RGBA in the same slot layout as `texture`.
-    /// A 1×1 placeholder until the first color glyph: at 512 px the full texture
-    /// is 1 MB, and many sessions never show an emoji. The shader samples it only
-    /// for slots flagged as color, so the placeholder is never read.
+    /// A 1×1 placeholder until the first color glyph or italic overhang (see
+    /// `slot_spill`): at 512 px the full texture is 1 MB, and many sessions show
+    /// neither. The shader samples it only for slots flagged as one of the two,
+    /// so the placeholder is never read.
     pub color_texture: crate::render::backend::Texture,
     /// Side of `color_texture` in px: 1 (placeholder) or `size`.
     color_size: u32,
     device: crate::render::backend::Device,
     slot_color: Vec<bool>,
+    /// Slots whose glyph reaches into a neighbouring cell. The part outside is
+    /// in `color_texture` at the same slot, which a mono glyph leaves unused:
+    /// what spills right at the left edge, what spills left at the right edge.
+    slot_spill: Vec<bool>,
+    /// The canvas an italic glyph is sheared on, wider than its cells by
+    /// [`Atlas::spill_margin`] on both sides.
+    italic_canvas: Vec<u8>,
+    /// Whether the last rasterization left an overhang in `color_scratch`;
+    /// after `rasterize_wide`, whether `italic_canvas` holds its pair.
+    spilled: bool,
     color_scratch: Vec<u8>,
     wide_r8_scratch: Vec<u8>,
     wide_rgba_scratch: Vec<u8>,
@@ -348,6 +359,9 @@ impl Atlas {
             color_size: 1,
             device: device.clone(),
             slot_color: vec![false; n_slots as usize],
+            slot_spill: vec![false; n_slots as usize],
+            italic_canvas: Vec::with_capacity(3 * (cell_w * cell_h) as usize),
+            spilled: false,
             color_scratch: vec![0; (cell_w * cell_h * 4) as usize],
             wide_r8_scratch: vec![0; (2 * cell_w * cell_h) as usize],
             wide_rgba_scratch: vec![0; (2 * cell_w * cell_h * 4) as usize],
@@ -397,6 +411,8 @@ impl Atlas {
         self.lru_next.resize(n_slots as usize, 0);
         self.slot_color.clear();
         self.slot_color.resize(n_slots as usize, false);
+        self.slot_spill.clear();
+        self.slot_spill.resize(n_slots as usize, false);
         self.texture = texture;
         // Every slot was cleared, so no color glyph is left to keep.
         self.color_texture = Self::make_color_placeholder(device);
@@ -775,11 +791,18 @@ impl Atlas {
             self.scratch.fill(0);
             self.upload(queue, s);
             self.upload_color(queue, s);
+            self.slot_spill[s as usize] = false;
         } else {
             for y in 0..ch {
                 self.scratch[y * cw..(y + 1) * cw].copy_from_slice(&wide_r8[y * 2 * cw + x0..][..cw]);
             }
             self.upload(queue, s);
+            // The canvas still holds the pair `wide_r8` was cut from.
+            let spilled = self.spilled && self.collect_spill(2 * cw, !is_right, is_right);
+            if spilled {
+                self.upload_color(queue, s);
+            }
+            self.slot_spill[s as usize] = spilled;
         }
         self.slot_color[s as usize] = color;
     }
@@ -818,10 +841,11 @@ impl Atlas {
     fn store(&mut self, queue: &crate::render::backend::Queue, s: u16, key: u32) {
         let color = self.rasterize_tracked(key);
         self.upload(queue, s);
-        if color {
+        if color || self.spilled {
             self.upload_color(queue, s);
         }
         self.slot_color[s as usize] = color;
+        self.slot_spill[s as usize] = self.spilled;
     }
 
     /// [`Atlas::rasterize`], remembering `key` when a system fallback lookup was deferred.
@@ -852,10 +876,11 @@ impl Atlas {
     /// a glyph that is only redrawn.
     ///
     /// Returns true when the frame's instances are stale and another frame is
-    /// needed: a redrawn glyph switched between color and mono (instances
-    /// carry that flag), or a key was deferred again during its redraw (its
-    /// text glyph needs a system fallback font of its own, or another thread
-    /// queued meanwhile) and waits for the next frame's resolution.
+    /// needed: a redrawn glyph switched between color and mono, or gained or
+    /// lost an overhang (instances carry both flags), or a key was deferred
+    /// again during its redraw (its text glyph needs a system fallback font of
+    /// its own, or another thread queued meanwhile) and waits for the next
+    /// frame's resolution.
     pub fn resolve_deferred(&mut self, queue: &crate::render::backend::Queue) -> bool {
         if self.deferred.is_empty() {
             return false;
@@ -868,9 +893,9 @@ impl Atlas {
                 if key & (WIDE_LEFT | WIDE_RIGHT) == WIDE_LEFT | WIDE_RIGHT {
                     recolored |= self.restore_wide(queue, key & !(WIDE_LEFT | WIDE_RIGHT));
                 } else if let Some(s) = self.cached_slot(key) {
-                    let was_color = self.slot_color[s as usize];
+                    let was = (self.slot_color[s as usize], self.slot_spill[s as usize]);
                     self.store(queue, s, key);
-                    recolored |= self.slot_color[s as usize] != was_color;
+                    recolored |= (self.slot_color[s as usize], self.slot_spill[s as usize]) != was;
                 }
             }
         });
@@ -894,8 +919,9 @@ impl Atlas {
         let mut recolored = false;
         for (s, is_right) in [(left, false), (right, true)] {
             if let Some(s) = s {
-                recolored |= self.slot_color[s as usize] != color;
+                let was = (self.slot_color[s as usize], self.slot_spill[s as usize]);
                 self.store_wide_half(queue, s, is_right, color, &wide_r8, &wide_rgba);
+                recolored |= (self.slot_color[s as usize], self.slot_spill[s as usize]) != was;
             }
         }
         self.wide_r8_scratch = wide_r8;
@@ -959,6 +985,11 @@ impl Atlas {
     /// True if `slot` holds a color glyph (drawn from `color_view`).
     pub fn is_color(&self, slot: u16) -> bool {
         self.slot_color.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    /// True if the glyph in `slot` reaches into a neighbouring cell.
+    pub fn has_spill(&self, slot: u16) -> bool {
+        self.slot_spill.get(slot as usize).copied().unwrap_or(false)
     }
 
     /// See [`Shaper::shape_row`].

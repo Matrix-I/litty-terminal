@@ -64,6 +64,15 @@ struct Viewport {
 @group(0) @binding(3) var color_atlas: texture_2d<f32>;  // premultiplied RGBA emoji, same slots
 @group(0) @binding(4) var<storage, read> viewports: array<Viewport>;
 
+struct Instance {
+    glyph: u32,
+    fg: u32,
+    bg: u32,
+};
+
+// The vertex buffer again, to read a cell's neighbours.
+@group(0) @binding(5) var<storage, read> instances: array<Instance>;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -72,7 +81,7 @@ struct VsOut {
     @location(3) @interpolate(flat) bg: vec3<f32>,
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
     @location(4) @interpolate(flat) flags: u32,
     @location(5) @interpolate(flat) col: u32,
     @location(6) @interpolate(flat) ul: vec3<f32>,
@@ -82,6 +91,11 @@ struct VsOut {
     @location(8) @interpolate(flat) origin: vec2<f32>,
     @location(9) @interpolate(flat) uv0: vec2<f32>,
     @location(10) @interpolate(flat) clip_y: vec2<f32>,
+    // Italic glyphs of the left and right neighbours reaching into this cell:
+    // their slot + 1 (0 = none) and text color.
+    @location(11) @interpolate(flat) spill: vec2<u32>,
+    @location(12) @interpolate(flat) spill_l: vec3<f32>,
+    @location(13) @interpolate(flat) spill_r: vec3<f32>,
 };
 
 fn tab_shift(i: u32) -> i32 {
@@ -253,8 +267,12 @@ fn vs_main(
     var clip_y = vec2<f32>(0.0, u.screen.y);
     var divider = 0u;
     // The row below a pane scrolled by part of a row. It shares its window row with the pane
-    // below, whose cursor and progress bar are not drawn in it.
+    // below, whose cursor is not drawn in it; the progress bar stays out by the
+    // row's clip rectangle, which ends where that pane starts.
     var below_pane = false;
+    // The neighbours in the same pane, whose glyphs may reach into this cell.
+    var has_left = false;
+    var has_right = false;
     let is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (var i = 0u; i < u.pane_count; i++) {
@@ -272,6 +290,8 @@ fn vs_main(
             }
             if (extra | ((col >= pane.col) & (col < pane.col + pane.cols) & (row >= pane.row) & (row < pane.row + pane.rows))) {
                 shift = pane.shift;
+                has_left = col > pane.col;
+                has_right = col + 1u < pane.col + pane.cols;
                 clip_y = vec2<f32>(pane.top, pane.bottom);
                 if ((shift != 0.0) & ((pane.divider & 1u) != 0u)) {
                     divider = 2048u | select(0u, 64u, (pane.divider & 2u) != 0u);
@@ -351,12 +371,29 @@ fn vs_main(
     }
     out.fg = f;
     out.bg = b;
+    // fg bit 4 = a cell of a pane's text, bit 3 = its glyph reaches past it.
+    if (!is_tab_row & ((fg & 16u) != 0u)) {
+        if (has_left) {
+            let n = instances[ii - 1u];
+            if ((n.fg & 8u) != 0u) {
+                out.spill.x = (n.glyph & 0xFFFFu) + 1u;
+                out.spill_l = ensure_contrast(select(unpack(n.fg), unpack(u.default_fg), (n.fg & 0x80u) == 0u), b);
+            }
+        }
+        if (has_right) {
+            let n = instances[ii + 1u];
+            if ((n.fg & 8u) != 0u) {
+                out.spill.y = (n.glyph & 0xFFFFu) + 1u;
+                out.spill_r = ensure_contrast(select(unpack(n.fg), unpack(u.default_fg), (n.fg & 0x80u) == 0u), b);
+            }
+        }
+    }
     // Underline color: 4-bit RGB in glyph bits 19..31 when bit 31 is set, else the text color.
     let ul = (glyph >> 19u) & 0xFFFu;
     out.ul = select(f, vec3<f32>(f32(ul >> 8u), f32((ul >> 4u) & 15u), f32(ul & 15u)) / 15.0, (glyph >> 31u) != 0u);
     let cursor_flag = select(0u, (u.cursor_style + 1u) << 8u, is_cursor);
     let divider_flags = (glyph >> 16u) & 7u;
-    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (select(0u, 32768u, below_pane)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
+    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
     out.col = col;
     out.row = row;
     return out;
@@ -615,7 +652,27 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         a = 0.0;
     }
     // Text-only layer: the glyph is blended over what is already drawn, not over v.bg.
-    let base_bg = select(v.bg, v.fg, u.layer == 2u);
+    var base_bg = select(v.bg, v.fg, u.layer == 2u);
+    // A neighbour's overhang lies under this cell's own glyph, over its
+    // background. Its slot holds what comes from the left neighbour in the left
+    // half and what comes from the right one in the right half.
+    var total = a;
+    let from_slot = select(v.spill.y, v.spill.x, local.x < 0.5);
+    if ((from_slot != 0u) & (u.layer != 1u) & !((u.layer == 2u) & is_color)) {
+        let slot = from_slot - 1u;
+        let sxy = vec2<f32>(f32(slot % u.slots_per_row), f32(slot / u.slots_per_row));
+        let s = textureSampleLevel(color_atlas, samp, (sxy + local) * u.cell / u.atlas_size, 0.0).r;
+        if (s > 0.0) {
+            let s_fg = select(v.spill_r, v.spill_l, local.x < 0.5);
+            total = a + s * (1.0 - a);
+            if (u.layer == 2u) {
+                base_bg = s_fg;
+                a = a / total;
+            } else {
+                base_bg = linear_to_srgb(mix(srgb_to_linear(v.bg), srgb_to_linear(s_fg), s));
+            }
+        }
+    }
     // Set by overlays that cover the pixel completely (cursor, dividers, bars).
     var solid = false;
     var cell_color: vec3<f32>;
@@ -634,6 +691,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         cell_color = select(emoji.rgb + base_bg * (1.0 - a), emoji.rgb / a, u.layer == 2u);
     }
 
+    // How much of the pixel is ink, the overhang included.
+    a = select(max(a, total), total, u.layer == 2u);
     var ul_cov = 0.0;
     if (u.layer != 1u) {
         ul_cov = underline_coverage(v.flags & 7u, px, thickness);
@@ -694,12 +753,19 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // OSC 9;4 progress: a thin bar along the top of the active pane.
+    // OSC 9;4 progress: a thin bar along the top of the active pane. Placed by
+    // pixel, not by cell: the cells of a pane scrolled by part of a row move
+    // under the bar, which stays at the top of the pane.
     let p_state = u.progress >> 8u;
-    if ((p_state != 0u) & ((v.flags & (128u | 32768u)) == 0u) & (v.row == u.progress_row)
+    var bands = (u.tab_flags >> 1u) & 3u;
+    if ((bands == 0u) & ((u.tab_info & 0xFFFFu) > 0u)) {
+        bands = 1u;
+    }
+    let bar_y = fp.y - (f32(u.progress_row + bands) * u.cell.y + u.offset.y);
+    if ((p_state != 0u) & ((v.flags & 128u) == 0u)
         & (u.progress_cols > 0u)
         & (v.col >= u.progress_col) & (v.col < u.progress_col + u.progress_cols)
-        & (local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0)))) {
+        & (bar_y >= 0.0) & (bar_y < max(2.0, floor(u.cell.y / 8.0)))) {
         let x = (f32(v.col - u.progress_col) + local.x) / f32(max(u.progress_cols, 1u));
         // Indeterminate (3) has no percentage: a full, dimmer bar (no animation, 0% idle CPU).
         let filled = (p_state == 3u) | (x * 100.0 < f32(u.progress & 255u));

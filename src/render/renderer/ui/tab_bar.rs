@@ -100,6 +100,32 @@ fn draw_order(count: usize, dragged: Option<usize>) -> impl Iterator<Item = usiz
     (0..count).filter(move |&i| Some(i) != dragged).chain(dragged)
 }
 
+/// Column of the close button, counted from the tab's left edge.
+const CLOSE_COL: usize = 1;
+
+/// Whether column `col` of the tab drawn over `c0..c1` closes it: the close
+/// button or a column beside it.
+pub(in crate::render::renderer) fn on_close(c0: usize, c1: usize, col: usize) -> bool {
+    shows_close(c1 - c0) && col <= c0 + CLOSE_COL + 1
+}
+
+/// The tab drawn at column `col`, with the columns it is drawn over: the one
+/// painted last where tabs overlap, `None` where a moved tab left a gap.
+pub(in crate::render::renderer) fn tab_at(
+    cols: usize,
+    count: usize,
+    col: usize,
+    shifts: &[i32],
+    dragged: Option<usize>,
+) -> Option<(usize, usize, usize)> {
+    draw_order(count, dragged)
+        .filter_map(|i| {
+            let (c0, c1) = shifted_span(cols, count, i, shifts.get(i).copied().unwrap_or(0))?;
+            (c0..c1).contains(&col).then_some((i, c0, c1))
+        })
+        .last()
+}
+
 fn draw_tab(cells: &mut Cells, view: TabBarView, base: usize, cols: usize, n: usize, i: usize) {
     const ACTIVE_FG: u32 = 0xF2F2_F780;
     const ACTIVE_BADGE_FG: u32 = 0xA6A8_B380;
@@ -126,7 +152,7 @@ fn draw_tab(cells: &mut Cells, view: TabBarView, base: usize, cols: usize, n: us
     // Left-aligned close button ('✕' at c0 + 1)
     let left_reserve = if shows_close(span) {
         let close_slot = cells.atlas.slot(cells.queue, '✕' as u32);
-        cells.instances[base + c0 + 1] = Instance { glyph: close_slot as u32, fg: badge_fg, bg: BAR_BG };
+        cells.instances[base + c0 + CLOSE_COL] = Instance { glyph: close_slot as u32, fg: badge_fg, bg: BAR_BG };
         3
     } else {
         1
@@ -337,7 +363,7 @@ pub fn shifted_span(cols: usize, count: usize, index: usize, shift: i32) -> Opti
     (c0 < c1).then_some((c0, c1))
 }
 
-pub(in crate::render::renderer) fn shows_close(width: usize) -> bool { width >= MIN_CLOSE_COLS }
+fn shows_close(width: usize) -> bool { width >= MIN_CLOSE_COLS }
 
 #[cfg(test)]
 #[test]

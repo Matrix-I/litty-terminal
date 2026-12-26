@@ -24,8 +24,7 @@ pub(super) fn scrollbar_at_mouse(s: &mut State) -> Option<u64> {
     // The frame's buffer, refilled by each user: a mouse event allocates no list.
     tab.compute_pane_rects_into(cols, rows, &mut s.pane_rects);
     s.pane_rects.iter().find_map(|r| {
-        let (right, top, bottom) = s.renderer.scrollbar_track(r, bands);
-        let over = mx <= right && mx >= right - renderer::SCROLLBAR_WIDTH && my >= top && my < bottom;
+        let over = renderer::scrollbar_hit(s.renderer.scrollbar_track(r, bands), mx, my);
         let scrolled = tab.pane(r.id).is_some_and(|p| p.grid.lock().scroll_position().1 > 0);
         (over && scrolled).then_some(r.id)
     })

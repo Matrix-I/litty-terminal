@@ -247,6 +247,8 @@ impl Renderer {
         let effective_cursor_visible = if is_search_open { false } else { effective_visible };
         self.last_cursor_visible = effective_cursor_visible;
         let uniforms = self.frame_uniforms(&ctx, &active, active_pane, cursor, effective_cursor_visible);
+        self.drawn_tab_shifts.copy_from_slice(uniforms.tab_shifts.as_flattened());
+        self.drawn_tab_dragged = (uniforms.tab_drag as usize).checked_sub(1);
         self.submit(frame, uniforms, active.defaults.1, layout.instance_count);
         if let (Some(capture), Some(start)) = (&mut self.frame_capture, capture_start) {
             let now = std::time::Instant::now();
@@ -629,11 +631,12 @@ impl Renderer {
             }
         }
 
-        if let Some(lines) = inspector {
+        self.inspector_drawn = inspector.and_then(|lines| {
             ui::inspector::build(&mut self.cells(cols), top_rows, total_rows, lines, dirty);
-            if let Some(cells) = ui::inspector::geometry(lines, cols, top_rows, total_rows) {
-                self.cover(cells, true, ctx);
-            }
+            ui::inspector::geometry(lines, cols, top_rows, total_rows)
+        });
+        if let Some(cells) = self.inspector_drawn {
+            self.cover(cells, true, ctx);
         }
 
         cursor
