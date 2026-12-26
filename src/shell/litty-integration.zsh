@@ -196,9 +196,26 @@ _litty_trigger=${LITTY_AI_TRIGGER-yo}
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
-_litty_accept_line() {
+# A theme's own descriptor handler (a late Git status) may have drawn the prompt
+# without marks after the last key: `_litty_pre_redraw` runs at keys only. Litty
+# reads the line from the marks, so it is drawn once more with them.
+_litty_mark_line() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  if _litty_marked; then
+    # `_litty_pre_redraw` may just have put them back, and ZLE not drawn yet. It
+    # would show them once more at the empty prompt behind a question.
+    [[ -z $_litty_hooked ]] || zle -R
+    return 0
+  fi
   # No command follows a question or an empty line, so `_litty_preexec` does not.
-  _litty_marked || typeset -g _litty_late=1
+  typeset -g _litty_late=1
+  [[ $CONTEXT == start ]] || return 0
+  _litty_mark_prompt
+  zle .reset-prompt && zle -R
+  return 0
+}
+_litty_accept_line() {
+  _litty_mark_line
   # Only the first line of a command can be a question: behind it `yo` is text of
   # a heredoc or a quote, and in `vared` the value of a variable.
   if [[ $CONTEXT == start && -n $_litty_trigger && ( $BUFFER == $_litty_trigger || $BUFFER == ${_litty_trigger}[[:space:]]* ) ]]; then
@@ -223,8 +240,11 @@ _litty_ai_repaint() {
   # What Litty types next is text, not vi commands. `main` is the keymap a new
   # line starts in.
   [[ $KEYMAP == vicmd ]] && zle -K main
+  # The answer is over once a prompt with marks is there.
+  _litty_marked || _litty_mark_prompt
   zle reset-prompt
 }
 zle -N _litty_ai_repaint
 
-_litty_tell init
+# Litty may rely on `_litty_mark_line`.
+_litty_tell 'init;marks-at-enter'

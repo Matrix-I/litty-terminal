@@ -330,6 +330,152 @@ fn a_shell_that_announces_its_prompt_is_trusted_until_a_command_starts() {
     assert!(g.prompt_ready() && !g.shell_prompt_ready());
 }
 
+/// zsh's prompt as Litty's script marks it, with `ec` typed ahead: what the shell
+/// sent in a real run.
+const MARKED_PROMPT: &str = "\x1b]778;t0k;prompt\x07\r\x1b[0m\x1b[27m\x1b[24m\x1b[Jwait P> \x1b[K\x1b[?2004h\
+    \r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A\x07wait P> \x1b]133;B\x07e\x1b[K\x08ec";
+/// Then a handler of the theme's drew its own prompt.
+const DRAWN_BY_THEME: &str = "\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[JP> ec\x1b[K";
+/// And what Litty's script adds at an Enter.
+const MARKED_AT_ENTER: &str = "\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A\x07P> \x1b]133;B\x07ec\x1b[K";
+const REPORT: &str = "\x1b]778;t0k;yo;aGVsbG8=\x07";
+
+fn at_marked_prompt(options: &str) -> Grid {
+    let mut g = Grid::new(40, 8);
+    g.ai.set_token("t0k");
+    feed(&mut g, &format!("\x1b]778;t0k;init{options}\x07{MARKED_PROMPT}"));
+    assert!(g.shell_prompt_ready() && !g.input_mark_stale());
+    assert_eq!(g.full_prompt_input(), "ec");
+    g
+}
+
+fn at_stale_prompt() -> Grid {
+    let mut g = at_marked_prompt(";marks-at-enter");
+    feed(&mut g, DRAWN_BY_THEME);
+    assert!(g.shell_prompt_ready() && g.input_mark_stale());
+    g
+}
+
+/// The input starts somewhere else once a theme drew its prompt anew.
+#[test]
+fn no_input_is_read_from_a_mark_that_was_drawn_over() {
+    let mut g = at_stale_prompt();
+    assert_eq!((g.full_prompt_input(), g.entered_command()), (String::new(), None));
+    assert_eq!((g.calculate_delete_before_cursor(), g.calculate_cursor_movement_to(g.cur.row, 3)), (None, None));
+    feed(&mut g, MARKED_AT_ENTER);
+    assert!(g.shell_prompt_ready() && !g.input_mark_stale());
+    assert_eq!(g.full_prompt_input(), "ec");
+    assert_eq!(g.calculate_delete_before_cursor(), Some(vec![0x7f; 2]));
+    // The prompt of a shell inside this one, which announces none.
+    feed(&mut g, "\r\n\x1b]133;C\x07\x1b]133;A\x07in> \x1b]133;B\x07ls\r\x1b[Jin> ls");
+    assert!(!g.input_mark_stale() && g.full_prompt_input() == "ls");
+    // Another shell does not mark the line again: all is as it was.
+    let mut g = at_marked_prompt("");
+    feed(&mut g, DRAWN_BY_THEME);
+    assert!(!g.input_mark_stale());
+    g.await_unread_line(true);
+    feed(&mut g, REPORT);
+    assert!(g.ai.late_question.is_none());
+}
+
+#[test]
+fn only_an_erase_in_front_of_the_input_mark_makes_it_stale() {
+    // The mark is at column 8; the cursor comes from the row's start.
+    for (erase, stale, fast) in [
+        ("\r\x1b[8C\x1b[J", false), ("\r\x1b[8C\x1b[K", false), ("\x1b[K", false), ("\r\n\x1b[J", false),
+        ("\r\x1b[7C\x1b[K", true), ("\r\x1b[J", true), ("\x1b[A\x1b[J", true), ("\x1b[A\x1b[K", false),
+        ("\x1b[2K", true), ("\x1b[2J", true), ("\x1b[3J", false), ("\x1b[1K", true), ("\r\x1b[1K", false),
+        ("\x1bc", true), ("\x1b[?1049h\x1b[2J\x1b[?1049l", false),
+    ]
+    .into_iter()
+    .flat_map(|(erase, stale)| [(erase, stale, false), (erase, stale, true)])
+    {
+        let mut g = Grid::new(40, 8);
+        g.ai.set_token("t0k");
+        feed(&mut g, &format!("\x1b]778;t0k;init;marks-at-enter\x07\r\n\r\n{MARKED_PROMPT}"));
+        if fast { feed_fast(&mut g, erase.as_bytes()) } else { feed(&mut g, erase) }
+        assert_eq!(g.input_mark_stale(), stale, "{erase:?}, fast: {fast}");
+        // A new prompt starts afresh, and a resize takes the mark.
+        feed(&mut g, &format!("\r\n{MARKED_PROMPT}"));
+        assert!(!g.input_mark_stale() && g.full_prompt_input() == "ec", "{erase:?}");
+        feed(&mut g, erase);
+        g.resize(30, 8);
+        assert!(!g.input_mark_stale() && !g.prompt_ready(), "{erase:?}");
+    }
+    // A prompt that fills its row ends behind the last column.
+    let full = format!("\x1b]778;t0k;prompt\x07\x1b]133;A\x07{}\x1b]133;B\x07", "p".repeat(40));
+    for (after, stale) in [("\x1b[K", false), (" \r\x1b[K", false), ("\r\x1b[K", true)] {
+        let mut g = Grid::new(40, 8);
+        g.ai.set_token("t0k");
+        feed_fast(&mut g, format!("\x1b]778;t0k;init;marks-at-enter\x07{full}{after}").as_bytes());
+        assert_eq!(g.input_mark_stale(), stale, "{after:?}");
+    }
+}
+
+/// The report counts for the one line that the user entered at the stale mark.
+#[test]
+fn a_question_reported_for_an_unread_line_needs_its_enter() {
+    let after_enter = |between: &str| {
+        let mut g = at_stale_prompt();
+        g.await_unread_line(true);
+        feed(&mut g, &format!("{between}{REPORT}"));
+        assert!(g.ai.request.is_none() && !g.ai.armed);
+        g.ai.late_question.take()
+    };
+    let mut g = at_stale_prompt();
+    let epoch = g.prompt_epoch;
+    g.ai.track = true;
+    g.await_unread_line(true);
+    feed(&mut g, &format!("{MARKED_AT_ENTER}\r\n{REPORT}"));
+    // Behind the mark set at the Enter: the prompt to wait for is the next one.
+    assert_eq!(g.ai.late_question.take(), Some(("hello".into(), epoch + 1)));
+    assert!(g.prompt_epoch == epoch + 1 && !g.ai.track && g.prompts.last().is_some_and(|p| p.asked));
+    feed(&mut g, REPORT);
+    assert!(g.ai.late_question.is_none(), "a second report");
+    for ended in [
+        "\x1b]133;C\x07", "\x1b]778;t0k;prompt\x07", "\x1b]778;t0k;init;marks-at-enter\x07", "\x1b[?1049h",
+    ] {
+        assert_eq!(after_enter(ended), None, "{ended:?}");
+    }
+    assert!(after_enter("").is_some());
+    // No Enter, no trigger, Ctrl+C, a wrong token.
+    for case in 0..5 {
+        let mut g = at_stale_prompt();
+        if case > 0 {
+            g.await_unread_line(case != 1);
+        }
+        match case {
+            2 => g.interrupt_sent(),
+            3 => feed(&mut g, "\x1b]778;t0kk;yo;aGVsbG8=\x07\x1b]778;;yo;aGVsbG8=\x07\x1b]133;C\x07"),
+            // The next Enter is at a prompt that can be read.
+            4 => {
+                feed(&mut g, MARKED_AT_ENTER);
+                g.await_unread_line(true);
+            }
+            _ => {}
+        }
+        feed(&mut g, REPORT);
+        assert!(g.ai.late_question.is_none() && g.ai.request.is_none(), "case {case}");
+    }
+}
+
+/// A line entered at a stale mark is what the shell shows behind the new one.
+#[test]
+fn the_history_gets_an_unread_line_from_its_new_mark_only() {
+    let entered = |between: &str| {
+        let mut g = at_stale_prompt();
+        g.ai.track = true;
+        g.note_entered_line();
+        feed(&mut g, &format!("{between}\r\n\x1b]133;C\x07"));
+        (g.ai.entered.take(), g.ai.command.take())
+    };
+    assert_eq!(entered(MARKED_AT_ENTER), (Some("ec".into()), Some("ec".into())));
+    assert_eq!(entered(""), (None, None));
+    // Not certain: over two lines, and drawn over again.
+    assert_eq!(entered(&format!("{MARKED_AT_ENTER}\r\n> ho")).0, None);
+    assert_eq!(entered(&format!("{MARKED_AT_ENTER}{DRAWN_BY_THEME}")), (None, None));
+}
+
 /// A shell that cannot say that each command starts: an entered line ends its
 /// prompt, also one that was typed before the prompt came.
 #[test]

@@ -882,6 +882,7 @@ impl Grid {
             v => v,
         };
         let (rows, cols) = (self.rows, self.cols);
+        let cursor_col = self.cur.col + usize::from(self.wrap_pending);
         self.wrap_pending = false;
         match action {
             b'A' => self.cursor_up(arg(0, 1)),
@@ -895,6 +896,7 @@ impl Grid {
             }
             b'J' => {
                 let (r, c) = (self.cur.row, self.cur.col);
+                self.note_erase_in_display(raw(0), cursor_col);
                 match raw(0) {
                     0 => {
                         self.clear_cols(r, c, cols);
@@ -915,6 +917,7 @@ impl Grid {
             }
             b'K' => {
                 let (r, c) = (self.cur.row, self.cur.col);
+                self.note_erase_in_line(raw(0), cursor_col);
                 match raw(0) {
                     0 => self.clear_cols(r, c, cols),
                     1 => self.clear_cols(r, 0, c + 1),
@@ -1368,6 +1371,7 @@ impl Grid {
         self.selection = None;
         self.clusters.texts.clear();
         self.clusters.ids.clear();
+        self.note_erase_in_display(2, 0);
         self.clear_rows(0, self.rows);
         self.apc_state = 0;
         self.apc_buf.clear();

@@ -256,7 +256,8 @@ pub(super) fn handle_key(
             let mut g = pane.grid.lock();
             // Without an input mark the grid cannot read the line a suggestion
             // was typed on: an empty reading settles nothing, OSC 133 C does.
-            let settles = s.ai.get(&pane_id).is_some_and(|ai| ai.suggestion.is_none() || g.prompt_ready());
+            // Nor does it at a mark that a theme drew its prompt over.
+            let settles = !g.input_mark_stale() && s.ai.get(&pane_id).is_some_and(|ai| ai.suggestion.is_none() || g.prompt_ready());
             (inspect_enter(&mut g, settles, trigger), settles)
         };
         let EnterDecision { input, epoch, intercept } = decision;
@@ -392,6 +393,8 @@ pub(super) fn litty_drops_line(shell_direct: bool, line: &str, query: &str) -> b
 pub(super) fn inspect_enter(g: &mut Grid, empty_line_settles: bool, trigger: &str) -> EnterDecision {
     let input = g.full_prompt_input();
     let epoch = g.prompt_epoch;
+    // Nothing can be read there. The shell still tells of a question.
+    g.await_unread_line(!trigger.is_empty());
     let query = (g.shell_prompt_ready() && g.ai.available)
         .then(|| ai::query(&input, trigger))
         .flatten();

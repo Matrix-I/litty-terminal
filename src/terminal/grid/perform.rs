@@ -142,6 +142,8 @@ impl Perform for Grid {
             self.repeat_previous(arg(0, 1));
             return;
         }
+        // Behind a full row, the cursor is past the character it sits on.
+        let cursor_col = self.cur.col + usize::from(self.wrap_pending);
         // As in xterm, the wrap a full row leaves pending ends where the cursor
         // moves or text is erased, shifted or scrolled. Anything else, such as
         // a mode, a report or a save, leaves it.
@@ -177,6 +179,7 @@ impl Perform for Grid {
             },
             'J' => {
                 let (r, c) = (self.cur.row, self.cur.col);
+                self.note_erase_in_display(raw(0), cursor_col);
                 match raw(0) {
                     0 => {
                         self.clear_cols(r, c, cols);
@@ -197,6 +200,7 @@ impl Perform for Grid {
             }
             'K' => {
                 let (r, c) = (self.cur.row, self.cur.col);
+                self.note_erase_in_line(raw(0), cursor_col);
                 match raw(0) {
                     0 => self.clear_cols(r, c, cols),
                     1 => self.clear_cols(r, 0, c + 1),
@@ -528,13 +532,16 @@ impl Perform for Grid {
                 }
                 if params[1] == b"C" && self.ai.track && !self.alt_active {
                     self.ai.track=false;
-                    self.ai.command=Some(self.full_prompt_input());
+                    // What ran is not known if the shell did not mark it again:
+                    // an empty command would count as the suggested one.
+                    self.ai.command=(!self.input_mark_stale()).then(||self.full_prompt_input());
                 }
                 // Reported anew before each prompt; a program that now runs has
                 // none, so another shell inside it is read as it is.
                 if params[1] == b"C" {
                     self.ai.indicators.clear();
                     self.ai.prompting = false;
+                    self.ai.awaits_line = false;
                     self.ai.input_dropped = false;
                 }
                 if params[1] == b"A" {
@@ -549,6 +556,7 @@ impl Perform for Grid {
                             self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
                             self.prompt_input_mark = mark;
                         }
+                        self.ai.input_mark_stale = false;
                         self.ai.at_prompt = self.ai.prompting && !self.ai.secondary;
                         self.ai.repaint_asked = false;
                     }

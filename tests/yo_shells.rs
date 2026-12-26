@@ -844,7 +844,7 @@ fn startup_files_do_not_see_the_token_zsh() {
     ];
     let mut session = Session::spawn(&zsh, &["-i".into()], &home.0, &env);
     let initial = session.read_until("first prompt", |data| has(data, b"778;t0k;prompt\x07") && has(data, b"133;B"));
-    assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init\x07"), "{}", text(&initial));
+    assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init;marks-at-enter\x07"), "{}", text(&initial));
     session.write(b"env | grep -c t0k\n");
     let output = session.read_command();
     assert!(has(&strip_ansi(command_span(&output)), b"0\r\n"), "{}", text(&output));
