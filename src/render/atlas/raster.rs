@@ -14,7 +14,7 @@ use super::{
 
 impl Atlas {
     /// Rasterize a glyph piece (see [`GLYPH_PIECE`]) into `buf`.
-    fn rasterize_piece(&self, buf: &mut [u8], key: u32) {
+    fn rasterize_piece(&mut self, buf: &mut [u8], key: u32) {
         let Some(&p) = self.shaper.pieces.get(((key >> 5) & 0x3F_FFFF) as usize) else { return };
         let k = (key & 31) as usize;
         let (cw, ch) = (self.cell_w as usize, self.cell_h as usize);
@@ -22,15 +22,19 @@ impl Atlas {
         let mut canvas = vec![0u8; w * ch];
         let pen_x = (p.origin as usize * cw) as f32;
         self.fonts.primary.draw_indexed_glyph(&mut canvas, w, ch, pen_x, self.baseline, self.px, p.gid);
-        self.apply_style(&mut canvas, w, GlyphStyle { bold: p.bold, italic: p.italic });
+        self.style_glyph(&mut canvas, w, GlyphStyle { bold: p.bold, italic: p.italic });
         for y in 0..ch {
             buf[y * cw..(y + 1) * cw].copy_from_slice(&canvas[y * w + k * cw..y * w + (k + 1) * cw]);
         }
+        // Inside the glyph the neighbour cell is its next piece: only the
+        // outer pieces reach beyond it.
+        self.spilled = p.italic && self.collect_spill(w, k == 0, k + 1 == p.span as usize);
     }
 
     /// Rasterize a double-width (`2 * cell_w`) glyph or cluster once into either
     /// `wide_rgba` (returning `true` for color emoji) or `wide_r8` (returning `false`).
-    pub(super) fn rasterize_wide(&self, base_key: u32, wide_r8: &mut [u8], wide_rgba: &mut [u8]) -> bool {
+    pub(super) fn rasterize_wide(&mut self, base_key: u32, wide_r8: &mut [u8], wide_rgba: &mut [u8]) -> bool {
+        self.spilled = false;
         let mut cp = base_key & CODEPOINT_MASK;
         let cluster = if base_key & CLUSTER_KEY != 0 { self.clusters.get(cp as usize).cloned() } else { None };
         if cluster.is_none() && (0x1F1E6..=0x1F1FF).contains(&cp) {
@@ -55,13 +59,15 @@ impl Atlas {
             Some(text) => self.rasterize_cluster_into(wide_r8, 2 * self.cell_w, text),
             None => self.rasterize_into(wide_r8, 2 * self.cell_w, cp),
         }
-        self.apply_style(wide_r8, 2 * self.cell_w as usize, style);
+        self.style_glyph(wide_r8, 2 * self.cell_w as usize, style);
+        self.spilled = style.italic;
         false
     }
 
     /// Rasterize `key` into `scratch`, or into `color_scratch` (returning true)
     /// for a color emoji.
     pub(super) fn rasterize(&mut self, key: u32) -> bool {
+        self.spilled = false;
         if key & GLYPH_PIECE != 0 && key != SHAPED_BLANK {
             let mut buf = std::mem::take(&mut self.scratch);
             buf.fill(0);
@@ -122,7 +128,8 @@ impl Atlas {
                 Some(text) => self.rasterize_cluster_into(&mut buf, self.cell_w, text),
                 None => self.rasterize_into(&mut buf, self.cell_w, cp),
             }
-            self.apply_style(&mut buf, self.cell_w as usize, style);
+            self.style_glyph(&mut buf, self.cell_w as usize, style);
+            self.spilled = style.italic && self.collect_spill(self.cell_w as usize, true, true);
         } else {
             // Rasterize across two cells, then keep the requested half.
             let (cw, ch) = (self.cell_w as usize, self.cell_h as usize);
@@ -131,7 +138,8 @@ impl Atlas {
                 Some(text) => self.rasterize_cluster_into(&mut wide, 2 * self.cell_w, text),
                 None => self.rasterize_into(&mut wide, 2 * self.cell_w, cp),
             }
-            self.apply_style(&mut wide, 2 * cw, style);
+            self.style_glyph(&mut wide, 2 * cw, style);
+            self.spilled = style.italic && self.collect_spill(2 * cw, half == WIDE_LEFT, half == WIDE_RIGHT);
             let x0 = if half == WIDE_RIGHT { cw } else { 0 };
             for y in 0..ch {
                 buf[y * cw..(y + 1) * cw].copy_from_slice(&wide[y * 2 * cw + x0..y * 2 * cw + x0 + cw]);
@@ -160,24 +168,74 @@ impl Atlas {
         }
     }
 
+    /// How far an italic glyph may reach into each neighbouring cell: half a
+    /// cell, so that both sides fit in one slot.
+    fn spill_margin(&self) -> usize {
+        self.cell_w as usize / 2
+    }
+
+    /// [`Atlas::apply_style`] on the `w × cell_h` glyph in `buf`. An italic one
+    /// is styled on `italic_canvas`, so that what the shear moves out of `buf`
+    /// is kept for [`Atlas::collect_spill`].
+    fn style_glyph(&mut self, buf: &mut [u8], w: usize, style: GlyphStyle) {
+        if !style.italic {
+            self.apply_style(buf, w, style);
+            return;
+        }
+        let (m, h) = (self.spill_margin(), self.cell_h as usize);
+        let wide = w + 2 * m;
+        let mut canvas = std::mem::take(&mut self.italic_canvas);
+        canvas.clear();
+        canvas.resize(wide * h, 0);
+        for y in 0..h {
+            canvas[y * wide + m..][..w].copy_from_slice(&buf[y * w..][..w]);
+        }
+        self.apply_style(&mut canvas, wide, style);
+        for y in 0..h {
+            buf[y * w..][..w].copy_from_slice(&canvas[y * wide + m..][..w]);
+        }
+        self.italic_canvas = canvas;
+    }
+
+    /// Put what the italic glyph of width `w` just styled has left and / or
+    /// right of its cells into `color_scratch`, one cell (see `slot_spill`).
+    /// False, with nothing to upload, when there is no ink there.
+    pub(super) fn collect_spill(&mut self, w: usize, left: bool, right: bool) -> bool {
+        let (m, cw, h) = (self.spill_margin(), self.cell_w as usize, self.cell_h as usize);
+        let wide = w + 2 * m;
+        self.color_scratch.fill(0);
+        let mut inked = false;
+        for y in 0..h {
+            let row = &self.italic_canvas[y * wide..][..wide];
+            let out = &mut self.color_scratch[y * cw * 4..][..cw * 4];
+            let sides = [(right, &row[m + w..], 0), (left, &row[..m], cw - m)];
+            for (from, x0) in sides.into_iter().filter_map(|(on, from, x0)| on.then_some((from, x0))) {
+                for (px, &v) in out[x0 * 4..].as_chunks_mut::<4>().0.iter_mut().zip(from) {
+                    px.fill(v);
+                    inked |= v != 0;
+                }
+            }
+        }
+        inked
+    }
+
     /// Synthesize bold (horizontal dilation) and italic (shear around the baseline)
     /// on a `w × cell_h` coverage canvas, so any font works without bold/italic faces.
     fn apply_style(&self, buf: &mut [u8], w: usize, style: GlyphStyle) {
         let h = self.cell_h as usize;
         if style.italic {
-            let mut row = vec![0u8; w];
             for y in 0..h {
                 // ~12° slant: rows above the baseline move right, rows below move left.
                 let shift = ((self.baseline - y as i32) as f32 * 0.21).round() as isize;
-                let src = &buf[y * w..(y + 1) * w];
-                row.fill(0);
-                for (x, &v) in src.iter().enumerate() {
-                    let nx = x as isize + shift;
-                    if (0..w as isize).contains(&nx) {
-                        row[nx as usize] = v;
-                    }
+                let line = &mut buf[y * w..(y + 1) * w];
+                let n = shift.unsigned_abs().min(w);
+                if shift > 0 {
+                    line.copy_within(..w - n, n);
+                    line[..n].fill(0);
+                } else {
+                    line.copy_within(n.., 0);
+                    line[w - n..].fill(0);
                 }
-                buf[y * w..(y + 1) * w].copy_from_slice(&row);
             }
         }
         if style.bold {

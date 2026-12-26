@@ -296,6 +296,7 @@ impl RenderPass {
             let dset = vk.cells_dsets[slot];
             let b0 = BufDesc { buffer: ubuf, offset: 0, range: std::mem::size_of::<U>() as u64 };
             let b4 = BufDesc { buffer: viewports.raw_ptr(), offset: 0, range: u64::MAX };
+            let b5 = BufDesc { buffer: instances.raw_ptr(), offset: 0, range: u64::MAX };
             let i1 = ImgDesc { sampler: 0, image_view: atlas.raw_ptr(), image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             let i2 = ImgDesc { sampler, image_view: 0, image_layout: 0 };
             let i3 = ImgDesc { sampler: 0, image_view: color_atlas.raw_ptr(), image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -306,6 +307,7 @@ impl RenderPass {
                 WriteDesc { s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: std::ptr::null(), dst_set: dset, dst_binding: 2, dst_array_element: 0, descriptor_count: 1, descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER, p_image_info: &i2, p_buffer_info: std::ptr::null(), p_texel_buffer_view: std::ptr::null() },
                 WriteDesc { s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: std::ptr::null(), dst_set: dset, dst_binding: 3, dst_array_element: 0, descriptor_count: 1, descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p_image_info: &i3, p_buffer_info: std::ptr::null(), p_texel_buffer_view: std::ptr::null() },
                 WriteDesc { s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: std::ptr::null(), dst_set: dset, dst_binding: 4, dst_array_element: 0, descriptor_count: 1, descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, p_image_info: std::ptr::null(), p_buffer_info: &b4, p_texel_buffer_view: std::ptr::null() },
+                WriteDesc { s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: std::ptr::null(), dst_set: dset, dst_binding: 5, dst_array_element: 0, descriptor_count: 1, descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, p_image_info: std::ptr::null(), p_buffer_info: &b5, p_texel_buffer_view: std::ptr::null() },
             ];
             (vk.lib.vkUpdateDescriptorSets)(vk.device, writes.len() as u32, writes.as_ptr() as *const c_void, 0, std::ptr::null());
 

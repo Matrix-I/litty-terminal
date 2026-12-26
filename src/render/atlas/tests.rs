@@ -915,3 +915,31 @@ fn slot_key_hasher_spreads_style_and_width_flags() {
     assert!(*buckets.iter().max().unwrap() <= 8, "bucket load {:?}", buckets.iter().max());
     assert!(*tags.iter().max().unwrap() <= 48, "tag load {:?}", tags.iter().max());
 }
+
+/// Only an italic glyph that leaves its cell uses the color texture for its
+/// overhang, and a redraw that changes whether it has one is reported: the
+/// instances carry that.
+#[test]
+fn an_italic_overhang_is_tracked_per_slot() {
+    let _gpu = crate::render::backend::TEST_GPU.lock();
+    let (mut atlas, queue) = test_atlas();
+    let italic = GlyphStyle { italic: true, ..GlyphStyle::default() };
+    let (upright, _) = atlas.glyph_slots(&queue, 'W' as u32, 1, GlyphStyle::default());
+    assert!(!atlas.has_spill(upright));
+    assert_eq!(color_side(&atlas), 1);
+    let (slanted, _) = atlas.glyph_slots(&queue, 'W' as u32, 1, italic);
+    assert!(atlas.has_spill(slanted) && !atlas.is_color(slanted));
+    assert_eq!(color_side(&atlas), atlas.size);
+
+    // Drawn blank while its fallback font is unresolved, then with its overhang.
+    let cp = 0x2215; // DIVISION SLASH
+    DEFER_CP.with(|d| d.set(Some(cp)));
+    let (slot, _) = atlas.glyph_slots(&queue, cp, 1, italic);
+    DEFER_CP.with(|d| d.set(None));
+    assert!(!atlas.has_spill(slot));
+    let stale = atlas.resolve_deferred(&queue);
+    // The first redraw may itself defer to a system font.
+    let stale = atlas.resolve_deferred(&queue) || stale;
+    assert!(atlas.has_spill(slot), "a slash leaves its cell when slanted");
+    assert!(stale, "rows built before do not flag the overhang");
+}

@@ -900,6 +900,23 @@ static FALLBACK_FACES: LazyLock<Mutex<FallbackFaces<CtFont, FontMatch>>> = LazyL
         has_glyph: |font, ch| unsafe { glyph_for(font.0, ch) } != 0,
     }))
 });
+/// Look up again what no font had so far, clusters and emoji CoreText has
+/// typeset included: a font was installed.
+pub(super) fn forget_missing_glyphs() {
+    FALLBACK_FACES.lock().forget_missing();
+    release_typeset_lines();
+}
+
+/// What is known of the system fallback for `ch`. For the tests.
+#[cfg(test)]
+pub(super) fn lookup_fallback(ch: char) -> &'static str {
+    match FALLBACK_FACES.lock().lookup(ch) {
+        Lookup::Face(_) => "found",
+        Lookup::NoFace => "missing",
+        Lookup::Pending => "pending",
+    }
+}
+
 thread_local! {
     /// Lookups answered `Pending` on this thread. The atlas compares it around
     /// a rasterization, a synchronous call on its own thread, so only the

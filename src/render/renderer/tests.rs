@@ -1072,6 +1072,110 @@ mod custom_shader_pixels {
             ]
         }
 
+        /// A stage with the cells of a 14 pt font on a Retina display.
+        fn retina_stage() -> Stage {
+            let mut stage = Stage::new();
+            stage.renderer.set_font_px(28.0, 2.0);
+            (stage.cols, stage.rows) = stage.renderer.grid_size_for_tabs(0);
+            stage
+        }
+
+        /// How far the pixels of `frame` are from those of `blank`, in all.
+        fn ink(frame: &[u8], blank: &[u8]) -> u64 {
+            frame.iter().zip(blank).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum()
+        }
+
+        /// The sheared glyph reaches past its cell; all of it is drawn.
+        #[test]
+        fn italic_glyphs_keep_the_ink_that_leaves_their_cell() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = retina_stage();
+            let blank = stage.full_pane("\x1b[?25l");
+            let blank = stage.draw(&blank, Shown::default());
+            let mut cut = Vec::new();
+            // Narrow, bold, double-width, and a cluster (base and mark).
+            for text in ["M", "W", "m", "d", "f", "/", "\x1b[1mW", "中", "W\u{0332}"] {
+                let mut drawn = |italic: &str| {
+                    let panes = stage.full_pane(&format!("\x1b[?25l\x1b[2;4H{italic}{text}"));
+                    ink(&stage.draw(&panes, Shown::default()), &blank)
+                };
+                let (upright, italic) = (drawn(""), drawn("\x1b[3m"));
+                // Bold dilates the sheared shape, which adds a little or takes a little.
+                let slack = if text.starts_with('\x1b') { upright / 50 } else { 0 };
+                if italic + slack < upright {
+                    cut.push(format!("{text:?} lost {:.1}%", 100.0 * (upright - italic) as f64 / upright as f64));
+                }
+            }
+            assert!(cut.is_empty(), "{cut:?}");
+        }
+
+        /// The overhang is drawn over the neighbour's background, and a row
+        /// built again alone leaves none of it behind.
+        #[test]
+        fn an_italic_overhang_lies_over_the_next_cell_and_leaves_no_trace() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = retina_stage();
+            let show = |text: &str| format!("\x1b[?25l\x1b[2;4H{text}");
+            let italic = stage.full_pane(&show("\x1b[3mW\x1b[0;41m \x1b[0m"));
+            let plain = stage.full_pane(&show(" \x1b[41m \x1b[0m"));
+            let with = stage.draw(&italic, Shown::default());
+            let without = stage.draw(&plain, Shown::default());
+            let next = (4, 1, 1, 1);
+            assert_ne!(stage.pixels(&with, next), stage.pixels(&without, next), "the overhang shows on the red cell");
+
+            // Text over an image is a pass of its own.
+            let under = image(1, 4, 1, 1, -1).replace("\x1b[1;", "\x1b[2;");
+            let italic_over = stage.full_pane(&format!("{under}{}", show("\x1b[3mW")));
+            let upright_over = stage.full_pane(&format!("{under}{}", show("W")));
+            let italic_over = stage.draw(&italic_over, Shown::default());
+            let upright_over = stage.draw(&upright_over, Shown::default());
+            assert_ne!(stage.pixels(&italic_over, next), stage.pixels(&upright_over, next), "the overhang shows on the image");
+
+            // Only the row changes: first the glyph goes, then it comes back.
+            for text in ["\x1b[2;4H ", "\x1b[2;4H\x1b[3mW\x1b[0m", "\x1b[2;5Hx", "\x1b[2;5H\x1b[41m "] {
+                stage.draw(&italic, Shown::default());
+                feed(&mut italic[0].grid.lock(), text);
+                let incremental = stage.redraw(&italic, Shown::default());
+                let full = stage.draw(&italic, Shown::default());
+                assert!(incremental == full, "after {text:?}");
+            }
+        }
+
+        /// Neither a split's divider nor a box drawn over the text is crossed.
+        #[test]
+        fn an_italic_overhang_stays_in_its_split_and_off_the_boxes() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = retina_stage();
+            let half = stage.cols / 2;
+            let split = |italic: &str| {
+                [1u64, 2].map(|id| {
+                    let (col, cols) = if id == 1 { (0, half) } else { (half, stage.cols - half) };
+                    let mut grid = Grid::new(cols, stage.rows);
+                    feed(&mut grid, "\x1b[?25l");
+                    if id == 1 {
+                        feed(&mut grid, &format!("\x1b[2;{cols}H{italic}W"));
+                    }
+                    let rect = PaneRect { id, col, row: 0, cols, rows: stage.rows, has_border_right: id == 1, has_border_bottom: false };
+                    RenderPane { id, grid: Arc::new(parking_lot::Mutex::new(grid)), rect, is_active: id == 1 }
+                })
+            };
+            let (upright, italic) = (split(""), split("\x1b[3m"));
+            let upright = stage.draw(&upright, Shown::default());
+            let italic = stage.draw(&italic, Shown::default());
+            let beyond = (half, 1, 1, 1);
+            assert!(stage.pixels(&upright, beyond) == stage.pixels(&italic, beyond), "crossed the divider");
+
+            let shown = Shown { inspector: true, ..Shown::default() };
+            let (x, y, _, _) = ui::inspector::geometry(&lines("Inspector"), stage.cols, 0, stage.rows).expect("inspector fits");
+            // An italic glyph in the column left of the box, on its title row.
+            let beside = |italic: &str| stage.full_pane(&format!("\x1b[?25l\x1b[{};{x}H{italic}W", y + 2));
+            let (upright, italic) = (beside(""), beside("\x1b[3m"));
+            let upright = stage.draw(&upright, shown);
+            let italic = stage.draw(&italic, shown);
+            let edge = (x, y + 1, 1, 1);
+            assert!(stage.pixels(&upright, edge) == stage.pixels(&italic, edge), "drawn over the box");
+        }
+
         /// The render loop must not allocate once its buffers have grown:
         /// whole frames and one changed row, two panes, the tab strip, an
         /// image and the find box.

@@ -40,12 +40,19 @@ pub struct RenderPane {
 const UNFOCUSED: u32 = 0x40;
 /// Instance `fg` bit: the slot is a color glyph (emoji) in the color atlas.
 const COLOR_GLYPH: u32 = 0x04;
+/// Instance `fg` bit: the glyph reaches into the neighbouring cells.
+const SPILLS: u32 = 0x08;
+/// Instance `fg` bit: a cell of a pane's text, where a neighbour's overhang is
+/// drawn. Boxes and labels drawn over the text do not have it.
+const PANE_TEXT: u32 = 0x10;
 
 /// Per-cell GPU instance: 12 bytes, mirrors `Cell` with codepoint → atlas slot.
 ///
 /// `glyph`: bits 0..16 atlas slot, 16..19 pane divider flags, 19..31 underline
 /// color as 4-bit RGB, bit 31 set when that color is used. `bg` low byte: bits 0..3
 /// underline style, bit 3 strikethrough, bit 4 preview row, bit 7 explicit color.
+/// `fg` low byte: bit 2 [`COLOR_GLYPH`], bit 3 [`SPILLS`], bit 4 [`PANE_TEXT`],
+/// bit 7 explicit color.
 /// Extra scrollbar instances use low byte 0x30 and pack pixel height above it;
 /// their `glyph` and `fg` fields hold the x/y position as f32 bits.
 #[repr(C)]

@@ -87,6 +87,12 @@ impl<F, M> FallbackFaces<F, M> {
         }
     }
 
+    /// Forget the codepoints no face was found for, so that each is matched
+    /// again: a font was installed. Open faces stay.
+    pub(super) fn forget_missing(&mut self) {
+        self.chars.retain(|_, e| !matches!(e, Entry::NoFace));
+    }
+
     /// True while some codepoint waits for [`Self::resolve_pending`].
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -135,23 +141,25 @@ impl<F, M> FallbackFaces<F, M> {
 /// Only the Linux backend has one (CoreText draws color emoji itself).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) struct DeferredFace<F> {
-    face: OnceLock<Option<F>>,
+    face: OnceLock<F>,
     wanted: AtomicBool,
+    /// The face failed to open.
+    missing: AtomicBool,
     load: fn() -> Option<F>,
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 impl<F> DeferredFace<F> {
     pub(super) const fn new(load: fn() -> Option<F>) -> Self {
-        Self { face: OnceLock::new(), wanted: AtomicBool::new(false), load }
+        Self { face: OnceLock::new(), wanted: AtomicBool::new(false), missing: AtomicBool::new(false), load }
     }
 
     /// The face, from memory only: never opens a file. Before the face is
     /// opened this reports `Pending` and asks [`Self::resolve`] to open it.
     pub(super) fn lookup(&self) -> Lookup<'_, F> {
         match self.face.get() {
-            Some(Some(face)) => Lookup::Face(face),
-            Some(None) => Lookup::NoFace,
+            Some(face) => Lookup::Face(face),
+            None if self.missing.load(Ordering::Relaxed) => Lookup::NoFace,
             None => {
                 self.wanted.store(true, Ordering::Relaxed);
                 Lookup::Pending
@@ -160,11 +168,20 @@ impl<F> DeferredFace<F> {
     }
 
     /// Open the face once a lookup asked for it (blocking file I/O), so call
-    /// it without the grid lock. A face that fails to open is not retried.
+    /// it without the grid lock. A face that fails to open is not retried
+    /// until [`Self::forget_missing`].
     pub(super) fn resolve(&self) {
-        if self.wanted.load(Ordering::Relaxed) {
-            self.face.get_or_init(self.load);
+        if self.wanted.load(Ordering::Relaxed) && self.face.get().is_none() && !self.missing.load(Ordering::Relaxed) {
+            match (self.load)() {
+                Some(face) => drop(self.face.set(face)),
+                None => self.missing.store(true, Ordering::Relaxed),
+            }
         }
+    }
+
+    /// Try a face that failed to open again: a font was installed.
+    pub(super) fn forget_missing(&self) {
+        self.missing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -264,6 +281,36 @@ mod tests {
         assert!(matches!(face.lookup(), Lookup::Pending));
         face.resolve();
         assert!(matches!(face.lookup(), Lookup::NoFace));
+    }
+
+    #[test]
+    fn a_face_installed_later_is_opened_once_the_miss_is_forgotten() {
+        thread_local! {
+            static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let face = DeferredFace::new(|| INSTALLED.with(std::cell::Cell::get).then(String::new));
+        let _ = face.lookup();
+        face.resolve();
+        INSTALLED.with(|i| i.set(true));
+        face.resolve();
+        assert!(matches!(face.lookup(), Lookup::NoFace), "no retry on its own");
+        face.forget_missing();
+        assert!(matches!(face.lookup(), Lookup::Pending));
+        face.resolve();
+        assert!(matches!(face.lookup(), Lookup::Face(_)));
+    }
+
+    #[test]
+    fn forgetting_the_missing_keeps_the_faces_found() {
+        let mut faces = faces();
+        for ch in ['中', '\u{E000}'] {
+            let _ = faces.lookup(ch);
+        }
+        faces.resolve_pending();
+        faces.forget_missing();
+        assert_eq!(face_of(&mut faces, '中').as_deref(), Some("/fonts/cjk.ttc"));
+        assert!(matches!(faces.lookup('\u{E000}'), Lookup::Pending), "matched again");
+        assert_eq!(opened().len(), 1, "no file reopened");
     }
 
     #[test]
