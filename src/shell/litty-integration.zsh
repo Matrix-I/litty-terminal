@@ -82,6 +82,8 @@ _litty_precmd() {
   # Run last, so hooks added later (prompt themes) cannot drop the marks.
   if [[ ${precmd_functions[-1]} != _litty_precmd ]]; then
     typeset -ga precmd_functions=(${precmd_functions:#_litty_precmd} _litty_precmd)
+    # At this prompt a hook still runs behind this one, and can drop the marks.
+    typeset -g _litty_late=1
   fi
   (( _litty_late )) && _litty_look_later
   return $ret
@@ -89,7 +91,7 @@ _litty_precmd() {
 
 _litty_preexec() {
   _litty_look_no_more
-  # A theme loaded since the first prompt.
+  # Something else than a prompt hook dropped the marks, a widget say.
   _litty_marked || typeset -g _litty_late=1
   _litty_has cursor && builtin print -n "\e[0 q"
   _litty_has title && builtin print -rn -- $'\e]2;'"${1//[[:cntrl:]]/}"$'\a'
@@ -101,6 +103,8 @@ _litty_preexec() {
 # `_litty_precmd` at every prompt. Then the marks are put into the prompt once it
 # is drawn, and it is drawn again. The first prompt tells whether that is needed:
 # with other themes nothing of this is, and the user's widgets are left alone.
+# Once it was needed, each prompt is looked at: marks found later can be those
+# that `_litty_pre_redraw` added for a key typed ahead.
 # The functions that ZLE calls hide their trace, which would land in the prompt.
 typeset -g _litty_late=1 _litty_look_fd= _litty_hooked=
 
@@ -108,7 +112,7 @@ typeset -g _litty_late=1 _litty_look_fd= _litty_hooked=
 _litty_look_later() {
   [[ -o zle ]] || return 0
   _litty_look_no_more
-  local fd
+  local fd=-1
   exec {fd}</dev/null || return 0
   typeset -g _litty_look_fd=$fd
   zle -F $fd _litty_look
@@ -119,18 +123,27 @@ _litty_look_no_more() {
   exec {_litty_look_fd}<&-
   typeset -g _litty_look_fd=
 }
+# Whether `add-zle-hook-widget` exists: zsh has it since 5.3. `autoload` alone
+# does not tell, and `+X` fails for one that is loaded already.
+_litty_can_hook() {
+  local -i known=${+functions[add-zle-hook-widget]}
+  autoload +X -Uz add-zle-hook-widget 2>/dev/null || :
+  [[ ${functions[add-zle-hook-widget]} == *'builtin autoload -X'* ]] || return 0
+  (( known )) || unfunction add-zle-hook-widget
+  return 1
+}
 _litty_look() {
   { setopt local_options no_xtrace } 2>/dev/null
   _litty_look_no_more
   if _litty_marked; then
-    typeset -g _litty_late=0
+    [[ -n $_litty_hooked ]] || typeset -g _litty_late=0
     return 0
   fi
   if [[ -z $_litty_hooked ]]; then
     # Now, as the theme has set its own by its first prompt: `_litty_line_finish`
     # has to run behind them. Once only, as another plugin may wrap the hooks.
     typeset -g _litty_hooked=1
-    if autoload -Uz add-zle-hook-widget 2>/dev/null; then
+    if _litty_can_hook; then
       add-zle-hook-widget zle-line-pre-redraw _litty_pre_redraw
       add-zle-hook-widget zle-line-finish _litty_line_finish
     fi
@@ -183,7 +196,26 @@ _litty_trigger=${LITTY_AI_TRIGGER-yo}
 if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
+# A theme's own descriptor handler (a late Git status) may have drawn the prompt
+# without marks after the last key: `_litty_pre_redraw` runs at keys only. Litty
+# reads the line from the marks, so it is drawn once more with them.
+_litty_mark_line() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  if _litty_marked; then
+    # `_litty_pre_redraw` may just have put them back, and ZLE not drawn yet. It
+    # would show them once more at the empty prompt behind a question.
+    [[ -z $_litty_hooked ]] || zle -R
+    return 0
+  fi
+  # No command follows a question or an empty line, so `_litty_preexec` does not.
+  typeset -g _litty_late=1
+  [[ $CONTEXT == start ]] || return 0
+  _litty_mark_prompt
+  zle .reset-prompt && zle -R
+  return 0
+}
 _litty_accept_line() {
+  _litty_mark_line
   # Only the first line of a command can be a question: behind it `yo` is text of
   # a heredoc or a quote, and in `vared` the value of a variable.
   if [[ $CONTEXT == start && -n $_litty_trigger && ( $BUFFER == $_litty_trigger || $BUFFER == ${_litty_trigger}[[:space:]]* ) ]]; then
@@ -208,8 +240,11 @@ _litty_ai_repaint() {
   # What Litty types next is text, not vi commands. `main` is the keymap a new
   # line starts in.
   [[ $KEYMAP == vicmd ]] && zle -K main
+  # The answer is over once a prompt with marks is there.
+  _litty_marked || _litty_mark_prompt
   zle reset-prompt
 }
 zle -N _litty_ai_repaint
 
-_litty_tell init
+# Litty may rely on `_litty_mark_line`.
+_litty_tell 'init;marks-at-enter'

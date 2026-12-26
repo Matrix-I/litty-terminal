@@ -330,6 +330,22 @@ fn draw_answer_or_status(pane: &Pane, ai: &mut ai::PaneState, ready: bool, epoch
     }
 }
 
+/// Starts the request for a question that the shell reports and Litty could not
+/// read at the Enter, as a theme had drawn its prompt anew without the marks. The
+/// shell has marked the line since, so the prompt to wait for is behind `epoch`.
+fn begin_reported_question(ai: &mut ai::PaneState, question: String, epoch: u64, trigger: &str, now: Instant) {
+    ai.submitted(&format!("{trigger} {question}"), trigger);
+    ai.awaiting = false;
+    ai.authorized = None;
+    ai.submitted = Some(question);
+    ai.generation = next_id();
+    ai.cancel = Arc::new(AtomicBool::new(false));
+    ai.busy = true;
+    ai.prompt_epoch = epoch;
+    ai.waiting_since = Some(now);
+    ai.wait_until = None;
+}
+
 /// Takes the question the shell reports for the line the user entered, or ends
 /// the request when none comes: a key binding or a menu took the Enter for
 /// something else, say. A report without a request is late and dropped.
@@ -407,17 +423,33 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
     // Iteration does not allocate on ordinary PTY wakeups or idle frames.
     for tab in &mut s.tabs {
         for pane in &mut tab.panes {
-            let entered = pane.grid.lock().ai.entered.take();
+            let (entered, late, dropped) = {
+                let mut g = pane.grid.lock();
+                (g.ai.entered.take(), g.ai.late_question.take(), std::mem::take(&mut g.ai.unread_line_dropped))
+            };
+            // As an empty line does at the Enter where Litty can read it.
+            if dropped && let Some(ai) = s.ai.get_mut(&pane.id).filter(|ai| !ai.busy && ai.suggestion.is_some()) {
+                ai.submitted("", s.config.ai.trigger());
+            }
             if let Some(command) = entered {
                 s.history_search.add_session_command(&command);
+            }
+            if let Some((question, epoch)) = late {
+                let ai = s.ai.entry(pane.id).or_default();
+                if !ai.busy {
+                    let trigger = s.config.ai.trigger();
+                    s.history_search.add_session_command(&format!("{trigger} {}", question.trim()));
+                    begin_reported_question(ai, question, epoch, trigger, Instant::now());
+                }
             }
             let Some(ai) = s.ai.get_mut(&pane.id) else {
                 continue;
             };
-            let (request, actual, ready, epoch, exit, alt) = {
+            let (request, request_epoch, actual, ready, epoch, exit, alt) = {
                 let mut g = pane.grid.lock();
                 (
                     g.ai.request.take(),
+                    g.ai.request_epoch.take(),
                     g.ai.command.take(),
                     g.shell_prompt_ready(),
                     g.prompt_epoch,
@@ -456,6 +488,10 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
             if let Some(question) = request.as_ref().filter(|_| ai.authorized.is_some() && ai.wait_until.is_some()) {
                 // One that Litty took itself is in the history already.
                 s.history_search.add_session_command(&format!("{} {question}", s.config.ai.trigger()));
+            }
+            // The shell can have marked the line anew after the Enter was read.
+            if let Some(reported) = request_epoch.filter(|_| ai.authorized.is_some()) {
+                ai.prompt_epoch = reported;
             }
             await_report(pane, ai, request, ready, epoch, Instant::now());
             if ai.repaint_epoch.is_some() {
@@ -1559,6 +1595,220 @@ mod tests {
         }
     }
 
+    /// A theme whose handler draws the prompt anew when the test writes to `status`,
+    /// as for a Git status that comes late.
+    const LATE_STATUS: &str = "theme() { PROMPT='wait P> ' }\nmkfifo $HOME/status\nexec {status_fd}<>$HOME/status\n\
+        zle -F $status_fd ready\nready() { local got; read -r got <&$1; PROMPT='P> '; zle .reset-prompt; zle -R }\n";
+
+    impl RealShell {
+        /// The theme draws its prompt without marks behind the typed `line`.
+        fn draw_over(&self, line: &str) {
+            std::fs::write(self.home.join("status"), "\n").expect("send the status");
+            self.wait_for("the theme's prompt", |g| screen(g).last().is_some_and(|row| row == format!("P> {line}").trim_end()));
+            self.quiet();
+        }
+
+        /// Presses Enter as the app does at a line that Litty cannot read, and
+        /// waits for the next prompt.
+        fn enter_unread(&self, what: &str) {
+            {
+                let mut g = self.pane.grid.lock();
+                assert!(g.shell_prompt_ready() && g.input_mark_stale(), "{what}: {:#?}", screen(&g));
+                let decision = super::super::keyboard::inspect_enter(&mut g, false, "yo");
+                assert_eq!((decision.input.as_str(), decision.intercept), ("", None), "{what}");
+                g.note_entered_line();
+            }
+            write_pty(&self.pane, b"\r");
+            // The entered line gets marks of its own, one more if a widget shortens
+            // its prompt. The next one comes behind the report or the command.
+            self.wait_for("the next prompt", |g| {
+                let over = g.ai.late_question.as_ref().map_or(g.ai.entered_line.is_none(), |(_, epoch)| g.prompt_epoch != *epoch);
+                g.shell_prompt_ready() && over
+            });
+            self.quiet();
+        }
+
+        /// The entered line `typed` was taken for what it is: a question once, or
+        /// a command for the history. There is one new prompt of `rows` rows, and
+        /// `before`, what was on the screen, is still there.
+        fn assert_taken(&self, what: &str, typed: &str, before: &[String], rows: usize) {
+            let mut g = self.pane.grid.lock();
+            let late = g.ai.late_question.take();
+            assert_eq!(late.as_ref().map(|(question, _)| question.trim()), typed.strip_prefix("yo "), "{what}");
+            // The answer starts at the prompt behind that one.
+            assert!(late.as_ref().is_none_or(|(_, epoch)| g.prompt_epoch == epoch + 1), "{what} {typed}: {late:?}, now {}: {:#?}", g.prompt_epoch, screen(&g));
+            assert_eq!(g.ai.entered.take().as_deref(), (!typed.starts_with("yo ")).then_some(typed), "{what}");
+            assert!(g.ai.request.is_none() && !g.ai.armed, "{what}");
+            let after = screen(&g);
+            assert_eq!(after[..before.len()], before[..], "{what}");
+            assert_eq!(after.len(), before.len() + rows, "{what}: {after:#?}");
+        }
+    }
+
+    /// The prompt lost its marks behind the last key. The theme's hook runs behind
+    /// Litty's or in front of it, in Emacs or vi mode.
+    #[test]
+    fn a_line_is_taken_that_a_late_status_drew_the_prompt_of_anew() {
+        let early = format!("autoload -Uz add-zsh-hook\n{LATE_STATUS}add-zsh-hook precmd theme\n");
+        for (what, rc) in [("behind", late_theme(LATE_STATUS)), ("in front", early), ("vi", late_theme(LATE_STATUS) + "bindkey -v\n")] {
+            let Some(shell) = RealShell::start("zsh", &rc) else { return };
+            for typed in ["yo why; echo RAN", "true a  b", "yo again"] {
+                shell.send(typed.as_bytes());
+                if what == "vi" {
+                    // The command mode's Enter.
+                    shell.send(b"\x1b");
+                }
+                shell.draw_over(typed);
+                let before = screen(&shell.pane.grid.lock());
+                shell.enter_unread(what);
+                shell.assert_taken(what, typed, &before, 1);
+            }
+            // The answer's prompt lost them as well.
+            shell.draw_over("");
+            shell.answer(Some("echo hi"), |_| vec![]);
+            let g = shell.pane.grid.lock();
+            assert_eq!((g.full_prompt_input().as_str(), g.input_mark_stale()), ("echo hi", false), "{what}: {:#?}", screen(&g));
+            assert_eq!(screen(&g).iter().filter(|row| row.starts_with("ANSWER")).count(), 1, "{what}");
+        }
+    }
+
+    /// The same where the handler runs right behind Litty's look at the prompt.
+    #[test]
+    fn a_line_typed_ahead_is_taken_that_the_theme_drew_the_prompt_of_anew() {
+        let theme = LATE_THEMES.iter().find(|(name, _)| *name == "async").expect("the theme").1;
+        for typed in ["yo why", "true a"] {
+            let Some(shell) = RealShell::start("zsh", &late_theme(theme)) else { return };
+            shell.run("mkfifo $HOME/go");
+            shell.send(b"read held <$HOME/go\r");
+            shell.send(typed.as_bytes());
+            std::fs::write(shell.home.join("go"), "\n").expect("release the command");
+            shell.wait_for("the theme's prompt", |g| {
+                g.input_mark_stale() && screen(g).last().is_some_and(|row| *row == format!("P> {typed}"))
+            });
+            let before = screen(&shell.pane.grid.lock());
+            shell.enter_unread(typed);
+            shell.assert_taken(typed, typed, &before, 1);
+        }
+    }
+
+    /// The entered line is drawn behind a shorter prompt: the history gets the
+    /// line, or nothing.
+    #[test]
+    fn a_line_is_taken_that_a_transient_prompt_is_drawn_for() {
+        let finish = "finish() { PROMPT='> ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+        let Some(shell) = RealShell::start("zsh", &(late_theme(LATE_STATUS) + finish)) else { return };
+        for typed in ["true rm -rf old", "yo why", "true a"] {
+            shell.send(typed.as_bytes());
+            shell.draw_over(typed);
+            shell.enter_unread(typed);
+            let mut g = shell.pane.grid.lock();
+            assert_eq!(g.ai.late_question.take().as_ref().map(|(question, _)| question.trim()), typed.strip_prefix("yo "));
+            assert_eq!(g.ai.entered.take().as_deref(), (!typed.starts_with("yo ")).then_some(typed));
+        }
+    }
+
+    /// Such an Enter takes no question from the lines of an open quote or heredoc,
+    /// nor from the value that `vared` edits.
+    #[test]
+    fn what_continues_an_unread_line_is_no_question() {
+        let Some(shell) = RealShell::start("zsh", &late_theme(LATE_STATUS)) else { return };
+        let enter = || {
+            let mut g = shell.pane.grid.lock();
+            super::super::keyboard::inspect_enter(&mut g, false, "yo");
+            g.note_entered_line();
+            drop(g);
+            shell.send(b"\r");
+        };
+        for (first, last) in [("print 'a", "b'"), ("cat <<E", "E")] {
+            shell.send(first.as_bytes());
+            shell.draw_over(first);
+            assert!(shell.pane.grid.lock().input_mark_stale());
+            enter();
+            shell.send(b"yo why");
+            std::fs::write(shell.home.join("status"), "\n").expect("send the status");
+            shell.quiet();
+            enter();
+            shell.send(last.as_bytes());
+            let epoch = shell.pane.grid.lock().prompt_epoch;
+            enter();
+            shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
+            shell.quiet();
+            let mut g = shell.pane.grid.lock();
+            assert!(g.ai.late_question.is_none() && g.ai.request.is_none(), "{first}: {:#?}", screen(&g));
+            assert_eq!(g.ai.entered.take(), None, "{first}");
+        }
+        shell.send(b"vared -c value\r");
+        shell.send(b"yo why");
+        std::fs::write(shell.home.join("status"), "\n").expect("send the status");
+        shell.quiet();
+        let epoch = shell.pane.grid.lock().prompt_epoch;
+        enter();
+        shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
+        let g = shell.pane.grid.lock();
+        assert!(g.ai.late_question.is_none() && g.ai.request.is_none(), "vared: {:#?}", screen(&g));
+    }
+
+    /// A theme that keeps the marks at the prompt draws the entered line anew
+    /// without them. The line was read at the Enter, so the mark of that time is
+    /// good for all that is asked of it when the command starts.
+    #[test]
+    fn a_line_read_at_the_enter_stays_read_when_its_prompt_is_shortened() {
+        let finish = "zle-line-finish() { PS1='> '; zle .reset-prompt }\nzle -N zle-line-finish\n";
+        let edit = "zle-line-init() { [[ $CONTEXT == start ]] || return 0; zle .recursive-edit; local ret=$?; PS1='> '; zle .reset-prompt\n\
+            if (( ret )); then zle .send-break; else zle .accept-line; fi }\nzle -N zle-line-init\n";
+        for (widget, lines) in [("line-finish", finish), ("line-init", edit)] {
+            for (prompt, history, command) in [("$ ", Some("true a"), "true a"), ("$$$ ", None, "ue a"), ("top\\n$ ", None, "")] {
+                let rc = format!("source \"$HOME/script\"\nprecmd() {{ PS1=$'{prompt}' }}\n{lines}");
+                let Some(shell) = RealShell::start("zsh", &rc) else { return };
+                for round in 0..2 {
+                    shell.send(b"true a");
+                    let epoch = {
+                        let mut g = shell.pane.grid.lock();
+                        assert_eq!(g.full_prompt_input(), "true a", "{widget} {prompt:?} {round}");
+                        g.ai.track = true;
+                        g.note_entered_line();
+                        g.prompt_epoch
+                    };
+                    write_pty(&shell.pane, b"\r");
+                    shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.ai.entered_line.is_none());
+                    shell.quiet();
+                    let mut g = shell.pane.grid.lock();
+                    let got = (g.ai.entered.take(), g.ai.command.take());
+                    assert_eq!((got.0.as_deref(), got.1.as_deref()), (history, Some(command)), "{widget} {prompt:?} {round}: {:#?}", screen(&g));
+                }
+            }
+        }
+    }
+
+    /// Keys typed while a command runs do not hide the prompts after the next one.
+    #[test]
+    fn a_question_is_taken_after_keys_typed_ahead_behind_such_a_theme() {
+        for (theme, lines) in LATE_THEMES {
+            let Some(shell) = RealShell::start("zsh", &late_theme(lines)) else { return };
+            shell.run("mkfifo $HOME/go");
+            shell.send(b"read held <$HOME/go\r");
+            shell.send(b"ec");
+            std::fs::write(shell.home.join("go"), "\n").expect("release the command");
+            if theme == "async" {
+                // It draws its prompt over the marks, which come back at the next key.
+                shell.wait_for("the prompt with the keys", |g| g.shell_prompt_ready() && screen(g).last().is_some_and(|row| row.ends_with("P> ec")));
+            } else {
+                shell.wait_for("the prompt with the keys", |g| g.shell_prompt_ready() && g.full_prompt_input() == "ec");
+            }
+            shell.quiet();
+            shell.run("ho hi");
+            for _ in 0..2 {
+                shell.wait_for("a prompt", |g| g.shell_prompt_ready());
+                shell.send(b"yo why");
+                let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");
+                assert_eq!(decision.intercept.map(|i| i.query).as_deref(), Some("why"), "{theme}: {:?}", decision.input);
+                shell.send(b"\r");
+                shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch == decision.epoch + 1);
+                assert_eq!(shell.pane.grid.lock().ai.request.take().as_deref().map(str::trim), Some("why"), "{theme}");
+            }
+        }
+    }
+
     #[test]
     fn the_history_gets_what_was_entered_behind_a_theme_that_rebuilds_the_prompt() {
         for (theme, lines) in LATE_THEMES {
@@ -1681,6 +1931,11 @@ mod tests {
             write_pty(&self.pane, if direct { ai::abort_keys::abort_line(false) } else { b"\r" });
             self.wait_for("prompt for the answer", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
             self.quiet();
+            self.answer(suggestion, queue);
+        }
+
+        /// Draws an answer at the prompt behind a question.
+        fn answer(&self, suggestion: Option<&str>, queue: impl FnOnce(&Grid) -> Vec<u8>) {
             let mut ai = ai::PaneState::default();
             ai.busy = true;
             let command = suggestion.map(|command| (command.into(), false));

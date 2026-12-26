@@ -21,6 +21,23 @@ pub struct AiTrack {
     /// The status it reports for that line is not a command's.
     pub line_dropped: bool,
     pub armed: bool,
+    /// The shell marks a line anew at its Enter if the prompt has lost its marks,
+    /// so what a theme drew over the old input mark is read then.
+    marks_at_enter: bool,
+    /// The prompt was erased together with its input mark and drawn without one.
+    /// Only `133;B` sets a mark, and it ends this too.
+    pub(super) input_mark_stale: bool,
+    /// Enter was pressed at such a prompt: the shell tells whether the line, which
+    /// the screen does not show for certain, was a question.
+    pub(super) awaits_line: bool,
+    /// The question it was, and `prompt_epoch` when the shell told so.
+    pub late_question: Option<(String, u64)>,
+    /// `prompt_epoch` when `request` came from a shell that may have marked the
+    /// line anew since the Enter: the next prompt is one after that.
+    pub request_epoch: Option<u64>,
+    /// The next prompt came without a command for a line that Litty could not
+    /// read: it was empty, or the shell dropped it.
+    pub unread_line_dropped: bool,
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
@@ -65,6 +82,10 @@ pub struct EnteredLine {
     before_cursor: usize,
     /// A line feed came since: the shell has drawn all that was typed.
     ended: bool,
+    /// The input mark was stale. The shell draws and marks the line anew before it
+    /// starts the command. What is read from that mark is the line if `text`, the
+    /// whole row with its prompt, shows it: any program can print a mark.
+    unread: bool,
 }
 
 impl EnteredLine {
@@ -72,6 +93,9 @@ impl EnteredLine {
     /// was drawn anew since, with a shorter prompt for one, `command` was read
     /// from the wrong column.
     fn can_start(&self, command: &str) -> bool {
+        if self.unread {
+            return self.text.contains(command);
+        }
         !self.text.is_empty()
             && command.starts_with(&self.text[..self.before_cursor])
             && (self.text.starts_with(command) || !self.ended && self.can_grow_to(command))
@@ -171,6 +195,55 @@ impl Grid {
         self.prompt_ready() && self.ai.at_prompt
     }
 
+    /// Whether the prompt was drawn anew without marks, so that nobody knows where
+    /// its input starts until the shell marks it again.
+    pub fn input_mark_stale(&self) -> bool {
+        self.prompt_input_mark.is_some() && self.ai.input_mark_stale
+    }
+
+    /// The cells from `from` up to `to` (line, column) are erased. If that starts
+    /// in front of the input mark, the prompt goes with it; what is typed is
+    /// erased from the mark on. Only a shell that marks the line again at Enter
+    /// can do without the old mark, and another program's prompt is not its own.
+    fn note_erase(&mut self, from: (usize, usize), to: (usize, usize)) {
+        if let Some(mark) = self.prompt_input_mark
+            && self.ai.marks_at_enter
+            && self.shell_prompt_ready()
+            && from < mark
+            && mark <= to
+        {
+            self.ai.input_mark_stale = true;
+        }
+    }
+
+    /// `CSI J` in `mode`, with the cursor behind `col` cells of its row.
+    pub(super) fn note_erase_in_display(&mut self, mode: usize, col: usize) {
+        let (top, bottom, at) = (self.lines_pushed, self.lines_pushed + self.rows, (self.cursor_line(), col));
+        match mode {
+            0 => self.note_erase(at, (bottom, 0)),
+            1 => self.note_erase((top, 0), at),
+            2 => self.note_erase((top, 0), (bottom, 0)),
+            _ => {}
+        }
+    }
+
+    /// The same for `CSI K`.
+    pub(super) fn note_erase_in_line(&mut self, mode: usize, col: usize) {
+        let line = self.cursor_line();
+        match mode {
+            0 => self.note_erase((line, col), (line, self.cols)),
+            1 => self.note_erase((line, 0), (line, col)),
+            2 => self.note_erase((line, 0), (line, self.cols)),
+            _ => {}
+        }
+    }
+
+    /// Enter goes to the shell. At its prompt with a stale mark, the shell may
+    /// report the line as a question; at any other, only what Litty read counts.
+    pub fn await_unread_line(&mut self, asks: bool) {
+        self.ai.awaits_line = asks && self.ai.available && self.shell_prompt_ready() && self.input_mark_stale();
+    }
+
     /// What the integration script tells Litty: `init` with how it handles the
     /// line, `prompt`, `indicator`, and `yo` with a question.
     pub(super) fn shell_message(&mut self, message: &[&[u8]]) {
@@ -182,22 +255,39 @@ impl Grid {
                 self.ai.abort_by_chord = option(b"abort-chord");
                 self.ai.repaint_on_winch = option(b"winch");
                 self.ai.enter_ends_prompt = option(b"enter-ends-prompt");
+                self.ai.marks_at_enter = option(b"marks-at-enter");
+                self.ai.awaits_line = false;
                 self.ai.typed_ahead = false;
                 self.ai.input_dropped = false;
                 self.ai.indicators.clear();
             }
             b"prompt" => {
                 self.ai.prompting = true;
+                self.ai.awaits_line = false;
+                if self.drop_unread_line() {
+                    self.ai.track = false;
+                    self.ai.unread_line_dropped = true;
+                }
                 self.ai.typed_ahead &= !std::mem::take(&mut self.ai.input_dropped);
             }
             b"indicator" => self.ai.set_indicators(&message[1..]),
-            b"yo" if self.ai.armed && !self.alt_active => {
-                self.ai.armed = false;
+            b"yo" if (self.ai.armed || self.ai.awaits_line) && !self.alt_active => {
+                let unread = !std::mem::take(&mut self.ai.armed);
+                self.ai.awaits_line = false;
+                self.drop_unread_line();
                 if let Some(payload) = message.get(1).filter(|payload| payload.len() <= MAX_QUESTION_BASE64)
                     && let Some(bytes) = super::control::decode_base64(payload)
                     && let Ok(question) = String::from_utf8(bytes)
                 {
-                    self.ai.request = Some(question);
+                    if unread {
+                        self.ai.track = false;
+                        self.ai.line_dropped = false;
+                        self.mark_question();
+                        self.ai.late_question = Some((question, self.prompt_epoch));
+                    } else {
+                        self.ai.request = Some(question);
+                        self.ai.request_epoch = self.ai.marks_at_enter.then_some(self.prompt_epoch);
+                    }
                 }
             }
             _ => {}
@@ -218,6 +308,8 @@ impl Grid {
 
     /// Ctrl+C is on its way to the pane's program.
     pub fn interrupt_sent(&mut self) {
+        self.ai.awaits_line = false;
+        self.drop_unread_line();
         // At a prompt it is a signal; a program may read it as a key.
         self.ai.input_dropped |= self.ai.enter_ends_prompt && self.shell_prompt_ready();
     }
@@ -235,10 +327,11 @@ impl Grid {
     /// The echo of the last keys can come after the Enter, but not after the
     /// line feed that ends the line.
     fn end_entered_line(&mut self) {
+        self.keep_mark_of_read_line();
         let shown = self.read_prompt_input().text;
         if let Some(line) = &mut self.ai.entered_line {
             line.ended = true;
-            if line.can_grow_to(&shown) {
+            if !line.unread && line.can_grow_to(&shown) {
                 line.text = shown;
             }
         }
@@ -268,6 +361,9 @@ impl Grid {
     /// Where the typed text starts: at the `133;B` mark, or after the indicator
     /// that the shell printed behind it.
     fn input_start(&self) -> Option<(usize, usize)> {
+        if self.ai.input_mark_stale {
+            return None;
+        }
         self.typed_from().map(|at| self.past_full_row(at))
     }
 
@@ -375,7 +471,7 @@ impl Grid {
     /// screen does not show for certain what it was: over several lines, where a
     /// line break and the prompt of the next line look like input, or with a gap
     /// that is no blank. A wrong entry could be run from the history.
-    fn entered_command(&self) -> Option<String> {
+    pub(super) fn entered_command(&self) -> Option<String> {
         let PromptInput { text, certain, .. } = self.read_prompt_input();
         (certain && !text.is_empty() && !text.contains('\n') && !text.ends_with('\\')).then_some(text)
     }
@@ -428,13 +524,48 @@ impl Grid {
     pub fn note_entered_line(&mut self) {
         self.ai.entered_line = self.shell_prompt_ready().then(|| {
             let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
-            EnteredLine { text, before_cursor, ended: false }
+            let unread = self.input_mark_stale();
+            let text = if unread { self.row_with_cursor() } else { text };
+            EnteredLine { text, before_cursor, ended: false, unread }
         });
+    }
+
+    /// The text of the cursor's row, with those it wraps from and to.
+    fn row_with_cursor(&self) -> String {
+        let mut line = self.cursor_line();
+        while line > self.first_line() && self.line_wrapped(line - 1) {
+            line -= 1;
+        }
+        let mut text = String::new();
+        while let Some(cells) = self.line_cells(line).filter(|_| text.len() <= MAX_INPUT) {
+            self.push_line_text(line, cells, 0, cells.len(), &mut text);
+            if !self.line_wrapped(line) {
+                break;
+            }
+            line += 1;
+        }
+        text
+    }
+
+    /// Litty has read the entered line, or it did not see the Enter. Then the mark
+    /// of that time stays good for this line, also when a theme since drew a
+    /// shorter prompt for it without marks.
+    fn keep_mark_of_read_line(&mut self) {
+        if !self.ai.entered_line.as_ref().is_some_and(|line| line.unread) {
+            self.ai.input_mark_stale = false;
+        }
+    }
+
+    /// Forgets an entered line that Litty could not read, as no command follows
+    /// it. Returns whether there was one.
+    fn drop_unread_line(&mut self) -> bool {
+        self.ai.entered_line.take_if(|line| line.unread).is_some()
     }
 
     /// Notes the input of the command that the shell starts (`133;C`), when an
     /// Enter at its prompt asked for that.
     pub(super) fn record_entered_command(&mut self) {
+        self.keep_mark_of_read_line();
         if let Some(line) = self.ai.entered_line.take().filter(|_| !self.alt_active) {
             self.ai.entered = self.entered_command().filter(|command| line.can_start(command));
         }
@@ -628,7 +759,8 @@ impl Grid {
 
     /// Move within the active command, including wrapped rows and explicit newlines.
     pub fn calculate_cursor_movement_to(&self, pane_row: usize, pane_col: usize) -> Option<Vec<u8>> {
-        if self.alt_active || self.display_offset != 0
+        // Nor where a prompt without marks ends.
+        if self.alt_active || self.display_offset != 0 || self.input_mark_stale()
             || self.cur.row >= self.rows || pane_row >= self.rows || self.cols == 0
         {
             return None;
@@ -717,12 +849,13 @@ impl Grid {
     /// If at a shell prompt, returns the exact number of backspaces needed to clear
     /// from the prompt end up to the cursor, over the rows a long command wraps
     /// to, without affecting the prompt.
-    /// In alternate screen mode, returns `Ctrl+U` (`\x15`).
+    /// In alternate screen mode, returns `Ctrl+U` (`\x15`). `None` leaves the key
+    /// to the shell.
     pub fn calculate_delete_before_cursor(&self) -> Option<Vec<u8>> {
         if self.alt_active {
             return Some(vec![0x15]); // Ctrl+U
         }
-        if self.cur.row >= self.rows || self.cols == 0 {
+        if self.cur.row >= self.rows || self.cols == 0 || self.input_mark_stale() {
             return None;
         }
         let last = self.cursor_line();

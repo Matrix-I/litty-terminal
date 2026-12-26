@@ -844,7 +844,7 @@ fn startup_files_do_not_see_the_token_zsh() {
     ];
     let mut session = Session::spawn(&zsh, &["-i".into()], &home.0, &env);
     let initial = session.read_until("first prompt", |data| has(data, b"778;t0k;prompt\x07") && has(data, b"133;B"));
-    assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init\x07"), "{}", text(&initial));
+    assert!(has(&initial, b"ENV=[]") && has(&initial, b"778;t0k;init;marks-at-enter\x07"), "{}", text(&initial));
     session.write(b"env | grep -c t0k\n");
     let output = session.read_command();
     assert!(has(&strip_ansi(command_span(&output)), b"0\r\n"), "{}", text(&output));
@@ -1030,6 +1030,230 @@ fn yo_behind_a_theme_with_two_rows_zsh() {
 fn yo_behind_a_transient_prompt_zsh() {
     let finish = "finish() { RPROMPT= PROMPT='%# ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
     run_with("zsh", &[], &(late_theme(TALL_LATE) + finish));
+}
+
+/// Holds a program in front of a prompt until all keys for it are typed.
+const HOLD: &str = "print READY; read held <go";
+
+/// Binds `^T` to tell whether the prompt that ZLE shows still holds the marks: a
+/// later redraw can drop those that were printed. It runs no command.
+const PROBE: &str = "probe() { if [[ $PS1 == *$'\\e]133;A'* && $PS1 == *$'\\e]133;B'* ]]; \
+    then print -n '\\e]999;marked\\a'; else print -n '\\e]999;bare\\a'; fi }\nzle -N probe\nbindkey '^T' probe\n";
+
+/// A theme that sets the prompt when ZLE starts a line, behind each prompt hook.
+const LINE_INIT: &str = "init() { PROMPT='test> '; zle .reset-prompt }\nzle -N zle-line-init init\n";
+
+/// Asserts that the prompt the shell now waits at was printed with the marks in
+/// `output`, and still holds them. The shell must have `PROBE`.
+fn assert_waits_marked(session: &mut Session, output: &[u8], what: &str) {
+    let announced = b"\x1b]778;t0k;prompt\x07";
+    let last = output.windows(announced.len()).rposition(|window| window == announced);
+    let printed = last.is_some_and(|last| has(&output[last..], b"\x1b]133;A") && has(&output[last..], b"\x1b]133;B"));
+    assert!(printed, "{what}: {}", text(output));
+    session.write(b"\x14");
+    let reply = session.read_until("the prompt's state", |data| {
+        find(data, b"\x1b]999;").is_some_and(|at| data[at..].contains(&0x07))
+    });
+    assert!(has(&reply, b"\x1b]999;marked\x07"), "{what}, redrawn without marks: {}", text(output));
+}
+
+/// Enters `line`, and returns what the shell prints until it waits again.
+fn enter(session: &mut Session, line: &str) -> Vec<u8> {
+    session.write(format!("{line}\r").as_bytes());
+    let mut output = session.read_until("the command's end", |data| has(data, b"\x1b]133;D"));
+    output.extend(session.settle());
+    output
+}
+
+/// Types `keys` while a program runs, and returns what the shell prints until it
+/// waits at its prompt.
+fn type_ahead(session: &mut Session, keys: &str) -> Vec<u8> {
+    session.write(format!("{HOLD}\r").as_bytes());
+    session.read_until("the program", |data| has(data, b"READY\r\n"));
+    session.write(keys.as_bytes());
+    fs::write(session.home.join("go"), "\n").expect("release the program");
+    let mut output = session.read_until("the program's end", |data| has(data, b"\x1b]133;D"));
+    output.extend(session.settle());
+    output
+}
+
+/// ZLE reads keys typed ahead before Litty looks at the prompt that it drew.
+fn keys_typed_ahead_keep_marks(theme: &str) {
+    let rc = format!("mkfifo go\n{PROBE}{theme}");
+    let Some((mut session, _)) = launch_with("zsh", &[], &rc) else { return };
+    for keys in ["ec", "e", "echo one\recho two\rec", "\r\rec"] {
+        let output = type_ahead(&mut session, keys);
+        assert_waits_marked(&mut session, &output, &format!("{keys:?}"));
+        let rest = if keys == "e" { "cho hi" } else { "ho hi" };
+        for line in [rest, "true"] {
+            let output = enter(&mut session, line);
+            assert_waits_marked(&mut session, &output, &format!("{keys:?} {line}"));
+        }
+    }
+    type_ahead(&mut session, "ec");
+    session.write(b"\x03");
+    let output = session.settle();
+    assert_waits_marked(&mut session, &output, "Ctrl+C");
+    session.write(b"yo why\r");
+    let mut output = session.read_until("the question", ai_query_ready);
+    output.extend(session.settle());
+    assert_waits_marked(&mut session, &output, "the question");
+}
+
+#[test]
+fn keys_typed_ahead_leave_the_next_prompts_marked_zsh() {
+    keys_typed_ahead_keep_marks(&late_theme("PROMPT='test> '"));
+}
+
+#[test]
+fn keys_typed_ahead_behind_a_theme_with_two_rows_zsh() {
+    keys_typed_ahead_keep_marks(&late_theme(TALL_LATE));
+}
+
+#[test]
+fn keys_typed_ahead_behind_a_transient_prompt_zsh() {
+    let transient = "finish() { RPROMPT= PROMPT='%# ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+    keys_typed_ahead_keep_marks(&(late_theme(TALL_LATE) + transient));
+}
+
+#[test]
+fn keys_typed_ahead_behind_a_theme_hooked_later_zsh() {
+    keys_typed_ahead_keep_marks(&format!("theme() {{ {TALL_LATE} }}\nadd-zsh-hook precmd theme\n"));
+}
+
+#[test]
+fn keys_typed_ahead_with_a_theme_that_keeps_the_marks_zsh() {
+    keys_typed_ahead_keep_marks("precmd() { PROMPT='test> ' }\n");
+}
+
+#[test]
+fn keys_typed_ahead_behind_a_theme_that_drops_every_other_mark_zsh() {
+    keys_typed_ahead_keep_marks(&late_theme("(( odd = 1 - ${odd-0} )) && PROMPT='test> '"));
+}
+
+/// Keys typed ahead get the marks added before Litty looks at the prompt, which
+/// must not end the looking.
+#[test]
+fn keys_typed_ahead_behind_a_theme_that_sets_the_prompt_in_line_init_zsh() {
+    keys_typed_ahead_keep_marks(LINE_INIT);
+}
+
+/// The same at the first prompt, where Litty has not seen the theme yet.
+#[test]
+fn keys_typed_ahead_of_the_first_prompt_zsh() {
+    for keys in ["ec", "true\rec", "\rec"] {
+        let Some(zsh) = find_shell("zsh") else { return };
+        let home = StubYo::new("ahead");
+        let script = shell_quote(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell/litty-integration.zsh"));
+        let theme = late_theme("PROMPT='test> '");
+        fs::write(home.0.join(".zshrc"), format!("source {script}\n{PROBE}{theme}mkfifo go\n{HOLD}\n")).expect("write .zshrc");
+        let mut session = Session::spawn(&zsh, &["-i".into()], &home.0, &[("LITTY_PANE_TOKEN", Path::new(TOKEN))]);
+        session.read_until("the program", |data| has(data, b"READY\r\n"));
+        session.write(keys.as_bytes());
+        fs::write(home.0.join("go"), "\n").expect("release the program");
+        let mut output = session.read_until("a prompt", |data| has(data, b"778;t0k;prompt\x07"));
+        output.extend(session.settle());
+        assert_waits_marked(&mut session, &output, &format!("{keys:?}"));
+        for line in ["ho hi", "true"] {
+            let output = enter(&mut session, line);
+            assert_waits_marked(&mut session, &output, &format!("{keys:?} {line}"));
+        }
+    }
+}
+
+/// A theme turned on in the session drops the marks from the next prompt on,
+/// where a question can come before any command.
+#[test]
+fn a_theme_loaded_later_is_marked_at_once_zsh() {
+    let Some((mut session, _)) = launch_with("zsh", &[], PROBE) else { return };
+    enter(&mut session, "true");
+    fs::write(session.home.join("theme"), late_theme("PROMPT='test> '")).expect("write the theme");
+    let output = enter(&mut session, "source ./theme");
+    assert_waits_marked(&mut session, &output, "the theme's first prompt");
+    for _ in 0..2 {
+        session.write(b"yo why\r");
+        let mut output = session.read_until("the question", ai_query_ready);
+        output.extend(session.settle());
+        assert_waits_marked(&mut session, &output, "a question");
+    }
+}
+
+/// Such a theme that has no prompt hook is noticed at an Enter, also when only
+/// questions follow it. Its first prompt stays unmarked.
+#[test]
+fn a_line_init_theme_loaded_later_is_marked_after_a_question_zsh() {
+    let Some((mut session, _)) = launch_with("zsh", &[], PROBE) else { return };
+    enter(&mut session, "true");
+    fs::write(session.home.join("theme"), LINE_INIT).expect("write the theme");
+    enter(&mut session, "source ./theme");
+    for _ in 0..2 {
+        session.write(b"yo why\r");
+        let mut output = session.read_until("the question", ai_query_ready);
+        output.extend(session.settle());
+        assert_waits_marked(&mut session, &output, "behind a question");
+    }
+}
+
+/// zsh before 5.3 has no `add-zle-hook-widget`: nothing is hooked, or printed.
+#[test]
+fn a_late_theme_without_the_hook_function_zsh() {
+    let rc = format!("mkfifo go\nfpath=()\n{PROBE}{}", late_theme("PROMPT='test> '"));
+    let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+    let mut output = [initial, session.settle()].concat();
+    output.extend(type_ahead(&mut session, "ec"));
+    output.extend(enter(&mut session, "ho hi"));
+    assert_waits_marked(&mut session, &output, "without the function");
+    assert!(!has(&output, b"add-zle-hook-widget") && !has(&output, b"not found"), "{}", text(&output));
+    let output = enter(&mut session, "print DEFINED=$+functions[add-zle-hook-widget].");
+    assert!(has(&output, b"DEFINED=0."), "{}", text(&output));
+}
+
+/// `noclobber` refuses a redirection to a parameter that holds an open
+/// descriptor, and an empty one counts as descriptor 0.
+#[test]
+fn noclobber_prints_no_error_zsh() {
+    for theme in ["precmd() { PROMPT='test> ' }\n".to_string(), late_theme("PROMPT='test> '")] {
+        let rc = format!("setopt noclobber\n{PROBE}{theme}");
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let start = [initial, session.settle()].concat();
+        assert!(!has(&start, b"clobber"), "{theme}: {}", text(&start));
+        assert_waits_marked(&mut session, &start, "the first prompt");
+        // The lowest free descriptor stays the same: each one is closed again.
+        let free = "() { local fd=-1; exec {fd}</dev/null; print FR''EE=$fd.; exec {fd}<&- }";
+        let first = enter(&mut session, free);
+        let free_fd = find(&first, b"FREE=").and_then(|at| first[at..].split(|&byte| byte == b'.').next());
+        let free_fd = [free_fd.expect("a free descriptor"), b"."].concat();
+        for line in ["true", "true", free] {
+            let output = enter(&mut session, line);
+            assert!(!has(&output, b"clobber"), "{theme}: {}", text(&output));
+            assert_waits_marked(&mut session, &output, line);
+            assert!(line != free || has(&output, &free_fd), "{theme}: {}", text(&output));
+        }
+    }
+}
+
+/// Under `ksh_arrays` a subscript needs braces, and under `err_return` a failing
+/// command leaves the function. Without the hook function nothing is printed, and
+/// its stub is removed.
+#[test]
+fn options_of_the_user_without_the_hook_function_zsh() {
+    for option in ["ksh_arrays", "err_return"] {
+        let rc = format!("setopt {option}\nfpath=()\n{}", late_theme("PROMPT='test> '"));
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let mut output = [initial, session.settle()].concat();
+        output.extend(enter(&mut session, "true"));
+        assert!(!has(&output, b"add-zle-hook-widget") && !has(&output, b"not found"), "{option}: {}", text(&output));
+        let output = enter(&mut session, "print DEFINED=${+functions[add-zle-hook-widget]}.");
+        assert!(has(&output, b"DEFINED=0."), "{option}: {}", text(&output));
+    }
+}
+
+#[test]
+fn the_widgets_are_hooked_under_ksh_arrays_zsh() {
+    let rc = format!("setopt ksh_arrays\n{}", late_theme("PROMPT='test> '"));
+    let Some((mut session, _)) = launch_with("zsh", &[], &rc) else { return };
+    let output = enter(&mut session, "print HOOKED=${widgets[zle-line-finish]:+y}${widgets[zle-line-pre-redraw]:+y}.");
+    assert!(has(&output, b"HOOKED=yy."), "{}", text(&output));
 }
 
 /// Vi mode, with a widget of the user's own at each start of a line.
