@@ -7,27 +7,27 @@ collection reclaims unused entries.
 
 ## macOS
 
-Measured on 2026-12-25: v0.16.1 tree (`ad9fc83` plus version/docs), Apple
+Measured on 2026-12-26: v0.16.2 tree (`07a8027` plus version/docs), Apple
 Silicon, macOS 27.3, fresh `HOME`. The full pre-release suite passed (one run).
 The closed-window samples launched the packaged app directly with an empty
 environment and `SHELL=/usr/bin/true`; the shell exited before sampling.
 
 | Metric | Result | How it was measured |
 | :--- | :---: | :--- |
-| Idle footprint, 1 window / 1 tab | **74 MB** (one run) | `+bench-ram`, 100x30 window at scale 2; includes GPU surfaces; budget 85 MB |
-| 1 window / 3 tabs | 75 MB | Pre-release run |
-| 2 windows / 6 tabs | 75 MB | Same run |
-| After benchmark cleanup | 62 MB | Returns to one window / one tab; not the closed-window measurement |
-| Idle footprint, all windows closed | **27 MB** | Packaged app; `footprint`, about 85 s after launch; 23 and 27 MB in two runs. The released v0.16.0 gave 27 and 28 MB in alternation |
-| Closed-window idle CPU | **0.0%** | At most 0.01 s of CPU time over 35 s, 2 runs |
-| PTY DSR roundtrip | Mean 0.008 ms, P99 0.015 ms | Pre-release suite; excludes shell/rendering |
-| 20k-line stress | 9.70M lines/s; worst chunk stall 0.47 ms | Pre-release suite, one run, on the path the app runs; not comparable with v0.16.0, see [CLI benchmark limits](#cli-benchmark-limits-d8) |
+| Idle footprint, 1 window / 1 tab | **71 MB** (one run) | `+bench-ram`, 100x30 window at scale 2; includes GPU surfaces; budget 85 MB |
+| 1 window / 3 tabs | 72 MB | Pre-release run |
+| 2 windows / 6 tabs | 85 MB | Same run |
+| After benchmark cleanup | 60 MB | Returns to one window / one tab; not the closed-window measurement |
+| Idle footprint, all windows closed | **21 MB** | Packaged app; `footprint`, about 85 s after launch; the same in two runs |
+| Closed-window idle CPU | **0.0%** | No CPU time over 35 s, 2 runs |
+| PTY DSR roundtrip | Mean 0.009 ms | Median of ten runs of the release build; excludes shell/rendering |
+| 20k-line stress | 10.6M lines/s | Median of ten runs, in alternation with v0.16.1 (10.7M), on the path the app runs; see [CLI benchmark limits](#cli-benchmark-limits-d8) |
 | Release binary size | macOS **2,752,640 bytes** (app binary 2,736,784); Linux x86_64 4,901,376 | Local builds; both below 5,000,000 bytes, which the release workflow checks |
 
 README idle RAM/CPU badges use the closed-window packaged-app sample above.
 Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
-See [v0.16.1 validation](../validation/release-0.16.1.md) for coverage and gaps.
+See [v0.16.2 validation](../validation/release-0.16.2.md) for coverage and gaps.
 
 After its four memory steps, step 5 of 6 of `+bench-ram` checks one idle window
 with one tab: the window floats above other apps and lets the pointer through,
@@ -61,7 +61,7 @@ Apple M1 Pro, macOS 27.2, one 2590 × 1492 px Retina window.
 | Idle CPU | **0.0%** | 1 window, idle shell: no CPU time used over 30 s (`ps -o time`) |
 | Startup to first frame | **213–219 ms** p50 warm (5 runs of 6–10, load 3–12; v0.11.1 gave 211–214 ms alternating in the same conditions) | `litty +bench-first-frame 10`: process spawn → GPU-completed first frame |
 | Keystroke to frame | **6.6–7.1 ms** p50, 15.8–16.0 ms p95 (v0.11.1 figures, not re-measured: the benchmark window was occluded during the v0.12.0 runs and an occluded window no longer draws; 3 runs, machine under load; v0.11.0 measured 6.35–6.75 ms p50 alternating in the same conditions, 3.1–3.6 ms on an idle machine) | `litty +bench-input-latency`: synthetic key → GPU-completed frame showing the echo; excludes the OS input stack and display scanout |
-| Binary size | **< 5 MB** (budget) | `target/release/litty`: 2.2 MB on macOS for 0.12.0; 4.3 MB on Linux x86_64 on 2026-11-13, of which about 1.4 MB is `naga` (custom shaders) |
+| Binary size | **< 10 MB** (budget) | `target/release/litty`: 2.2 MB on macOS for 0.12.0; 4.3 MB on Linux x86_64 on 2026-11-13, of which about 1.4 MB is `naga` (custom shaders) |
 
 Two drawables at Retina size (15 MB each) make up about half of the
 1-window footprint; they are freed when the window is occluded or closed.

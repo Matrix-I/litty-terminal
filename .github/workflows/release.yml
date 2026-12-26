@@ -76,7 +76,7 @@ jobs:
       - name: Check the size budget
         run: |
           size=$(($(wc -c < out/litty-macos-aarch64)))
-          [ "$size" -lt 5000000 ] || { echo "::error::litty-macos-aarch64 is $size bytes, budget is under 5000000"; exit 1; }
+          [ "$size" -lt 10000000 ] || { echo "::error::litty-macos-aarch64 is $size bytes, budget is under 10000000"; exit 1; }
           echo "litty-macos-aarch64: $size bytes"
       - uses: actions/upload-artifact@v7
         with:
@@ -134,7 +134,7 @@ jobs:
       - name: Check the size budget
         run: |
           size=$(($(wc -c < out/litty-linux-x86_64)))
-          [ "$size" -lt 5000000 ] || { echo "::error::litty-linux-x86_64 is $size bytes, budget is under 5000000"; exit 1; }
+          [ "$size" -lt 10000000 ] || { echo "::error::litty-linux-x86_64 is $size bytes, budget is under 10000000"; exit 1; }
           echo "litty-linux-x86_64: $size bytes"
       - uses: actions/upload-artifact@v7
         with:

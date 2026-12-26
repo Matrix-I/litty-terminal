@@ -10,6 +10,7 @@ optimization candidates are identified separately from reproduced failures.
 | Version | Record |
 | --- | --- |
 | [v0.17.0](./docs/plans/0.17.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.16.2](./docs/plans/0.16.2.md) | In preparation — PATCH: current AI models, the assistant and the history popup follow only the shell's own prompt, more secrets hidden from the AI provider, words in composition stay in their pane, memory of closed panes given back |
 | [v0.16.1](./docs/plans/0.16.1.md) | Release record (2026-12-25) — PATCH: `yo` lines never run by the shell, more secrets hidden from the AI provider, safer history popup, no freeze on a dead network mount, image, find and escape sequence fixes |
 | [v0.16.0](./docs/plans/0.16.0.md) | Release record (2026-12-24) — MINOR: non-US keyboard fixes and `macos-option-as-alt`, `toggle_fullscreen`, config problems shown in the window, links across rows, safer history deletion and AI redaction, macOS custom shaders |
 | [v0.15.2](./docs/plans/0.15.2.md) | Release record (2026-12-19) — PATCH: tab boundaries aligned with split dividers, macOS "Last login" line, one-cell split resize with a size overlay |

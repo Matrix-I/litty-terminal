@@ -1,6 +1,6 @@
 [package]
 name = "litty"
-version = "0.16.1"
+version = "0.16.2"
 edition = "2024"
 description = "Minimal GPU terminal: <50MB RAM, 0% idle CPU (Metal on macOS, Vulkan on Linux)"
 license = "MIT"
@@ -84,7 +84,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keeps the Linux binary under its 5,000,000-byte budget; naga runs only when a
+# Keeps the Linux binary small; naga runs only when a
 # custom shader is loaded, so it can trade speed for size.
 [profile.release.package.naga]
 opt-level = "z"

@@ -85,7 +85,7 @@ non-trivial work, since it only bumps versions, badges and docs). Once the
 release is published, set the **Status** line of `docs/plans/X.Y.Z.md` to
 "released" with the date and the `ROADMAP.md` row to a historical record.
 
-> The measured README badges (**idle CPU**, **idle RAM**; **binary size** is a `< 5 MB` budget) and
+> The measured README badges (**idle CPU**, **idle RAM**; **binary size** is a `< 10 MB` budget) and
 > the table in `docs/development/performance.md` must match the numbers of the release
 > being shipped. Refresh them in §3 once `scripts/pre-release-check.sh` has
 > produced fresh figures; never ship a release with stale badges.
@@ -114,8 +114,8 @@ scripts/pre-release-check.sh
   binary; the published figures come from the packaged app, so measure those
   yourself (macOS `footprint` and CPU time with the app idle and all windows
   closed). The **binary size**
-  badge is a budget (`< 5 MB`): check that both release binaries stay under
-  5,000,000 bytes (`ls -l`) and record the measured sizes in
+  badge is a budget (`< 10 MB`): check that both release binaries stay under
+  10,000,000 bytes (`ls -l`) and record the measured sizes in
   `docs/validation/release-X.Y.Z.md`; a release over budget is a blocker
   until the budget is raised on purpose. If a figure could not be measured, leave the old
   value only after noting it in the validation report. Fold the change into

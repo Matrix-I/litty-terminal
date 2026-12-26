@@ -1,12 +1,12 @@
 # Litty Terminal ⚡
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
-[![Version](https://img.shields.io/badge/version-0.16.1-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-0.16.2-blue.svg)]()
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue.svg)]()
 [![GPU Backend](https://img.shields.io/badge/GPU-Metal%20%7C%20Vulkan-orange.svg)]()
 [![Idle CPU](https://img.shields.io/badge/idle%20CPU-0.0%25-green.svg)]()
-[![Idle RAM](https://img.shields.io/badge/idle%20RAM-27MB-success.svg)]()
-[![Binary Size](https://img.shields.io/badge/binary-%3C%205MB-informational.svg)]()
+[![Idle RAM](https://img.shields.io/badge/idle%20RAM-21MB-success.svg)]()
+[![Binary Size](https://img.shields.io/badge/binary-%3C%2010MB-informational.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **Litty** is an ultra-fast, lightweight, GPU-accelerated terminal emulator written in Rust. It aims for low input latency and a small memory footprint without sacrificing modern developer ergonomics. On macOS, a synthetic keystroke to GPU-completed frame took 6.6–7.1 ms (median, machine under load) when last measured, on v0.11.1; see [Performance](docs/development/performance.md).

@@ -75,7 +75,8 @@ Otherwise, and except in YAML below a name, such values are replaced, since a PI
 Not covered, among others:
 
 - other secret shapes, short values, and values passed as `--flag value`, also `curl -b ...` and `wget --password ...`
-- with `curl` and `sshpass`: a password of less than four characters, the command as a list of strings (`["curl", "-u", ...]`), `curl.exe`, and an option behind a string in quotes of more than 4096 bytes
+- with `curl` and `sshpass`: a password of less than four characters, one joined from pieces whose last quote is cut off (`-p abcd"efgh`), the command as a list of strings (`["curl", "-u", ...]`), `curl.exe`, and an option behind a string in quotes of more than 4096 bytes
+- `MYSQL_PWD=...` and other names that end in `PWD`
 - a token given as the user name of a URL (`https://<token>@host`) if it has no known start, and a password in a URL that holds a space, a quote, `<` or `>`, or that starts with digits and then has `/`, `?` or `#` (`https://user:12/ab@host`), which looks like a port
 - `Basic` credentials that are written out before they are encoded (`$(echo -n user:... | base64)`), other schemes than `Basic` and `Bearer`, and cookies outside of these headers
 - `value:` that stands before its `name:`, or whose value is a YAML block (`value: |`)
