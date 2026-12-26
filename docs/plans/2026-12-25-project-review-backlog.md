@@ -10,8 +10,9 @@ and rendering, features, performance, resource leaks and data leaks. Two further
 passes tried to refute their findings and looked for what they missed: nothing
 was refuted, several severities went down.
 
-**Next up:** RV-211, then the improvements RV-219 and RV-220; none is scheduled.
-**State:** all faults but RV-211 are fixed on `main` for v0.16.2 (#335 to #355);
+**Next up:** the improvement RV-219; not scheduled.
+**State:** all faults are fixed on `main`, RV-211 after v0.16.2 (#361) and
+the rest for it (#335 to #355);
 the [fix plan](./2026-12-25-v0.16.2-fixes.md) has the decisions, the reviews and
 the follow-ups found on the way.
 
@@ -26,8 +27,8 @@ it says otherwise.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Next hotfix: AI, data leaks, history, memory | High | S–M | 12 | 12 |
 | 2 | Medium, after that | Medium | S–M | 12 | 12 |
-| 3 | Low priority | Low | S–M | 39 | 38 |
-| 4 | Improvements | — | M | 2 | 0 |
+| 3 | Low priority | Low | S–M | 39 | 39 |
+| 4 | Improvements | — | M | 2 | 1 |
 
 ## 1. Next hotfix
 
@@ -261,10 +262,11 @@ next question after a `cd` fails instead.
 - [x] **RV-210** (#339; Low, S, run) — a `)` in a comment gets a valid custom shader
   refused (`src/render/postfx.rs:215`). Belongs to the custom-shader item in
   `ROADMAP.md`.
-- [ ] **RV-211** (Low, S–M, run) — italic text is cut at the right edge of its
+- [x] **RV-211** (#361; Low, S–M, run) — italic text is cut at the right edge of its
   cell: wide letters lose 10 to 16% of their ink at 14 pt on a Retina display
   (`src/render/atlas/raster.rs:165`). Not in v0.16.2: it needs glyphs that may
   reach into the next cell, which is too large a change for a fix release.
+  Fixed after it. Still cut at the edge of a pane, and in tabs and popups.
 - [x] **RV-212** (#339; Low, S, run) — dashed box lines (`┄ ┅ ┆ ┈ ╌ ╎`) are drawn solid
   (`src/render/atlas/sprites.rs:533`).
 - [x] **RV-213** (#339; Low, S, run) — a font installed while Litty runs is not found
@@ -292,8 +294,9 @@ next question after a `cd` fails instead.
 
 - [ ] **RV-219** (M) — one tokenizer for `src/ai/redact.rs`. It took 15 fixes
   since `c8682ff`, each adding a form by hand. Best before RV-161.
-- [ ] **RV-220** (M) — let each overlay builder return its rectangle and whether
-  it is visible, so drawing and hit tests cannot disagree.
+- [x] **RV-220** (#359; M) — let each overlay builder return its rectangle and whether
+  it is visible, so drawing and hit tests cannot disagree. Done for those with
+  a hit test: tab strip, history popup, scrollbar. The first two did disagree.
 
 ## Checked and found sound
 

@@ -1132,32 +1132,35 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   second (20-137 ms per 15-20 s, now 0.2-1.1 ms; RV-23). Not shown to be the
   original cause. A window that stays focused for the full 60 s was not
   measured.
-- [ ] **Follow-up** (S4, L, macOS) — with blink on, a window used 168 ms per
+- [x] **Follow-up** (S4, L, macOS) — with blink on, a window used 168 ms per
   60 s while another app was in front (one run); it should blink only while
   focused. Probable cause, not proven: `State` starts with `focused: true`
   (`src/app/window.rs`), and a window that never becomes key gets no event
   that clears it. Found 2026-12-22 while measuring ISSUE-010.
-- [ ] **Follow-up** (S4, L, unconfirmed) — held-frame and shader timers
+  Fixed 2026-12-26 (#356): the cause was as guessed. CPU not measured again.
+- [x] **Follow-up** (S4, L) — held-frame and shader timers
   (`about_to_wait` in `src/app/mod.rs`) are set to now + 16 ms again on
   every loop cycle, so events arriving faster than that (mouse motion on a
   120 Hz display) keep pushing them back: a frame held by an unfinished
   DECSET 2026 can stay stale past its 150 ms cap, and a custom shader can
   stall. Traced, not reproduced. Fix: keep the deadline from when the hold
   starts. Found in the 2026-12-22 review.
-- [ ] **Follow-up** (S4, L, macOS, unconfirmed) — `event_wait` ignores window
+  Fixed 2026-12-26 (#356), shown by a test of the deadline.
+- [x] **Follow-up** (S4, L, macOS) — `event_wait` ignores window
   events and redraws still pending after an alert's nested loop, so they
   may wait for the next input event. Fix: treat them like leftover user
   events. Found in the 2026-12-22 review.
+  Fixed 2026-12-26 (#356).
 - [x] **Follow-up** (S4, L, macOS) — on a failed or aborted alert,
   `alert_choice` (`src/platform/macos/dialog.rs`) returns the first button,
   which is Update Now in the update dialog; Linux falls back to Cancel.
   Fixed 2026-12-24 (`fix/alert-fallback`).
-- [ ] **Follow-up** (S4, L, macOS) — characters composed with Option (such as
+- [x] **Follow-up** (S4, L, macOS) — characters composed with Option (such as
   `@` or `|` on a German layout) cannot be typed into the history bar, and
   its `Alt+S` and find's `Alt+R` never match, since Option composes another
   character. Related to RV-02.
-  Typing into the history bar is fixed on `fix/non-us-keyboard`, not merged;
-  `Alt+S` and `Alt+R` need `macos-option-as-alt`.
+  Typing into the history bar is fixed (#200). `Alt+S` and `Alt+R` need
+  `macos-option-as-alt`, which the guide says since #357.
 - [ ] **Follow-up** (S4, L) — review polish, 2026-12-22:
   `every_attached_screen_reports_its_refresh_rate` fails where a screen
   reports 0 Hz (possible on a CI VM); the child processes in
