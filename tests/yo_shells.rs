@@ -780,6 +780,33 @@ fn an_exported_prompt_command_works_in_a_nested_bash() {
     }
 }
 
+/// The status that Litty's prompt hooks hand on is not a failure of its own: a
+/// shell with `set -e` stays, `$?` keeps the status of the command, and an ERR
+/// trap fires for the command alone, also where functions inherit it.
+#[test]
+fn a_failed_status_is_left_to_set_e_and_err_traps_bash() {
+    let env = [("LITTY_SHELL_INTEGRATION_FEATURES", Path::new("cursor,title"))];
+    for rc in ["", "set -E\n"] {
+        let Some((mut session, _)) = launch_with("bash", &env, rc) else { return };
+        let mut run = |line: &str| {
+            session.write(format!("{line}\n").as_bytes());
+            let mut output = session.read_command();
+            output.extend(session.settle());
+            output
+        };
+        run("trap 'echo ERR-TRAP' ERR");
+        for (line, fired) in [("false", 1), ("false && true", 0)] {
+            let output = run(line);
+            assert_eq!(count(&output, b"ERR-TRAP\r"), fired, "{rc:?} {line}: {}", text(&output));
+        }
+        run("set -e");
+        let output = run("false && true");
+        assert!(has(&output, b"133;D;1\x07"), "{rc:?}: {}", text(&output));
+        let output = run("echo STATUS=$?");
+        assert!(has(command_span(&output), b"STATUS=1"), "{rc:?}: {}", text(&output));
+    }
+}
+
 /// Whether the shell sees `yo` as a question or as an unknown command.
 fn run_without_token(shell: &str) {
     let Some(binary) = find_shell(shell) else { return };

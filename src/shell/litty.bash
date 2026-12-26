@@ -137,8 +137,10 @@ _litty_here=('')
 # The first entry keeps the status for the user's hooks there too. `&& :` keeps
 # `set -e` and an ERR trap away from it, and leaves every status as it is.
 _litty_first_entry='${_litty_here[0]+_litty_prompt_command}${_litty_here[0]-$(exit $?)} && :'
-# No hook of the user's comes behind the last entry, and Bash restores `$?`.
-_litty_marks_entry='${_litty_here[0]+_litty_prompt_marks}'
+# No hook of the user's comes behind the last entry, and Bash restores `$?`. The
+# marks return the status they found: `&& :` keeps it from `set -e` and an ERR
+# trap here too.
+_litty_marks_entry='${_litty_here[0]+_litty_prompt_marks} && :'
 _litty_arm_entry='${_litty_here[0]+_litty_arm}'
 
 # Puts Litty's functions before and after the user's prompt hooks; `$1` is the
@@ -175,7 +177,9 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     builtin printf '%s' "${n%%[!0-9]*}"
   }
   _litty_arm() {
-    _litty_prompt_marks
+    # `|| :` for `set -e` and an ERR trap. Not `&& :` on the arm entry: that `:`
+    # would fire the armed DEBUG trap, and count as the user's command.
+    _litty_prompt_marks || :
     _litty_armed=1
     # `if`, not `&&`: this is the last PROMPT_COMMAND entry and must leave $? at 0.
     if _litty_has title; then

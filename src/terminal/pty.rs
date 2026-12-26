@@ -275,7 +275,8 @@ impl StrictSetup {
 const EREDRIVEOPEN: i32 = -6;
 
 /// Waits between the attempts after that code. This may run on the UI thread,
-/// so their sum stays small.
+/// so their sum stays small. A failed attempt itself takes about 0.4 s in the
+/// kernel, so a failure that lasts stalls the window for about 1.6 s.
 const REDRIVE_WAITS_MS: [u64; 3] = [1, 4, 10];
 
 /// `openpty`, with both descriptors close-on-exec from the moment they exist:
