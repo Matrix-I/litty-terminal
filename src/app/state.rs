@@ -45,7 +45,8 @@ pub(super) struct State {
     /// The directory given to AppKit as the window's document, and its pane.
     #[cfg(target_os = "macos")]
     pub(super) represented_filename: Option<(u64, String)>,
-    /// What the last config load found wrong, until the event loop took it.
+    /// What the last config load found wrong, its shader files included, until
+    /// the event loop took it.
     pub(super) config_problems: Option<Vec<String>>,
     /// Keys whose press Litty handled itself (shortcuts, search box), so their
     /// release is not reported to a Kitty-protocol application either.
@@ -76,7 +77,8 @@ pub(super) struct State {
     pub(super) background_resize: super::winch::BackgroundResize,
     /// `cols × rows` labels of the panes the last user resize changed.
     pub(super) resize_overlay: super::resize_overlay::ResizeOverlay,
-    /// The box that lists the config lines Litty skipped, or a failure.
+    /// The box that lists the config lines and shaders Litty skipped, or a
+    /// failure.
     pub(super) config_notice: super::config_notice::ConfigNotice,
     /// When tab titles were last recomputed (they also refresh on OSC 0/2/7).
     pub(super) titles_refreshed_at: std::time::Instant,

@@ -7,17 +7,22 @@
 //! Shadertoy's bottom-left `fragCoord` and `texture(iChannel0, uv)` agree.
 //!
 //! The shader is GLSL on both platforms; naga translates it in a process of
-//! its own (see `render::translator`).
+//! its own (see `render::translator`), and the driver compiles that on a thread
+//! of its own (see `render::shader_builds`).
 //!
 //! Animation (`iTime`) means a redraw per frame; it only runs while a shader
 //! uses `iTime` / `iFrame` and `custom-shader-animation` allows it.
 
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
 use std::time::Instant;
 
-use crate::render::backend::{CommandEncoder, Device, ObjPtr, Queue, Texture, TextureFormat};
+use crate::render::backend::{CommandEncoder, Device, Queue, Texture, TextureFormat};
+use crate::render::shader_builds::{self, Pipeline};
 use crate::render::translator::{self, Failure};
 
 /// Marks where the user's shader starts in the wrapped GLSL, so that compile
@@ -67,6 +72,9 @@ layout(location = 0) out vec4 _litty_color;
 #define iFrame (_litty_g.frame)
 #define iChannel0 sampler2D(_litty_tex, _litty_smp)
 ";
+
+/// Longest shader file, in bytes; Shadertoy's own are far shorter.
+const MAX_FILE: usize = 1 << 20;
 
 /// Names that Shadertoy code uses freely and GLSL 450 keeps for itself.
 const RENAMED: [&str; 3] = ["sample", "buffer", "shared"];
@@ -190,27 +198,100 @@ fn uses_time(user: &str) -> bool {
     ["iTime", "iFrame", "iTimeDelta", "iDate"].iter().any(|n| user.contains(n))
 }
 
-/// A `custom-shader` file, translated for the backend.
-pub struct Source {
-    path: PathBuf,
-    code: Vec<u8>,
-}
-
 /// What [`load`] made of the `custom-shader` files.
-pub struct Loaded {
-    pub sources: Vec<Source>,
+pub struct Loaded<P = Pipeline> {
+    /// One per usable file, in the config's order.
+    pub pipelines: Vec<Arc<P>>,
     /// Whether any of them animates.
     pub animated: bool,
-    /// A shader was left out for a reason that a config reload tries again.
-    pub retry: bool,
 }
 
-/// Read, wrap and translate every `custom-shader` file; broken ones are left
-/// out and added to `problems` (see [`report`]). Blocks for up to
-/// [`translator::PER_LOAD`], not at all for shaders already translated.
-pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> Loaded {
-    let deadline = Instant::now() + translator::PER_LOAD;
-    let translate = |glsl: &str| {
+/// A `custom-shader` file that was left out, and why.
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Problem {
+    path: PathBuf,
+    error: String,
+}
+
+impl Problem {
+    /// For stderr.
+    fn full(&self) -> String {
+        /// Errors quote the shader, whose names have no limit.
+        const ERROR_CHARS: usize = 4000;
+        format!("litty: custom-shader {}: {}", self.path.display(), cut(&self.error, ERROR_CHARS))
+    }
+
+    /// For the box in the window, which cuts lines at its width: the file's
+    /// name without its directory, and the first line of a driver's report.
+    pub fn short(&self) -> String {
+        /// Longer names are cut, so that the reason stays in sight.
+        const NAME_CHARS: usize = 24;
+        /// More than a wide window shows; the box measures its lines in every
+        /// frame.
+        const ERROR_CHARS: usize = 300;
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy();
+        let error = self.error.lines().next().unwrap_or_default();
+        format!("shader {}: {}", cut(&name, NAME_CHARS), cut(error, ERROR_CHARS))
+    }
+}
+
+/// `text`, or its first `chars` characters and an ellipsis.
+fn cut(text: &str, chars: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]).into(),
+        None => text.into(),
+    }
+}
+
+/// The text of a shader file. A shader pack may hold anything under such a
+/// name: a pipe, or a link to an endless device, must not hold up the UI
+/// thread or fill the memory.
+fn read_file(path: &Path) -> Result<String, String> {
+    // Without `O_NONBLOCK` opening a pipe waits for its writer; a terminal
+    // must not become Litty's.
+    let flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    let file = std::fs::File::options().read(true).custom_flags(flags).open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut text = Vec::new();
+    // One byte more tells a file at the limit from a longer one, also when it
+    // grows meanwhile.
+    file.take(MAX_FILE as u64 + 1).read_to_end(&mut text).map_err(|e| e.to_string())?;
+    if text.len() > MAX_FILE {
+        return Err(format!("larger than {} MB", MAX_FILE >> 20));
+    }
+    String::from_utf8(text).map_err(|_| "not UTF-8 text".into())
+}
+
+/// When what starts loading shaders now must be done, for all windows of one
+/// turn of the event loop together.
+pub fn load_deadline() -> Instant {
+    Instant::now() + translator::PER_LOAD
+}
+
+#[cfg(test)]
+type OnLoad = Box<dyn FnMut(Instant)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called by [`load`] with its deadline, for tests of what else happens
+    /// while the shaders load.
+    pub static ON_LOAD: std::cell::RefCell<Option<OnLoad>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Read, wrap, translate and build every `custom-shader` file; broken ones are
+/// left out and added to `problems` (see [`report`]). Blocks until `load_by` at
+/// most (see [`load_deadline`]); for shaders loaded before only to read the
+/// files.
+pub fn load(
+    device: &Device,
+    format: TextureFormat,
+    paths: &[PathBuf],
+    load_by: Instant,
+    problems: &mut Vec<Problem>,
+) -> Loaded {
+    let translate = |glsl: &str, deadline: Instant| {
         // The test harness is not Litty: it cannot be run as the translator.
         if cfg!(test) {
             crate::render::backend::translate_postfx(glsl).map_err(Failure::Shader)
@@ -218,52 +299,76 @@ pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> Loaded {
             translator::in_child(glsl, deadline)
         }
     };
-    load_with(paths, problems, &mut translator::cache(), &translate)
+    #[cfg(test)]
+    ON_LOAD.with_borrow_mut(|f| {
+        if let Some(f) = f {
+            f(load_by);
+        }
+    });
+    let mut builds = shader_builds::builds();
+    let mut used = Vec::new();
+    let mut build = |code: Vec<u8>, deadline: Instant| {
+        let key = (code, format);
+        used.push(key.clone());
+        let device = device.clone();
+        builds.get(key, deadline, move |key| shader_builds::build(&device, key))
+    };
+    let loaded = load_with(paths, load_by, problems, &mut translator::cache(), &translate, &mut build);
+    builds.keep_only(&used);
+    loaded
 }
 
-fn load_with(
+type Translate<'a> = &'a dyn Fn(&str, Instant) -> Result<Vec<u8>, Failure>;
+
+/// `translate` and `build` get the time by which they must answer.
+fn load_with<P>(
     paths: &[PathBuf],
-    problems: &mut Vec<String>,
+    load_by: Instant,
+    problems: &mut Vec<Problem>,
     cache: &mut translator::Cache,
-    translate: &dyn Fn(&str) -> Result<Vec<u8>, Failure>,
-) -> Loaded {
-    let mut loaded = Loaded { sources: Vec::new(), animated: false, retry: false };
+    translate: Translate,
+    build: &mut dyn FnMut(Vec<u8>, Instant) -> Result<Arc<P>, String>,
+) -> Loaded<P> {
+    let mut loaded = Loaded { pipelines: Vec::new(), animated: false };
     let mut used = Vec::new();
     for path in paths {
-        let translated = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|user| {
-            let code = validate(&user, &mut |glsl| {
+        let built = read_file(path).and_then(|text| {
+            // Some editors start a UTF-8 file with a byte order mark.
+            let user = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let deadline = load_by.min(Instant::now() + translator::PER_SHADER);
+            let code = validate(user, &mut |glsl| {
                 used.push(glsl.to_string());
-                cache.translate(glsl, translate).map_err(|failure| {
-                    loaded.retry |= !matches!(failure, Failure::Shader(_));
-                    failure.into_message()
-                })
+                cache.translate(glsl, &|glsl| translate(glsl, deadline)).map_err(Failure::into_message)
             })?;
-            Ok((user, code))
+            Ok((build(code, deadline)?, uses_time(&without_comments(user))))
         });
-        match translated {
-            Ok((user, code)) => {
-                loaded.animated |= uses_time(&without_comments(&user));
-                loaded.sources.push(Source { path: path.clone(), code });
+        match built {
+            Ok((pipeline, animated)) => {
+                loaded.pipelines.push(pipeline);
+                loaded.animated |= animated;
             }
-            Err(e) => problems.push(problem(path, &e)),
+            Err(error) => problems.push(Problem { path: path.clone(), error }),
         }
     }
     cache.keep_only(&used);
     loaded
 }
 
-fn problem(path: &Path, error: &str) -> String {
-    format!("litty: custom-shader {}: {error}", path.display())
+/// On a config reload, once for all windows: what failed for a reason that
+/// may be gone is tried again.
+pub fn retry_failures() {
+    translator::retry_failures();
+    shader_builds::retry_failures();
 }
 
 /// Print `problems` on stderr unless they are the ones printed last: every
 /// window loads the shaders, and again on each config reload.
-pub fn report(problems: &[String]) {
+pub fn report(problems: &[Problem]) {
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if fresh(&mut last, problems) {
         for p in problems {
-            eprintln!("{p}");
+            eprintln!("{}", p.full());
         }
     }
 }
@@ -271,7 +376,7 @@ pub fn report(problems: &[String]) {
 /// Whether `problems` differ from those `last` remembers (a hash of them),
 /// remembering them. No problems forget the last ones, so a shader that
 /// breaks again in the same way is reported again.
-fn fresh(last: &mut Option<u64>, problems: &[String]) -> bool {
+fn fresh(last: &mut Option<u64>, problems: &[Problem]) -> bool {
     if problems.is_empty() {
         *last = None;
         return false;
@@ -285,9 +390,8 @@ fn fresh(last: &mut Option<u64>, problems: &[String]) -> bool {
 }
 
 pub struct PostFx {
-    /// Releases `pipelines` on drop (a config reload replaces them).
-    device: Device,
-    pipelines: Vec<ObjPtr>,
+    /// Shared with the other windows.
+    pipelines: Vec<Arc<Pipeline>>,
     /// Ping-pong targets; `targets[0]` receives the cell pass.
     targets: Vec<Texture>,
     format: TextureFormat,
@@ -298,26 +402,13 @@ pub struct PostFx {
 }
 
 impl PostFx {
-    /// Build the passes for already validated `sources` (see [`load`]);
-    /// shaders the backend still rejects go to `problems`. `None` when no
-    /// pass is left.
-    pub fn new(device: &Device, format: TextureFormat, sources: &[Source], problems: &mut Vec<String>) -> Option<Self> {
-        if sources.is_empty() {
-            return None;
-        }
-        let mut pipelines = Vec::with_capacity(sources.len());
-        for source in sources {
-            match device.create_postfx_pipeline(&source.code, format) {
-                Ok(p) => pipelines.push(p),
-                Err(e) => problems.push(problem(&source.path, &e)),
-            }
-        }
+    /// The passes of [`Loaded::pipelines`]; `None` without any.
+    pub fn new(format: TextureFormat, pipelines: Vec<Arc<Pipeline>>) -> Option<Self> {
         if pipelines.is_empty() {
             return None;
         }
         let now = Instant::now();
         Some(PostFx {
-            device: device.clone(),
             pipelines,
             targets: Vec::new(),
             format,
@@ -326,6 +417,11 @@ impl PostFx {
             last_frame: now,
             frame: 0,
         })
+    }
+
+    /// The pipeline of each pass.
+    pub fn pipelines(&self) -> &[Arc<Pipeline>] {
+        &self.pipelines
     }
 
     /// Discard offscreen ping-pong render targets to release VRAM when window shrinks.
@@ -381,17 +477,9 @@ impl PostFx {
             };
             let source = &self.targets[i % 2];
             let mut pass = encoder.begin_render_pass(dest_ptr, Some([0.0, 0.0, 0.0, 1.0]));
-            pass.draw_postfx(pipeline, &globals, source, sampler);
+            pass.draw_postfx(pipeline.raw(), &globals, source, sampler);
         }
         screen_target
-    }
-}
-
-impl Drop for PostFx {
-    fn drop(&mut self) {
-        for pipeline in &self.pipelines {
-            self.device.destroy_postfx_pipeline(pipeline);
-        }
     }
 }
 
@@ -576,6 +664,107 @@ mod tests {
         assert_ne!(render(1.0), render(1.5), "another time moves the lines");
     }
 
+    /// 11 KB that naga translates in milliseconds and Metal takes half a
+    /// minute for: 12 trees of functions, each calling the one below 10 times.
+    #[cfg(target_os = "macos")]
+    fn slow_shader() -> String {
+        // Metal remembers what it compiled.
+        let salt = std::process::id();
+        let mut user = String::new();
+        for tree in 0..12 {
+            user += &format!("float f{tree}_0(float x) {{ if (x > {tree}.5) return x * {salt}.0; return sin(x); }}\n");
+            for level in 1..=5 {
+                let calls = format!("x = f{tree}_{}(x); ", level - 1).repeat(10);
+                user += &format!("float f{tree}_{level}(float x) {{ {calls}return x; }}\n");
+            }
+        }
+        let sum: Vec<String> = (0..12).map(|tree| format!("f{tree}_5(f.x)")).collect();
+        user + &format!("void mainImage(out vec4 o, in vec2 f) {{ o = vec4({}); }}\n", sum.join(" + "))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "keeps Metal's compiler busy for half a minute"]
+    fn a_shader_that_metal_takes_too_long_for_is_skipped_in_time() {
+        use std::time::Duration;
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let (device, _queue) = crate::render::backend::shared_device_and_queue();
+        let dir = std::env::temp_dir().join(format!("litty-slow-shader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slow, quick) = (dir.join("slow.glsl"), dir.join("quick.glsl"));
+        std::fs::write(&slow, slow_shader()).unwrap();
+        std::fs::write(&quick, MAIN.replace("1.0", &format!("{}.0", std::process::id()))).unwrap();
+        let load = |paths: &[&PathBuf]| {
+            let paths: Vec<PathBuf> = paths.iter().map(|p| (*p).clone()).collect();
+            let mut problems = Vec::new();
+            let started = Instant::now();
+            let loaded = super::load(&device, TextureFormat::Bgra8Unorm, &paths, load_deadline(), &mut problems);
+            let took = started.elapsed();
+            eprintln!("{} of {} loaded in {took:?}: {problems:?}", loaded.pipelines.len(), paths.len());
+            (loaded.pipelines.len(), problems, took)
+        };
+        let started = Instant::now();
+        let late = || Problem { path: slow.clone(), error: translator::out_of_time() };
+        let (loaded, problems, took) = load(&[&slow, &quick]);
+        assert_eq!((loaded, problems), (1, vec![late()]), "only the slow one is skipped");
+        assert!((translator::PER_SHADER..translator::PER_LOAD).contains(&took), "{took:?}");
+        for _ in 0..3 {
+            retry_failures();
+            let (loaded, problems, took) = load(&[&slow, &quick]);
+            assert_eq!((loaded, problems), (1, vec![late()]));
+            assert!(took < Duration::from_millis(500), "waited again: {took:?}");
+        }
+        while load(&[&slow]).0 == 0 {
+            assert!(started.elapsed() < Duration::from_secs(300));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        eprintln!("built after {:?}", started.elapsed());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pixels (RGBA, top row first) that `user` draws over a source of one
+    /// color, at `iTime` 1.
+    #[cfg(target_os = "macos")]
+    fn draw_over(user: &str, color: [u8; 4], side: usize) -> Vec<u8> {
+        let (device, queue) = crate::render::backend::shared_device_and_queue();
+        let format = TextureFormat::Rgba8Unorm;
+        let pipeline = device.create_postfx_pipeline(&compile(user).unwrap(), format).unwrap();
+        let size = side as u32;
+        let source = Texture::new(&device, size, size, format, false);
+        source.write_rect(&queue, 0, 0, size, size, &color.repeat(side * side), size * 4);
+        let target = Texture::new(&device, size, size, format, true);
+        let globals = Globals { resolution: [side as f32, side as f32, 1.0, 0.0], time: 1.0, ..Default::default() };
+        let mut encoder = CommandEncoder::new(&queue);
+        {
+            let mut pass = encoder.begin_render_pass(target.raw_ptr(), Some([0.0, 0.0, 0.0, 1.0]));
+            pass.draw_postfx(&pipeline, &globals, &source, device.linear_sampler());
+        }
+        encoder.submit_and_wait();
+        let mut pixels = vec![0u8; side * side * 4];
+        target.read_pixels(&mut pixels, size * 4);
+        pixels
+    }
+
+    /// An index past the end stays in the array, and a texel outside the
+    /// source is transparent black.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn out_of_bounds_accesses_are_safe() {
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let array = "void mainImage(out vec4 o, in vec2 f) {
+    float a[3];
+    a[0] = 0.2; a[1] = 0.4; a[2] = 0.6;
+    a[int(iTime) * 1000] = 1.0;
+    o = vec4(a[0], a[1], a[2], a[int(iTime) * 2000]);
+}";
+        assert_eq!(draw_over(array, [0; 4], 1), [51, 102, 255, 255]);
+        let vector = "void mainImage(out vec4 o, in vec2 f) { vec4 v = vec4(0.2, 0.4, 0.6, 0.8); v[int(iTime) * 1000] = 1.0; o = v; }";
+        assert_eq!(draw_over(vector, [0; 4], 1), [51, 102, 153, 255]);
+        let texels = "void mainImage(out vec4 o, in vec2 f) { o = texelFetch(iChannel0, ivec2(f) + ivec2(iTime), 0); }";
+        let pixels = draw_over(texels, [255; 4], 2);
+        assert_eq!(pixels.as_chunks::<4>().0, [[255; 4], [0; 4], [0; 4], [0; 4]]);
+    }
+
     /// Nothing written in a comment counts: no bracket, name, `#define` or
     /// entry point, and no `iTime`, which would draw frame after frame.
     #[test]
@@ -626,14 +815,123 @@ mod tests {
         let (good, bad, missing) = (dir.join("good.glsl"), dir.join("bad.glsl"), dir.join("missing.glsl"));
         std::fs::write(&good, "#define K 0.5\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(K); }").unwrap();
         std::fs::write(&bad, "void mainImage(out vec4 o, in vec2 f) {\n o = nope;\n}").unwrap();
-        let mut problems = Vec::new();
-        let Loaded { sources, animated, retry } = load(&[good.clone(), bad.clone(), missing.clone()], &mut problems);
+        let (loaded, problems) = load_text_only(&[good, bad.clone(), missing.clone()]);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(sources.iter().map(|s| &s.path).collect::<Vec<_>>(), [&good]);
-        assert!(!animated && !retry);
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(problems[0].contains(&*bad.to_string_lossy()) && problems[0].contains("nope"), "{problems:?}");
-        assert!(problems[1].contains(&*missing.to_string_lossy()), "{problems:?}");
+        assert_eq!(loaded.pipelines.len(), 1);
+        assert!(!loaded.animated);
+        assert_eq!(problems.iter().map(|p| &p.path).collect::<Vec<_>>(), [&bad, &missing]);
+        assert_eq!(problems[0].full(), format!("litty: custom-shader {}: line 2: Unknown variable: nope", bad.display()));
+    }
+
+    /// A path in a directory of its own, removed with it.
+    struct ShaderDir(PathBuf);
+
+    impl ShaderDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("litty-shader-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            ShaderDir(dir)
+        }
+
+        /// Why the file `name` is refused; `None` when it loads.
+        fn error(&self, name: &str) -> Option<String> {
+            load_text_only(&[self.0.join(name)]).1.pop().map(|p| p.error)
+        }
+    }
+
+    impl Drop for ShaderDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `mainImage` and a comment, `len` bytes in all.
+    fn shader_of(len: usize) -> String {
+        let start = format!("{MAIN}//");
+        format!("{start}{}", "x".repeat(len - start.len()))
+    }
+
+    #[test]
+    fn a_shader_file_has_a_size_limit() {
+        let dir = ShaderDir::new("size");
+        std::fs::write(dir.0.join("full.glsl"), shader_of(MAX_FILE)).unwrap();
+        std::fs::write(dir.0.join("over.glsl"), shader_of(MAX_FILE + 1)).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("full.glsl"), dir.0.join("link.glsl")).unwrap();
+        assert_eq!(dir.error("full.glsl"), None);
+        assert_eq!(dir.error("link.glsl"), None, "a link to a file");
+        assert_eq!(dir.error("over.glsl").as_deref(), Some("larger than 1 MB"));
+    }
+
+    /// Reading one of these ends never, or only when a writer says so.
+    #[test]
+    fn only_a_regular_file_is_a_shader() {
+        let dir = ShaderDir::new("kind");
+        let fifo = dir.0.join("fifo.glsl");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a valid C string for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let refused = Some("not a regular file");
+        assert_eq!(dir.error("fifo.glsl").as_deref(), refused, "without a writer");
+        // Opened for both, which waits for no other end.
+        let writer = std::fs::File::options().read(true).write(true).open(&fifo).unwrap();
+        assert_eq!(dir.error("fifo.glsl").as_deref(), refused, "with a writer");
+        drop(writer);
+        std::os::unix::fs::symlink("/dev/zero", dir.0.join("zero.glsl")).unwrap();
+        assert_eq!(dir.error("zero.glsl").as_deref(), refused);
+        assert_eq!(dir.error(".").as_deref(), refused, "a directory");
+        assert!(dir.error("missing.glsl").is_some_and(|e| e.contains("No such file")));
+    }
+
+    /// Load `paths` without the driver: a pipeline is the translated code.
+    fn load_text_only(paths: &[PathBuf]) -> (Loaded<Vec<u8>>, Vec<Problem>) {
+        let mut problems = Vec::new();
+        let translate = |glsl: &str, _| crate::render::backend::translate_postfx(glsl).map_err(Failure::Shader);
+        let mut build = |code, _| Ok(Arc::new(code));
+        let loaded = load_with(paths, load_deadline(), &mut problems, &mut translator::Cache::new(), &translate, &mut build);
+        (loaded, problems)
+    }
+
+    /// Windows editors start a UTF-8 file with one.
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_shader() {
+        let file = std::env::temp_dir().join(format!("litty-bom-{}.glsl", std::process::id()));
+        let load = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let (loaded, problems) = load_text_only(std::slice::from_ref(&file));
+            (loaded.pipelines.len(), problems.first().map(|p| p.error.clone()))
+        };
+        assert_eq!(load(&format!("\u{feff}{MAIN}")), (1, None));
+        let (_, error) = load("\u{feff}#define K nope\nvoid mainImage(out vec4 o, in vec2 f) { o = K; }");
+        assert!(error.as_ref().is_some_and(|e| e.starts_with("line ")), "{error:?}");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The box in the window cuts lines, in a window of 80 columns after 76.
+    #[test]
+    fn a_problem_fits_the_box() {
+        let short = |path: &str, error: &str| Problem { path: path.into(), error: error.into() }.short();
+        assert_eq!(short("/home/me/shaders/crt.glsl", "line 3: Unknown variable: nope"), "shader crt.glsl: line 3: Unknown variable: nope");
+        assert_eq!(short("/x/crt.glsl", "error: one\nerror: two"), "shader crt.glsl: error: one");
+        let long = short(&format!("/x/{}.glsl", "é".repeat(60)), "line 3: no");
+        assert_eq!(long, format!("shader {}…: line 3: no", "é".repeat(24)));
+        // What to do is in sight.
+        let late = short("/x/scanlines.glsl", &translator::out_of_time());
+        assert!(late[..76].contains("reload the config to try again"), "{late}");
+        let busy = short("/x/scanlines.glsl", shader_builds::BUSY);
+        assert!(busy[..76].contains("reload the config later"), "{busy}");
+        let gone = short("/x/scanlines.glsl", translator::GONE);
+        assert!(gone[..76].contains("restart Litty to load custom shaders"), "{gone}");
+    }
+
+    /// A message quotes the shader, whose names have no limit.
+    #[test]
+    fn a_long_error_is_cut() {
+        let problem = Problem { path: "/x/crt.glsl".into(), error: format!("line 1: {}", "é".repeat(200_000)) };
+        let (short, full) = (problem.short(), problem.full());
+        assert!(short.starts_with("shader crt.glsl: line 1: é") && short.ends_with("é…"));
+        assert!((200..400).contains(&short.chars().count()), "{}", short.chars().count());
+        assert!(full.starts_with("litty: custom-shader /x/crt.glsl: line 1: é") && full.ends_with("é…"));
+        assert!((1000..5000).contains(&full.chars().count()), "{}", full.chars().count());
     }
 
     /// Whatever stops the translator, the file is named and left out, and
@@ -650,24 +948,49 @@ mod tests {
         let mut cache = translator::Cache::new();
         let mut window = |paths: &[PathBuf]| {
             let mut problems = Vec::new();
-            let loaded = load_with(paths, &mut problems, &mut cache, &|glsl| {
+            let translate = |glsl: &str, _| {
                 asked.set(asked.get() + 1);
-                if glsl.contains("HANG") { Err(Failure::Retry("ran out of time".into())) } else { Ok(vec![1]) }
-            });
-            (loaded, problems)
+                if glsl.contains("HANG") { Err(Failure::Retry("too slow".into())) } else { Ok(vec![1]) }
+            };
+            let loaded = load_with(paths, load_deadline(), &mut problems, &mut cache, &translate, &mut |code, _| Ok(Arc::new(code)));
+            (loaded.pipelines.len(), problems)
         };
         for _ in 0..2 {
-            let (loaded, problems) = window(&paths);
-            assert_eq!(loaded.sources.iter().map(|s| &s.path).collect::<Vec<_>>(), [&good]);
-            assert!(loaded.retry);
-            assert_eq!(problems, [format!("litty: custom-shader {}: ran out of time", hangs.display())]);
+            assert_eq!(window(&paths), (1, vec![Problem { path: hangs.clone(), error: "too slow".into() }]));
         }
         assert_eq!(asked.get(), 2);
         // Only the current config's shaders are kept.
-        assert!(!window(&paths[1..]).0.retry);
+        assert_eq!(window(&paths[1..]), (1, vec![]));
         window(&paths);
         assert_eq!(asked.get(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One shader's translation and build share its time, and all shaders
+    /// share the load's.
+    #[test]
+    fn a_load_has_one_deadline() {
+        let file = std::env::temp_dir().join(format!("litty-deadline-{}.glsl", std::process::id()));
+        std::fs::write(&file, MAIN).unwrap();
+        let translated = std::cell::RefCell::new(Vec::new());
+        let mut built = Vec::new();
+        let mut problems = Vec::new();
+        let started = Instant::now();
+        // Never kept, so that each file is translated.
+        let translate = |_: &str, by| {
+            translated.borrow_mut().push(by);
+            Ok(vec![])
+        };
+        let mut build = |_, by| -> Result<Arc<()>, String> {
+            built.push(by);
+            Err("too slow".into())
+        };
+        load_with(std::slice::from_ref(&file), started + translator::PER_LOAD, &mut problems, &mut translator::Cache::new(), &translate, &mut build);
+        let ended = Instant::now();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(translated.into_inner(), built, "the build gets what the translation left");
+        assert!((started + translator::PER_SHADER..=ended + translator::PER_SHADER).contains(&built[0]));
+        assert_eq!(problems, [Problem { path: file, error: "too slow".into() }]);
     }
 
     /// The compiler sees a missing `}` only in the wrapper after the user's
@@ -694,7 +1017,8 @@ mod tests {
     #[test]
     fn the_same_problems_are_reported_once() {
         let mut last = None;
-        let (a, b) = (vec!["a".to_string()], vec!["b".to_string()]);
+        let problem = |error: &str| vec![Problem { path: "/x.glsl".into(), error: error.into() }];
+        let (a, b) = (problem("a"), problem("b"));
         assert!(fresh(&mut last, &a));
         assert!(!fresh(&mut last, &a));
         assert!(fresh(&mut last, &b));

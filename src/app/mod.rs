@@ -43,6 +43,7 @@ use tabs::end_tab_drag;
 use terminal_io::handle_terminal_requests;
 use tab_tearoff::{adopt_dropped_tab, follow_torn_window, restore_tab, set_pointer_from_screen, tab_bar_hit_x};
 use tabs::drag_tab;
+use crate::render::postfx::load_deadline;
 use window::create_window;
 use window::create_window_for_tab;
 use window::cursor_blinks;
@@ -98,8 +99,7 @@ impl App {
         if self.bench.is_active() {
             return;
         }
-        // Every window loads the same file, so the last answer is the current one.
-        let loaded = self.windows.iter_mut().filter_map(|s| s.config_problems.take()).last();
+        let loaded = config_notice::merged(self.windows.iter_mut().filter_map(|s| s.config_problems.take()));
         let Some(problems) = loaded.filter(|p| self.shown_config_problems.changed(p)) else { return };
         let focused: Vec<bool> = self.windows.iter().map(|s| s.focused).collect();
         let target = config_notice::window_to_show(&focused);
@@ -164,17 +164,19 @@ impl App {
     /// Also called after each attempt to build a window: it loads the config
     /// and sets the process-wide colors, palette and limits, which older
     /// windows must not mix with the config they still hold. A window whose
-    /// config is unchanged is left as it is.
-    fn reload_all_windows(&mut self) {
+    /// config and shader files are unchanged is left as it is. The shaders of all
+    /// of them must load by `shaders_by`, which such a new window shares.
+    fn reload_all_windows(&mut self, shaders_by: std::time::Instant) {
         for s in &mut self.windows {
-            reload_config(s);
+            reload_config(s, shaders_by);
         }
     }
 
     /// Open a fresh window with one tab in the home directory and bring it to the front.
     fn open_window(&mut self, event_loop: &LoopCtx) {
-        let created = create_window(event_loop, &self.waker, None);
-        self.reload_all_windows();
+        let shaders_by = load_deadline();
+        let created = create_window(event_loop, &self.waker, None, shaders_by);
+        self.reload_all_windows(shaders_by);
         match created {
             Ok(s) => {
                 s.window.focus_window();
@@ -191,11 +193,12 @@ impl App {
     /// cannot be created the tab goes back to the window it came from.
     fn open_torn_off_tabs(&mut self, event_loop: &LoopCtx) {
         let torn: Vec<_> = self.windows.iter_mut().filter_map(|s| s.requests.tear_off.take()).collect();
+        let shaders_by = load_deadline();
         for torn in torn {
             let from = torn.from;
             let mut pending = Some(torn);
-            let created = create_window_for_tab(event_loop, &self.waker, &mut pending);
-            self.reload_all_windows();
+            let created = create_window_for_tab(event_loop, &self.waker, &mut pending, shaders_by);
+            self.reload_all_windows(shaders_by);
             match created {
                 Ok(s) => {
                     // A drag still in progress moves the new window with the pointer.
@@ -332,8 +335,8 @@ impl App {
     fn process_window_requests(&mut self, event_loop: &LoopCtx) {
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.reload_config)) {
             // Once per reload, so that the windows share one new attempt.
-            crate::render::translator::retry_failures();
-            self.reload_all_windows();
+            crate::render::postfx::retry_failures();
+            self.reload_all_windows(load_deadline());
         }
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.quit)) {
             let config = &self.windows[0].config;
@@ -356,9 +359,10 @@ impl App {
                 requests.push((s.window.id(), cwd, native_tab, from));
             }
         }
+        let shaders_by = load_deadline();
         for (asking, cwd, native_tab, from) in requests {
-            let created = create_window(event_loop, &self.waker, cwd.as_deref());
-            self.reload_all_windows();
+            let created = create_window(event_loop, &self.waker, cwd.as_deref(), shaders_by);
+            self.reload_all_windows(shaders_by);
             match created {
                 Ok(s) => {
                     if native_tab && let Some(p) = self.windows.iter().find(|w| w.window.id() == asking) {
@@ -401,6 +405,7 @@ impl App {
             drop(s);
             if self.windows.is_empty() {
                 crate::render::atlas::release_shared_glyph_caches();
+                crate::render::shader_builds::release_shared_pipelines();
             }
             platform::release_free_memory();
         }
@@ -438,8 +443,8 @@ impl EventHandler<AppEvent> for App {
             return;
         }
         let initial = match self.startup_cwd.as_deref() {
-            Some(cwd) => window::create_activation_window(event_loop, &self.waker, cwd),
-            None => create_window(event_loop, &self.waker, None),
+            Some(cwd) => window::create_activation_window(event_loop, &self.waker, cwd, load_deadline()),
+            None => create_window(event_loop, &self.waker, None, load_deadline()),
         };
         let state = match initial {
             Ok(state) => state,

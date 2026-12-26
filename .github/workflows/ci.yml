@@ -203,6 +203,13 @@ jobs:
         run: >-
           xvfb-run -a -s "$XVFB_ARGS"
           cargo test --test exec_arg -- --include-ignored
+      - name: Custom shader test (Xvfb, lavapipe)
+        if: runner.os == 'Linux'
+        # The app loads its shaders when it opens a window, so the test is
+        # ignored in the headless run above.
+        run: >-
+          xvfb-run -a -s "$XVFB_ARGS"
+          cargo test --test shader_translator -- --include-ignored
       - name: xdg-open dispatch smoke
         if: runner.os == 'Linux'
         # Drives open_target through the real xdg-open with a stub $BROWSER

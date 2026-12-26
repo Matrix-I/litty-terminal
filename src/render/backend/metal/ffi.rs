@@ -53,6 +53,8 @@ unsafe extern "C" {
     pub(super) fn objc_getClass(name: *const c_char) -> Id;
     pub(super) fn sel_registerName(name: *const c_char) -> Id;
     pub(super) fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 #[link(name = "Metal", kind = "framework")]
@@ -62,6 +64,20 @@ unsafe extern "C" {
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
+
+/// Run `f` inside an autorelease pool, freeing what it autoreleases on return.
+pub(super) fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    struct Pool(*mut c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // SAFETY: pops the pool pushed below, on the same thread, once.
+            unsafe { objc_autoreleasePoolPop(self.0) }
+        }
+    }
+    // SAFETY: push and pop are balanced by `Pool`, even if `f` unwinds.
+    let _pool = Pool(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
 
 #[inline]
 pub(super) fn sel(name: &CStr) -> Id {

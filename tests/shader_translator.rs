@@ -64,6 +64,36 @@ fn another_version_refuses() {
     assert!(out.stdout.is_empty() && stderr(&out).contains("restart"), "{}", stderr(&out));
 }
 
+/// Litty ends a child that takes too long, unless Litty is gone itself. A
+/// shader that never arrives stands for one that naga never finishes.
+#[test]
+fn a_child_nobody_ends_ends_by_itself() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_litty"))
+        .args(["+translate-shader", env!("CARGO_PKG_VERSION")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run litty +translate-shader");
+    // Held open: its end would be the end of the shader.
+    let stdin = child.stdin.take();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("ask for the child's status") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= limit {
+            child.kill().expect("end the child");
+            child.wait().expect("reap the child");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(stdin);
+    assert_eq!(status.expect("it ran on").signal(), Some(libc::SIGALRM));
+}
+
 /// The app's own path to the child (spawning itself, on the UI thread), which
 /// the unit tests bypass: only the broken shader of the two is reported.
 #[test]
@@ -74,7 +104,7 @@ fn the_app_translates_its_shaders_through_the_action() {
     let (good, bad) = (home.join("good.glsl"), home.join("bad.glsl"));
     std::fs::write(&good, "void mainImage(out vec4 o, in vec2 f) { o = vec4(mod(f.x, 2.0)); }").expect("good shader");
     std::fs::write(&bad, "void mainImage(out vec4 o, in vec2 f) { o = nope; }").expect("bad shader");
-    let config = format!("custom-shader = {}\ncustom-shader = {}\n", good.display(), bad.display());
+    let config = format!("auto-update = off\ncustom-shader = {}\ncustom-shader = {}\n", good.display(), bad.display());
     std::fs::write(home.join(".litty/config"), config).expect("config");
     let out = Command::new(env!("CARGO_BIN_EXE_litty"))
         .args(["-e", "/bin/sleep", "1"])

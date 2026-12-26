@@ -15,6 +15,7 @@ pub(crate) mod glsl;
 pub(crate) mod image_layer;
 pub(crate) mod postfx;
 pub(crate) mod renderer;
+pub(crate) mod shader_builds;
 #[cfg(test)]
 mod shader_tests;
 pub(crate) mod translator;

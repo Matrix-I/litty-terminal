@@ -1,7 +1,7 @@
 //! Main-thread integration fixture; only the OS launch-classification boundary
 //! is injected. Menu dispatch, window creation, PTY and activation are real.
 use super::*;
-use crate::render::frame_metrics;
+use crate::render::{frame_metrics, postfx, shader_builds};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -924,6 +924,112 @@ impl ConfigBox {
         ]);
     }
 
+    /// A shader file is broken, then corrected, while the config stays as it is.
+    fn assert_a_broken_shader_is_shown_and_a_reload_loads_the_corrected_file(&mut self, ctx: &LoopCtx) {
+        const BROKEN: &str = "void mainImage(out vec4 o, in vec2 f) {\n o = nope;\n}";
+        let file = self.home.join("crt.glsl");
+        let config = format!("custom-shader = {}\n", file.display());
+        std::fs::write(&file, BROKEN).expect("write shader");
+        self.reload(ctx, &config);
+        let lines = ["1 config problem", "shader crt.glsl: line 2: Unknown variable: nope", "Press any key to close"];
+        assert_eq!(self.app.windows[0].config_notice.lines(), lines);
+        self.draw(ctx);
+        self.type_char(ctx, "x");
+        self.reload(ctx, &config);
+        assert_eq!(self.titles(), [None], "the same problem again");
+        let passes = |test: &Self| test.app.windows[0].renderer.shader_passes();
+        assert!(passes(self).is_empty());
+
+        std::fs::write(&file, "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }").expect("write shader");
+        self.reload(ctx, &config);
+        let loaded = passes(self);
+        assert_eq!(loaded.len(), 1, "the corrected file");
+        self.reload(ctx, &config);
+        assert_eq!(passes(self), loaded, "an unchanged shader was built again");
+
+        std::fs::write(&file, BROKEN).expect("write shader");
+        self.reload(ctx, &format!("bogus = 1\n{config}"));
+        assert_eq!(self.titles(), [Some("2 config problems")], "listed with the config's own");
+        assert!(passes(self).is_empty());
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        self.app.user_event(ctx, platform::PlatformEvent::Menu(platform::MenuCommand::NewWindow, false).into());
+        self.app.about_to_wait(ctx);
+        assert_eq!(self.titles(), [Some("2 config problems"), None], "a new window repeats the problems");
+        self.app.windows.truncate(1);
+        self.reload(ctx, "");
+        assert_eq!(self.titles(), [None]);
+    }
+
+    /// Write a shader and return the config that loads it.
+    fn shader_config(&self) -> String {
+        let file = self.home.join("good.glsl");
+        std::fs::write(&file, "void mainImage(out vec4 o, in vec2 f) { o = vec4(0.5); }").expect("write shader");
+        format!("custom-shader = {}\n", file.display())
+    }
+
+    /// All windows load in one turn of the event loop, which must not last
+    /// the limit of one load for each of them.
+    fn assert_the_windows_share_the_time_for_shaders(&mut self, ctx: &LoopCtx) {
+        let config = self.shader_config();
+        let deadlines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = deadlines.clone();
+        postfx::ON_LOAD.set(Some(Box::new(move |deadline| seen.borrow_mut().push(deadline))));
+        let shared = |loads: usize, what: &str| {
+            let deadlines = deadlines.take();
+            assert_eq!(deadlines.len(), loads, "{what}");
+            assert!(deadlines.windows(2).all(|two| two[0] == two[1]), "{what}: {deadlines:?}");
+        };
+        self.write_config(&config);
+        self.open_window(ctx);
+        shared(2, "a new window and the older one");
+        self.reload(ctx, &config);
+        shared(2, "a reload of two windows");
+        postfx::ON_LOAD.set(None);
+        assert!(self.app.windows.iter().all(|s| s.renderer.shader_passes().len() == 1));
+        self.app.windows.truncate(1);
+    }
+
+    /// Shaders can take seconds. The config saved meanwhile is a new one for
+    /// the window, which looks at the file's time when it gets the focus.
+    fn assert_an_edit_while_shaders_load_is_noticed(&mut self, ctx: &LoopCtx) {
+        let edit_during_the_next_load = |config: PathBuf| {
+            let mut edited = false;
+            postfx::ON_LOAD.set(Some(Box::new(move |_| {
+                if !std::mem::replace(&mut edited, true) {
+                    let file = std::fs::File::options().append(true).open(&config).expect("open the config");
+                    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+                    file.set_modified(later).expect("set the config's time");
+                }
+            })));
+        };
+        let path = self.home.join(".litty/config");
+        let config = self.shader_config();
+        self.write_config(&config);
+        edit_during_the_next_load(path.clone());
+        self.reload(ctx, &config);
+        assert_ne!(self.app.windows[0].config_mtime, crate::config::config_mtime(), "a reload");
+        self.write_config(&config);
+        edit_during_the_next_load(path);
+        self.open_window(ctx);
+        assert_ne!(self.app.windows[1].config_mtime, crate::config::config_mtime(), "a new window");
+        postfx::ON_LOAD.set(None);
+        self.app.windows.truncate(1);
+    }
+
+    /// The app may stay in the Dock without a window for days.
+    fn assert_the_last_window_takes_its_shaders_along(&mut self, ctx: &LoopCtx) {
+        self.app.windows.clear();
+        self.write_config(&self.shader_config());
+        self.open_window(ctx);
+        assert_eq!(shader_builds::builds().kept(), 1);
+        self.app.windows[0].requests.close = true;
+        self.send(ctx, WindowEvent::ModifiersChanged(Default::default()));
+        assert!(self.app.windows.is_empty());
+        assert_eq!(shader_builds::builds().kept(), 0);
+        self.open_window(ctx);
+        assert_eq!(self.app.windows[0].renderer.shader_passes().len(), 1, "a new window builds it again");
+    }
+
     /// The title of the box in each window, `None` where it is closed.
     fn titles(&self) -> Vec<Option<&str>> {
         self.app.windows.iter().map(|s| s.config_notice.lines().first().map(String::as_str)).collect()
@@ -997,6 +1103,9 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.app.about_to_wait(ctx);
         assert_eq!(self.titles(), [TWO]);
 
+        self.assert_a_broken_shader_is_shown_and_a_reload_loads_the_corrected_file(ctx);
+        self.assert_the_windows_share_the_time_for_shaders(ctx);
+        self.assert_an_edit_while_shaders_load_is_noticed(ctx);
         self.assert_an_overdue_ai_wait_ends(ctx);
         self.assert_ctrl_c_ends_the_wait_for_the_first_prompt(ctx);
         self.assert_a_suggestion_run_without_an_input_mark_is_recorded(ctx);
@@ -1017,6 +1126,8 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_input_goes_to_its_pane(ctx);
         self.assert_held_shortcuts(ctx);
         self.assert_tabs_and_windows(ctx);
+        // Last, as it replaces the window and the pane the others use.
+        self.assert_the_last_window_takes_its_shaders_along(ctx);
         ctx.exit();
     }
     fn user_event(&mut self, _: &LoopCtx, _: AppEvent) {}

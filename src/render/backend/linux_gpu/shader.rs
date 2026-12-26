@@ -12,7 +12,7 @@ use super::ffi::*;
 use crate::render::backend::TextureFormat;
 
 /// One triangle covering the target, from the vertex index alone (as
-/// `vs_postfx` on Metal); the pass draws 3 vertices without buffers.
+/// `_litty_vs` on Metal); the pass draws 3 vertices without buffers.
 const VERTEX_GLSL: &str = "#version 450
 void main() {
     vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
