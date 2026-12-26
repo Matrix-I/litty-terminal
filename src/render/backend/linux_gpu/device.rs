@@ -725,6 +725,7 @@ impl VulkanCore {
                 Binding { binding: 2, descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER, descriptor_count: 1, stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT, p_immutable_samplers: std::ptr::null() },
                 Binding { binding: 3, descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_count: 1, stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT, p_immutable_samplers: std::ptr::null() },
                 Binding { binding: 4, descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: VK_SHADER_STAGE_VERTEX_BIT, p_immutable_samplers: std::ptr::null() },
+                Binding { binding: 5, descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1, stage_flags: VK_SHADER_STAGE_VERTEX_BIT, p_immutable_samplers: std::ptr::null() },
             ];
             let cells_dl_info = DsetLayoutInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -838,7 +839,7 @@ impl VulkanCore {
             }
             let pool_sizes = [
                 PoolSize { ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count: 64 },
-                PoolSize { ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count: 64 },
+                PoolSize { ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count: 128 },
                 PoolSize { ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count: 128 },
                 PoolSize { ty: VK_DESCRIPTOR_TYPE_SAMPLER, count: 64 },
             ];

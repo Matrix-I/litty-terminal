@@ -86,6 +86,11 @@ struct VsOut {
     float2 origin [[flat]];
     float2 uv0 [[flat]];
     float2 clip_y [[flat]];
+    // Italic glyphs of the left and right neighbours reaching into this cell:
+    // their slot + 1 (0 = none) and text color.
+    uint2 spill [[flat]];
+    float3 spill_l [[flat]];
+    float3 spill_r [[flat]];
 };
 
 static inline int tab_shift(constant Uniforms& u, uint i) {
@@ -259,6 +264,9 @@ vertex VsOut vs_main(
     // The row below a pane scrolled by part of a row. It shares its window row with the pane
     // below, whose cursor and progress bar are not drawn in it.
     bool below_pane = false;
+    // The neighbours in the same pane, whose glyphs may reach into this cell.
+    bool has_left = false;
+    bool has_right = false;
     bool is_preview = (bg & 16u) != 0u;
     if (!is_preview) {
         for (uint i = 0u; i < u.pane_count; i++) {
@@ -276,6 +284,8 @@ vertex VsOut vs_main(
             }
             if (extra || (col >= pane.col && col < pane.col + pane.cols && row >= pane.row && row < pane.row + pane.rows)) {
                 shift = pane.shift;
+                has_left = col > pane.col;
+                has_right = col + 1u < pane.col + pane.cols;
                 clip_y = float2(pane.top, pane.bottom);
                 if (shift != 0.0f && (pane.divider & 1u) != 0u) {
                     divider = 2048u | (((pane.divider & 2u) != 0u) ? 64u : 0u);
@@ -352,6 +362,19 @@ vertex VsOut vs_main(
     }
     out.fg = f;
     out.bg = b;
+    // fg bit 4 = a cell of a pane's text, bit 3 = its glyph reaches past it.
+    if (!is_tab_row && (fg & 16u) != 0u) {
+        if (has_left && (instances[ii - 1u].fg & 8u) != 0u) {
+            Instance n = instances[ii - 1u];
+            out.spill.x = (n.glyph & 0xFFFFu) + 1u;
+            out.spill_l = ensure_contrast(u, ((n.fg & 0x80u) == 0u) ? unpack(u.default_fg) : unpack(n.fg), b);
+        }
+        if (has_right && (instances[ii + 1u].fg & 8u) != 0u) {
+            Instance n = instances[ii + 1u];
+            out.spill.y = (n.glyph & 0xFFFFu) + 1u;
+            out.spill_r = ensure_contrast(u, ((n.fg & 0x80u) == 0u) ? unpack(u.default_fg) : unpack(n.fg), b);
+        }
+    }
     uint ul = (glyph >> 19u) & 0xFFFu;
     out.ul = ((glyph >> 31u) != 0u)
         ? (float3(float(ul >> 8u), float((ul >> 4u) & 15u), float(ul & 15u)) / 15.0f)
@@ -615,6 +638,26 @@ fragment float4 fs_main(
         a = 0.0f;
     }
     float3 base_bg = (u.layer == 2u) ? v.fg : v.bg;
+    // A neighbour's overhang lies under this cell's own glyph, over its
+    // background. Its slot holds what comes from the left neighbour in the left
+    // half and what comes from the right one in the right half.
+    float total = a;
+    uint from = (local.x < 0.5f) ? v.spill.x : v.spill.y;
+    if (from != 0u && u.layer != 1u && !(u.layer == 2u && is_color)) {
+        uint slot = from - 1u;
+        float2 sxy = float2(float(slot % u.slots_per_row), float(slot / u.slots_per_row));
+        float s = color_atlas.sample(samp, (sxy + local) * u.cell / u.atlas_size, level(0.0f)).r;
+        if (s > 0.0f) {
+            float3 s_fg = (local.x < 0.5f) ? v.spill_l : v.spill_r;
+            total = a + s * (1.0f - a);
+            if (u.layer == 2u) {
+                base_bg = s_fg;
+                a = a / total;
+            } else {
+                base_bg = linear_to_srgb(mix(srgb_to_linear(v.bg), srgb_to_linear(s_fg), s));
+            }
+        }
+    }
     bool solid = false;
     float3 cell_color;
     if (a <= 0.0f) {
@@ -631,6 +674,8 @@ fragment float4 fs_main(
         cell_color = (u.layer == 2u) ? (emoji.rgb / a) : (emoji.rgb + base_bg * (1.0f - a));
     }
 
+    // How much of the pixel is ink, the overhang included.
+    a = (u.layer == 2u) ? total : max(a, total);
     float ul_cov = 0.0f;
     if (u.layer != 1u) {
         ul_cov = underline_coverage(u, v.flags & 7u, px, thickness);
