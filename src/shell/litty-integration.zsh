@@ -23,6 +23,17 @@ _litty_feats="${LITTY_SHELL_INTEGRATION_FEATURES-}"
 _litty_has() { [[ ",${_litty_feats}," == *",$1,"* ]] }
 
 _litty_mark_b=$'%{\e]133;B\a%}'
+# Both hide their trace, as it would print the marks themselves.
+_litty_marked() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  [[ $PS1 == *$'\e]133;A'* && $PS1 == *"$_litty_mark_b"* ]]
+}
+# Adds the prompt start / end marks that a theme dropped when it built PS1.
+_litty_mark_prompt() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
+  [[ $PS1 == *"$_litty_mark_b"* ]] || PS1="$PS1$_litty_mark_b"
+}
 # Sends Litty the message `$1`, with the token and untraced. Elsewhere the token
 # is only tested, as `${_litty_token:+x}`, which a trace shows as `x`.
 _litty_tell() {
@@ -51,9 +62,7 @@ _litty_precmd() {
     builtin print -rn -- $'\e]2;'"${_litty_title//[[:cntrl:]]/}"$'\a'
   fi
   _litty_has cursor && builtin print -n "\e[5 q"
-  # Prompt start / end marks, re-added whenever a theme rebuilds PS1.
-  [[ $PS1 == *$'\e]133;A'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"
-  [[ $PS1 == *"$_litty_mark_b"* ]] || PS1="$PS1$_litty_mark_b"
+  _litty_mark_prompt
   # The user may have set other hooks since: without the start mark the prompt
   # would seem to go on while a command runs.
   local IFS=' '
@@ -74,14 +83,84 @@ _litty_precmd() {
   if [[ ${precmd_functions[-1]} != _litty_precmd ]]; then
     precmd_functions=(${precmd_functions:#_litty_precmd} _litty_precmd)
   fi
+  (( _litty_late )) && _litty_look_later
   return $ret
 }
 
 _litty_preexec() {
+  _litty_look_no_more
+  # A theme loaded since the first prompt.
+  _litty_marked || _litty_late=1
   _litty_has cursor && builtin print -n "\e[0 q"
   _litty_has title && builtin print -rn -- $'\e]2;'"${1//[[:cntrl:]]/}"$'\a'
   builtin print -n "\e]133;C\a"
   _litty_running=1
+}
+
+# Some themes (powerlevel10k) rebuild PS1 in a hook that puts itself behind
+# `_litty_precmd` at every prompt. Then the marks are put into the prompt once it
+# is drawn, and it is drawn again. The first prompt tells whether that is needed:
+# with other themes nothing of this is, and the user's widgets are left alone.
+# The functions that ZLE calls hide their trace, which would land in the prompt.
+typeset -g _litty_late=1 _litty_look_fd= _litty_hooked=
+
+# Calls `_litty_look` when ZLE has drawn the prompt and waits for a key.
+_litty_look_later() {
+  [[ -o zle ]] || return 0
+  _litty_look_no_more
+  exec {_litty_look_fd}</dev/null && zle -F $_litty_look_fd _litty_look
+}
+_litty_look_no_more() {
+  [[ -n $_litty_look_fd ]] || return 0
+  zle -F $_litty_look_fd
+  exec {_litty_look_fd}<&-
+  _litty_look_fd=
+}
+_litty_look() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  _litty_look_no_more
+  if _litty_marked; then
+    _litty_late=0
+    return 0
+  fi
+  if [[ -z $_litty_hooked ]]; then
+    # Now, as the theme has set its own by its first prompt: `_litty_line_finish`
+    # has to run behind them. Once only, as another plugin may wrap the hooks.
+    _litty_hooked=1
+    if autoload -Uz add-zle-hook-widget 2>/dev/null; then
+      add-zle-hook-widget zle-line-pre-redraw _litty_pre_redraw
+      add-zle-hook-widget zle-line-finish _litty_line_finish
+    fi
+  fi
+  _litty_mark_prompt
+  zle .reset-prompt && zle -R
+}
+# The theme may build PS1 again while a line is typed, for a late Git status.
+_litty_pre_redraw() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  [[ $CONTEXT == start ]] && (( ! ${+_litty_yo_erase} )) || return 0
+  _litty_marked && return 0
+  _litty_mark_prompt
+  zle .reset-prompt
+  return 0
+}
+# The theme may have drawn another, shorter prompt for the entered line.
+_litty_line_finish() {
+  { setopt local_options no_xtrace } 2>/dev/null
+  [[ $CONTEXT == start ]] || return 0
+  if (( ${+_litty_yo_erase} )); then
+    # Only ZLE knows how many rows it took: it takes back all but the first.
+    PS1= RPS1= zle .reset-prompt
+    zle -R
+    _litty_yo_erase=1
+    return 0
+  fi
+  local at=$CURSOR
+  CURSOR=0
+  zle -R
+  builtin print -n '\e]133;B\a'
+  CURSOR=$at
+  return 0
 }
 
 autoload -Uz add-zsh-hook

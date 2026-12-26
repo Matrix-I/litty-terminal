@@ -128,7 +128,7 @@ impl Session {
     /// reaches zsh or Bash while it still draws can go unnoticed until the next
     /// key, and nushell reads an Escape sent while it draws as part of a longer
     /// key.
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Vec<u8> {
         let mut data = Vec::new();
         let mut scanned = 0;
         let mut buf = [0u8; 65536];
@@ -137,9 +137,9 @@ impl Session {
             let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: `pfd` is a valid pollfd and nfds is 1.
             if unsafe { libc::poll(&mut pfd, 1, QUIET_MS) } <= 0 {
-                return;
+                return data;
             }
-            let Ok(n @ 1..) = master.read(&mut buf) else { return };
+            let Ok(n @ 1..) = master.read(&mut buf) else { return data };
             assert!(data.len() + n <= MAX_CAPTURE_BYTES, "a shell that does not fall silent");
             data.extend_from_slice(&buf[..n]);
             scanned = self.reply_to_queries(&data, scanned);
@@ -298,6 +298,15 @@ fn prompts_ready(data: &[u8]) -> usize {
     let mark = b"\x1b]133;B";
     let twice = |end: &[u8]| count(data, &[mark, end, mark].concat());
     count(data, mark) - twice(b"\x07") - twice(b"\x1b\\")
+}
+
+/// `data` up to the Enter at its last prompt. In zsh, a theme that rebuilds the
+/// prompt gets the end mark once more at an Enter, at the same place.
+fn before_next_enter<'a>(shell: &str, data: &'a [u8]) -> &'a [u8] {
+    let announced = b"\x1b]778;t0k;prompt\x07";
+    let last = data.windows(announced.len()).rposition(|window| window == announced).filter(|_| shell == "zsh");
+    let entered = last.and_then(|last| Some(last + find(&data[last..], b"\x1b[?2004l")?));
+    &data[..entered.unwrap_or(data.len())]
 }
 
 fn text(data: &[u8]) -> String {
@@ -472,7 +481,7 @@ fn run_round(shell: &str, mut session: Session, initial: &[u8]) {
         assert_eq!(text(&decoded).trim(), query, "{shell}: {}", text(&output));
         // A second prompt-ready mark makes Litty draw `Thinking...` on a prompt the
         // shell is about to replace, leaving duplicate prompts on screen.
-        assert_eq!(prompts_ready(rest), 1, "{shell}: {}", text(&output));
+        assert_eq!(prompts_ready(before_next_enter(shell, rest)), 1, "{shell}: {}", text(&output));
         if shell == "zsh" {
             // The empty prompt zsh redraws for the abandoned `yo` line is erased
             // (one row for this test's single-line prompt) before the real one.
@@ -983,6 +992,71 @@ fn emacs_keys_chosen_over_a_vi_editor_zsh() {
 #[test]
 fn keymaps_reset_by_the_zshrc_zsh() {
     run_with("zsh", &[], "bindkey -d\n");
+}
+
+/// A theme that rebuilds the prompt with `lines` in a hook that puts itself behind
+/// Litty's at each prompt, as powerlevel10k does.
+fn late_theme(lines: &str) -> String {
+    format!("late() {{\n{lines}\nprecmd_functions=(${{precmd_functions:#late}} late)\n}}\nprecmd_functions+=(late)\n")
+}
+
+const TALL_LATE: &str = "PROMPT=$'top\\ntest> '; RPROMPT='right'";
+
+#[test]
+fn yo_behind_a_theme_that_rebuilds_the_prompt_zsh() {
+    run_with("zsh", &[], &late_theme("PROMPT='test> '"));
+}
+
+#[test]
+fn yo_behind_a_theme_with_two_rows_zsh() {
+    run_with("zsh", &[], &late_theme(TALL_LATE));
+}
+
+/// The line is entered behind a shorter prompt, by a widget of the theme's.
+#[test]
+fn yo_behind_a_transient_prompt_zsh() {
+    let finish = "finish() { RPROMPT= PROMPT='%# ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+    run_with("zsh", &[], &(late_theme(TALL_LATE) + finish));
+}
+
+/// Vi mode, with a widget of the user's own at each start of a line.
+#[test]
+fn yo_behind_a_late_theme_in_vi_mode_zsh() {
+    let rc = "bindkey -v\nzle-line-init() { zle -K viins; false }\nzle -N zle-line-init\n";
+    run_with("zsh", &[], &(late_theme(TALL_LATE) + rc));
+}
+
+/// The marks are drawn once for each prompt, which still shows the status. A
+/// trace is not printed into the prompt, and has no token.
+#[test]
+fn a_theme_that_rebuilds_the_prompt_is_marked_once_zsh() {
+    let Some((mut session, _)) = launch_with("zsh", &[], &late_theme("PROMPT='[%?] test> '")) else { return };
+    session.write(b"(exit 7)\r");
+    let output = session.read_command();
+    let next = find(&output, b"133;D;7").map(|at| &output[at..]).unwrap_or_default();
+    assert_eq!((count(next, b"133;A"), count(next, b"133;B")), (1, 1), "{}", text(&output));
+    let start = find(next, b"133;A").unwrap_or_default();
+    assert!(has(&strip_ansi(&next[start..]), b"[7] test> "), "{}", text(&output));
+    session.write(b"set -x\r");
+    session.read_command();
+    session.settle();
+    session.write(b"true\r");
+    let output = [session.read_command(), session.settle()].concat();
+    assert_eq!(count(&output, b"133;B\x07"), 2, "at Enter and at the prompt: {}", text(&output));
+    let shown = strip_ansi(&output);
+    assert!(!has(&shown, b"_litty_look:") && !has(&shown, TOKEN.as_bytes()), "{}", text(&output));
+}
+
+/// Themes whose prompt keeps the marks are drawn once, and nothing is hooked to
+/// the user's widgets.
+#[test]
+fn a_theme_that_keeps_the_marks_is_left_alone_zsh() {
+    let Some((mut session, initial)) = launch_with("zsh", &[], "precmd() { PROMPT='test> ' }\n") else { return };
+    let start = [initial, session.settle()].concat();
+    assert_eq!((count(&start, b"test> "), count(&start, b"133;A"), count(&start, b"133;B")), (1, 1, 1), "{}", text(&start));
+    session.write(b"print HOOKED=$+widgets[zle-line-finish]$+widgets[zle-line-pre-redraw]$_litty_late$_litty_look_fd.\r");
+    let output = session.read_command();
+    assert!(has(&output, b"HOOKED=000.") && count(&output, b"133;B") == 1, "{}", text(&output));
 }
 
 /// A keymap the user deleted is left alone, without an error at every prompt.
