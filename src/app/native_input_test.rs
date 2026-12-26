@@ -10,6 +10,32 @@ impl ConfigBox {
         self.assert_focus_loss_commits_a_composed_word_once(ctx);
         self.assert_a_release_goes_to_the_pane_that_got_the_press(ctx);
         self.assert_a_dock_click_brings_back_the_window_used_last(ctx);
+        self.assert_a_fresh_tab_waits_for_the_focus_report(ctx);
+        self.assert_a_cycle_takes_the_due_frames();
+    }
+
+    /// Only the window's focus report says that it has the focus.
+    fn assert_a_fresh_tab_waits_for_the_focus_report(&mut self, ctx: &LoopCtx) {
+        gui_bench::set_pane_program(vec!["/bin/cat".into()]);
+        let waker = self.app.waker.clone();
+        let s = &mut self.app.windows[0];
+        s.tabs.clear();
+        s.tab_titles.clear();
+        s.focused = false;
+        run_action(s, Action::NewTab, &waker);
+        assert_eq!(s.tabs.len(), 1, "no tab was opened");
+        assert!(!s.focused, "a fresh tab claims the focus before the window reports it");
+        self.app.about_to_wait(ctx);
+    }
+
+    /// A deadline left in place once it passed would keep the loop from sleeping.
+    fn assert_a_cycle_takes_the_due_frames(&mut self) {
+        let past = std::time::Instant::now();
+        let s = &mut self.app.windows[0];
+        (s.held_frame_due, s.shader_due) = (Some(past), Some(past));
+        self.app.cycle_started(true);
+        let s = &self.app.windows[0];
+        assert_eq!((s.held_frame_due, s.shader_due), (None, None), "a passed deadline stayed");
     }
 
     fn run(&mut self, ctx: &LoopCtx, action: Action) {
@@ -329,6 +355,9 @@ impl ConfigBox {
         self.app.windows.iter().for_each(|s| s.window.set_visible(false));
         self.app.on_reopen(ctx);
         assert_eq!(self.visible(), [false, true, false]);
+        // A window that is only un-minimized never becomes key: no report would
+        // take back a focus claimed here.
+        assert!(self.app.windows.iter().all(|s| !s.focused), "a reopen claims the focus before the window reports it");
 
         // The last one used is closed: the one before it.
         self.app.windows.remove(1);

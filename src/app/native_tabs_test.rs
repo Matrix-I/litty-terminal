@@ -14,6 +14,7 @@ impl ConfigBox {
         self.assert_a_torn_off_tab_leaves_the_find_box_behind(ctx);
         self.assert_a_failed_open_is_shown_in_the_window(ctx);
         self.assert_a_new_pane_knows_its_cell_size();
+        self.assert_a_sliding_tab_is_dragged_from_where_it_is_drawn(ctx);
         // Closes the last window.
         self.assert_a_torn_off_tab_keeps_secure_keyboard_entry(ctx);
     }
@@ -213,6 +214,43 @@ impl ConfigBox {
             self.app.process_window_requests(ctx);
             assert_eq!(self.app.windows.len(), left);
             assert_eq!(Self::secure(), (false, false), "{left} windows left");
+        }
+    }
+
+    /// A press on a tab that still slides, then a move: the tab moves by as much
+    /// as the pointer from where it was last drawn, also when it slid on while held.
+    fn assert_a_sliding_tab_is_dragged_from_where_it_is_drawn(&mut self, ctx: &LoopCtx) {
+        const MOVE: i32 = 2;
+        for held_until_settled in [false, true] {
+            self.start_over();
+            self.open_second_tab(ctx);
+            let s = &mut self.app.windows[0];
+            s.tab_anim.begin_drag(0);
+            s.tab_anim.set_dragged_shift(6);
+            s.tab_anim.end_drag();
+            self.draw(ctx);
+            let s = &self.app.windows[0];
+            let shift = s.tab_anim.shifts()[0];
+            assert!(shift > 0, "the first tab is not sliding");
+            // A column of the first tab only: left of the second tab's slot.
+            let col = shift as usize + 3;
+            let x = |col: usize| s.renderer.cell_origin_px(0, col, s.bands()).0 + 1.0;
+            let y = s.renderer.chrome_height() * 0.75;
+            let (press, to) = (PhysicalPosition::new(x(col), y), PhysicalPosition::new(x(col + MOVE as usize), y));
+            self.send(ctx, WindowEvent::CursorMoved(press));
+            self.send(ctx, WindowEvent::MouseInput { state: ButtonState::Pressed, button: MouseButton::Left });
+            assert_eq!(self.app.windows[0].active, 0, "the press missed the tab");
+            let mut drawn = shift;
+            while held_until_settled && drawn != 0 {
+                std::thread::yield_now();
+                self.draw(ctx);
+                drawn = self.app.windows[0].tab_anim.shifts()[0];
+            }
+            self.send(ctx, WindowEvent::CursorMoved(to));
+            let s = &self.app.windows[0];
+            assert_eq!(s.tab_anim.dragged(), Some(0), "no drag, or the tabs swapped");
+            assert_eq!(s.tab_anim.shifts()[0], drawn + MOVE, "the tab jumped (held until settled: {held_until_settled})");
+            self.release(ctx);
         }
     }
 

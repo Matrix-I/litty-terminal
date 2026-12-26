@@ -455,6 +455,11 @@ impl Renderer {
         }
     }
 
+    /// Columns tab `index` was moved from its slot in the last frame drawn.
+    pub fn drawn_tab_shift(&self, index: usize) -> i32 {
+        self.drawn_tab_shifts.get(index).copied().unwrap_or(0)
+    }
+
     /// Fractional grid column under window x position `x_px` (negative left of the grid).
     pub fn column_at(&self, x_px: f64) -> f64 {
         (x_px - self.origin().0 as f64) / self.atlas.cell_w.max(1) as f64

@@ -93,7 +93,6 @@ impl App {
         let windows = self.windows.iter().map(|s| (s.window.is_visible() == Some(true), s.focused_at));
         let Some(s) = window_to_bring_back(windows).map(|i| &mut self.windows[i]) else { return };
         s.occluded = false;
-        s.focused = true;
         let sz = s.window.inner_size();
         s.renderer.resize(sz.width, sz.height);
         s.window.restore_and_focus();
