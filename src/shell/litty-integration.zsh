@@ -91,8 +91,9 @@ _litty_precmd() {
 
 _litty_preexec() {
   _litty_look_no_more
-  # Something else than a prompt hook dropped the marks, a widget say.
-  _litty_marked || typeset -g _litty_late=1
+  # Something else than a prompt hook dropped the marks, a widget say. It may do
+  # so at each line, and only the hooked widgets mark an entered line again.
+  _litty_marked || { typeset -g _litty_late=1; _litty_hook }
   _litty_has cursor && builtin print -n "\e[0 q"
   _litty_has title && builtin print -rn -- $'\e]2;'"${1//[[:cntrl:]]/}"$'\a'
   builtin print -n "\e]133;C\a"
@@ -132,6 +133,17 @@ _litty_can_hook() {
   (( known )) || unfunction add-zle-hook-widget
   return 1
 }
+# Hooks the widgets, once only, as another plugin may wrap the hooks. Not before
+# the first prompt, by which the theme has set its own: `_litty_line_finish` has
+# to run behind them.
+_litty_hook() {
+  [[ -z $_litty_hooked ]] || return 0
+  typeset -g _litty_hooked=1
+  if _litty_can_hook; then
+    add-zle-hook-widget zle-line-pre-redraw _litty_pre_redraw
+    add-zle-hook-widget zle-line-finish _litty_line_finish
+  fi
+}
 _litty_look() {
   { setopt local_options no_xtrace } 2>/dev/null
   _litty_look_no_more
@@ -139,15 +151,7 @@ _litty_look() {
     [[ -n $_litty_hooked ]] || typeset -g _litty_late=0
     return 0
   fi
-  if [[ -z $_litty_hooked ]]; then
-    # Now, as the theme has set its own by its first prompt: `_litty_line_finish`
-    # has to run behind them. Once only, as another plugin may wrap the hooks.
-    typeset -g _litty_hooked=1
-    if _litty_can_hook; then
-      add-zle-hook-widget zle-line-pre-redraw _litty_pre_redraw
-      add-zle-hook-widget zle-line-finish _litty_line_finish
-    fi
-  fi
+  _litty_hook
   _litty_mark_prompt
   zle .reset-prompt && zle -R
 }

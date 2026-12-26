@@ -66,6 +66,10 @@ pub(super) struct State {
     pub(super) ime: ImeState,
     /// A frame was skipped because an application is in synchronized output.
     pub(super) sync_pending: bool,
+    /// Wake-ups for a held frame and for the custom shader's next one
+    /// (`window::frame_deadline`).
+    pub(super) held_frame_due: Option<std::time::Instant>,
+    pub(super) shader_due: Option<std::time::Instant>,
     /// Panes to send SIGWINCH again once a resize burst settles.
     pub(super) winch: super::winch::WinchResignal,
     /// Tabs not shown are resized once a resize burst settles.
