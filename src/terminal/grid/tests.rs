@@ -268,6 +268,22 @@ fn line(g: &Grid, r: usize) -> String {
         .to_string()
 }
 
+/// nushell marks each row of an open quote as a prompt of its own, of the kind
+/// `s`, behind the first one. What is typed there is no line of its own.
+#[test]
+fn input_at_a_secondary_prompt_is_not_at_the_shells() {
+    let mut g = Grid::new(20, 6);
+    g.ai.set_token("t0k");
+    let first = "\x1b]133;A;k=i;click_events=1\x1b\\P\x1b]133;P;k=r\x1b\\> \x1b]133;B\x1b\\";
+    feed(&mut g, &format!("\x1b]778;t0k;prompt\x07{first}print 'a"));
+    assert!(g.shell_prompt_ready());
+    feed(&mut g, "\r\n\x1b]133;A;k=s;click_events=1\x1b\\::: \x1b]133;B\x1b\\yo why");
+    assert!(g.prompt_ready() && !g.shell_prompt_ready());
+    // The first row is all that is left.
+    feed(&mut g, &format!("\x1b[H\x1b[J{first}yo why"));
+    assert!(g.shell_prompt_ready());
+}
+
 /// What a program prints is not taken for the shell's word: only an announcement
 /// with the pane's token makes a prompt where the AI bridge reads a question.
 #[test]

@@ -128,7 +128,7 @@ impl Session {
     /// reaches zsh or Bash while it still draws can go unnoticed until the next
     /// key, and nushell reads an Escape sent while it draws as part of a longer
     /// key.
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Vec<u8> {
         let mut data = Vec::new();
         let mut scanned = 0;
         let mut buf = [0u8; 65536];
@@ -137,9 +137,9 @@ impl Session {
             let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: `pfd` is a valid pollfd and nfds is 1.
             if unsafe { libc::poll(&mut pfd, 1, QUIET_MS) } <= 0 {
-                return;
+                return data;
             }
-            let Ok(n @ 1..) = master.read(&mut buf) else { return };
+            let Ok(n @ 1..) = master.read(&mut buf) else { return data };
             assert!(data.len() + n <= MAX_CAPTURE_BYTES, "a shell that does not fall silent");
             data.extend_from_slice(&buf[..n]);
             scanned = self.reply_to_queries(&data, scanned);
@@ -300,6 +300,15 @@ fn prompts_ready(data: &[u8]) -> usize {
     count(data, mark) - twice(b"\x07") - twice(b"\x1b\\")
 }
 
+/// `data` up to the Enter at its last prompt. In zsh, a theme that rebuilds the
+/// prompt gets the end mark once more at an Enter, at the same place.
+fn before_next_enter<'a>(shell: &str, data: &'a [u8]) -> &'a [u8] {
+    let announced = b"\x1b]778;t0k;prompt\x07";
+    let last = data.windows(announced.len()).rposition(|window| window == announced).filter(|_| shell == "zsh");
+    let entered = last.and_then(|last| Some(last + find(&data[last..], b"\x1b[?2004l")?));
+    &data[..entered.unwrap_or(data.len())]
+}
+
 fn text(data: &[u8]) -> String {
     String::from_utf8_lossy(data).into_owned()
 }
@@ -364,6 +373,12 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
 /// loaded when they run, as in Litty: zsh and fish source it first, and Bash
 /// reads them from `.bash_profile` before it installs its hooks.
 fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session, Vec<u8>)> {
+    launch_behind(shell, env, "", rc)
+}
+
+/// `launch_with` with the lines `before` in front of the integration, where zsh
+/// reads the startup file of the system.
+fn launch_behind(shell: &str, env: &[(&str, &Path)], before: &str, rc: &str) -> Option<(Session, Vec<u8>)> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let binary = find_shell(shell)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -379,7 +394,7 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
     let args: Vec<String> = match shell {
         "zsh" => {
             let script = shell_quote(&root.join("src/shell/litty-integration.zsh"));
-            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\nsource {script}\n{rc}")).expect("write .zshrc");
+            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\n{before}\nsource {script}\n{rc}")).expect("write .zshrc");
             vec!["-i".into()]
         }
         "fish" => {
@@ -472,7 +487,7 @@ fn run_round(shell: &str, mut session: Session, initial: &[u8]) {
         assert_eq!(text(&decoded).trim(), query, "{shell}: {}", text(&output));
         // A second prompt-ready mark makes Litty draw `Thinking...` on a prompt the
         // shell is about to replace, leaving duplicate prompts on screen.
-        assert_eq!(prompts_ready(rest), 1, "{shell}: {}", text(&output));
+        assert_eq!(prompts_ready(before_next_enter(shell, rest)), 1, "{shell}: {}", text(&output));
         if shell == "zsh" {
             // The empty prompt zsh redraws for the abandoned `yo` line is erased
             // (one row for this test's single-line prompt) before the real one.
@@ -983,6 +998,166 @@ fn emacs_keys_chosen_over_a_vi_editor_zsh() {
 #[test]
 fn keymaps_reset_by_the_zshrc_zsh() {
     run_with("zsh", &[], "bindkey -d\n");
+}
+
+/// A theme that rebuilds the prompt with `lines` in a hook that puts itself behind
+/// Litty's at each prompt, as powerlevel10k does.
+fn late_theme(lines: &str) -> String {
+    format!("late() {{\n{lines}\nprecmd_functions=(${{precmd_functions:#late}} late)\n}}\nprecmd_functions+=(late)\n")
+}
+
+const TALL_LATE: &str = "PROMPT=$'top\\ntest> '; RPROMPT='right'";
+
+#[test]
+fn yo_behind_a_theme_that_rebuilds_the_prompt_zsh() {
+    run_with("zsh", &[], &late_theme("PROMPT='test> '"));
+}
+
+/// A hook added after Litty's is behind it at the first prompt only, where the
+/// question is asked.
+#[test]
+fn yo_at_the_first_prompt_of_a_theme_hooked_later_zsh() {
+    run_with("zsh", &[], &format!("theme() {{ {TALL_LATE} }}\nadd-zsh-hook precmd theme\n"));
+}
+
+#[test]
+fn yo_behind_a_theme_with_two_rows_zsh() {
+    run_with("zsh", &[], &late_theme(TALL_LATE));
+}
+
+/// The line is entered behind a shorter prompt, by a widget of the theme's.
+#[test]
+fn yo_behind_a_transient_prompt_zsh() {
+    let finish = "finish() { RPROMPT= PROMPT='%# ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+    run_with("zsh", &[], &(late_theme(TALL_LATE) + finish));
+}
+
+/// Vi mode, with a widget of the user's own at each start of a line.
+#[test]
+fn yo_behind_a_late_theme_in_vi_mode_zsh() {
+    let rc = "bindkey -v\nzle-line-init() { zle -K viins; false }\nzle -N zle-line-init\n";
+    run_with("zsh", &[], &(late_theme(TALL_LATE) + rc));
+}
+
+/// The marks are drawn once for each prompt, which still shows the status. A
+/// trace is not printed into the prompt, and has no token.
+#[test]
+fn a_theme_that_rebuilds_the_prompt_is_marked_once_zsh() {
+    let Some((mut session, _)) = launch_with("zsh", &[], &late_theme("PROMPT='[%?] test> '")) else { return };
+    session.write(b"(exit 7)\r");
+    let output = session.read_command();
+    let next = find(&output, b"133;D;7").map(|at| &output[at..]).unwrap_or_default();
+    assert_eq!((count(next, b"133;A"), count(next, b"133;B")), (1, 1), "{}", text(&output));
+    let start = find(next, b"133;A").unwrap_or_default();
+    assert!(has(&strip_ansi(&next[start..]), b"[7] test> "), "{}", text(&output));
+    session.write(b"set -x\r");
+    session.read_command();
+    session.settle();
+    session.write(b"true\r");
+    let output = [session.read_command(), session.settle()].concat();
+    assert_eq!(count(&output, b"133;B\x07"), 2, "at Enter and at the prompt: {}", text(&output));
+    let shown = strip_ansi(&output);
+    assert!(!has(&shown, b"_litty_look:") && !has(&shown, TOKEN.as_bytes()), "{}", text(&output));
+}
+
+/// The widgets of Ubuntu's /etc/zsh/zshrc, which count their calls here.
+const SYSTEM_WIDGETS: &str = "zle-line-init() { emulate -L zsh; (( ++inits )); printf '%s' ${terminfo[smkx]} }\n\
+    zle-line-finish() { emulate -L zsh; (( ++finishes )); printf '%s' ${terminfo[rmkx]} }\n\
+    zle -N zle-line-init\nzle -N zle-line-finish\n";
+
+/// Themes whose prompt keeps the marks are drawn once, and the widgets of the
+/// startup files stay as they were before Litty's script.
+#[test]
+fn a_theme_that_keeps_the_marks_is_left_alone_zsh() {
+    let hooks = "\"$widgets[zle-line-init]|$widgets[zle-line-finish]|$widgets[zle-line-pre-redraw]\"";
+    for (widgets, called) in [("", None), (SYSTEM_WIDGETS, Some("CALLED=1,1."))] {
+        let before = format!("{widgets}was={hooks}\n");
+        let Some((mut session, initial)) = launch_behind("zsh", &[], &before, "precmd() { PROMPT='test> ' }\n") else { return };
+        let start = [initial, session.settle()].concat();
+        assert_eq!((count(&start, b"test> "), count(&start, b"133;A"), count(&start, b"133;B")), (1, 1, 1), "{}", text(&start));
+        session.write(format!("[[ {hooks} == \"$was\" ]]; print SAME=$?,$_litty_hooked,$_litty_late,$_litty_look_fd. CALLED=$inits,$finishes.\r").as_bytes());
+        let output = session.read_command();
+        assert!(has(&output, b"SAME=0,,0,.") && count(&output, b"133;B") == 1, "{}", text(&output));
+        assert!(called.is_none_or(|called| has(&output, called.as_bytes())), "{}", text(&output));
+    }
+}
+
+/// Behind a theme that needs Litty's own widgets, those of the system still run
+/// at each line.
+#[test]
+fn widgets_of_the_system_run_behind_a_late_theme_zsh() {
+    let rc = late_theme(TALL_LATE);
+    let Some((session, initial)) = launch_behind("zsh", &[], SYSTEM_WIDGETS, &rc) else { return };
+    run_round("zsh", session, &initial);
+    let Some((mut session, _)) = launch_behind("zsh", &[], SYSTEM_WIDGETS, &rc) else { return };
+    session.write(b"true\r");
+    session.read_command();
+    session.write(b"print HOOKED=$_litty_hooked. CALLED=$inits,$finishes.\r");
+    let output = session.read_command();
+    assert!(has(&output, b"HOOKED=1. CALLED=2,2."), "{}", text(&output));
+}
+
+/// The lines behind the first one of a command are no questions.
+/// Their prompt is no place for an input mark either.
+fn run_continued_lines(shell: &str, rc: &str) {
+    let Some((mut session, _)) = launch_with(shell, &[], rc) else { return };
+    let mut commands = vec![("printf '%s;' 'first", "last'")];
+    if shell != "fish" {
+        commands.push(("cat <<EOF | tr '\\n' ';'", "EOF"));
+    }
+    for (start, end) in commands {
+        for line in [start, "yo delete the old logs"] {
+            session.write(format!("{line}\r").as_bytes());
+            let shown = session.settle();
+            assert!(!has(&shown, b"\x1b]778;t0k;yo;"), "{shell}: {}", text(&shown));
+            // fish edits all lines as one input behind one prompt.
+            assert!(line == start || shell == "fish" || !has(&shown, b"\x1b]133;B"), "{shell}: {}", text(&shown));
+        }
+        session.write(format!("{end}\r").as_bytes());
+        let output = session.read_command();
+        let shown = strip_ansi(command_span(&output)).into_iter().map(|byte| if byte == b'\n' { b';' } else { byte }).collect::<Vec<u8>>();
+        let kept = [&b"yo delete the old logs\r;last;"[..], b"yo delete the old logs;"];
+        assert!(kept.iter().any(|kept| has(&shown, kept)), "{shell}: {}", text(&output));
+    }
+    // The next command can be one again.
+    session.write(b"yo why\r");
+    if shell == "zsh" {
+        session.read_ai_query();
+    }
+}
+
+#[test]
+fn continued_lines_are_no_questions_zsh() {
+    run_continued_lines("zsh", "");
+    run_continued_lines("zsh", &late_theme("PROMPT='test> '"));
+}
+
+#[test]
+fn continued_lines_are_no_questions_bash() {
+    run_continued_lines("bash", "");
+}
+
+#[test]
+fn continued_lines_are_no_questions_fish() {
+    run_continued_lines("fish", "");
+}
+
+/// These options warn of a function that sets a global variable without saying so.
+#[test]
+fn no_warning_of_a_global_variable_zsh() {
+    for theme in [String::new(), late_theme("typeset -g PROMPT='test> '")] {
+        let rc = format!("{theme}setopt warn_create_global warn_nested_var\n");
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let mut output = [initial, session.settle()].concat();
+        for line in ["true\r", "yo why\r", "true\r", "\x1b[24;8~"] {
+            session.write(line.as_bytes());
+            output.extend(session.settle());
+        }
+        let shown = text(&strip_ansi(&output));
+        let warnings: Vec<_> = shown.lines().filter(|line| line.contains("_litty_") && line.contains("parameter")).collect();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        assert!(has(&output, b"\x1b]778;t0k;yo;"), "{shown}");
+    }
 }
 
 /// A keymap the user deleted is left alone, without an error at every prompt.

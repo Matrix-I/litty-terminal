@@ -253,12 +253,19 @@ fn process_ids() -> Option<Vec<libc::pid_t>> {
     Some(entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect())
 }
 
-/// Whether another process runs a program with the name of this one, or of an
-/// installed Litty; `None` when the OS does not tell.
+/// Whether `name` is that of an installed Litty, or of the file a release offers
+/// by itself (`litty-macos-aarch64`), which the OS may give cut: Linux after 15
+/// characters, macOS after 15 or 31.
+fn is_litty_name(name: &[u8]) -> bool {
+    name == b"litty" || name.starts_with(b"litty-macos-") || name.starts_with(b"litty-linux-")
+}
+
+/// Whether another process runs a program with the name of this one, or of a
+/// released Litty; `None` when the OS does not tell.
 fn another_litty_runs() -> Option<bool> {
     let own_pid = libc::pid_t::try_from(std::process::id()).ok()?;
     let own_name = process_name(own_pid)?;
-    let is_litty = |pid| process_name(pid).is_some_and(|name| name == own_name || name == b"litty");
+    let is_litty = |pid| process_name(pid).is_some_and(|name| name == own_name || is_litty_name(&name));
     Some(process_ids()?.into_iter().any(|pid| pid != own_pid && is_litty(pid)))
 }
 
@@ -460,6 +467,16 @@ mod tests {
         child.wait().unwrap();
         assert!(listed);
         assert_eq!(name.as_deref(), Some(&b"sleep"[..]));
+    }
+
+    #[test]
+    fn a_litty_is_known_by_each_name_it_is_released_under() {
+        for name in ["litty", "litty-macos-aarch64", "litty-macos-aar", "litty-linux-x86_64", "litty-linux-x86"] {
+            assert!(is_litty_name(name.as_bytes()), "{name}");
+        }
+        for name in ["", "litt", "litty-integration", "kitty", "my-litty-macos-aarch64"] {
+            assert!(!is_litty_name(name.as_bytes()), "{name}");
+        }
     }
 
     #[test]

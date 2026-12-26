@@ -62,6 +62,9 @@ _litty_record_title() {
 
 _litty_yo_redraw=
 _litty_yo_query=
+# No line was entered since the prompt. The next one continues a command, in a
+# heredoc or a quote, or goes to `read -e`: it is no question.
+_litty_first_line=
 # Litty's part of PS0, for Bash from 4.4 on.
 _litty_ps0=
 # What has to stay the last hook, for Bash before 4.4.
@@ -73,6 +76,7 @@ _litty_prompt_command() {
   local ret=$?
   _litty_armed=
   _litty_cmd_title=
+  _litty_first_line=1
   local _litty_yo_pending=$_litty_yo_redraw
   _litty_yo_redraw=
   printf '\e]133;D;%s\a' "$ret"
@@ -235,7 +239,9 @@ else
   eval "$_litty_trigger() { _litty_yo_not_taken; }"
 fi
 _litty_yo_accept() {
-  if [[ -z $_litty_trigger ]]; then
+  local first=$_litty_first_line
+  _litty_first_line=
+  if [[ -z $_litty_trigger || -z $first ]]; then
     _litty_has title && _litty_record_title "$READLINE_LINE"
     return 0
   fi

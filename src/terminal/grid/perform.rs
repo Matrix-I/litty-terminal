@@ -537,6 +537,9 @@ impl Perform for Grid {
                     self.ai.prompting = false;
                     self.ai.input_dropped = false;
                 }
+                if params[1] == b"A" {
+                    self.ai.secondary = params[2..].contains(&&b"k=s"[..]);
+                }
                 match params[1].first() {
                     Some(b'B') => {
                         // With a wrap pending, the cursor is past the character it sits on.
@@ -546,7 +549,7 @@ impl Perform for Grid {
                             self.prompt_epoch=self.prompt_epoch.wrapping_add(1);
                             self.prompt_input_mark = mark;
                         }
-                        self.ai.at_prompt = self.ai.prompting;
+                        self.ai.at_prompt = self.ai.prompting && !self.ai.secondary;
                         self.ai.repaint_asked = false;
                     }
                     Some(b'A' | b'C' | b'D') => self.prompt_input_mark = None,

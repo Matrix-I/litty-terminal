@@ -1507,6 +1507,69 @@ mod tests {
         }
     }
 
+    /// Themes that rebuild the prompt behind Litty's hook at each prompt, as
+    /// powerlevel10k does: plain, with two rows and a right prompt, with a short
+    /// prompt drawn over an entered line, and with one that changes at idle.
+    /// The last one's hook is behind Litty's at the first prompt only.
+    const LATE_THEMES: [(&str, &str); 5] = [
+        ("plain", "theme() { PROMPT='P> ' }"),
+        ("tall", "theme() { PROMPT=$'top\\nP> '; RPROMPT='right' }"),
+        ("transient", "theme() { PROMPT=$'top\\nP> '; RPROMPT='right' }\n\
+          finish() { RPROMPT= PROMPT='> ' redraw }\nredraw() { zle .reset-prompt; zle -R }\n\
+          zle -N zle-line-finish finish"),
+        ("async", "theme() { PROMPT='wait P> '; exec {fd}</dev/null; zle -F $fd ready }\n\
+          ready() { zle -F $1; exec {1}<&-; PROMPT='P> '; zle .reset-prompt; zle -R }"),
+        ("hooked later", "theme() { PROMPT='P> ' }\nadd-zsh-hook precmd theme"),
+    ];
+
+    /// The startup file for one of them, which Litty's script comes before.
+    fn late_theme(lines: &str) -> String {
+        if lines.contains("add-zsh-hook") {
+            return format!("source \"$HOME/script\"\n{lines}\n");
+        }
+        format!(
+            "source \"$HOME/script\"\n{lines}\nlate() {{ theme; precmd_functions=(${{precmd_functions:#late}} late) }}\n\
+             precmd_functions+=(late)\n"
+        )
+    }
+
+    #[test]
+    fn a_question_is_taken_behind_a_theme_that_rebuilds_the_prompt() {
+        for (theme, lines, first) in LATE_THEMES.into_iter().flat_map(|(theme, lines)| [(theme, lines, true), (theme, lines, false)]) {
+            let Some(shell) = RealShell::start("zsh", &late_theme(lines)) else { return };
+            if !first {
+                shell.run("echo KEPT");
+            }
+            shell.send(b"yo why; echo RAN");
+            let before = screen(&shell.pane.grid.lock());
+            let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");
+            let intercept = decision.intercept.unwrap_or_else(|| panic!("{theme}: not taken: {:?} {before:#?}", decision.input));
+            assert_eq!(intercept.query, "why; echo RAN", "{theme}");
+            shell.send(b"\r");
+            shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != decision.epoch);
+            let mut g = shell.pane.grid.lock();
+            assert_eq!(g.ai.request.take().as_deref().map(str::trim), Some("why; echo RAN"), "{theme}");
+            assert_eq!(g.prompt_epoch, decision.epoch + 1, "{theme}");
+            // All that was there, and one new prompt right below.
+            let after = screen(&g);
+            assert_eq!(after[..before.len()], before[..], "{theme}");
+            let tall = if lines.contains("top") { 2 } else { 1 };
+            assert_eq!(after.len(), before.len() + tall, "{theme}: {after:#?}");
+            assert_eq!(g.prompt_rows_above_cursor(), tall - 1, "{theme}: {after:#?}");
+        }
+    }
+
+    #[test]
+    fn the_history_gets_what_was_entered_behind_a_theme_that_rebuilds_the_prompt() {
+        for (theme, lines) in LATE_THEMES {
+            for typed in [&["true a  b"][..], &["true a", "b"], &["true one two three four five && true six seven"]] {
+                let keys: Vec<&[u8]> = typed.iter().map(|part| part.as_bytes()).collect();
+                let Some(entered) = entered_in("zsh", &late_theme(lines), &keys) else { return };
+                assert_eq!(entered, Some(typed.concat()), "{theme}");
+            }
+        }
+    }
+
     /// The same with a prompt that ends in the last of the 40 columns.
     #[test]
     fn a_question_is_taken_behind_a_prompt_that_fills_the_row() {
@@ -1753,7 +1816,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Default, PartialEq, Debug)]
-    enum Before { #[default] Typing, ViNormal, Resize, Answer }
+    enum Before { #[default] Typing, ViNormal, Resize, Answer, OpenQuote }
 
     /// Types a `yo` line at nushell's prompt and presses Enter as Litty does:
     /// the line is taken over with the exact query and never run.
@@ -1775,6 +1838,7 @@ mod tests {
             ("wrapped", String::new(), &long, Before::Typing),
             ("resized", String::new(), "", Before::Resize),
             ("after an answer", String::new(), "", Before::Answer),
+            ("after an open quote", String::new(), "", Before::OpenQuote),
             ("own hook", "$env.config.hooks.pre_prompt = {|| $env.OWN = 'kept' }".into(), "", Before::Typing),
         ];
         let mut failed = Vec::new();
@@ -1804,6 +1868,20 @@ mod tests {
             write(b"cd ~\r");
             wait_for("prompt at home", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.last_exit.is_some());
             quiet();
+            if *before == Before::OpenQuote {
+                let epoch = pane.grid.lock().prompt_epoch;
+                write(b"print 'first\r");
+                quiet();
+                write(b"yo why");
+                quiet();
+                let continued = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), false, "yo");
+                if continued.intercept.is_some() {
+                    failed.push(format!("{name}: a continued line was taken: {:?}", continued.input));
+                }
+                write(b"\x03");
+                wait_for("the next prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
+                quiet();
+            }
             if *before == Before::Resize {
                 let epoch = pane.grid.lock().prompt_epoch;
                 pane.grid.lock().resize(50, 24);
