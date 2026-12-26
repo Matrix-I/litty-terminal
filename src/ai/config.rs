@@ -135,7 +135,7 @@ impl Provider {
             ),
             Self::Qwen => (
                 "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
-                "qwen-plus",
+                "qwen3.7-plus",
                 128_000,
             ),
             Self::Zai => (
@@ -318,10 +318,15 @@ mod tests {
             (Provider::OpenRouter, &["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.1"]),
             (Provider::DeepSeek, &["deepseek-chat", "deepseek-reasoner"]),
             (Provider::Kimi, &["kimi-k2", "kimi-latest", "moonshot-v1"]),
+            (Provider::Qwen, &["qwen-plus"]),
         ] {
             let (_, model, _) = provider.defaults();
             assert!(!retired.iter().any(|name| model.starts_with(name)), "{model}");
         }
+    }
+    #[test]
+    fn the_qwen_default_is_the_current_plus_model() {
+        assert_eq!(Provider::Qwen.defaults().1, "qwen3.7-plus");
     }
     #[test]
     fn missing_credentials_prompt_uses_config_keys() {
