@@ -1208,6 +1208,54 @@ fn a_late_theme_without_the_hook_function_zsh() {
     assert!(has(&output, b"DEFINED=0."), "{}", text(&output));
 }
 
+/// `noclobber` refuses a redirection to a parameter that holds an open
+/// descriptor, and an empty one counts as descriptor 0.
+#[test]
+fn noclobber_prints_no_error_zsh() {
+    for theme in ["precmd() { PROMPT='test> ' }\n".to_string(), late_theme("PROMPT='test> '")] {
+        let rc = format!("setopt noclobber\n{PROBE}{theme}");
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let start = [initial, session.settle()].concat();
+        assert!(!has(&start, b"clobber"), "{theme}: {}", text(&start));
+        assert_waits_marked(&mut session, &start, "the first prompt");
+        // The lowest free descriptor stays the same: each one is closed again.
+        let free = "() { local fd=-1; exec {fd}</dev/null; print FR''EE=$fd.; exec {fd}<&- }";
+        let first = enter(&mut session, free);
+        let free_fd = find(&first, b"FREE=").and_then(|at| first[at..].split(|&byte| byte == b'.').next());
+        let free_fd = [free_fd.expect("a free descriptor"), b"."].concat();
+        for line in ["true", "true", free] {
+            let output = enter(&mut session, line);
+            assert!(!has(&output, b"clobber"), "{theme}: {}", text(&output));
+            assert_waits_marked(&mut session, &output, line);
+            assert!(line != free || has(&output, &free_fd), "{theme}: {}", text(&output));
+        }
+    }
+}
+
+/// Under `ksh_arrays` a subscript needs braces, and under `err_return` a failing
+/// command leaves the function. Without the hook function nothing is printed, and
+/// its stub is removed.
+#[test]
+fn options_of_the_user_without_the_hook_function_zsh() {
+    for option in ["ksh_arrays", "err_return"] {
+        let rc = format!("setopt {option}\nfpath=()\n{}", late_theme("PROMPT='test> '"));
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let mut output = [initial, session.settle()].concat();
+        output.extend(enter(&mut session, "true"));
+        assert!(!has(&output, b"add-zle-hook-widget") && !has(&output, b"not found"), "{option}: {}", text(&output));
+        let output = enter(&mut session, "print DEFINED=${+functions[add-zle-hook-widget]}.");
+        assert!(has(&output, b"DEFINED=0."), "{option}: {}", text(&output));
+    }
+}
+
+#[test]
+fn the_widgets_are_hooked_under_ksh_arrays_zsh() {
+    let rc = format!("setopt ksh_arrays\n{}", late_theme("PROMPT='test> '"));
+    let Some((mut session, _)) = launch_with("zsh", &[], &rc) else { return };
+    let output = enter(&mut session, "print HOOKED=${widgets[zle-line-finish]:+y}${widgets[zle-line-pre-redraw]:+y}.");
+    assert!(has(&output, b"HOOKED=yy."), "{}", text(&output));
+}
+
 /// Vi mode, with a widget of the user's own at each start of a line.
 #[test]
 fn yo_behind_a_late_theme_in_vi_mode_zsh() {

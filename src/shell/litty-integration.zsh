@@ -112,7 +112,7 @@ typeset -g _litty_late=1 _litty_look_fd= _litty_hooked=
 _litty_look_later() {
   [[ -o zle ]] || return 0
   _litty_look_no_more
-  local fd
+  local fd=-1
   exec {fd}</dev/null || return 0
   typeset -g _litty_look_fd=$fd
   zle -F $fd _litty_look
@@ -127,8 +127,8 @@ _litty_look_no_more() {
 # does not tell, and `+X` fails for one that is loaded already.
 _litty_can_hook() {
   local -i known=${+functions[add-zle-hook-widget]}
-  autoload +X -Uz add-zle-hook-widget 2>/dev/null
-  [[ $functions[add-zle-hook-widget] == *'builtin autoload -X'* ]] || return 0
+  autoload +X -Uz add-zle-hook-widget 2>/dev/null || :
+  [[ ${functions[add-zle-hook-widget]} == *'builtin autoload -X'* ]] || return 0
   (( known )) || unfunction add-zle-hook-widget
   return 1
 }
