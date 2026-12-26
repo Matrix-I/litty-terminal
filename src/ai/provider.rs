@@ -158,6 +158,15 @@ fn qwen_thinks_by_default(model: &str) -> bool {
         })
     })
 }
+/// The GLM series that think unless told otherwise and can be told so, also under a variant
+/// name such as `glm-4.7-flash`. GLM-5.3 and later cannot turn it off, and GLM-4.5 and
+/// older do not document `thinking`.
+fn glm_can_turn_thinking_off(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    ["glm-4.6", "glm-4.7", "glm-5", "glm-5.1", "glm-5.2"].iter().any(|series| {
+        model.strip_prefix(series).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    })
+}
 fn is_off(thinking: &str) -> bool {
     ["off", "none"].contains(&thinking)
 }
@@ -252,7 +261,9 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
                 "include",
                 J::Arr(vec!["reasoning.encrypted_content".into()]),
             );
-            if let Some(effort) = reasoning(c) {
+            if c.provider == Provider::Qwen && is_off(&c.thinking) && qwen_thinks_by_default(&c.model) {
+                req.set("enable_thinking", false.into());
+            } else if let Some(effort) = reasoning(c) {
                 req.set("reasoning", obj([("effort", effort.into())]));
             }
         }
@@ -266,7 +277,10 @@ pub fn build(c: &Config, system: &str, history: &[J], tools: bool) -> J {
                 }
             }
             req.set("messages", J::Arr(messages));
-            if c.provider == Provider::DeepSeek && is_off(&c.thinking) {
+            if is_off(&c.thinking)
+                && (c.provider == Provider::DeepSeek
+                    || c.provider == Provider::Zai && glm_can_turn_thinking_off(&c.model))
+            {
                 // On unless told otherwise.
                 req.set("thinking", obj([("type", "disabled".into())]));
             } else if c.provider == Provider::Qwen && is_off(&c.thinking) && qwen_thinks_by_default(&c.model) {
@@ -690,7 +704,25 @@ mod tests {
             (Provider::OpenRouter, "anthropic/claude-sonnet-5.6", "off", r#"{"reasoning":{"effort":"low"}}"#),
             (Provider::OpenRouter, "anthropic/claude-sonnet-4.5", "off", "{}"),
             (Provider::OpenRouter, "qwen/qwen3", "high", r#"{"reasoning":{"effort":"high"}}"#),
-            (Provider::Zai, "glm-4.7", "off", "{}"),
+            (Provider::Zai, "glm-4.6", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-4.7", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-4.7-flash", "none", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-5", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-5-turbo", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-5.1", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-5.2", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "GLM-5.2", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "GLM-4.7-Flash", "off", r#"{"thinking":{"type":"disabled"}}"#),
+            (Provider::Zai, "glm-4.7", "high", r#"{"thinking":{"type":"enabled"}}"#),
+            // These cannot turn it off, or do not document the field.
+            (Provider::Zai, "glm-5.3", "off", "{}"),
+            (Provider::Zai, "GLM-5.3-Flash", "off", "{}"),
+            (Provider::Zai, "glm-5.4", "off", "{}"),
+            (Provider::Zai, "glm-4.5", "off", "{}"),
+            (Provider::Zai, "glm-4.5-air", "off", "{}"),
+            (Provider::Zai, "glm-4.6v", "off", "{}"),
+            (Provider::Zai, "glm-4", "off", "{}"),
+            (Provider::Zai, "my-model", "off", "{}"),
             // These think unless told otherwise, also under a dated name.
             (Provider::Qwen, "qwen3.5-plus", "off", r#"{"enable_thinking":false}"#),
             (Provider::Qwen, "qwen3.6-plus", "none", r#"{"enable_thinking":false}"#),
@@ -707,6 +739,7 @@ mod tests {
             (Provider::Qwen, "my-model", "off", "{}"),
             // The field is Qwen's own.
             (Provider::Ollama, "qwen3.7-plus", "off", "{}"),
+            (Provider::Ollama, "glm-4.7", "off", "{}"),
         ] {
             let c = Config { model: model.into(), thinking: thinking.into(), ..c(provider) };
             let J::Obj(fields) = build(&c, "system", &[message("user", "hi")], true) else { panic!("no object") };
@@ -715,15 +748,41 @@ mod tests {
         }
     }
     #[test]
-    fn every_qwen_request_turns_thinking_off() {
-        let c = c(Provider::Qwen);
-        let mut history = vec![message("user", "hi")];
-        let question = build(&c, "system", &history, true);
-        history.extend(tool_results(Style::Chat, vec![("1".into(), "done".into())]));
-        let follow_up = build(&c, "system", &history, true);
-        let summary = build_summary(&c, "system", &history);
-        for request in [question, follow_up, summary] {
-            assert_eq!(request.get("enable_thinking"), Some(&J::Bool(false)), "{}", request.encode());
+    fn every_qwen_and_zai_request_turns_thinking_off() {
+        for (config, field, off) in [
+            (c(Provider::Qwen), "enable_thinking", J::Bool(false)),
+            (responses(Provider::Qwen, "qwen3.7-plus"), "enable_thinking", J::Bool(false)),
+            (c(Provider::Zai), "thinking", obj([("type", "disabled".into())])),
+        ] {
+            let mut history = vec![message("user", "hi")];
+            let question = build(&config, "system", &history, true);
+            history.extend(tool_results(style(&config), vec![("1".into(), "done".into())]));
+            let follow_up = build(&config, "system", &history, true);
+            let summary = build_summary(&config, "system", &history);
+            for request in [question, follow_up, summary] {
+                assert_eq!(request.get(field), Some(&off), "{}", request.encode());
+            }
+        }
+    }
+    fn responses(p: Provider, model: &str) -> Config {
+        Config { url: "https://host/v1/responses".into(), model: model.into(), ..c(p) }
+    }
+    #[test]
+    fn responses_requests_get_the_thinking_form_of_their_model() {
+        for (provider, model, thinking, expected) in [
+            (Provider::Qwen, "qwen3.7-plus", "off", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.5-plus-2026-02-15", "none", r#"{"enable_thinking":false}"#),
+            (Provider::Qwen, "qwen3.7-plus", "high", r#"{"reasoning":{"effort":"high"}}"#),
+            (Provider::Qwen, "qwen3.8-max", "off", "{}"),
+            (Provider::OpenAi, "gpt-5.2", "off", r#"{"reasoning":{"effort":"none"}}"#),
+            (Provider::OpenAi, "gpt-5.2", "high", r#"{"reasoning":{"effort":"high"}}"#),
+            (Provider::OpenAi, "qwen3.7-plus", "off", "{}"),
+            (Provider::Zai, "glm-4.7", "off", "{}"),
+        ] {
+            let c = Config { thinking: thinking.into(), ..responses(provider, model) };
+            let J::Obj(fields) = build(&c, "system", &[message("user", "hi")], true) else { panic!("no object") };
+            let sent = fields.into_iter().filter(|(key, _)| ["thinking", "reasoning", "reasoning_effort", "enable_thinking"].contains(&key.as_str()));
+            assert_eq!(J::Obj(sent.collect()).encode(), expected, "{provider:?} {model}, {thinking}");
         }
     }
     #[test]
