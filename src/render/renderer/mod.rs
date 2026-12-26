@@ -195,6 +195,8 @@ pub struct Renderer {
     last_composing_at: Option<(usize, usize)>,
     /// `custom-shader` passes, if any.
     postfx: Option<crate::render::postfx::PostFx>,
+    /// `translator::retry_generation` of a load that left a shader to retry.
+    shader_retry: Option<u64>,
     /// Shaders animate (`iTime`) and `custom-shader-animation` allows it.
     animate: bool,
     /// Mouse position in px, for the shaders' `iMouse`.
@@ -310,6 +312,7 @@ impl Renderer {
             covers: Vec::new(),
             last_composing_at: None,
             postfx: None,
+            shader_retry: None,
             animate: false,
             mouse_px: (0.0, 0.0),
             unfocused_dim: 0.3,
@@ -475,13 +478,21 @@ impl Renderer {
     /// `animation`: `None` never, `Some(false)` when a shader uses time,
     /// `Some(true)` always.
     pub fn set_custom_shaders(&mut self, paths: &[std::path::PathBuf], animation: Option<bool>) {
-        use crate::render::postfx;
+        use crate::render::{postfx, translator};
         let mut problems = Vec::new();
-        let (sources, uses_time) = postfx::load(paths, &mut problems);
-        self.postfx = postfx::PostFx::new(&self.device, self.config.format, &sources, &mut problems);
+        let generation = translator::retry_generation();
+        let loaded = postfx::load(paths, &mut problems);
+        self.shader_retry = loaded.retry.then_some(generation);
+        self.postfx = postfx::PostFx::new(&self.device, self.config.format, &loaded.sources, &mut problems);
         postfx::report(&problems);
-        self.animate = self.postfx.is_some() && animation.is_some_and(|always| always || uses_time);
+        self.animate = self.postfx.is_some() && animation.is_some_and(|always| always || loaded.animated);
         self.force_full = true;
+    }
+
+    /// A shader left out for want of time or a translator, and a config
+    /// reload since: loading again may get it.
+    pub fn custom_shaders_to_retry(&self) -> bool {
+        self.shader_retry.is_some_and(|at| at != crate::render::translator::retry_generation())
     }
 
     /// A custom shader wants a new frame on its own (`iTime`).

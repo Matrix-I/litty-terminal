@@ -331,6 +331,8 @@ impl App {
     /// Apply what event handlers asked for: quit, open new windows, close emptied ones.
     fn process_window_requests(&mut self, event_loop: &LoopCtx) {
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.reload_config)) {
+            // Once per reload, so that the windows share one new attempt.
+            crate::render::translator::retry_failures();
             self.reload_all_windows();
         }
         if self.windows.iter_mut().any(|s| std::mem::take(&mut s.requests.quit)) {

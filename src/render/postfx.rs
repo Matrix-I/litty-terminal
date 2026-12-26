@@ -6,25 +6,26 @@
 //! last pass draws to the window. Textures are stored bottom row first, so
 //! Shadertoy's bottom-left `fragCoord` and `texture(iChannel0, uv)` agree.
 //!
+//! The shader is GLSL on both platforms; naga translates it in a process of
+//! its own (see `render::translator`).
+//!
 //! Animation (`iTime`) means a redraw per frame; it only runs while a shader
 //! uses `iTime` / `iFrame` and `custom-shader-animation` allows it.
 
-#[cfg(any(target_os = "macos", test))]
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::render::backend::{CommandEncoder, Device, ObjPtr, Queue, Texture, TextureFormat};
+use crate::render::translator::{self, Failure};
 
 /// Marks where the user's shader starts in the wrapped GLSL, so that compile
 /// errors can name the line in the user's file.
-#[cfg(not(target_os = "macos"))]
 pub(crate) const USER_START: &str = "/*__LITTY_USER_START__*/";
-#[cfg(not(target_os = "macos"))]
 pub(crate) const USER_END: &str = "/*__LITTY_USER_END__*/";
 
-/// Uniforms every pass sees (64 bytes, matches `MSL_PRELUDE` and
+/// Uniforms every pass sees (64 bytes, matches the push constant block of
 /// `GLSL_PRELUDE`).
 #[repr(C)]
 #[derive(Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -41,111 +42,10 @@ pub struct Globals {
 
 const _: () = assert!(std::mem::size_of::<Globals>() == 64);
 
-#[cfg(target_os = "macos")]
-const MSL_PRELUDE: &str = r#"#include <metal_stdlib>
-using namespace metal;
-
-typedef float2 vec2;
-typedef float3 vec3;
-typedef float4 vec4;
-typedef int2 ivec2;
-typedef int3 ivec3;
-typedef int4 ivec4;
-typedef uint2 uvec2;
-typedef uint3 uvec3;
-typedef uint4 uvec4;
-typedef float2x2 mat2;
-typedef float3x3 mat3;
-typedef float4x4 mat4;
-
-struct LittyGlobals {
-    float4 _litty_resolution;
-    float4 iMouse;
-    float4 iDate;
-    float iTime;
-    float iTimeDelta;
-    int iFrame;
-    uint _litty_to_screen;
-};
-
-struct LittyChannel {
-    texture2d<float> tex;
-    sampler smp;
-};
-
-static inline float4 texture(LittyChannel ch, float2 uv) {
-    return ch.tex.sample(ch.smp, uv);
-}
-
-static inline float4 textureLod(LittyChannel ch, float2 uv, float lod) {
-    return ch.tex.sample(ch.smp, uv, level(lod));
-}
-
-struct PostFxVsOut {
-    float4 pos [[position]];
-};
-
-vertex PostFxVsOut vs_postfx(uint i [[vertex_id]]) {
-    float2 p = float2(float((i << 1u) & 2u), float(i & 2u));
-    PostFxVsOut out;
-    out.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
-    return out;
-}
-"#;
-
-/// Wrap a user Shadertoy GLSL snippet into a self-contained MSL shader source.
-/// Only the translated text goes in: the GLSL as written is not MSL, and no
-/// comment or `#if` around it would hold for every user text.
-#[cfg(target_os = "macos")]
-fn wrap(user: &str) -> String {
-    // Transform `out vec4 name` / `in vec2 name` parameter qualifiers for MSL compatibility.
-    // `inout` first: `out vec4 ` also matches inside it.
-    let msl_body = user
-        .replace("inout vec4 ", "thread vec4& ")
-        .replace("out vec4 ", "thread vec4& ")
-        .replace("in vec2 ", "vec2 ");
-
-    // Inject Shadertoy uniform bindings into `mainImage` scope via macros.
-    format!(
-        "{MSL_PRELUDE}
-#define iResolution (_litty_g._litty_resolution.xyz)
-#define iTime (_litty_g.iTime)
-#define iTimeDelta (_litty_g.iTimeDelta)
-#define iFrame (_litty_g.iFrame)
-#define iMouse (_litty_g.iMouse)
-#define iDate (_litty_g.iDate)
-"
-    ) + &msl_body.replace(
-        "void mainImage(",
-        "static inline void _litty_user_mainImage(constant LittyGlobals& _litty_g, LittyChannel iChannel0, ",
-    )
-        // The user's last line may end in `\`, which joins the next line to
-        // it: give it an empty one to take.
-        + "\n"
-        + r#"
-fragment float4 fs_postfx(
-    PostFxVsOut v [[stage_in]],
-    constant LittyGlobals& _litty_g [[buffer(0)]],
-    texture2d<float> _litty_tex [[texture(0)]],
-    sampler _litty_smp [[sampler(0)]]
-) {
-    float2 fc = v.pos.xy;
-    if (_litty_g._litty_to_screen != 0u) {
-        fc.y = _litty_g._litty_resolution.y - fc.y;
-    }
-    float4 color = float4(0.0f);
-    LittyChannel ch = { _litty_tex, _litty_smp };
-    _litty_user_mainImage(_litty_g, ch, color, fc);
-    return color;
-}
-"#
-}
-
-/// Uniforms and `iChannel0` for GLSL 450 on Vulkan. The uniforms are push
-/// constants (one block per pass); the source is a render target sampled
-/// linearly. Members are not named like the Shadertoy macros, which would
-/// otherwise expand inside their own definitions.
-#[cfg(not(target_os = "macos"))]
+/// Uniforms and `iChannel0` for GLSL 450. The uniforms are push constants
+/// (one block per pass; Metal gets them as buffer 0); the source is a render
+/// target sampled linearly. Members are not named like the Shadertoy macros,
+/// which would otherwise expand inside their own definitions.
 const GLSL_PRELUDE: &str = "#version 450
 layout(push_constant) uniform LittyGlobals {
     vec4 resolution;
@@ -168,14 +68,31 @@ layout(location = 0) out vec4 _litty_color;
 #define iChannel0 sampler2D(_litty_tex, _litty_smp)
 ";
 
+/// Names that Shadertoy code uses freely and GLSL 450 keeps for itself.
+const RENAMED: [&str; 3] = ["sample", "buffer", "shared"];
+
+/// `#define`s that move [`RENAMED`] out of the way. A name the shader defines
+/// itself is left to it: naga refuses a second definition.
+fn renames(user: &str) -> String {
+    let code = without_comments(user);
+    let defined: Vec<&str> = code
+        .lines()
+        .filter_map(|line| {
+            let name = line.trim_start().strip_prefix('#')?.trim_start().strip_prefix("define")?.trim_start();
+            name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()
+        })
+        .collect();
+    RENAMED.iter().filter(|name| !defined.contains(name)).map(|name| format!("#define {name} {name}_litty\n")).collect()
+}
+
 /// Wrap a user Shadertoy GLSL snippet into a GLSL 450 fragment shader. The
 /// user's code is kept as written (Shadertoy's `mainImage` is valid GLSL);
-/// `main` flips `fragCoord` to bottom-left for the last pass, as on Metal
-/// (Vulkan's `gl_FragCoord` starts top-left too).
-#[cfg(not(target_os = "macos"))]
+/// `main` flips `fragCoord` to bottom-left for the last pass (`gl_FragCoord`
+/// starts top-left on Vulkan and Metal).
 pub(crate) fn wrap(user: &str) -> String {
+    let renames = renames(user);
     format!(
-        "{GLSL_PRELUDE}{USER_START}
+        "{GLSL_PRELUDE}{renames}{USER_START}
 {user}
 {USER_END}
 void main() {{
@@ -191,25 +108,20 @@ void main() {{
     )
 }
 
-/// Wrap a user shader and validate it when the config loads. Metal compiles
-/// only when a window builds the pipeline, so a heuristic check runs first
-/// there; Vulkan compiles here, which reports real errors with their line.
-fn validate(user: &str) -> Result<String, String> {
-    let src = wrap(user);
+/// Wrap a user shader and translate it for the backend when the config loads,
+/// so that a broken file is reported with its path before any window builds it.
+fn validate(user: &str, translate: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     let code = without_comments(user);
-    #[cfg(target_os = "macos")]
-    let result = check(&code).and_then(|()| crate::render::backend::validate_postfx(&src));
-    #[cfg(not(target_os = "macos"))]
-    let result = crate::render::backend::validate_postfx(&src);
+    // The compiler would only say that the wrapper calls an unknown function.
+    if !code.contains("mainImage") {
+        return Err("missing `mainImage` entry point".to_string());
+    }
     // A missing `}` makes the compiler fail in the wrapper after the user's
     // code; say where the mistake probably is.
-    match result {
-        Ok(()) => Ok(src),
-        Err(e) => Err(match balance(&code) {
-            Ok(()) => e,
-            Err(hint) => format!("{e} ({hint} in your shader?)"),
-        }),
-    }
+    translate(&wrap(user)).map_err(|e| match balance(&code) {
+        Ok(()) => e,
+        Err(hint) => format!("{e} ({hint} in your shader?)"),
+    })
 }
 
 /// `user` with each comment replaced by a space and the line ends in it, for
@@ -273,131 +185,71 @@ fn balance(user: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a user's Shadertoy shader, [`without_comments`], before the backend compiles it.
-/// Checks balanced braces/parens, `mainImage` entrypoint presence, and Undeclared identifiers.
-#[cfg(any(target_os = "macos", test))]
-fn check(user: &str) -> Result<(), String> {
-    if !user.contains("mainImage") {
-        return Err("missing `mainImage` entry point".to_string());
-    }
-    balance(user).map_err(|error| format!("{error} in your shader?"))?;
-
-    let mut known: HashSet<&str> = [
-        // Types & qualifiers
-        "void", "bool", "int", "uint", "float", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4",
-        "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4", "in", "out",
-        "inout", "const", "struct", "return", "if", "else", "for", "while", "do", "break",
-        "continue", "discard", "true", "false", "precision", "highp", "mediump", "lowp",
-        // Shadertoy uniforms & entry point
-        "mainImage", "iResolution", "iTime", "iTimeDelta", "iFrame", "iMouse", "iDate",
-        "iChannel0", "gl_FragCoord",
-        // GLSL built-in functions
-        "texture", "textureLod", "texelFetch", "textureSize", "sin", "cos", "tan", "asin", "acos",
-        "atan", "sinh", "cosh", "tanh", "pow", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt",
-        "abs", "sign", "floor", "trunc", "round", "ceil", "fract", "mod", "min", "max", "clamp",
-        "mix", "step", "smoothstep", "length", "distance", "dot", "cross", "normalize", "faceforward",
-        "reflect", "refract", "matrixCompMult", "lessThan", "lessThanEqual", "greaterThan",
-        "greaterThanEqual", "equal", "notEqual", "any", "all", "not", "dFdx", "dFdy", "fwidth",
-        "radians", "degrees",
-    ]
-    .into_iter()
-    .collect();
-    // `#define NAME ...` (the scan below skips preprocessor lines).
-    known.extend(user.lines().filter_map(|line| {
-        let name = line.trim_start().strip_prefix('#')?.trim_start().strip_prefix("define")?.trim_start();
-        name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().filter(|n| !n.is_empty())
-    }));
-
-    // Collect identifiers declared after a type name.
-    let tokens: Vec<(usize, &str)> = scan_ident_tokens(user);
-    for (idx, (_, tok)) in tokens.iter().enumerate() {
-        if matches!(
-            *tok,
-            "void" | "bool" | "int" | "uint" | "float" | "vec2" | "vec3" | "vec4"
-                | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4"
-                | "mat2" | "mat3" | "mat4" | "struct"
-        ) && let Some((_, next)) = tokens.get(idx + 1)
-        {
-            known.insert(next);
-        }
-    }
-
-    // Verify all non-member identifiers are declared.
-    let bytes = user.as_bytes();
-    for (byte_pos, ident) in tokens {
-        // Skip swizzles / struct fields (`c.rgb`, `uv.y`).
-        if byte_pos > 0 && bytes[byte_pos - 1] == b'.' {
-            continue;
-        }
-        // Skip float exponent suffixes (`1e-3`, `2.0f`).
-        if byte_pos > 0 && (bytes[byte_pos - 1].is_ascii_digit() || bytes[byte_pos - 1] == b'.') {
-            continue;
-        }
-        if !known.contains(ident) {
-            return Err(format!("undeclared identifier `{ident}`"));
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn scan_ident_tokens(s: &str) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Skip preprocessor lines
-        if bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            out.push((start, &s[start..i]));
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Whether the shader changes over time.
 fn uses_time(user: &str) -> bool {
     ["iTime", "iFrame", "iTimeDelta", "iDate"].iter().any(|n| user.contains(n))
 }
 
-/// A `custom-shader` file, wrapped for the backend.
+/// A `custom-shader` file, translated for the backend.
 pub struct Source {
     path: PathBuf,
-    src: String,
+    code: Vec<u8>,
 }
 
-/// Read, wrap and validate every `custom-shader` file; broken ones are left
-/// out and added to `problems` (see [`report`]). Returns the sources and
-/// whether any of them animates.
-pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> (Vec<Source>, bool) {
-    let mut sources = Vec::new();
-    let mut animated = false;
+/// What [`load`] made of the `custom-shader` files.
+pub struct Loaded {
+    pub sources: Vec<Source>,
+    /// Whether any of them animates.
+    pub animated: bool,
+    /// A shader was left out for a reason that a config reload tries again.
+    pub retry: bool,
+}
+
+/// Read, wrap and translate every `custom-shader` file; broken ones are left
+/// out and added to `problems` (see [`report`]). Blocks for up to
+/// [`translator::PER_LOAD`], not at all for shaders already translated.
+pub fn load(paths: &[PathBuf], problems: &mut Vec<String>) -> Loaded {
+    let deadline = Instant::now() + translator::PER_LOAD;
+    let translate = |glsl: &str| {
+        // The test harness is not Litty: it cannot be run as the translator.
+        if cfg!(test) {
+            crate::render::backend::translate_postfx(glsl).map_err(Failure::Shader)
+        } else {
+            translator::in_child(glsl, deadline)
+        }
+    };
+    load_with(paths, problems, &mut translator::cache(), &translate)
+}
+
+fn load_with(
+    paths: &[PathBuf],
+    problems: &mut Vec<String>,
+    cache: &mut translator::Cache,
+    translate: &dyn Fn(&str) -> Result<Vec<u8>, Failure>,
+) -> Loaded {
+    let mut loaded = Loaded { sources: Vec::new(), animated: false, retry: false };
+    let mut used = Vec::new();
     for path in paths {
-        let loaded = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|user| validate(&user).map(|src| (user, src)));
-        match loaded {
-            Ok((user, src)) => {
-                animated |= uses_time(&without_comments(&user));
-                sources.push(Source { path: path.clone(), src });
+        let translated = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|user| {
+            let code = validate(&user, &mut |glsl| {
+                used.push(glsl.to_string());
+                cache.translate(glsl, translate).map_err(|failure| {
+                    loaded.retry |= !matches!(failure, Failure::Shader(_));
+                    failure.into_message()
+                })
+            })?;
+            Ok((user, code))
+        });
+        match translated {
+            Ok((user, code)) => {
+                loaded.animated |= uses_time(&without_comments(&user));
+                loaded.sources.push(Source { path: path.clone(), code });
             }
             Err(e) => problems.push(problem(path, &e)),
         }
     }
-    (sources, animated)
+    cache.keep_only(&used);
+    loaded
 }
 
 fn problem(path: &Path, error: &str) -> String {
@@ -440,8 +292,8 @@ pub struct PostFx {
     targets: Vec<Texture>,
     format: TextureFormat,
     size: (u32, u32),
-    start: std::time::Instant,
-    last_frame: std::time::Instant,
+    start: Instant,
+    last_frame: Instant,
     frame: i32,
 }
 
@@ -455,7 +307,7 @@ impl PostFx {
         }
         let mut pipelines = Vec::with_capacity(sources.len());
         for source in sources {
-            match device.create_postfx_pipeline(&source.src, format) {
+            match device.create_postfx_pipeline(&source.code, format) {
                 Ok(p) => pipelines.push(p),
                 Err(e) => problems.push(problem(&source.path, &e)),
             }
@@ -463,7 +315,7 @@ impl PostFx {
         if pipelines.is_empty() {
             return None;
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         Some(PostFx {
             device: device.clone(),
             pipelines,
@@ -503,7 +355,7 @@ impl PostFx {
         screen_target: crate::render::backend::SurfaceFrame,
         mouse: (f32, f32),
     ) -> crate::render::backend::SurfaceFrame {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let (w, h) = self.size;
         let date = date_now();
         let mut globals = Globals {
@@ -564,29 +416,84 @@ fn date_now() -> [f32; 4] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shadertoy_shaders_compile() {
-        let invert = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {
-            vec2 uv = fragCoord / iResolution.xy;
-            vec4 c = texture(iChannel0, uv);
-            fragColor = vec4(1.0 - c.rgb, c.a);
-        }";
-        check(invert).unwrap();
-        assert!(!uses_time(invert));
+    const MAIN: &str = "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }";
 
-        let crt = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {
-            vec2 uv = fragCoord.xy / iResolution.xy;
-            float scan = 0.9 + 0.1 * sin(uv.y * iResolution.y * 3.14159 + iTime);
-            fragColor = texture(iChannel0, uv) * scan;
-        }";
-        check(crt).unwrap();
-        assert!(uses_time(crt));
-
-        assert!(check("void mainImage(out vec4 c, in vec2 f) { c = nope; }").is_err());
+    /// The translation without a process of its own (`render::translator`
+    /// tests that).
+    fn compile(user: &str) -> Result<Vec<u8>, String> {
+        validate(user, &mut |glsl| crate::render::backend::translate_postfx(glsl))
     }
 
-    /// `check` is only a heuristic; the wrapped source must also get through
-    /// the Metal compiler that builds the pipeline when a window opens.
+    /// What the text replacement that preceded naga on macOS could not take,
+    /// one case each.
+    const GLSL_FEATURES: [(&str, &str); 20] = [
+        ("helper using iTime", "float pulse() { return sin(iTime); }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(pulse()); }"),
+        ("helper using iResolution", "vec2 norm(vec2 p) { return p / iResolution.xy; }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(norm(f), 0.0, 1.0); }"),
+        ("helper using iChannel0", "vec4 tap(vec2 uv) { return texture(iChannel0, uv); }\nvoid mainImage(out vec4 o, in vec2 f) { o = tap(f / iResolution.xy); }"),
+        ("mod", "void mainImage(out vec4 o, in vec2 f) { o = vec4(mod(f.y, 4.0), mod(f, 8.0), 1.0); }"),
+        ("atan of two", "void mainImage(out vec4 o, in vec2 f) { o = vec4(atan(f.y, f.x)); }"),
+        ("global const", "const float K = 0.5;\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(K); }"),
+        ("global variable", "float gain = 0.5;\nvoid mainImage(out vec4 o, in vec2 f) { gain += 0.25; o = vec4(gain); }"),
+        ("const array", "const float K[2] = float[2](0.25, 0.75);\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(K[0] + K[1]); }"),
+        ("out of another type", "void one(out float a) { a = 1.0; }\nvoid mainImage(out vec4 o, in vec2 f) { float a; one(a); o = vec4(a); }"),
+        ("inout of another type", "void wrapuv(inout vec2 p) { p = fract(p); }\nvoid mainImage(out vec4 o, in vec2 f) { vec2 p = f; wrapuv(p); o = vec4(p, 0.0, 1.0); }"),
+        ("in of another type", "float lum(in vec3 c) { return c.g; }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(lum(vec3(f, 0.0))); }"),
+        ("several declarators", "void mainImage(out vec4 o, in vec2 f) { float a = 1.0, b = 0.5; o = vec4(a, b, a * b, 1.0); }"),
+        ("texelFetch and textureSize", "void mainImage(out vec4 o, in vec2 f) { o = texelFetch(iChannel0, ivec2(f) % textureSize(iChannel0, 0), 0); }"),
+        ("struct constructor", "struct Ray { vec2 o; vec2 d; };\nvoid mainImage(out vec4 o, in vec2 f) { Ray r = Ray(f, vec2(1.0)); o = vec4(r.o, r.d); }"),
+        ("precision", "precision mediump float;\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }"),
+        ("switch and derivatives", "void mainImage(out vec4 o, in vec2 f) { float d = dFdx(f.x) + fwidth(f.y); switch (int(f.x)) { case 0: o = vec4(d); break; default: o = vec4(1.0); } }"),
+        ("disabled code", "#if 0\ngarbage\n#endif\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }"),
+        ("names GLSL 450 reserves", "float shared(float buffer) { float sample = buffer; return sample; }\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(shared(1.0)); }"),
+        ("own macro of such a name", "#define sample(p) texture(iChannel0, p)\nvoid mainImage(out vec4 o, in vec2 f) { float buffer = 0.5; o = sample(f) * buffer; }"),
+        ("define", "#define PI 3.14159\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(sin(PI)); }"),
+    ];
+
+    #[test]
+    fn glsl_features_translate() {
+        let failures: Vec<String> =
+            GLSL_FEATURES.iter().filter_map(|(name, user)| compile(user).err().map(|e| format!("{name}: {e}"))).collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Each mistake is reported at its line in the user's file, those that
+    /// only naga's validator sees included.
+    #[test]
+    fn errors_name_the_line_in_the_users_file() {
+        const HEAD: &str = "void mainImage(out vec4 o, in vec2 f) {\n";
+        for (user, line, word) in [
+            (format!("{HEAD} o = vec4(1.0);\n o = nope;\n}}"), 3, "nope"),
+            (format!("{HEAD} float x = 1.0;\n x = vec3(1.0);\n o = vec4(x);\n}}"), 3, "type"),
+            (format!("{HEAD} float x = 1.0\n o = vec4(x);\n}}"), 3, "Semicolon"),
+            (format!("{HEAD} o = vec4(1.0);\n o = blur(o);\n}}"), 3, "blur"),
+            (format!("{HEAD} vec3 c = vec3(1.0);\n c.a = 1.0;\n o = vec4(c, 1.0);\n}}"), 3, "swizzle"),
+            (format!("float h() {{\n return vec2(1.0);\n}}\n{HEAD} o = vec4(h());\n}}"), 2, "return"),
+        ] {
+            let err = compile(&user).unwrap_err();
+            assert!(err.starts_with(&format!("line {line}: ")) && err.contains(word), "{user:?}: {err}");
+            assert!(!err.contains('['), "a handle of naga's: {err}");
+        }
+    }
+
+    /// The renamed words take no line of the user's, and a comment's
+    /// `#define` defines nothing.
+    #[test]
+    fn renaming_reserved_names_keeps_the_line_numbers() {
+        let user = "// #define sample 1\nvoid mainImage(out vec4 o, in vec2 f) {\n float sample = 1.0;\n o = nope;\n}";
+        let err = compile(user).unwrap_err();
+        assert!(err.starts_with("line 4: ") && err.contains("nope"), "{err}");
+        assert!(wrap(user).contains("#define sample sample_litty"));
+        assert!(!wrap("#  define sample(p) p").contains("sample_litty"));
+    }
+
+    #[test]
+    fn a_shader_without_main_image_says_so() {
+        let err = compile("void notMain(out vec4 o, in vec2 f) { o = vec4(1.0); }").unwrap_err();
+        assert!(err.contains("missing `mainImage`"), "{err}");
+    }
+
+    /// What naga writes must also get through the Metal compiler that builds
+    /// the pipeline when a window opens.
     /// Needs a Metal device: without one `shared_device_and_queue` panics.
     #[cfg(target_os = "macos")]
     #[test]
@@ -611,9 +518,10 @@ mod tests {
             ("trailing backslash and newline", "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }\n// \\\n"),
         ]
         .into_iter()
+        .chain(GLSL_FEATURES)
         .filter_map(|(name, user)| {
             // `validate` as `load` does, then what `PostFx::new` does.
-            let result = validate(user).and_then(|src| device.create_postfx_pipeline(&src, TextureFormat::Bgra8Unorm));
+            let result = compile(user).and_then(|code| device.create_postfx_pipeline(&code, TextureFormat::Bgra8Unorm));
             result.err().map(|e| format!("{name}: {e}"))
         })
         .collect();
@@ -631,7 +539,7 @@ mod tests {
         let _gpu = crate::render::backend::TEST_GPU.lock();
         let (device, queue) = crate::render::backend::shared_device_and_queue();
         let format = TextureFormat::Rgba8Unorm;
-        let src = validate(include_str!("../../examples/shaders/scanlines.glsl")).unwrap();
+        let src = compile(include_str!("../../examples/shaders/scanlines.glsl")).unwrap();
         let pipeline = device.create_postfx_pipeline(&src, format).unwrap();
         // A shader input is stored bottom row first; every row differs.
         let input: Vec<u8> = (0..H)
@@ -668,16 +576,10 @@ mod tests {
         assert_ne!(render(1.0), render(1.5), "another time moves the lines");
     }
 
-    #[test]
-    fn defined_names_are_declared() {
-        check("#define PI 3.14159\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o.x = PI; }").unwrap();
-    }
-
     /// Nothing written in a comment counts: no bracket, name, `#define` or
     /// entry point, and no `iTime`, which would draw frame after frame.
     #[test]
     fn comments_are_not_read_as_code() {
-        const MAIN: &str = "void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); }";
         for comment in [
             "// 1) see below, } too, iTime\n",
             "// (\n",
@@ -693,26 +595,26 @@ mod tests {
         ] {
             for user in [format!("{comment}{MAIN}"), MAIN.replace(" { ", &format!(" {{ {comment}")), format!("{MAIN} {comment}")] {
                 let code = without_comments(&user);
-                assert_eq!(check(&code), Ok(()), "{user:?}");
+                assert_eq!(balance(&code), Ok(()), "{user:?}");
                 assert!(!uses_time(&code), "{user:?}");
+                assert_eq!(compile(&user).err(), None, "{user:?}");
             }
         }
         // Code right after a comment counts.
         for user in [format!("/* a */ ) {MAIN}"), format!("// a\n) {MAIN}"), format!("{MAIN} / 1)")] {
-            assert!(check(&without_comments(&user)).is_err_and(|e| e.contains("unmatched `)`")), "{user:?}");
+            assert!(compile(&user).is_err_and(|e| e.contains("unmatched `)`")), "{user:?}");
         }
         assert!(uses_time(&without_comments("a/* b */iTime")));
-        assert!(check(&without_comments(&format!("/* {MAIN} */"))).is_err_and(|e| e.contains("missing `mainImage`")));
-        let undeclared = "/*\n#define K 1.0\n*/ void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0); o *= K; }";
-        assert!(check(&without_comments(undeclared)).is_err_and(|e| e.contains("`K`")));
+        assert!(compile(&format!("/* {MAIN} */")).is_err_and(|e| e.contains("missing `mainImage`")));
+        let undeclared = "/*\n#define K 1.0\n*/ void mainImage(out vec4 o, in vec2 f) { o = vec4(K); }";
+        assert!(compile(undeclared).is_err_and(|e| e.contains('K')));
         assert_eq!(without_comments("a/* x\n y */b // c\nd /* e"), "a \nb  \nd  ", "lines and words stay apart");
     }
 
-    /// Only `iChannel0` is bound; the others would fail later, in the
-    /// backend's compiler, without naming the identifier.
+    /// Only `iChannel0` is bound.
     #[test]
     fn channels_litty_does_not_bind_are_undeclared() {
-        let err = check("void mainImage(out vec4 o, in vec2 f) { o = texture(iChannel1, f); }").unwrap_err();
+        let err = compile("void mainImage(out vec4 o, in vec2 f) { o = texture(iChannel1, f); }").unwrap_err();
         assert!(err.contains("iChannel1"), "{err}");
     }
 
@@ -725,20 +627,54 @@ mod tests {
         std::fs::write(&good, "#define K 0.5\nvoid mainImage(out vec4 o, in vec2 f) { o = vec4(K); }").unwrap();
         std::fs::write(&bad, "void mainImage(out vec4 o, in vec2 f) {\n o = nope;\n}").unwrap();
         let mut problems = Vec::new();
-        let (sources, animated) = load(&[good.clone(), bad.clone(), missing.clone()], &mut problems);
+        let Loaded { sources, animated, retry } = load(&[good.clone(), bad.clone(), missing.clone()], &mut problems);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(sources.iter().map(|s| &s.path).collect::<Vec<_>>(), [&good]);
-        assert!(!animated);
+        assert!(!animated && !retry);
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains(&*bad.to_string_lossy()) && problems[0].contains("nope"), "{problems:?}");
         assert!(problems[1].contains(&*missing.to_string_lossy()), "{problems:?}");
+    }
+
+    /// Whatever stops the translator, the file is named and left out, and
+    /// the others still load; a next window asks for none of them again.
+    #[test]
+    fn a_translator_failure_skips_only_that_shader() {
+        let dir = std::env::temp_dir().join(format!("litty-translate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (hangs, good) = (dir.join("hangs.glsl"), dir.join("good.glsl"));
+        std::fs::write(&hangs, format!("// HANG\n{MAIN}")).unwrap();
+        std::fs::write(&good, MAIN).unwrap();
+        let paths = [hangs.clone(), good.clone()];
+        let asked = std::cell::Cell::new(0);
+        let mut cache = translator::Cache::new();
+        let mut window = |paths: &[PathBuf]| {
+            let mut problems = Vec::new();
+            let loaded = load_with(paths, &mut problems, &mut cache, &|glsl| {
+                asked.set(asked.get() + 1);
+                if glsl.contains("HANG") { Err(Failure::Retry("ran out of time".into())) } else { Ok(vec![1]) }
+            });
+            (loaded, problems)
+        };
+        for _ in 0..2 {
+            let (loaded, problems) = window(&paths);
+            assert_eq!(loaded.sources.iter().map(|s| &s.path).collect::<Vec<_>>(), [&good]);
+            assert!(loaded.retry);
+            assert_eq!(problems, [format!("litty: custom-shader {}: ran out of time", hangs.display())]);
+        }
+        assert_eq!(asked.get(), 2);
+        // Only the current config's shaders are kept.
+        assert!(!window(&paths[1..]).0.retry);
+        window(&paths);
+        assert_eq!(asked.get(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The compiler sees a missing `}` only in the wrapper after the user's
     /// code; the message says the user's shader is the likely place.
     #[test]
     fn a_missing_brace_points_at_the_users_shader() {
-        let err = validate("void mainImage(out vec4 o, in vec2 f) {\n o = vec4(1.0);\n").unwrap_err();
+        let err = compile("void mainImage(out vec4 o, in vec2 f) {\n o = vec4(1.0);\n").unwrap_err();
         assert!(err.contains("unbalanced braces or parentheses in your shader?"), "{err}");
     }
 
@@ -748,7 +684,7 @@ mod tests {
             ("void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0; }", "unbalanced braces or parentheses"),
             ("void mainImage(out vec4 o, in vec2 f) { o = vec4(1.0)); }", "unmatched `)`"),
         ] {
-            let err = validate(user).unwrap_err();
+            let err = compile(user).unwrap_err();
             assert!(err.contains(&format!("{hint} in your shader?")), "{err}");
         }
     }

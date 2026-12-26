@@ -129,9 +129,8 @@ fn build_window(
     renderer.set_padding(cfg.window_padding_x, cfg.window_padding_y, cfg.window_padding_balance);
     renderer.set_colors(cfg.cursor_color, cfg.selection_background, cfg.selection_foreground);
     renderer.set_contrast(cfg.unfocused_split_opacity, cfg.unfocused_split_fill, cfg.minimum_contrast);
-    if !cfg.custom_shaders.is_empty() {
-        renderer.set_custom_shaders(&cfg.custom_shaders, cfg.custom_shader_animation);
-    }
+    // Also without shaders: that drops the translations kept for an old config.
+    renderer.set_custom_shaders(&cfg.custom_shaders, cfg.custom_shader_animation);
 
     let sz = window.inner_size();
     renderer.resize(sz.width, sz.height);
@@ -594,7 +593,12 @@ pub(super) fn reload_config(s: &mut State) {
     let (new, problems) = config::Config::load_with_problems();
     s.config_problems = Some(problems);
     s.config_mtime = config::config_mtime();
+    let retry_shaders = s.renderer.custom_shaders_to_retry();
     if new == old {
+        if retry_shaders {
+            s.renderer.set_custom_shaders(&new.custom_shaders, new.custom_shader_animation);
+            s.window.request_redraw();
+        }
         load_installed_fonts(s);
         return;
     }
@@ -609,7 +613,9 @@ pub(super) fn reload_config(s: &mut State) {
     s.renderer.set_cursor_style(new.cursor_style.shader_id());
     s.renderer.set_colors(new.cursor_color, new.selection_background, new.selection_foreground);
     s.renderer.set_contrast(new.unfocused_split_opacity, new.unfocused_split_fill, new.minimum_contrast);
-    if (&new.custom_shaders, new.custom_shader_animation) != (&old.custom_shaders, old.custom_shader_animation) {
+    if retry_shaders
+        || (&new.custom_shaders, new.custom_shader_animation) != (&old.custom_shaders, old.custom_shader_animation)
+    {
         s.renderer.set_custom_shaders(&new.custom_shaders, new.custom_shader_animation);
     }
     // Applies to terminals created or resized from now on.

@@ -14,6 +14,8 @@ pub(crate) enum Command {
     /// Print the usage text and exit.
     Help,
     Reuse,
+    /// Internal: translate the GLSL on stdin for a running Litty of `version`.
+    TranslateShader { version: String },
     ListThemes,
     /// `+toggle-quick-terminal` from before the Quick Terminal was removed.
     QuickTerminalRemoved,
@@ -236,6 +238,8 @@ fn parse_text(args: &[String]) -> Command {
         Command::Version
     } else if is(&["--help", "-h", "+help"]) {
         Command::Help
+    } else if is(&[crate::render::translator::ACTION]) {
+        Command::TranslateShader { version: args.get(2).cloned().unwrap_or_default() }
     } else if is(&["+reuse", "--reuse"]) {
         Command::Reuse
     } else if is(&["+list-themes", "--list-themes"]) {
@@ -318,6 +322,12 @@ mod tests {
             panic!("a non-UTF-8 first argument is no command");
         };
         assert!(unknown_message(&arg).contains("\u{fffd}x"), "{arg:?}");
+    }
+
+    #[test]
+    fn the_shader_translator_action_carries_the_callers_version() {
+        assert_eq!(parse(&argv(&["+translate-shader", "1.2.3"])), Command::TranslateShader { version: "1.2.3".into() });
+        assert!(!HELP.contains("translate-shader"), "internal");
     }
 
     #[test]
