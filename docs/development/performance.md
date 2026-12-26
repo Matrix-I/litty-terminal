@@ -22,7 +22,7 @@ environment and `SHELL=/usr/bin/true`; the shell exited before sampling.
 | Closed-window idle CPU | **0.0%** | No CPU time over 35 s, 2 runs |
 | PTY DSR roundtrip | Mean 0.008 ms | Median of ten runs of the release build; excludes shell/rendering |
 | 20k-line stress | 6.5M lines/s | Median of 60 runs, in alternation with v0.16.2 (6.5M in the same conditions); see [CLI benchmark limits](#cli-benchmark-limits-d8) |
-| Release binary size | macOS **3,684,368 bytes**; Linux x86_64 5,083,392 in v0.16.2 | Local macOS build and the published Linux one; the release workflow checks that both stay below 10,000,000 bytes |
+| Release binary size | macOS **3,684,368 bytes**; Linux x86_64 5,265,168 | Local macOS build and the published Linux one; the release workflow checks that both stay below 10,000,000 bytes |
 
 README idle RAM/CPU badges use the closed-window packaged-app sample above.
 Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were

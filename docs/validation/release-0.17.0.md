@@ -1,6 +1,6 @@
 # v0.17.0 Release Validation
 
-Status: release preparation.
+Status: released, tagged `v0.17.0` at `2ef8a24`.
 Source: `b95e954` plus v0.17.0 version metadata and documentation.
 
 ## Verification
@@ -91,3 +91,33 @@ in v0.16.2; the shader translator `naga` is now part of the macOS build too.
 - History deletions were tried against real zsh 5.9 and Bash 3.2, not against fish,
   Bash 4 or 5, or a network file system.
 - Open Minor findings: [release record](../plans/0.17.0.md#open-after-review).
+
+## Final CI and published-release verification
+
+[CI run 51965330236](https://github.com/Matrix-I/litty-terminal/actions/runs/51965330236)
+on `main` at `2ef8a24`: Ubuntu and macOS passed.
+
+[Release workflow 51965946181](https://github.com/Matrix-I/litty-terminal/actions/runs/51965946181)
+completed at tag `v0.17.0`: version check, macOS aarch64 (1927 + 1 + 5 + 91 tests
+passed on the runner, 28 ignored), Linux x86_64, Debian and Fedora packages, signing
+and draft creation.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.17.0` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.17.0 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.17.0, its signature is
+  valid, and its executable has the build UUID of `litty-macos-aarch64`, which
+  prints `litty 0.17.0`. The disk image's checksum is valid.
+- CI binaries: macOS 3,651,312 bytes; Linux x86_64 5,265,168 bytes (budget
+  10,000,000).
+
+After publication: the draft's generated notes had been replaced with the
+written release notes; the release is the repository's latest, not a
+prerelease; the manifest, its signature and the app ZIP were downloaded again
+and verify.
+
+Not checked: the update check and `litty +update` from an older installed
+version, and installing the `.dmg`, `.deb` or `.rpm` from the release.
