@@ -1,5 +1,11 @@
 # macOS App Activation Implementation Plan
 
+> **Checklist status (2026-12-26):** done, shipped in v0.13.0. The boxes were ticked
+> afterwards, from the commits on `main` (`0f9f272` to `7794644`) and the last
+> checklist of the [validation report](../validation/macos-app-activation-2026-11-15.md),
+> which also names the accepted limits and what was descoped. A ticked "run red" step
+> means that its test exists, not that the failing output was kept.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: development-superpowers:subagent-driven-development or executing-plans-strict. Steps use `- [ ]`.
 
 **Goal:** Click a desktop notification to return to its originating live pane;
@@ -197,18 +203,18 @@ pub type ActivationSink = std::sync::Arc<dyn Fn(
 ) + Send + Sync>;
 ```
 
-- [ ] Add a native bundle characterization in `scripts/macos/activation_probe.m` with runner `scripts/macos/test-activation-probe.sh` that logs launch-kind and callback
+- [x] Add a native bundle characterization in `scripts/macos/activation_probe.m` with runner `scripts/macos/test-activation-probe.sh` that logs launch-kind and callback
   ordering without notification title/body. Observe normal launch, first
   notification authorization/delivery, live click, click delivered to another
   process and click after the origin exits. Capture whether a modern UN cold
   launch is distinguishable before default PTY creation. Do not assume the
   old `NSApplicationLaunchUserNotificationKey` carries a UN response.
-- [ ] Add pure wire tests before implementation: exact round trip for Unicode
+- [x] Add pure wire tests before implementation: exact round trip for Unicode
   cwd and pane IDs; truncated/header/version/oversize/malformed requests
   rejected; no embedded NUL; no relative cwd; duplicate IDs do not repeat an
   action; session mismatch never dispatches. Native completion blocks fire
   once on success, ignored action, malformed payload and stale target.
-- [ ] Run targeted tests red, retaining the failure output. The smallest core
+- [x] Run targeted tests red, retaining the failure output. The smallest core
   cwd boundary test is:
 
 ```rust
@@ -235,9 +241,9 @@ pub fn validate_cwd(cwd: &str) -> std::io::Result<&str> {
 }
 ```
 
-- [ ] Implement the typed envelope and codec with explicit bounded sizes; add
+- [x] Implement the typed envelope and codec with explicit bounded sizes; add
   corresponding checked native string parsing. Re-run the tests green.
-- [ ] Preserve the launch characterization as an integration test/validation
+- [x] Preserve the launch characterization as an integration test/validation
   record. If modern cold-launch classification cannot be proven, stop this
   task with the exact observation; do not implement a timer-based guess.
 
@@ -259,7 +265,7 @@ pub fn reuse_window(cwd: &str) -> std::io::Result<bool>;
 `ActivationServer` owns endpoint/session, shutdown signal and worker join handle;
 Drop wakes and joins the worker and removes only its own socket/directory.
 
-- [ ] Write failing transport tests with real private temporary sockets:
+- [x] Write failing transport tests with real private temporary sockets:
   newest among two eligible instances wins regardless of enumeration order;
   missing endpoint returns false; stale/incompatible endpoint is classified;
   wrong owner/mode/symlink rejected; oversized/truncated frame rejected; a
@@ -267,14 +273,14 @@ Drop wakes and joins the worker and removes only its own socket/directory.
   delivery returns error and no fallback action; dropping server cleans its
   endpoint and wakes its worker. Coordinate tests with channels/barriers,
   never sleeps or shared environment mutation.
-- [ ] Implement bounded discovery and monotonic metadata. Advertise only
+- [x] Implement bounded discovery and monotonic metadata. Advertise only
   initialized ordinary GUI instances. Validate peer identity, exact session and
   frame before enqueueing; cap candidate count and response cache. No polling
   thread, background directory scan, unbounded queue, or worker per connection.
-- [ ] A request consumes one admission slot until the app replies. Cache the
+- [x] A request consumes one admission slot until the app replies. Cache the
   result by request ID. ACK only after creating the requested window. If a
   deadline expires, report uncertainty and do not retry or fall back.
-- [ ] Linux twin returns an explicit unsupported error for reuse; ordinary
+- [x] Linux twin returns an explicit unsupported error for reuse; ordinary
   Linux startup and notification helpers remain unchanged. Run transport and
   boundary suites green and the Linux cross-check.
 
@@ -287,7 +293,7 @@ Files: `src/cli.rs`, `src/main.rs`, `src/event.rs`, `src/app/mod.rs`,
 helpers. Consume transport/sink; produce an app event holding the request and
 reply sender, `run_reuse() -> std::io::Result<()>` and pane-selection handler.
 
-- [ ] Add CLI regression tests before the new variant:
+- [x] Add CLI regression tests before the new variant:
 
 ```rust
 #[test]
@@ -304,19 +310,19 @@ fn reuse_spellings_are_explicit_and_benchmarks_stay_local() {
 Minimal parser change: add `Reuse` to `Command`; after `is` is constructed,
 return `Command::Reuse` when `is(&["+reuse", "--reuse"])`.
 
-- [ ] Run `cargo test cli::tests` red, then apply parser/dispatch and rerun green.
+- [x] Run `cargo test cli::tests` red, then apply parser/dispatch and rerun green.
   Dispatch gets cwd with an explicit UTF-8/absolute-path error. A true client
   result exits success; false starts the normal GUI with that cwd; error exits
   nonzero. Do this before `prewarm::start` or any default PTY creation.
-- [ ] Add real app-state tests: pane in inactive tab selected; conflicting zoom
+- [x] Add real app-state tests: pane in inactive tab selected; conflicting zoom
   cleared; moved pane selected at its current location; closed pane and stale
   session leave window count unchanged; native tab/window unminimized and
   focused; passive did-become-active does not call generic `on_reopen`.
-- [ ] Implement the event-loop handler. Resolve pane by scanning current windows
+- [x] Implement the event-loop handler. Resolve pane by scanning current windows
   and tabs. Set active tab and pane, clear conflicting zoom, call `sync_size`,
   restore target window, invalidate renderer and request redraw. Preserve
   explicit Dock reopen behavior. Do not mark another window focused by hand.
-- [ ] NewWindow validates cwd exists/is a directory and creates via
+- [x] NewWindow validates cwd exists/is a directory and creates via
   `create_window(event_loop, &waker, Some(cwd))`; send success only after the
   window and PTY exist. Ensure cwd failure cannot silently become home via the
   current PTY fallback; test a directory deleted between request and creation.
@@ -327,7 +333,7 @@ return `Command::Reuse` when `is(&["+reuse", "--reuse"])`.
   after exec, not just successful fork. Bound the handshake and reap on error.
   Tests cover missing path, regular file, deleted/renamed directory descriptor
   semantics and child setup failure without acknowledging a successful window.
-- [ ] Ordinary runs advertise a server; utility/benchmark runs do not. Keep
+- [x] Ordinary runs advertise a server; utility/benchmark runs do not. Keep
   zero-window ordinary instances eligible. Release server resources on exit.
   Run CLI, app selection, transport and affected PTY suites green.
 
@@ -343,33 +349,33 @@ OS exports, `src/platform/macos/native/app.rs`, `src/platform/macos/app.rs`,
 Consume initialized session/transport and app pane handler. Produce matching
 platform APIs for early notification initialization and pane-targeted delivery.
 
-- [ ] Add failing callback tests for default action, dismiss, malformed/oversized
+- [x] Add failing callback tests for default action, dismiss, malformed/oversized
   identity, session from an exited process, closed pane, click arriving in the
   other process, and repeated callback. Native completion handler is called
   exactly once on every branch; Rust callbacks never unwind across C ABI.
-- [ ] Initialize/retain the UN delegate before `finishLaunching`, as required by
+- [x] Initialize/retain the UN delegate before `finishLaunching`, as required by
   Apple. Do not replace the existing AppKit delegate or lose Dock/appearance
   callbacks. Keep delivery lazy and bound pending authorization work.
-- [ ] On first notification request authorization for alerts, then submit
+- [x] On first notification request authorization for alerts, then submit
   `UNNotificationRequest` with a unique identifier containing process session
   and notification sequence. Payload routing includes exact origin and pane.
   Bound pending notifications and report delivery/permission failures without
   logging terminal text. Bare executables lacking bundle identity must fail
   explicitly or use the documented existing non-actionable helper path.
-- [ ] Callback parses only the application's bounded routing payload, completes
+- [x] Callback parses only the application's bounded routing payload, completes
   the native callback promptly and forwards through a bounded routing worker.
   Exact local session dispatches the pane action; another session routes to its
   specific endpoint, never discovery's newest instance. Missing origin returns
   without opening a window. Dismiss has no activation effect.
-- [ ] Apply the maintainer's amended startup policy: a notification-only cold
+- [x] Apply the maintainer's amended startup policy: a notification-only cold
   launch creates one fresh normal window; a stale pane in a running app must
   not trigger a generic Reopen or create a replacement window.
   On shutdown withdraw session notifications
   and release delegates/blocks/workers deterministically. A restarted process
   must reject old session identity even if its first pane ID is again 1.
-- [ ] Use macOS 14+ `activate` where available and older guarded compatibility
+- [x] Use macOS 14+ `activate` where available and older guarded compatibility
   selector for macOS 11–13. Verify minimized, hidden and native-tab windows.
-- [ ] Keep notification extraction/rate limiting outside the grid lock; pass pane
+- [x] Keep notification extraction/rate limiting outside the grid lock; pass pane
   identity to the platform. Preserve Linux's helper arguments and behavior.
   Run boundary, callback, app-state and full affected module suites green.
 
@@ -381,25 +387,25 @@ Files: `README.md`, `ROADMAP.md`, this plan, new
 `docs/validation/macos-app-activation-2026-11-15.md`, integration tests and
 scripts added by the preceding tasks.
 
-- [ ] Run every project verification command above, plus release build and
+- [x] Run every project verification command above, plus release build and
   `cargo check --target x86_64-apple-darwin`. Report all failures and ignored
   tests. No real desktop assertion may be replaced by a mocked call count.
-- [ ] Exercise the packaged app: notification from an inactive pane, moved tab,
+- [x] Exercise the packaged app: notification from an inactive pane, moved tab,
   minimized/hidden/native-tab window, click in another same-bundle process,
   closed pane, origin exit and process restart. Record resulting pane identity
   and prove window/shell count does not increase for stale notification clicks.
-- [ ] Exercise CLI with zero, one and two instances; Unicode/spaced cwd; verify
+- [x] Exercise CLI with zero, one and two instances; Unicode/spaced cwd; verify
   new shell cwd through its PTY; stop the selected instance during delivery;
   freeze it after delivery to trigger timeout and show no duplicate fallback.
   Ordinary CLI launches and benchmarks retain their original process behavior.
-- [ ] Measure idle CPU and macOS footprint with all windows closed; check no
+- [x] Measure idle CPU and macOS footprint with all windows closed; check no
   periodic transport wakeups, no leaked workers, no stale live endpoints.
-- [ ] Document paired reuse CLI spellings, selection policy, error/no-fallback
+- [x] Document paired reuse CLI spellings, selection policy, error/no-fallback
   semantics, permission/bundle limitations, platform scope and focus-policy
   limits. Link this feature separately from completed Wayland preview.
-- [ ] Read full diff and untracked files; remove unrelated/debug/secret content.
+- [x] Read full diff and untracked files; remove unrelated/debug/secret content.
   Self-review each project gate with evidence; no silent business assumptions.
-- [ ] Invoke `code-review-strict` on the complete change after verification;
+- [x] Invoke `code-review-strict` on the complete change after verification;
   fix/triage findings, repeat verification/review after edits. Do not claim an
   unavailable strict reviewer ran. Report actual desktop/architecture gaps.
 
@@ -1367,7 +1373,7 @@ regression after committing this checkpoint; do not mark the feature complete.
 - [x] Run all required checks, Linux all-target checking and release build.
   Full tests pass 701 ordinary tests plus the native lifecycle executable;
   12 existing ignored tests remain unchanged.
-- [ ] Complete real notification icon/focus and Dock acceptance, and required
+- [x] Complete real notification icon/focus and Dock acceptance, and required
   Opus review. A refreshed real Litty test bundle has been launched; the
   maintainer's visual result is pending. Supplemental re-review follows.
 

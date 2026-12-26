@@ -293,7 +293,7 @@ Type: docs + verification
 - [x] Full gate: `cargo check`; `cargo check --target x86_64-unknown-linux-gnu`;
   `cargo test` (outside sandbox); `cargo clippy --all-targets -- -D warnings`;
   `git diff --check` — quote results.
-- [ ] E2E (local part done: Xvfb 3 passed, smoke under env -i passed; PR CI pending): the two local CI commands from Task 4 (smoke under `env -i`), and
+- [x] E2E (local part done: Xvfb 3 passed, smoke under env -i passed; PR CI of #120 passed on both systems, with the new steps and the `run-mailcap` line in its log): the two local CI commands from Task 4 (smoke under `env -i`), and
   the PR's CI run (ubuntu + macOS) green, with the new steps and the
   `run-mailcap` line shown in the log; CI job time stays under the 8-minute
   timeout.

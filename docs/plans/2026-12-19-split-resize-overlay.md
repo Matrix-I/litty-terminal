@@ -932,7 +932,7 @@ fn sync_visible_size(s: &mut State, label: bool) {
   10. With `macos-native-tabs` enabled, open a second native tab so the tab bar appears. The first window's panes show their new (shorter) size once, then hide. (Intended non-drag resize; Scope Map.)
   11. Linux startup is not E2E-checked. Report this as a verification gap.
 - [x] **Final gate** per `/Users/dev/.claude/CLAUDE.md` "Before reporting done": read the full diff, run self-review, then `code-review-strict` for the whole branch. Update this plan's `- [x]` progress.
-- [ ] **Ready to commit:** `docs/guide/shortcuts.md docs/guide/keybinding-actions.md docs/guide/features.md docs/plans/2026-11-23-full-test-plan.md docs/plans/2026-12-19-split-resize-overlay.md` — `docs(guide): document the one-cell split step and size overlay`
+- [x] **Ready to commit:** `docs/guide/shortcuts.md docs/guide/keybinding-actions.md docs/guide/features.md docs/plans/2026-11-23-full-test-plan.md docs/plans/2026-12-19-split-resize-overlay.md` — `docs(guide): document the one-cell split step and size overlay` _(committed in #198)_
 
 QA 1 at cd4a9d3a77abde73859733a2dfbbb989c6962273: E2E run by the user on the release build (macOS, 2026-12-19): "tested, very good" — PASS against the checklist (one-cell step, labels on both panes, 750 ms hide, window drag, no label on equalize / new window / font zoom). Not run by a `qa` agent: the checks need keyboard input and a real display. Verification gap: Linux startup not E2E-checked; `cargo check --target x86_64-unknown-linux-gnu` passes only with the rustup toolchain (Homebrew cargo lacks the Linux std).
 

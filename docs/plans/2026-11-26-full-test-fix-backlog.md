@@ -742,8 +742,8 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   #122 (f800a72): the cancel now shows a one-time
   notice, and `paste-confirm = false` pastes without asking; e2e 2026-12-02
   on X11/Xvfb (see the issue note).
-- [ ] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
-  Parked until a user reports it (user decision 2026-12-03).
+- [x] `test-package-rpm.sh` not run yet (no rpmbuild on the Linux host).
+  Done: the release workflow runs it in its Fedora job, which passed for v0.16.2.
 - [x] **Follow-up** (S4, L) — macOS pass for `fix/paste-confirm-fallback`:
   compile, clippy, and check that `paste-confirm = false` skips the NSAlert
   (macOS not built on the Linux host).
@@ -1119,7 +1119,9 @@ reopen on a real user report: ISSUE-014, host heap corruption in
   checks the Telex commit only).
   Done 2026-12-22 with unit and offscreen drawing tests, not an e2e: they
   cover the decision and the pixels, not the candidate window on screen.
-- [ ] **Follow-up** (S4, L) — `render::renderer::tests::rounded_corners_fade_a_premultiplied_frame` fails inside the Linux test container (lavapipe) on origin/main too, while it passes on the host; `scripts/linux/run.sh` stops there, so the Wayland smokes do not run in the container. Found 2026-12-04 on fix/linux-bar-followups.
+- [x] **Follow-up** (S4, L) — `render::renderer::tests::rounded_corners_fade_a_premultiplied_frame` fails inside the Linux test container (lavapipe) on origin/main too, while it passes on the host; `scripts/linux/run.sh` stops there, so the Wayland smokes do not run in the container. Found 2026-12-04 on fix/linux-bar-followups.
+  Fixed 2026-12-24 in #317 (`e478f7c`, RV-76): the tests drew with atlases that were
+  never written. They passed on arm64 Linux; x86-64 was not run.
 
 ## 8. Performance — `perf/<topic>`
 

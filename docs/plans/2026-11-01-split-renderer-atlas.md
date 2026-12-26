@@ -1,5 +1,13 @@
 # Split `renderer.rs` and `atlas.rs` — Implementation Plan (Phase 3)
 
+> **Checklist status (2026-12-26):** done, shipped in v0.7.1. The boxes were ticked
+> afterwards, from the commit of each task on `main` and the
+> [v0.7.1 record](./0.7.1.md#structural-refactor-4-phases-zero-behavior-change-shipped-in-v071).
+> A ticked run step ("Verify", "baseline") means that its task landed, not that the
+> output of that run was kept. Steps without a full record stay open and say so.
+> Boxes inside quoted `ROADMAP.md` text belong to that text; all three follow-ups are
+> closed in [v0.8.0](./0.8.0.md#structural-refactor-follow-ups).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Break the 2270-line `src/renderer.rs` (a 505-line `render_panes`, five overlay builders that take `&mut Renderer`) and the 2904-line `src/atlas.rs` (glyph cache, ligature shaper, ~770 lines of procedural sprites, CoreText FFI with duplicated declarations, font discovery, tests) into `src/renderer/` and `src/atlas/` module directories, with zero behavior, timing or allocation change.
@@ -166,7 +174,7 @@ Expected callers after Phase 1 (paths may differ slightly):
 
 **Files:** none modified in the repo; artifacts go to `$TMPDIR/phase3/`.
 
-- [ ] **Step 1: Clean tree on up-to-date `main`, Phase 1 merged**
+- [x] **Step 1: Clean tree on up-to-date `main`, Phase 1 merged**
 
 ```bash
 git status --short
@@ -176,14 +184,14 @@ git log --oneline -20 | grep -c 'refactor(app)'
 
 Expected: no `git status` output; the count is ≥ 1 (Phase 1 commits present). Pause other edits to `src/renderer.rs` / `src/atlas.rs` until Task 18 lands.
 
-- [ ] **Step 2: Create the branch**
+- [x] **Step 2: Create the branch**
 
 ```bash
 git switch -c refactor/split-renderer-atlas
 mkdir -p "$TMPDIR/phase3/shots"
 ```
 
-- [ ] **Step 3: Record test and lint baseline**
+- [x] **Step 3: Record test and lint baseline**
 
 ```bash
 cargo test 2>&1 | grep -E '^test result' > "$TMPDIR/phase3/baseline-tests.txt"
@@ -195,7 +203,7 @@ wc -l src/renderer.rs src/atlas.rs
 
 Expected: every `test result` line has `0 failed`; note the passed total as `M`. Both clippy runs clean. 2270 and 2904 lines. If any baseline is red, stop and fix it in a separate commit first.
 
-- [ ] **Step 4: Write the helper scripts**
+- [x] **Step 4: Write the helper scripts**
 
 Write `span.sh` and `cut.sh` from "How to Move an Item" into `$TMPDIR/phase3/` and `chmod +x "$TMPDIR"/phase3/*.sh`. Then write `$TMPDIR/phase3/compare_scroll.py`:
 
@@ -232,7 +240,7 @@ for sc in before:
 sys.exit(0 if ok else 1)
 ```
 
-- [ ] **Step 5: Performance baseline**
+- [x] **Step 5: Performance baseline**
 
 What each entry point measures (verified in the code):
 - `+bench-scroll-fps` (`src/frame_metrics.rs`, driven from `App::about_to_wait`): real swapchain submissions of the full `render_panes` path while scrolling 5,000 lines by 2 px / 12 px per tick; JSON lines with `submission_fps`, `interval_p95_ms`, `render_p95_ms`, `acquire_p95_ms`, `valid`. FIFO-paced, so it catches only regressions large enough to miss vsync — the primary guard for the hot path is the "moved, not changed" diff review.
@@ -254,7 +262,7 @@ LITTY_SCROLL_TEST_IMAGE="$TMPDIR/phase3/gpu-before.png" cargo test precise_scrol
 
 Expected: each scroll file has 3 `"valid":true` lines (one per scenario, 9 total); stress prints throughput ≥ 20,000 lines/s; RAM JSON has `"passed":true`; three `[8]` blocks; the GPU pixel test passes and writes `gpu-before.png`.
 
-- [ ] **Step 6: Visual baseline scene**
+- [ ] **Step 6: Visual baseline scene** _(2026-12-26: no record that this ran; left open)_
 
 Make a deterministic home for screenshots (fixed config, empty shell rc, seeded history). Fonts are found through `$HOME`, so link the real font directory:
 
@@ -338,14 +346,14 @@ Comparison: open `before-NN` and `after-NN` side by side (Quick Look / an image 
 
 **Interfaces:** none change; `mod atlas;` in `src/main.rs` resolves to the directory automatically.
 
-- [ ] **Step 1: Move the file with history**
+- [x] **Step 1: Move the file with history**
 
 ```bash
 mkdir -p src/atlas
 git mv src/atlas.rs src/atlas/mod.rs
 ```
 
-- [ ] **Step 2: Move the test module (the last item in the file) to `tests.rs`**
+- [x] **Step 2: Move the test module (the last item in the file) to `tests.rs`**
 
 ```bash
 f=src/atlas/mod.rs
@@ -359,7 +367,7 @@ printf '#[cfg(test)]\nmod tests;\n' >> "$f"
 
 `src/atlas/tests.rs` starts with `use super::*;` and needs nothing else at this point (it is still a child of `atlas`, so private fields such as `atlas.n_slots`, `atlas.map`, `atlas.shaper` and private fns such as `alloc_slot` stay reachable).
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`.
+- [x] **Step 3: Verify** — six commands; test total == `M`.
 
 ```bash
 cargo test atlas::tests 2>&1 | grep -E '^test result'
@@ -367,7 +375,7 @@ cargo test atlas::tests 2>&1 | grep -E '^test result'
 
 Expected: same number of `atlas::tests::` tests as before the move (11 on macOS, 7 elsewhere).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/tests.rs
@@ -385,7 +393,7 @@ git commit -m "refactor(atlas): turn atlas into a module directory"
 **Interfaces:**
 - Produces (`pub(super)`, signatures unchanged): `fn is_builtin_sprite(cp: u32) -> bool`, `fn draw_builtin_sprite(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool`, `fn draw_nerd_icon_fallback(buf: &mut [u8], cw: u32, ch: u32, cp: u32) -> bool`. Everything else in the file stays private.
 
-- [ ] **Step 1: Cut the whole sprite section (one contiguous block)**
+- [x] **Step 1: Cut the whole sprite section (one contiguous block)**
 
 It runs from the `// ====` banner above `// Built-in Procedural Sprite Renderer` (≈1185) to the blank line before the `// ====` banner above `// macOS CoreText` (≈1953), and contains, in order: `is_builtin_sprite`, `draw_builtin_sprite`, `rasterize_supersampled`, `dist_to_segment`, `draw_powerline`, `fill_rect`, `draw_block_element`, `draw_braille`, `draw_box_drawing`, `draw_nerd_icon_fallback`.
 
@@ -403,13 +411,13 @@ printf '%s\n' '//! Procedural glyphs drawn to exact cell size with 4×4 supersam
 
 Delete the three banner lines (`// ===`, `// Built-in ...`, `// ===`) now at the top of the moved code in `sprites.rs`.
 
-- [ ] **Step 2: Wire it up**
+- [x] **Step 2: Wire it up**
 
 In `src/atlas/mod.rs`, below the `use` block: `mod sprites;` and `use sprites::{draw_builtin_sprite, draw_nerd_icon_fallback, is_builtin_sprite};`. Add `pub(super)` to those three functions in `sprites.rs`. In `src/atlas/tests.rs` add `use super::sprites::draw_builtin_sprite;` below `use super::*;` — explicit, because Task 5 removes the `mod.rs` import the glob would otherwise pick up (an explicit import next to a glob is not a warning: `redundant_imports` is allow-by-default).
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`.
+- [x] **Step 3: Verify** — six commands; test total == `M`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/sprites.rs src/atlas/tests.rs
@@ -428,7 +436,7 @@ git commit -m "refactor(atlas): move procedural sprites into submodule"
 - Produces: `pub fn load_font(families: &[String]) -> Arc<FontSet>` (re-exported as `crate::atlas::load_font`), `pub(super) static FONT_CACHE`, `pub(super) fn shaper_mmap_for(path: &str, index: u32) -> Option<(Arc<memmap2::Mmap>, u32)>`, `pub(super) fn parse_font(path: &str, collection_index: u32, substitutions: bool) -> Option<fontdue::Font>`. Private: `find_first_symbol_font`, `try_parse_font`, `try_parse_font_index`, `discover_nerd_fonts`.
 - `FontSet` **stays in `mod.rs`**: `tests.rs` constructs it with its private fields (`shaper_mmap`, `shaper_index`), which only `atlas` and its descendants can see; `fonts.rs`, also a child, can construct it too.
 
-- [ ] **Step 1: Cut the font discovery section**
+- [x] **Step 1: Cut the font discovery section**
 
 From the `// ====` banner above `// Font Discovery (Primary + Nerd Font / Symbol Fallbacks)` (≈2498) to the line before `#[cfg(test)]` at the end of the file:
 
@@ -445,7 +453,7 @@ printf '%s\n' '//! Primary font resolution (`font-family`, `LITTY_FONT`, platfor
 
 Delete the moved banner lines. The two `#[cfg(target_os = ...)] primary_candidates.extend(...)` statements inside `load_font` move verbatim — they already have both platform arms.
 
-- [ ] **Step 2: Wire it up**
+- [x] **Step 2: Wire it up**
 
 In `src/atlas/mod.rs`:
 
@@ -457,9 +465,9 @@ use fonts::FONT_CACHE;
 
 Apply the visibilities above. `set_font_tweaks` and `set_font_features` (still in `mod.rs`) use `FONT_CACHE`; `rasterize_color` (non-macOS, still in `mod.rs`) uses `fonts::shaper_mmap_for` — add `use fonts::shaper_mmap_for;` gated exactly like its caller: `#[cfg(not(target_os = "macos"))]`. In `src/atlas/tests.rs` add `use super::fonts::{parse_font, shaper_mmap_for};`.
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`. The external caller grep still shows `atlas::load_font` resolving (it compiles).
+- [x] **Step 3: Verify** — six commands; test total == `M`. The external caller grep still shows `atlas::load_font` resolving (it compiles).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/fonts.rs src/atlas/tests.rs
@@ -479,7 +487,7 @@ git commit -m "refactor(atlas): move font discovery into submodule"
 - `GLYPH_PIECE` and `SHAPED_BLANK` stay in `mod.rs` with the other slot-key constants; `shaper.rs` uses `super::{FontSet, GLYPH_PIECE, SHAPED_BLANK}`.
 - Field visibility is required by `Atlas::rasterize_piece` / `Atlas::shape_row` (`self.shaper.pieces`) and by `tests.rs` (`atlas.shaper.piece_ids`, `on.pieces`, `GlyphPiece { gid, span, origin, bold, italic }`).
 
-- [ ] **Step 1: Cut the block**
+- [x] **Step 1: Cut the block**
 
 From `/// A glyph by index, drawn across` (≈111) to the blank line before `pub struct Atlas {` (≈244): `GlyphPiece`, `Shaper`, `impl Shaper`, `FONT_FEATURES`, `parse_font_feature`, `set_font_features`.
 
@@ -495,7 +503,7 @@ printf '%s\n' '//! Ligature and `font-feature` shaping with rustybuzz: runs of p
 "$TMPDIR/phase3/cut.sh" "$f" "$a" "$b" src/atlas/shaper.rs
 ```
 
-- [ ] **Step 2: Wire it up**
+- [x] **Step 2: Wire it up**
 
 In `src/atlas/mod.rs`:
 
@@ -507,9 +515,9 @@ use shaper::{Shaper, FONT_FEATURES};
 
 Apply the visibilities above. In `src/atlas/tests.rs` add `use super::shaper::{GlyphPiece, Shaper};`.
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`. `LITTY_LIGATURE_FONT=<path to a ligature .ttf> cargo test ligatures_shape_into_glyph_pieces` passes if such a font is available (the test returns early otherwise).
+- [x] **Step 3: Verify** — six commands; test total == `M`. `LITTY_LIGATURE_FONT=<path to a ligature .ttf> cargo test ligatures_shape_into_glyph_pieces` passes if such a font is available (the test returns early otherwise).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/shaper.rs src/atlas/tests.rs
@@ -528,7 +536,7 @@ git commit -m "refactor(atlas): move ligature shaper into submodule"
 - Produces a second `impl Atlas` block. Methods called from `mod.rs` become `pub(super)`: `fn rasterize(&mut self, key: u32) -> bool`, `fn rasterize_wide(&self, base_key: u32, wide_r8: &mut [u8], wide_rgba: &mut [u8]) -> bool`, `fn upload(&self, queue: &wgpu::Queue, slot: u16)`, `fn upload_color(&self, queue: &wgpu::Queue, slot: u16)`. Private: `rasterize_piece`, `rasterize_cluster_into`, `apply_style`, `rasterize_into`, free fns `rasterize_with_font`, `stem_boost`.
 - Consumes from `super`: `THICKEN`, `WIDE_LEFT`, `WIDE_RIGHT`, `STYLE_BOLD`, `STYLE_ITALIC`, `CODEPOINT_MASK`, `CLUSTER_KEY`, `GLYPH_PIECE`, `SHAPED_BLANK`, `GlyphStyle`, `is_emoji`, `is_emoji_text`, `rasterize_color`, `rasterize_text_cluster`, `macos_coretext_rasterize`, and `super::sprites::{draw_builtin_sprite, draw_nerd_icon_fallback}`.
 
-- [ ] **Step 1: Cut the raster methods out of `impl Atlas`**
+- [x] **Step 1: Cut the raster methods out of `impl Atlas`**
 
 From `    /// Rasterize a glyph piece (see [`GLYPH_PIECE`]) into `buf`.` (≈802) through the last method `upload` — i.e. up to the line before the `}` that closes `impl Atlas` (≈1118). The closing `}` stays in `mod.rs`.
 
@@ -548,7 +556,7 @@ printf '}\n\n' >> src/atlas/raster.rs
 
 (`use super::*;` is a temporary convenience; Step 3 replaces it with explicit imports.)
 
-- [ ] **Step 2: Cut `rasterize_with_font` and `stem_boost`**
+- [x] **Step 2: Cut `rasterize_with_font` and `stem_boost`**
 
 ```bash
 set -- $("$TMPDIR/phase3/span.sh" src/atlas/mod.rs '^fn rasterize_with_font')
@@ -559,7 +567,7 @@ set -- $("$TMPDIR/phase3/span.sh" src/atlas/mod.rs '^fn stem_boost')
 
 (`span.sh` includes `#[allow(clippy::too_many_arguments)]` and `#[inline]` above them.)
 
-- [ ] **Step 3: Wire it up**
+- [x] **Step 3: Wire it up**
 
 Add `mod raster;` in `src/atlas/mod.rs`; add `pub(super)` to the four methods listed above. Replace `use super::*;` in `raster.rs` with explicit imports of what the compiler reports as needed, e.g.:
 
@@ -575,7 +583,7 @@ use super::{
 
 Remove from `mod.rs` the `use sprites::{draw_builtin_sprite, draw_nerd_icon_fallback}` that clippy now reports unused (keep `is_builtin_sprite`, used by `glyph_slots`); `tests.rs` already imports `draw_builtin_sprite` explicitly (Task 2).
 
-- [ ] **Step 4: Verify** — six commands; test total == `M`.
+- [x] **Step 4: Verify** — six commands; test total == `M`.
 
 ```bash
 wc -l src/atlas/*.rs
@@ -583,7 +591,7 @@ wc -l src/atlas/*.rs
 
 Expected: `mod.rs` ≈ 1060 (it still holds the platform rasterizers until Task 6), `raster.rs` ≈ 390.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/raster.rs
@@ -621,7 +629,7 @@ The non-macOS path uses **no fontconfig and no FreeType**: family lookup is the 
 - `fn rasterize_color(buf: &mut [u8], w: u32, h: u32, px: f32, text: &str) -> bool`
 - `fn rasterize_text_cluster(buf: &mut [u8], w: u32, h: u32, baseline: i32, px: f32, text: &str) -> bool`
 
-- [ ] **Step 1: Create both files with headers, then move items one by one**
+- [x] **Step 1: Create both files with headers, then move items one by one**
 
 `src/atlas/coretext.rs`:
 
@@ -670,7 +678,7 @@ Cut each (doc lines + cfg line + body) into the file from the table, re-running 
 
 Then delete the now-redundant `#[cfg(...)]` line on every item inside `coretext.rs` and `linux.rs` — the module declaration carries the gate. Keep `#[cfg_attr]` on `blit_fit` in `mod.rs` as is.
 
-- [ ] **Step 2: Declare the modules with one alias**
+- [x] **Step 2: Declare the modules with one alias**
 
 In `src/atlas/mod.rs`:
 
@@ -702,7 +710,7 @@ use super::coretext::{rasterize_color, rasterize_text_cluster};
 
 (`macos_coretext_rasterize` reaches the tests through the `pub(crate) use` above and `use super::*`.)
 
-- [ ] **Step 3: Check that both targets see the same API**
+- [x] **Step 3: Check that both targets see the same API**
 
 ```bash
 grep -nE '^pub(\(crate\)|\(super\)) fn' src/atlas/coretext.rs src/atlas/linux.rs
@@ -710,7 +718,7 @@ grep -nE '^pub(\(crate\)|\(super\)) fn' src/atlas/coretext.rs src/atlas/linux.rs
 
 Expected: `macos_coretext_rasterize`, `rasterize_color`, `rasterize_text_cluster` in both files with identical parameter types.
 
-- [ ] **Step 4: Verify** — six commands (the Linux clippy compiles `linux.rs` and the non-macOS tests); test total == `M`. Then:
+- [x] **Step 4: Verify** — six commands (the Linux clippy compiles `linux.rs` and the non-macOS tests); test total == `M`. Then:
 
 ```bash
 cargo test --release benchmark_before_vs_after -- --nocapture --test-threads=1 2>&1 | grep -A2 '^\[8\]'
@@ -718,7 +726,7 @@ cargo test --release benchmark_before_vs_after -- --nocapture --test-threads=1 2
 
 Expected: section [8] still runs (proves the `crate::atlas::macos_coretext_rasterize` path resolves).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/atlas/mod.rs src/atlas/coretext.rs src/atlas/linux.rs src/atlas/raster.rs src/atlas/tests.rs
@@ -740,7 +748,7 @@ awk '/#\[link\(name = "/{fw=$0; sub(/.*name = "/,"",fw); sub(/".*/,"",fw); inb=1
 
 **Interfaces:** none change (all items are private to `coretext.rs`).
 
-- [ ] **Step 1: Hoist the types to module level**
+- [x] **Step 1: Hoist the types to module level**
 
 Directly below the `use` lines of `coretext.rs`:
 
@@ -779,17 +787,17 @@ struct CGRect {
 
 Delete both fn-local copies, and the fn-local `use std::ffi::c_void;` / `use std::ptr;` lines in `cached_ct_base_font`, `macos_coretext_rasterize` and `coretext_line`.
 
-- [ ] **Step 2: Hoist the extern blocks**
+- [x] **Step 2: Hoist the extern blocks**
 
 Create one module-level block per framework holding the union of the declarations, each copied verbatim from its first occurrence (`#[link(name = "CoreFoundation", kind = "framework")] unsafe extern "C" { ... }`, then `CoreGraphics`, then `CoreText`), including the `static` items (`kCFTypeDictionaryKeyCallBacks`, `kCFTypeDictionaryValueCallBacks`, `kCFBooleanTrue`, `kCTFontAttributeName`, `kCTForegroundColorFromContextAttributeName`). Delete the fn-local extern blocks. Keep the fn-local constants `PREMULTIPLIED_LAST` and `GLYPH_PATH_BOUNDS` in `coretext_line` and the fn-local `static BASE_FONT_CACHE` in `cached_ct_base_font` where they are.
 
 Before deleting a duplicate, compare its parameter and return types with the kept one; if any differ, stop and keep both (rustc's `clashing_extern_declarations` lint would also flag a mismatch as a warning, which `-D warnings` turns into an error).
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`. Re-run the counting command from above.
+- [x] **Step 3: Verify** — six commands; test total == `M`. Re-run the counting command from above.
 
 Expected: every name appears exactly once. macOS-only tests `color_emoji_rasterizes_in_color`, `text_clusters_render_through_coretext`, `macos_coretext_fallback_renders_missing_menlo_glyphs` pass.
 
-- [ ] **Step 4: Atlas gate** (atlas is complete; run the after-measurements once here)
+- [ ] **Step 4: Atlas gate** (atlas is complete; run the after-measurements once here) _(2026-12-26: v0.7.1 records the CoreText benchmark and the visual checklist as not measured; left open)_
 
 ```bash
 cargo build --profile fast-release
@@ -799,7 +807,7 @@ LITTY_SCROLL_TEST_IMAGE="$TMPDIR/phase3/gpu-atlas.png" cargo test precise_scroll
 
 Expected: the median "Sau" time of [8] is within ±3% of `coretext-before.txt` (if not, re-run both with nothing else running). Repeat visual checklist items 1, 2, 9, 10, 11 as `after7-NN-*.png` and compare.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/atlas/coretext.rs
@@ -816,7 +824,7 @@ git commit -m "refactor(atlas): declare coretext ffi types and functions once"
 
 **Interfaces:** none change.
 
-- [ ] **Step 1: Move the file and the tests**
+- [x] **Step 1: Move the file and the tests**
 
 ```bash
 mkdir -p src/renderer
@@ -829,7 +837,7 @@ head -n "$((start-1))" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 printf '#[cfg(test)]\nmod tests;\n' >> "$f"
 ```
 
-- [ ] **Step 2: Fix the shader include paths** (they resolve relative to the source file)
+- [x] **Step 2: Fix the shader include paths** (they resolve relative to the source file)
 
 In `src/renderer/mod.rs`: `wgpu::include_wgsl!("shader.wgsl")` → `wgpu::include_wgsl!("../shader.wgsl")`.
 In `src/renderer/tests.rs`: `include_str!("shader.wgsl")` → `include_str!("../shader.wgsl")`.
@@ -840,7 +848,7 @@ grep -n 'shader.wgsl' src/renderer/*.rs
 
 Expected: both lines show `../shader.wgsl`.
 
-- [ ] **Step 3: Verify** — six commands; test total == `M`. Then:
+- [x] **Step 3: Verify** — six commands; test total == `M`. Then:
 
 ```bash
 LITTY_SCROLL_TEST_IMAGE="$TMPDIR/phase3/gpu-t8.png" cargo test precise_scroll_gpu_pixels -- --ignored --nocapture
@@ -849,7 +857,7 @@ cmp "$TMPDIR/phase3/gpu-before.png" "$TMPDIR/phase3/gpu-t8.png" && echo identica
 
 Expected: test passes, `identical`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/tests.rs
@@ -873,7 +881,7 @@ Deviation from the outline: keeping device / pipeline / bind-group creation in `
 - `fn create_cells_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline)` (moved; used by `shared_pipeline` and `tests.rs`)
 - `fn make_bind_group(device, bgl, uniform_buf, atlas, sampler, viewport_buf) -> wgpu::BindGroup`, `fn make_instance_buf(device, cells) -> wgpu::Buffer`, `fn make_viewport_buffer(device, panes) -> wgpu::Buffer` (moved, signatures unchanged)
 
-- [ ] **Step 1: Move the items**
+- [x] **Step 1: Move the items**
 
 Header:
 
@@ -892,7 +900,7 @@ Move, re-locating each with `span.sh` / `grep`: `make_viewport_buffer` (≈123),
 
 `create_cells_pipeline` contains `wgpu::include_wgsl!("../shader.wgsl")`; `gpu.rs` is in the same directory as `mod.rs`, so the path stays `../shader.wgsl`.
 
-- [ ] **Step 2: Add the two wrappers**
+- [x] **Step 2: Add the two wrappers**
 
 Cut the bodies of the two blocks in `Renderer::new` verbatim into:
 
@@ -926,11 +934,11 @@ let (adapter, device, queue) = gpu::shared_device(&surface);
 let (bgl, pipeline) = gpu::shared_pipeline(&device, format);
 ```
 
-- [ ] **Step 3: Wire it up**
+- [x] **Step 3: Wire it up**
 
 `mod.rs`: `mod gpu;` and `use gpu::{make_bind_group, make_instance_buf, make_viewport_buffer};`. `tests.rs`: add `use super::gpu::create_cells_pipeline;` (the test body's inner `use super::*;` no longer brings it).
 
-- [ ] **Step 4: Verify** — six commands; test total == `M`; GPU pixel image identical:
+- [x] **Step 4: Verify** — six commands; test total == `M`; GPU pixel image identical:
 
 ```bash
 LITTY_SCROLL_TEST_IMAGE="$TMPDIR/phase3/gpu-t9.png" cargo test precise_scroll_gpu_pixels -- --ignored --nocapture
@@ -938,7 +946,7 @@ cmp "$TMPDIR/phase3/gpu-before.png" "$TMPDIR/phase3/gpu-t9.png" && echo identica
 cargo run --release   # open two windows (Cmd+N / Ctrl+Shift+N): both render (shared device and pipeline reused)
 ```
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/gpu.rs src/renderer/tests.rs
@@ -1018,7 +1026,7 @@ mod tests {
 
 - Produces in `src/renderer/ui/tab_bar.rs`: `pub(in crate::renderer) fn build(cells: &mut Cells, titles: &[String], active_idx: usize)` and private `fn tab_label(title: &str) -> &str`.
 
-- [ ] **Step 1: Switch `render_panes` from `lo` / `hi` to `DirtyRows`** (mechanical, same values)
+- [x] **Step 1: Switch `render_panes` from `lo` / `hi` to `DirtyRows`** (mechanical, same values)
 
 In `render_panes` (`src/renderer/mod.rs`), with `use ui::DirtyRows;`:
 - `let (mut lo, mut hi) = (usize::MAX, 0);` → `let mut dirty = DirtyRows::NONE;`
@@ -1036,7 +1044,7 @@ grep -nE '\b(lo|hi)\b' src/renderer/mod.rs | grep -v 'dirty\.'
 
 Expected: only the builder bodies' own `lo` / `hi` parameters remain.
 
-- [ ] **Step 2: Move the tab bar**
+- [x] **Step 2: Move the tab bar**
 
 Move `build_tab_bar_row` (method, `span.sh ... '^    fn build_tab_bar_row' '    '`) and `tab_label` (top-level) into `src/renderer/ui/tab_bar.rs`:
 
@@ -1058,7 +1066,7 @@ Expected: no `self` left. The `#[cfg(target_os = "macos")] let mod_ch = '⌘';` 
 
 Move `test_tab_label_strips_user_host_prefix` from `src/renderer/tests.rs` into `#[cfg(test)] mod tests { use super::tab_label; ... }` at the end of `tab_bar.rs`, and drop `use super::tab_label;` from `src/renderer/tests.rs`.
 
-- [ ] **Step 3: Call it**
+- [x] **Step 3: Call it**
 
 In `src/renderer/mod.rs` add `mod ui;` and replace both `self.build_tab_bar_row(cols, titles, active_idx);` calls (normal path and eviction loop) with:
 
@@ -1066,9 +1074,9 @@ In `src/renderer/mod.rs` add `mod ui;` and replace both `self.build_tab_bar_row(
 ui::tab_bar::build(&mut self.cells(cols), titles, active_idx);
 ```
 
-- [ ] **Step 4: Verify** — six commands; test total == `M + 1` (new `dirty_rows_mark_widens_range`). Quick look: `cargo run --release`, open 3 tabs (checklist item 3).
+- [x] **Step 4: Verify** — six commands; test total == `M + 1` (new `dirty_rows_mark_widens_range`). Quick look: `cargo run --release`, open 3 tabs (checklist item 3).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/tests.rs src/renderer/ui/mod.rs src/renderer/ui/tab_bar.rs
@@ -1087,7 +1095,7 @@ git commit -m "refactor(render): add ui cell context and move tab bar into it"
 - `pub(in crate::renderer) fn geometry(cols: usize, top_rows: usize, total_rows: usize) -> Option<(usize, usize, usize)>` (was `Renderer::search_box_geometry`, already `self`-free)
 - `pub(in crate::renderer) fn build(cells: &mut Cells, top_rows: usize, total_rows: usize, search: &SearchBar, dirty: &mut DirtyRows)`
 
-- [ ] **Step 1: Write the failing test first** (characterizes the existing geometry)
+- [x] **Step 1: Write the failing test first** (characterizes the existing geometry)
 
 Create `src/renderer/ui/search_box.rs` with the header and test only, and add `pub(super) mod search_box;` to `ui/mod.rs`:
 
@@ -1110,7 +1118,7 @@ mod tests {
 Run: `cargo test geometry_needs_room_for_the_box`
 Expected: compile error `cannot find function geometry`.
 
-- [ ] **Step 2: Move the code**
+- [x] **Step 2: Move the code**
 
 Move `search_box_geometry` (≈1547) and `build_search_box` (≈1622) above the test module. Rename them `geometry` and `build`; dedent; in `build`: new signature as above, first lines
 
@@ -1149,7 +1157,7 @@ use crate::search::SearchBar;
 
 The `format!` / `to_string()` / `Vec<char>` in `build` stay (pre-existing, Task 19 records them).
 
-- [ ] **Step 3: Call it** — in `render_panes`:
+- [x] **Step 3: Call it** — in `render_panes`:
 
 ```rust
 if search.is_open {
@@ -1157,9 +1165,9 @@ if search.is_open {
 }
 ```
 
-- [ ] **Step 4: Verify** — six commands; test total == `M + 2`. Checklist item 5 by eye.
+- [x] **Step 4: Verify** — six commands; test total == `M + 2`. Checklist item 5 by eye.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/ui/mod.rs src/renderer/ui/search_box.rs
@@ -1176,7 +1184,7 @@ git commit -m "refactor(render): move find box into ui module"
 
 **Interfaces:** `pub(in crate::renderer) fn build(cells: &mut Cells, top_rows: usize, total_rows: usize, lines: &[String], dirty: &mut DirtyRows)`
 
-- [ ] **Step 1: Move `build_inspector`** (≈1553) into the new file:
+- [x] **Step 1: Move `build_inspector`** (≈1553) into the new file:
 
 ```rust
 //! Terminal inspector panel (`Opt+Cmd+I` / `Ctrl+Shift+I`) in the bottom-right corner.
@@ -1189,7 +1197,7 @@ use crate::grid::char_width;
 
 Same conversion as Task 11 Step 2: rename to `build`, `let cols = cells.cols;` first, the three `let queue / atlas / instances` lines → `cells.queue` / `&mut *cells.atlas` / `&mut *cells.instances`, and `*lo = (*lo).min(y0); *hi = (*hi).max(y0 + h - 1);` → `dirty.mark(y0, y0 + h - 1);`. Add `pub(super) mod inspector;` to `ui/mod.rs`.
 
-- [ ] **Step 2: Call it** — in `render_panes`:
+- [x] **Step 2: Call it** — in `render_panes`:
 
 ```rust
 if let Some(lines) = inspector {
@@ -1197,9 +1205,9 @@ if let Some(lines) = inspector {
 }
 ```
 
-- [ ] **Step 3: Verify** — six commands; test total == `M + 2`. Checklist item 7.
+- [x] **Step 3: Verify** — six commands; test total == `M + 2`. Checklist item 7.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/ui/mod.rs src/renderer/ui/inspector.rs
@@ -1232,7 +1240,7 @@ pub fn history_popup_geometry(&self, search: &HistorySearch) -> Option<(usize, u
 
 Subtlety preserved on purpose: the geometry uses `grid_size()` rows (window rows), while the builder clips against `render_panes`' `total_rows` (`grid_size_for_tabs(..) + top_rows`, one less than `grid_size().1` when the tab bar shows). The caller still computes the geometry through `self.history_popup_geometry`, exactly as `build_history_popup` did.
 
-- [ ] **Step 1: Failing test first** — create the file with header and:
+- [x] **Step 1: Failing test first** — create the file with header and:
 
 ```rust
 //! History search popup (`Ctrl+R`): query, fzf-style matches, preview, key hints.
@@ -1253,7 +1261,7 @@ mod tests {
 
 Add `pub(super) mod history_popup;` to `ui/mod.rs`. Run `cargo test geometry_centers_and_sizes_popup` → expected compile error `cannot find function geometry`.
 
-- [ ] **Step 2: Move the code**
+- [x] **Step 2: Move the code**
 
 Move the body of `history_popup_geometry` from `if cols < 30 || total_rows < 6 {` to `Some((x0, y0, popup_w, popup_h, visible_rows))` into `geometry`, and replace the method in `mod.rs` with the wrapper above. Move `build_history_popup` (≈1767) as `build`:
 
@@ -1264,7 +1272,7 @@ Move the body of `history_popup_geometry` from `if cols < 30 || total_rows < 6 {
 
 Imports: `use super::super::Instance; use super::{Cells, DirtyRows}; use crate::history::HistorySearch;`. The `format!` / `Vec<char>` / `preview_lines: Vec<String>` stay (Task 19).
 
-- [ ] **Step 3: Call it** — in `render_panes` replace the `build_history_popup` call:
+- [x] **Step 3: Call it** — in `render_panes` replace the `build_history_popup` call:
 
 ```rust
 if let Some(search) = history_search
@@ -1275,9 +1283,9 @@ if let Some(search) = history_search
 }
 ```
 
-- [ ] **Step 4: Verify** — six commands; test total == `M + 3`. Checklist item 6 incl. narrow-window hint sets; click a result row with the mouse (app code uses `history_popup_geometry`).
+- [x] **Step 4: Verify** — six commands; test total == `M + 3`. Checklist item 6 incl. narrow-window hint sets; click a result row with the mouse (app code uses `history_popup_geometry`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/ui/mod.rs src/renderer/ui/history_popup.rs
@@ -1299,7 +1307,7 @@ Contradiction with the outline: there is no scrollbar *builder*. The scrollbar i
 - `link_preview.rs`: `pub(in crate::renderer) fn build(cells: &mut Cells, total_rows: usize, link: &Hyperlink, dirty: &mut DirtyRows)`
 - `preedit.rs`: `pub(in crate::renderer) fn build(cells: &mut Cells, preedit: &str, cursor: (usize, usize), dirty: &mut DirtyRows) -> (usize, usize)` — returns the cursor moved to the end of the composition (the moved body never reads `total_rows`; the bounds check stays in the caller's guard).
 
-- [ ] **Step 1: Failing test for the scrollbar instance**
+- [x] **Step 1: Failing test for the scrollbar instance**
 
 Create `scrollbar.rs` with a header and tests; add `pub(super) mod scrollbar;` to `ui/mod.rs`:
 
@@ -1324,7 +1332,7 @@ mod tests {
 
 Run `cargo test instance_packs_position` → compile error (no `instance`).
 
-- [ ] **Step 2: Fill `scrollbar.rs`**
+- [x] **Step 2: Fill `scrollbar.rs`**
 
 Move from `mod.rs` the doc comment + `const SCROLLBAR_OVERLAY` (≈28–29), `pub const SCROLLBAR_WIDTH` (≈30) and `scrollbar_thumb` (≈32–40) above the tests; make `SCROLLBAR_OVERLAY` `pub(in crate::renderer)`. Add:
 
@@ -1345,7 +1353,7 @@ pub(in crate::renderer) fn instance(right: f64, y: f64, height: f64, offset: usi
 
 In `render_panes` the per-pane write becomes `self.instances[scrollbar_start + pane_index] = ui::scrollbar::instance(right, y, height, offset);`. Move `scrollbar_thumb_reaches_track_ends_and_keeps_caps_visible` from `renderer/tests.rs` into this file's tests. In `renderer/tests.rs` add `use super::ui::scrollbar::SCROLLBAR_OVERLAY;` (used by `precise_scroll_gpu_pixels`).
 
-- [ ] **Step 3: `link_preview.rs`**
+- [x] **Step 3: `link_preview.rs`**
 
 Header: `//! URL of the hovered link on the window's last row, blended with the default background.` Move the body of the `if let Some((_, link)) = hovered_link && total_rows > 0 && cols > 0 { ... }` block (≈1092–1128) into `build`, with `let cols = cells.cols;` first, `self.atlas.slot(&self.queue,` → `cells.atlas.slot(cells.queue,`, `self.instances` → `cells.instances`, and `lo = lo.min(preview_row); hi = hi.max(preview_row);` (already `dirty.mark(preview_row, preview_row);` since Task 10). Imports: `use super::super::Instance; use super::{Cells, DirtyRows}; use crate::grid::Hyperlink;`. The `const PREVIEW_BG` / `PREVIEW_FG` move inside. Caller keeps the guard:
 
@@ -1356,7 +1364,7 @@ if let Some((_, link)) = hovered_link
     }
 ```
 
-- [ ] **Step 4: `preedit.rs`**
+- [x] **Step 4: `preedit.rs`**
 
 Header: `//! IME composition (Telex, Pinyin, ...) drawn underlined at the cursor.` Move the body of the `if let (false, Some((cx, cy))) = (...) && cols > 0 && cy < total_rows && cx < cols { ... }` block (≈1133–1158) into `build`, starting with `let cols = cells.cols; let (cx, cy) = cursor;`, same `self.*` → `cells.*` substitutions (`self.atlas.glyph_slots(&self.queue,` → `cells.atlas.glyph_slots(cells.queue,`), `lo`/`hi` → `dirty.mark(cy, cy)`, and returning `(col.min(cols.saturating_sub(1)), cy)` instead of assigning `cursor = Some(...)`. Imports: `use super::super::Instance; use super::{Cells, DirtyRows}; use crate::atlas::GlyphStyle; use crate::grid::{char_width, BG_UNDERLINE};`. Caller:
 
@@ -1368,9 +1376,9 @@ if let (false, Some((cx, cy))) = (preedit.is_empty(), active_cur)
     }
 ```
 
-- [ ] **Step 5: Verify** — six commands; test total == `M + 4`. External caller grep: `renderer::SCROLLBAR_WIDTH` and `renderer::scrollbar_thumb` still resolve. GPU pixel image identical to `gpu-before.png` (`cmp`, as in Task 8). Checklist items 4 (scrollbar), 8, 9.
+- [x] **Step 5: Verify** — six commands; test total == `M + 4`. External caller grep: `renderer::SCROLLBAR_WIDTH` and `renderer::scrollbar_thumb` still resolve. GPU pixel image identical to `gpu-before.png` (`cmp`, as in Task 8). Checklist items 4 (scrollbar), 8, 9.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/tests.rs src/renderer/ui/mod.rs src/renderer/ui/scrollbar.rs src/renderer/ui/link_preview.rs src/renderer/ui/preedit.rs
@@ -1389,7 +1397,7 @@ Hot path; split in two commits so this one is a pure move that `--color-moved` s
 
 **Interfaces:** `impl Renderer { #[allow(clippy::too_many_arguments)] pub(super) fn build_pane_row(&mut self, g: &Grid, src_row: usize, instance_start: Option<usize>, dst_row: usize, dst_col: usize, p_cols: usize, window_cols: usize, rect: &PaneRect, is_active: bool, active_rect: Option<&PaneRect>, hovered_link: Option<&Hyperlink>, pane_defaults: Option<(u32, u32)>) }` — unchanged except visibility.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 ```bash
 set -- $("$TMPDIR/phase3/span.sh" src/renderer/mod.rs '^    fn build_pane_row' '    ')
@@ -1406,7 +1414,7 @@ printf '}\n' >> src/renderer/pane_row.rs
 
 Add `pub(super)` to the method, `mod pane_row;` to `mod.rs`, prune imports in both files with clippy.
 
-- [ ] **Step 2: Verify** — six commands; test total == `M + 4`. Then prove the body is byte-identical:
+- [x] **Step 2: Verify** — six commands; test total == `M + 4`. Then prove the body is byte-identical:
 
 ```bash
 git show HEAD:src/renderer/mod.rs > "$TMPDIR/phase3/old-mod.rs"
@@ -1419,7 +1427,7 @@ diff "$TMPDIR/phase3/old-row.rs" "$TMPDIR/phase3/new-row.rs"
 
 Expected: exactly one changed line, `fn build_pane_row(` → `pub(super) fn build_pane_row(`.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/pane_row.rs
@@ -1484,7 +1492,7 @@ pub(super) fn build_pane_row(
 - `Renderer` loses fields `shaped`, `bidi_chars`, `bidi_levels`, `bidi_order` and gains `row_scratch: RowScratch` (initialized `RowScratch::default()` in `new`, keeping the two doc comments on the new struct's fields).
 - Dropped parameters and where their values come from: `dst_col` was always `pane.rect.col` → `pane.rect.col`; `window_cols` was always the frame's `cols` → `cells.cols`.
 
-- [ ] **Step 1: Rewrite the head and tail of the function**
+- [x] **Step 1: Rewrite the head and tail of the function**
 
 Turn the method into the free function above (dedent, remove `impl Renderer` wrapper around it, keep it the only item besides the new types / `row_target`). At the top of the body:
 
@@ -1529,7 +1537,7 @@ grep -nE '\bself\b|\bp_cols\b|\bwindow_cols\b|\bdst_col\b' src/renderer/pane_row
 
 Expected: only `row_target`'s `self` lines and the `pane.p_cols` use remain. Everything else in the loop is byte-identical. The pre-existing `joined: String` for Arabic clusters stays (Task 19).
 
-- [ ] **Step 2: Update the four call sites in `render_panes`**
+- [x] **Step 2: Update the four call sites in `render_panes`**
 
 Both the per-pane build loop and the eviction rebuild loop compute `pane_link`, `pane_defaults`, `p_cols`, `p_rows` per pane. Right after those, add:
 
@@ -1549,9 +1557,9 @@ In the build loop, after the image placements (`self.placed.push` loop) — so n
 
 `use pane_row::{build_pane_row, PaneRowCtx, RowScratch};` in `mod.rs`; `use super::ui::Cells;` in `pane_row.rs`.
 
-- [ ] **Step 3: Verify** — six commands; test total == `M + 4`. GPU pixel image identical (`cmp`, as in Task 8).
+- [x] **Step 3: Verify** — six commands; test total == `M + 4`. GPU pixel image identical (`cmp`, as in Task 8).
 
-- [ ] **Step 4: Hot-path gate** (first after-measurement of the renderer)
+- [ ] **Step 4: Hot-path gate** (first after-measurement of the renderer) _(2026-12-26: only the final comparison is recorded, not this one; left open)_
 
 ```bash
 cargo build --profile fast-release
@@ -1561,7 +1569,7 @@ python3 "$TMPDIR/phase3/compare_scroll.py" "$TMPDIR/phase3/scroll-before" "$TMPD
 
 Expected: every line `OK`, exit 0. On `FAIL`: re-run `+bench-stress` as noise control; if the control is stable and the scroll numbers still fail, diff `pane_row.rs` against the Task 15 commit for any change beyond the listed substitutions before touching anything else. Visual checklist items 1, 4, 5 (find highlights), 8, 10 → `after16-NN-*.png`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/pane_row.rs
@@ -1578,7 +1586,7 @@ git commit -m "refactor(render): borrow only row inputs in pane row builder"
 
 **Interfaces:** `pub fn Renderer::render_panes(&mut self, panes: &[RenderPane], tab_bar: Option<(&[String], usize)>, hovered_link: Option<(u64, &Hyperlink)>, cursor_blink_on: bool, history_search: Option<&HistorySearch>, search: &SearchBar, preedit: &str, inspector: Option<&[String]>)` — unchanged (a `pub` method in a child module's `impl Renderer` is as visible as before).
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 ```bash
 set -- $("$TMPDIR/phase3/span.sh" src/renderer/mod.rs '^    pub fn render_panes' '    ')
@@ -1605,7 +1613,7 @@ use crate::search::SearchBar;
 
 Add `mod frame;` to `mod.rs`; drop the imports `mod.rs` no longer needs.
 
-- [ ] **Step 2: Verify** — six commands; test total == `M + 4`. Byte-identical body check, as in Task 15 Step 2:
+- [x] **Step 2: Verify** — six commands; test total == `M + 4`. Byte-identical body check, as in Task 15 Step 2:
 
 ```bash
 git show HEAD:src/renderer/mod.rs > "$TMPDIR/phase3/old-mod.rs"
@@ -1618,7 +1626,7 @@ diff "$TMPDIR/phase3/old-frame.rs" "$TMPDIR/phase3/new-frame.rs" && echo identic
 
 Expected: `identical`.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/renderer/mod.rs src/renderer/frame.rs
@@ -1702,7 +1710,7 @@ impl Renderer {
 
 `PaneRect` is `Copy` (the current code already copies it with `.map(|p| p.rect)`).
 
-- [ ] **Step 1: Write the orchestrator**
+- [x] **Step 1: Write the orchestrator**
 
 Replace the body of `render_panes` with the following; every phase body is the original code block named in Step 2, so side effects keep their order (begin_frame → tab bar → panes → eviction → `force_full = false` / `last_cursor` → overlays → upload → `last_cursor_visible` → uniforms → viewports upload → image prepare → passes → submit → present → capture):
 
@@ -1791,7 +1799,7 @@ Replace the body of `render_panes` with the following; every phase body is the o
     }
 ```
 
-- [ ] **Step 2: Fill each phase from the original block** (references are to the original `render_panes`, ≈805–1309 in `d1d0c92`; take the code from `git show HEAD:src/renderer/frame.rs`)
+- [x] **Step 2: Fill each phase from the original block** (references are to the original `render_panes`, ≈805–1309 in `d1d0c92`; take the code from `git show HEAD:src/renderer/frame.rs`)
 
 | Phase | Original block | Substitutions |
 | --- | --- | --- |
@@ -1826,7 +1834,7 @@ git diff HEAD -- src/renderer/frame.rs | grep -E '^\+' | grep -nE 'Vec::|vec!|St
 
 Expected: no output, except lines that also appear as `-` (moved), i.e. none of them new: cross-check each hit with `git diff -M --color-moved=zebra HEAD -- src/renderer/frame.rs`.
 
-- [ ] **Step 3: Verify** — six commands; test total == `M + 4`.
+- [x] **Step 3: Verify** — six commands; test total == `M + 4`.
 
 ```bash
 awk '/pub fn render_panes/,/^    }$/' src/renderer/frame.rs | wc -l
@@ -1837,7 +1845,7 @@ cmp "$TMPDIR/phase3/gpu-before.png" "$TMPDIR/phase3/gpu-t18.png" && echo identic
 
 Expected: `render_panes` ≈ 80 lines (was 505); 14 methods; `identical`.
 
-- [ ] **Step 4: Final performance and visual gate**
+- [ ] **Step 4: Final performance and visual gate** _(2026-12-26: scroll fps, RAM and the GPU image are recorded; the CoreText benchmark and the visual checklist were not measured; left open)_
 
 ```bash
 cargo build --profile fast-release
@@ -1857,7 +1865,7 @@ Expected:
 
 Run the full visual checklist (items 1–12) as `after-NN-*.png` and compare each with `before-NN-*.png`. Also run once with `background-opacity = 0.85` and once with a `custom-shader` from your config if you use one (post-process path in `submit`). Record numbers and the checklist result in the commit body.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/renderer/frame.rs
@@ -1872,7 +1880,7 @@ pixel test image identical; visual checklist 1-12 matches."
 **Files:**
 - Modify: `CLAUDE.md` (Architecture & Modules), `ROADMAP.md`
 
-- [ ] **Step 1: `CLAUDE.md`**
+- [x] **Step 1: `CLAUDE.md`**
 
 Replace the line
 
@@ -1887,7 +1895,7 @@ with
 - `src/atlas/`: glyph cache and slot LRU (`mod.rs`), rasterization (`raster.rs`), procedural sprites, ligature shaper, font discovery, CoreText (`coretext.rs`) / non-macOS (`linux.rs`) system rasterizers.
 ```
 
-- [ ] **Step 2: `ROADMAP.md`**
+- [x] **Step 2: `ROADMAP.md`**
 
 Next to the Phase 1 note (code-health section) add:
 
@@ -1898,7 +1906,7 @@ Next to the Phase 1 note (code-health section) add:
 - [ ] Phase 4: one CoreFoundation / CoreGraphics FFI module shared by `atlas/coretext.rs`, `macos.rs` (`NSRect` / `NSPoint` are layout-identical to `CGRect` / `CGPoint`) and the CoreText benchmark's own extern block in `app/latency_benchmarks.rs`.
 ```
 
-- [ ] **Step 3: Final size check**
+- [x] **Step 3: Final size check**
 
 ```bash
 wc -l src/renderer/*.rs src/renderer/ui/*.rs src/atlas/*.rs | sort -rn
@@ -1906,9 +1914,9 @@ wc -l src/renderer/*.rs src/renderer/ui/*.rs src/atlas/*.rs | sort -rn
 
 Expected (±15%): `atlas/sprites.rs` ~775, `atlas/mod.rs` ~730, `renderer/mod.rs` ~640, `renderer/frame.rs` ~500, `atlas/coretext.rs` ~400, `atlas/raster.rs` ~390, `renderer/ui/history_popup.rs` ~350, `atlas/fonts.rs` ~235, `renderer/gpu.rs` ~220, `renderer/pane_row.rs` ~190, `atlas/tests.rs` ~180, `ui/search_box.rs` ~150, `atlas/shaper.rs` ~145, `renderer/tests.rs` ~140, `ui/tab_bar.rs` ~110, `ui/inspector.rs` ~80, `ui/mod.rs` ~70, `ui/scrollbar.rs` ~60, `atlas/linux.rs` ~50, `ui/link_preview.rs` ~50, `ui/preedit.rs` ~45. No file above ~800 lines.
 
-- [ ] **Step 4: Verify** — six commands; test total == `M + 4`.
+- [x] **Step 4: Verify** — six commands; test total == `M + 4`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add CLAUDE.md ROADMAP.md

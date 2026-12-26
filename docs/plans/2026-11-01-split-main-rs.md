@@ -1,5 +1,11 @@
 # Split `main.rs` God Object — Implementation Plan
 
+> **Checklist status (2026-12-26):** done, shipped in v0.7.1. The boxes were ticked
+> afterwards, from the commit of each task on `main` and the
+> [v0.7.1 record](./0.7.1.md#structural-refactor-4-phases-zero-behavior-change-shipped-in-v071).
+> A ticked run step ("Verify", "baseline") means that its task landed, not that the
+> output of that run was kept. Steps without a record stay open and say so.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Break the 4604-line `src/main.rs` (one 50+ field `State`, ~90 free functions over `&mut State`, a 501-line `handle_window_event`) into focused modules under `src/app/` and `src/platform/`, with zero behavior change.
@@ -81,21 +87,21 @@ awk '/^mod paste_tests/,/^}/' src/main.rs | grep -nE 'fn [a-z_0-9]+\(|super::'
 
 **Files:** none modified.
 
-- [ ] **Step 1: Make sure the working tree is clean**
+- [x] **Step 1: Make sure the working tree is clean**
 
 Other in-flight work (at the time of writing: `feat/ai-live-validation`, with uncommitted edits to `src/main.rs` and `scripts/linux/run.sh`) must be committed and merged to `main` first. This refactor moves nearly every line of `src/main.rs`, so any concurrent edit to that file becomes a painful conflict; pause other `main.rs` work until Task 11 lands.
 
 Run: `git status --short`
 Expected: no output.
 
-- [ ] **Step 2: Create the branch from the up-to-date base**
+- [x] **Step 2: Create the branch from the up-to-date base**
 
 ```bash
 git switch main
 git switch -c refactor/split-main
 ```
 
-- [ ] **Step 3: Record the baseline**
+- [x] **Step 3: Record the baseline**
 
 ```bash
 cargo test 2>&1 | grep -E '^test result' > "$TMPDIR/baseline-tests.txt"
@@ -105,7 +111,7 @@ wc -l src/main.rs
 
 Expected: every line shows `0 failed`; note the total `passed` count (call it `N`). `src/main.rs` is 4604 lines.
 
-- [ ] **Step 4: Confirm a clean clippy baseline on both targets**
+- [x] **Step 4: Confirm a clean clippy baseline on both targets**
 
 ```bash
 cargo clippy --all-targets -- -D warnings
@@ -134,7 +140,7 @@ Expected: both succeed. If the baseline is not clean, stop and fix that in a sep
 **Files:**
 - Create: `scripts/refactor-census.sh`, `scripts/refactor-moved.sh` (both removed in Task 13)
 
-- [ ] **Step 1: Create the token census script**
+- [x] **Step 1: Create the token census script**
 
 `scripts/refactor-census.sh` counts tokens that a pure move must leave unchanged: lock acquisitions, `unsafe`, `#[cfg]`, thread spawns, blocking I/O, allocation sites, `#[test]`, and every `WindowEvent::` / `AppEvent::` / `BenchCommand::` / `Action::` / `NamedKey::` path (so a dropped `match` arm shows up by name).
 
@@ -160,7 +166,7 @@ cat $files | grep -oE '\b(WindowEvent|AppEvent|BenchCommand|ElementState|MouseBu
 
 Make it executable: `chmod +x scripts/refactor-census.sh`.
 
-- [ ] **Step 2: Create the move-residual script**
+- [x] **Step 2: Create the move-residual script**
 
 `scripts/refactor-moved.sh` diffs a commit and cancels out removed and added lines after trimming indentation and visibility keywords (`pub`, `pub(crate)`, `pub(super)`), ignoring `use` / `mod` / comment lines. A pure move prints nothing; anything printed is a real change that must be explained in the commit body.
 
@@ -186,7 +192,7 @@ norm() {
 
 Make it executable: `chmod +x scripts/refactor-moved.sh`. Sanity check that it detects real changes: `scripts/refactor-moved.sh 865f4a0~1 865f4a0` must list the added `ai.busy` / `ai.submitted` lines of that fix.
 
-- [ ] **Step 3: Record the automated baseline on `main`**
+- [x] **Step 3: Record the automated baseline on `main`**
 
 Run on a quiet machine (no build or test running) with a GUI session, because `+bench-ram` opens real windows. `scripts/release-test-report.md` is git-ignored; `scripts/manual-test-results.md` is tracked, so the manual runs below redirect their log with `LITTY_TEST_LOG`.
 
@@ -203,7 +209,7 @@ done
 
 Expected: `cargo test` inside the script passes every run. The RAM leak check is known flaky, so keep all three runs and treat the **median** footprint per phase (1w/1t, 1w/3t, 2w/6t, after cleanup) as the baseline; a single failing leak check at baseline is recorded, not fixed here. If any other check fails at baseline, stop: the net has no stable reference.
 
-- [ ] **Step 4: Record the manual baseline on `main`**
+- [ ] **Step 4: Record the manual baseline on `main`** _(2026-12-26: no record that this ran; left open)_
 
 Run these groups inside a Litty window built from `main`, logging outside the repo:
 
@@ -233,14 +239,14 @@ Then add the items no group covers, as a short checklist saved to `$TMPDIR/basel
 7. Config reload applies a changed `theme`.
 8. Idle check: all windows closed, `footprint` < 50 MB; one window idle, `top` shows 0.0% CPU.
 
-- [ ] **Step 5: Commit the two scripts**
+- [x] **Step 5: Commit the two scripts**
 
 ```bash
 git add scripts/refactor-census.sh scripts/refactor-moved.sh
 git commit -m "chore(refactor): add token census and move-residual scripts"
 ```
 
-- [ ] **Step 6: Define the checkpoints (used by later tasks)**
+- [x] **Step 6: Define the checkpoints (used by later tasks)**
 
 | Checkpoint | After | Required evidence |
 |---|---|---|
@@ -266,7 +272,7 @@ git commit -m "chore(refactor): add token census and move-residual scripts"
   - `pub(crate) fn system_bin(name: &'static str) -> &'static str`
   - `pub(crate) fn play_sound(path: &std::path::Path, volume: f32)`
 
-- [ ] **Step 1: Create the module root**
+- [x] **Step 1: Create the module root**
 
 `src/platform/mod.rs`:
 
@@ -279,7 +285,7 @@ pub(crate) mod process;
 
 Add `mod platform;` to the `mod` list in `src/main.rs` (alphabetical, after `mod mouse;`).
 
-- [ ] **Step 2: Move the items**
+- [x] **Step 2: Move the items**
 
 Move from `src/main.rs` to `src/platform/process.rs`, in this order:
 `system_bin` (≈1724), `play_sound` (≈1739), `show_notification` (≈1780), `IN_FLIGHT_DETACHED` + `MAX_CONCURRENT_DETACHED` (≈1995-1996), `spawn_detached` (≈2000), `safe_path_for_linux_open` (≈2033, keep both `#[cfg]` lines), `linux_open_command` (≈2055, keep `#[cfg_attr]`), `open_target` (≈2068).
@@ -292,7 +298,7 @@ Header for `src/platform/process.rs`:
 //! URLs and paths are always passed as a single argument, never through a shell.
 ```
 
-- [ ] **Step 3: Move the matching tests**
+- [x] **Step 3: Move the matching tests**
 
 Following the test placement rule, move every test in `mod paste_tests` that calls `spawn_detached`, `IN_FLIGHT_DETACHED`, `safe_path_for_linux_open`, `linux_open_command` or `open_target` (at the time of writing: `linux_open_has_one_supported_target_argument`, `linux_xdg_open_dispatch_smoke`, and the tests using `spawn_detached` / `safe_path_for_linux_open`) into a new block at the end of `src/platform/process.rs`:
 
@@ -305,7 +311,7 @@ mod tests {
 
 `linux_xdg_open_dispatch_smoke` is `#[ignore]`d and run by `scripts/linux/run.sh`; check that script's `cargo test` filter still matches the new path (`platform::process::tests::linux_xdg_open_dispatch_smoke`) and update it if it uses the old `paste_tests::` path.
 
-- [ ] **Step 4: Update callers**
+- [x] **Step 4: Update callers**
 
 ```bash
 grep -rn 'crate::spawn_detached\|crate::show_notification' src
@@ -319,12 +325,12 @@ use crate::platform::process::{open_target, play_sound, show_notification, spawn
 
 then let clippy prune the unused names.
 
-- [ ] **Step 5: Verify**
+- [x] **Step 5: Verify**
 
 Run the five Global Constraints commands.
 Expected: all pass; `cargo test` total passed == `N`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/platform/mod.rs src/platform/process.rs src/main.rs src/config.rs src/update.rs
@@ -345,11 +351,11 @@ git commit -m "refactor(platform): move process helpers out of main.rs"
   - `pub(crate) fn copy_to_clipboard(text: &str)`
   - `pub(crate) fn paste_from_clipboard() -> Option<String>`
 
-- [ ] **Step 1: Register the module**
+- [x] **Step 1: Register the module**
 
 In `src/platform/mod.rs` add `pub(crate) mod clipboard;` above `pub(crate) mod process;`.
 
-- [ ] **Step 2: Move the items**
+- [x] **Step 2: Move the items**
 
 Move to `src/platform/clipboard.rs`: `clipboard_command` (≈3646), `IN_FLIGHT_COPIES` + `MAX_CONCURRENT_COPIES` (≈3654-3655), `copy_to_clipboard` (≈3657), `IN_FLIGHT_PASTES` + `MAX_CONCURRENT_PASTES` (≈3777-3778), `paste_from_clipboard` (≈3780, keep its per-OS `let cmds` cfg branches), `MAX_CLIPBOARD_BYTES` (≈3799), `read_clipboard_child` (≈3803), `read_clipboard_with` (≈3854). Do **not** move `shell_quote`, `paste_payload`, `history_insert_payload` (Task 3).
 
@@ -362,19 +368,19 @@ Header:
 
 Only `copy_to_clipboard` and `paste_from_clipboard` become `pub(crate)`; everything else stays private.
 
-- [ ] **Step 3: Move the matching test**
+- [x] **Step 3: Move the matching test**
 
 Move every remaining `paste_tests` test that calls `read_clipboard_child`, `read_clipboard_with`, `copy_to_clipboard` or `paste_from_clipboard` (at least `clipboard_helpers_drain_large_output_and_reject_over_limit_atomically`; also check the `#[cfg(target_os = "macos")]` test near the end of the module) into `#[cfg(test)] mod tests { use super::*; ... }` at the end of `src/platform/clipboard.rs`. `super::read_clipboard_child` inside them still resolves.
 
-- [ ] **Step 4: Fix imports in `src/main.rs`**
+- [x] **Step 4: Fix imports in `src/main.rs`**
 
 ```rust
 use crate::platform::clipboard::{copy_to_clipboard, paste_from_clipboard};
 ```
 
-- [ ] **Step 5: Verify** — five commands; test total == `N`.
+- [x] **Step 5: Verify** — five commands; test total == `N`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/platform/mod.rs src/platform/clipboard.rs src/main.rs
@@ -395,7 +401,7 @@ git commit -m "refactor(platform): move clipboard access out of main.rs"
   - `fn paste_payload(text: &str, bracketed: bool) -> Vec<u8>`
   - `fn history_insert_payload(cmd: &str, run: bool, bracketed: bool) -> Vec<u8>`
 
-- [ ] **Step 1: Move the functions**
+- [x] **Step 1: Move the functions**
 
 Move `shell_quote` (≈3721), `paste_payload` (≈3729), `history_insert_payload` (≈3753) to `src/paste.rs` with header:
 
@@ -408,7 +414,7 @@ Move `shell_quote` (≈3721), `paste_payload` (≈3729), `history_insert_payload
 
 Add `mod paste;` to `src/main.rs` and `use crate::paste::{history_insert_payload, paste_payload, shell_quote};`.
 
-- [ ] **Step 2: Move the remaining `paste_tests`**
+- [x] **Step 2: Move the remaining `paste_tests`**
 
 What is left of `mod paste_tests` in `src/main.rs` should now only test these three functions (re-run the listing command; if anything else is left, move it per the placement rule first). Move the whole module body to the end of `src/paste.rs` as:
 
@@ -422,9 +428,9 @@ mod tests {
 
 Delete the now-empty `mod paste_tests` from `src/main.rs`.
 
-- [ ] **Step 3: Verify** — five commands; test total == `N`.
+- [x] **Step 3: Verify** — five commands; test total == `N`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/paste.rs src/main.rs
@@ -458,7 +464,7 @@ pub(crate) fn parse(args: &[String]) -> Command
 
 `args` is the full argv including `args[0]`, exactly like `std::env::args()`, so every existing `nth(1)` / `any(...)` check keeps its meaning (note: `--force` is matched anywhere in argv, as today).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `src/cli.rs`:
 
@@ -538,12 +544,12 @@ mod tests {
 
 Add `mod cli;` to `src/main.rs`.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cargo test cli::tests`
 Expected: 6 tests FAIL with `not implemented`.
 
-- [ ] **Step 3: Implement `parse`**
+- [x] **Step 3: Implement `parse`**
 
 Replace the stub:
 
@@ -576,12 +582,12 @@ pub(crate) fn parse(args: &[String]) -> Command {
 }
 ```
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cargo test cli::tests`
 Expected: 6 passed.
 
-- [ ] **Step 5: Use it in `main`**
+- [x] **Step 5: Use it in `main`**
 
 Rewrite `fn main` in `src/main.rs` (all bodies are copied verbatim from the current `if` branches):
 
@@ -648,7 +654,7 @@ fn main() {
 }
 ```
 
-- [ ] **Step 6: Smoke test the CLI**
+- [x] **Step 6: Smoke test the CLI**
 
 ```bash
 cargo run -- +list-themes | head -3
@@ -657,9 +663,9 @@ cargo run -- --bench-stress 200; echo "exit=$?"
 
 Expected: theme names print; stress bench prints its report and `exit=0`.
 
-- [ ] **Step 7: Verify** — five commands; test total == `N + 6`. From now on call this `N1`.
+- [x] **Step 7: Verify** — five commands; test total == `N + 6`. From now on call this `N1`.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add src/cli.rs src/main.rs
@@ -679,7 +685,7 @@ git commit -m "refactor(cli): parse command-line dispatch in a pure module"
 
 This is one large cut-and-paste; everything still lives in one file afterwards, so it is safe. Later tasks split it.
 
-- [ ] **Step 1: Move everything except the crate root into `src/app/mod.rs`**
+- [x] **Step 1: Move everything except the crate root into `src/app/mod.rs`**
 
 Keep in `src/main.rs` only: the `//!` doc, `mod` declarations, `pub use event::...`, `pub use tab::...`, the mimalloc `GLOBAL`, `mod test_alloc`, and `fn main`. Move **everything else** (the `use` block, `State`, `App`, all `impl`s, all remaining free functions and statics) into `src/app/mod.rs`, in original order, under:
 
@@ -690,7 +696,7 @@ Keep in `src/main.rs` only: the `//!` doc, `mod` declarations, `pub use event::.
 
 Add `mod app;` to `src/main.rs`.
 
-- [ ] **Step 2: Add the `run` entry point**
+- [x] **Step 2: Add the `run` entry point**
 
 At the end of `src/app/mod.rs` (before tests):
 
@@ -710,7 +716,7 @@ pub(crate) fn run(bench_ram_mode: bool, scroll_fps: bool) {
 
 In `src/main.rs`, replace the last five statements of the `Command::Run` arm (event loop creation through `run_app`) with `app::run(bench_ram, scroll_fps);`.
 
-- [ ] **Step 3: Move `latency_benchmarks`**
+- [x] **Step 3: Move `latency_benchmarks`**
 
 Cut `#[cfg(test)] mod latency_benchmarks { ... }` out of `src/app/mod.rs`; put its body into `src/app/latency_benchmarks.rs` (without the outer `mod` braces) and declare at the end of `src/app/mod.rs`:
 
@@ -721,7 +727,7 @@ mod latency_benchmarks;
 
 Its `use super::*;` still resolves to `app`.
 
-- [ ] **Step 4: Fix paths**
+- [x] **Step 4: Fix paths**
 
 Inside `src/app/mod.rs`, sibling crate modules are referenced as `crate::x` or via `use`. Add near the top:
 
@@ -732,7 +738,7 @@ use crate::{next_id, AppEvent, HoveredPaneLink, Pane, Tab, Waker};
 
 Then `cargo check` and add any other `crate::` module it names as unresolved; prune unused imports in both files with clippy.
 
-- [ ] **Step 5: Verify**
+- [x] **Step 5: Verify**
 
 Five commands; test total == `N1`. Then:
 
@@ -742,7 +748,7 @@ wc -l src/main.rs
 
 Expected: under ~130 lines.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/app/mod.rs src/app/latency_benchmarks.rs src/main.rs
@@ -760,17 +766,17 @@ git commit -m "refactor(app): move window and event loop code into app module"
 **Interfaces:**
 - Produces: `pub(super) struct State` with all fields `pub(super)`; `pub(super) fn` for every moved function, signatures unchanged.
 
-- [ ] **Step 1: `state.rs`**
+- [x] **Step 1: `state.rs`**
 
 Move `struct State`, `impl State { invalidate_pane_state }`, `impl Drop for State`. Prefix the struct and every field with `pub(super)`, and `invalidate_pane_state` with `pub(super)`. Header: `//! Per-window state.` In `mod.rs`: `mod state; use state::State;`.
 
-- [ ] **Step 2: `window.rs`**
+- [x] **Step 2: `window.rs`**
 
 Move: `place_quick_terminal`, `font_features`, `create_window`, `spawn_pane`, `tab_title`, `refresh_tab_titles`, `cursor_blinks`, `cursor_is_visible_now`, `reload_config`, `render_active`, `apply_system_appearance`, `sync_size`, `zoom`. Header: `//! Window creation, sizing, config reload and per-frame rendering.` In `mod.rs`: `mod window;` plus `use window::{...};` for the names `mod.rs` still calls. Also add `use super::window::render_active;` in `latency_benchmarks.rs` if the compiler asks.
 
-- [ ] **Step 3: Verify** — five commands; test total == `N1`.
+- [x] **Step 3: Verify** — five commands; test total == `N1`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/app/state.rs src/app/window.rs src/app/mod.rs src/app/latency_benchmarks.rs
@@ -785,11 +791,11 @@ git commit -m "refactor(app): split window state and lifecycle into modules"
 - Create: `src/app/terminal_io.rs`, `src/app/ai_bridge.rs`
 - Modify: `src/app/mod.rs` (and siblings' `use` lines)
 
-- [ ] **Step 1: `terminal_io.rs`** — move `write_pty`, `write_pane_input`, `handle_terminal_requests`, `pointer_icon`. Header: `//! PTY writes and draining terminal-originated requests (title, cwd, bell, OSC 52, notifications).`
+- [x] **Step 1: `terminal_io.rs`** — move `write_pty`, `write_pane_input`, `handle_terminal_requests`, `pointer_icon`. Header: `//! PTY writes and draining terminal-originated requests (title, cwd, bell, OSC 52, notifications).`
 
-- [ ] **Step 2: `ai_bridge.rs`** — move `ai_display`, `handle_ai_requests`. Header: `//! Bridges grid AI requests to the async `ai` module and back.`
+- [x] **Step 2: `ai_bridge.rs`** — move `ai_display`, `handle_ai_requests`. Header: `//! Bridges grid AI requests to the async `ai` module and back.`
 
-- [ ] **Step 3: Verify** — five commands; test total == `N1`. Also confirm no grid lock is now held across a call that moved files:
+- [x] **Step 3: Verify** — five commands; test total == `N1`. Also confirm no grid lock is now held across a call that moved files:
 
 ```bash
 grep -n 'lock()' src/app/terminal_io.rs src/app/ai_bridge.rs
@@ -797,7 +803,7 @@ grep -n 'lock()' src/app/terminal_io.rs src/app/ai_bridge.rs
 
 Expected: same lock / write ordering as before (diff the function bodies with `git diff -M --color-moved=zebra HEAD~1 -- src/app` — moved lines show as moved, not changed).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/app/terminal_io.rs src/app/ai_bridge.rs src/app/mod.rs src/app/window.rs
@@ -814,13 +820,13 @@ git commit -m "refactor(app): move pty io and ai bridge into modules"
 - Create: `src/app/pointer.rs`, `src/app/ime.rs`
 - Modify: `src/app/mod.rs`
 
-- [ ] **Step 1: `pointer.rs`** — move `scrollbar_at_mouse`, `drag_scrollbar`, `pane_cell_at_mouse`, `report_mouse`, `alt_screen_scroll`, `matches_cached_hover_candidate`, `update_hovered_link`. Header: `//! Mouse pointer: scrollbar drag, application mouse reporting, link hover.` Move the test `test_cached_hover_candidate_invalidated_when_row_overwritten` from `latency_benchmarks.rs` into `#[cfg(test)] mod tests` in `pointer.rs`.
+- [x] **Step 1: `pointer.rs`** — move `scrollbar_at_mouse`, `drag_scrollbar`, `pane_cell_at_mouse`, `report_mouse`, `alt_screen_scroll`, `matches_cached_hover_candidate`, `update_hovered_link`. Header: `//! Mouse pointer: scrollbar drag, application mouse reporting, link hover.` Move the test `test_cached_hover_candidate_invalidated_when_row_overwritten` from `latency_benchmarks.rs` into `#[cfg(test)] mod tests` in `pointer.rs`.
 
-- [ ] **Step 2: `ime.rs`** — move `handle_ime`. Header: `//! Input-method composition (preedit, commit, candidate window placement).`
+- [x] **Step 2: `ime.rs`** — move `handle_ime`. Header: `//! Input-method composition (preedit, commit, candidate window placement).`
 
-- [ ] **Step 3: Verify** — five commands; test total == `N1`.
+- [x] **Step 3: Verify** — five commands; test total == `N1`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/app/pointer.rs src/app/ime.rs src/app/mod.rs src/app/latency_benchmarks.rs
@@ -835,11 +841,11 @@ git commit -m "refactor(app): move pointer and ime handling into modules"
 - Create: `src/app/tabs.rs`
 - Modify: `src/app/mod.rs`
 
-- [ ] **Step 1: Move** `open_fresh_tab`, `duplicate_active_tab`, `confirm_close`, `close_last_window`, `hide_or_exit_last_window`, `select_tab`, `close_active_tab`, `close_tab_at`, `split_active_pane`, `close_active_pane_or_tab`, `navigate_split_directional`, `cycle_split`, `toggle_split_zoom`, `equalize_splits`, `resize_active_split`. Header: `//! Tab and split-pane lifecycle and navigation for one window.` Move `test_tab_active_pane_empty_panes_does_not_panic` from `latency_benchmarks.rs` into `#[cfg(test)] mod tests` in `tabs.rs`.
+- [x] **Step 1: Move** `open_fresh_tab`, `duplicate_active_tab`, `confirm_close`, `close_last_window`, `hide_or_exit_last_window`, `select_tab`, `close_active_tab`, `close_tab_at`, `split_active_pane`, `close_active_pane_or_tab`, `navigate_split_directional`, `cycle_split`, `toggle_split_zoom`, `equalize_splits`, `resize_active_split`. Header: `//! Tab and split-pane lifecycle and navigation for one window.` Move `test_tab_active_pane_empty_panes_does_not_panic` from `latency_benchmarks.rs` into `#[cfg(test)] mod tests` in `tabs.rs`.
 
-- [ ] **Step 2: Verify** — five commands; test total == `N1`.
+- [x] **Step 2: Verify** — five commands; test total == `N1`.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/app/tabs.rs src/app/mod.rs src/app/latency_benchmarks.rs
@@ -854,15 +860,15 @@ git commit -m "refactor(app): move tab and split management into module"
 - Create: `src/app/keyboard.rs`, `src/app/inspector.rs`, `src/app/search_ui.rs`, `src/app/actions.rs`
 - Modify: `src/app/mod.rs`
 
-- [ ] **Step 1: `keyboard.rs`** — move `handle_key`, `encode_terminal_key`, `describe_key`, `consume_key`, `handle_key_release`, `kitty_key`. Header: `//! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key → bytes lives in `crate::keymap`.`
+- [x] **Step 1: `keyboard.rs`** — move `handle_key`, `encode_terminal_key`, `describe_key`, `consume_key`, `handle_key_release`, `kitty_key`. Header: `//! Key events: shortcuts first, then Kitty / legacy encoding to the PTY. Pure key → bytes lives in `crate::keymap`.`
 
-- [ ] **Step 2: `inspector.rs`** — move `inspector_lines`. Header: `//! Terminal inspector overlay text.`
+- [x] **Step 2: `inspector.rs`** — move `inspector_lines`. Header: `//! Terminal inspector overlay text.`
 
-- [ ] **Step 3: `search_ui.rs`** — move `handle_history_search_key`, `handle_search_key`, `refresh_search`, `search_step`, `close_search`. Header: `//! Find box and history search popup key handling.`
+- [x] **Step 3: `search_ui.rs`** — move `handle_history_search_key`, `handle_search_key`, `refresh_search`, `search_step`, `close_search`. Header: `//! Find box and history search popup key handling.`
 
-- [ ] **Step 4: `actions.rs`** — move `run_action`, `run_tab_action`. Header: `//! Dispatches `keymap::Action` (keybindings and menu items) to window operations.`
+- [x] **Step 4: `actions.rs`** — move `run_action`, `run_tab_action`. Header: `//! Dispatches `keymap::Action` (keybindings and menu items) to window operations.`
 
-- [ ] **Step 5: Verify** — five commands; test total == `N1`.
+- [x] **Step 5: Verify** — five commands; test total == `N1`.
 
 ```bash
 grep -cE '^(pub\(super\) )?fn ' src/app/mod.rs
@@ -870,7 +876,7 @@ grep -cE '^(pub\(super\) )?fn ' src/app/mod.rs
 
 Expected: `0` free functions left in `mod.rs` besides `run` (only `App` methods and trait impl remain).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/app/keyboard.rs src/app/inspector.rs src/app/search_ui.rs src/app/actions.rs src/app/mod.rs
@@ -898,7 +904,7 @@ git commit -m "refactor(app): move keyboard, search and action dispatch into mod
   - `fn on_update_check_result(&mut self, result: Result<update::ReleaseInfo, String>)`
   - `fn on_bench_action(&mut self, event_loop: &ActiveEventLoop, cmd: crate::bench::BenchCommand)`
 
-- [ ] **Step 1: Move `handle_window_event`**
+- [x] **Step 1: Move `handle_window_event`**
 
 Move the second `impl App { fn handle_window_event ... }` block (≈501 lines) verbatim into `src/app/window_event.rs` as `impl App { pub(super) fn handle_window_event(...) }`. Verify and commit separately so the next diff is reviewable:
 
@@ -907,7 +913,7 @@ git add src/app/window_event.rs src/app/mod.rs
 git commit -m "refactor(app): move window event handler into module"
 ```
 
-- [ ] **Step 2: Extract one arm at a time**
+- [x] **Step 2: Extract one arm at a time**
 
 Start with the largest: the `WindowEvent::MouseInput` arm (≈225 lines). `handle_window_event` begins with:
 
@@ -939,11 +945,11 @@ let event = match event {
 
 Replace the arm with `WindowEvent::MouseInput { state: btn_state, button, .. } => self.on_mouse_input(id, btn_state, button),`. Then do `CursorMoved`, `MouseWheel`, `Focused`, `RedrawRequested` the same way. Leave arms under ~15 lines inline.
 
-- [ ] **Step 3: Same for `user_event`**
+- [x] **Step 3: Same for `user_event`**
 
 Create `src/app/user_event.rs` with `impl App { ... }` and extract the `AppEvent::ChildExit`, `Reopen`, `UpdateCheckResult`, `BenchAction` arms of `ApplicationHandler::user_event` into the methods listed above. `user_event` itself stays in `mod.rs` as a thin `match`.
 
-- [ ] **Step 4: Verify** — five commands; test total == `N1`.
+- [x] **Step 4: Verify** — five commands; test total == `N1`.
 
 ```bash
 awk '/fn handle_window_event/,/^    }$/' src/app/window_event.rs | wc -l
@@ -951,11 +957,11 @@ awk '/fn handle_window_event/,/^    }$/' src/app/window_event.rs | wc -l
 
 Expected: under ~80 lines.
 
-- [ ] **Step 5: Manual smoke test** (event routing changed shape, so exercise it)
+- [ ] **Step 5: Manual smoke test** (event routing changed shape, so exercise it) _(2026-12-26: no record that this ran; left open)_
 
 `cargo run --release`, then: click, double-click, triple-click select; Shift+click extend; drag the scrollbar; wheel scroll in shell and in `vim` (alt screen); open `htop` and click (mouse reporting); focus another app and back (secure input / cursor); hover and Cmd+click a URL; resize the window; quit and reopen from Dock (macOS).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/app/window_event.rs src/app/user_event.rs src/app/mod.rs
@@ -1020,7 +1026,7 @@ and in `State`, replacing the individual fields: `pub(super) pointer: PointerSta
 
 Do one sub-struct per commit, in this order (smallest blast radius first): `InspectorState`, `ImeState`, `WindowRequests`, `PointerState`.
 
-- [ ] **Step 1: `InspectorState`**
+- [x] **Step 1: `InspectorState`**
 
 Add the struct, replace `inspector` / `inspector_key` fields with `inspector: InspectorState`, change the initializer in `create_window` from `inspector: false, inspector_key: String::new(),` (use whatever the current values are) to `inspector: InspectorState { shown: <old inspector value>, last_key: <old inspector_key value> },`. Rename accesses:
 
@@ -1031,7 +1037,7 @@ cargo check
 
 Fix any remaining access the compiler reports by hand (other binding names). Verify (five commands; total == `N1`), then commit `refactor(app): group inspector fields in state`.
 
-- [ ] **Step 2: `ImeState`**
+- [x] **Step 2: `ImeState`**
 
 ```bash
 perl -pi -e 's/\b(s|self|st|state|w)\.ime_preedit\b/$1.ime.preedit/g; s/\b(s|self|st|state|w)\.ime_cursor_cell\b/$1.ime.cursor_cell/g' src/app/*.rs
@@ -1039,7 +1045,7 @@ perl -pi -e 's/\b(s|self|st|state|w)\.ime_preedit\b/$1.ime.preedit/g; s/\b(s|sel
 
 Update the initializer, verify, commit `refactor(app): group ime fields in state`.
 
-- [ ] **Step 3: `WindowRequests`**
+- [x] **Step 3: `WindowRequests`**
 
 ```bash
 perl -pi -e 's/\b(s|self|st|state|w)\.(close|new_window|native_tab|quick_terminal|quit|reload_config)_requested\b/$1.requests.$2/g' src/app/*.rs
@@ -1047,7 +1053,7 @@ perl -pi -e 's/\b(s|self|st|state|w)\.(close|new_window|native_tab|quick_termina
 
 Update the initializer, verify, commit `refactor(app): group pending window requests in state`.
 
-- [ ] **Step 4: `PointerState`**
+- [x] **Step 4: `PointerState`**
 
 ```bash
 perl -pi -e 's/\b(s|self|st|state|w)\.(mouse_pos|selecting|drag_moved|last_click_time|last_click_cell|active_click_pane_id|click_count|click_on_selected_block|extend_drag|scrollbar_drag|wheel_scroll|pointer_icon|hovered_link|mouse_hidden|mouse_button_down|last_mouse_report)\b/$1.pointer.$2/g' src/app/*.rs
@@ -1055,7 +1061,7 @@ perl -pi -e 's/\b(s|self|st|state|w)\.(mouse_pos|selecting|drag_moved|last_click
 
 `pointer_icon` is also a free function name in `terminal_io.rs`; the regex only matches field access (`x.pointer_icon`), but check `git diff src/app/terminal_io.rs` to be sure a call like `pointer_icon(name)` was not touched. Update `State::invalidate_pane_state` accordingly. Update the initializer, verify, commit `refactor(app): group pointer fields in state`.
 
-- [ ] **Step 5: Borrow-split opportunity check (no code change required)**
+- [x] **Step 5: Borrow-split opportunity check (no code change required)**
 
 ```bash
 grep -c 'pub(super)' src/app/state.rs
@@ -1070,7 +1076,7 @@ Record the number of top-level `State` fields (expected ≈ 25, down from 50+). 
 **Files:**
 - Modify: `CLAUDE.md` (Architecture & Modules), `ROADMAP.md`
 
-- [ ] **Step 1: Update `CLAUDE.md` Architecture & Modules**
+- [x] **Step 1: Update `CLAUDE.md` Architecture & Modules**
 
 Replace the `src/main.rs` bullet with:
 
@@ -1080,11 +1086,11 @@ Replace the `src/main.rs` bullet with:
 - `src/platform/`: clipboard and detached processes (`open` / `xdg-open`, notifications, sounds).
 ```
 
-- [ ] **Step 2: Update `ROADMAP.md`**
+- [x] **Step 2: Update `ROADMAP.md`**
 
 Add under the code-health section: "Phase 1 done: `main.rs` split into `app/` + `platform/` (plan: `plans/2026-11-01-split-main-rs.md`). Next: phase 2 `grid/mod.rs`."
 
-- [ ] **Step 3: Full verification and size check**
+- [x] **Step 3: Full verification and size check**
 
 ```bash
 cargo check && cargo check --target x86_64-unknown-linux-gnu && cargo test && cargo clippy --all-targets -- -D warnings && git diff --check
@@ -1093,11 +1099,11 @@ wc -l src/main.rs src/app/*.rs src/platform/*.rs src/cli.rs src/paste.rs | sort 
 
 Expected: all green; no file in `src/app/` above ~700 lines; total test count == `N1`.
 
-- [ ] **Step 4: Release-mode smoke test**
+- [ ] **Step 4: Release-mode smoke test** _(2026-12-26: the census and the benchmarks are recorded, the manual checklist is not; left open)_
 
 Re-run the Task 0.5 Checkpoint C evidence (census diff, `pre-release-check.sh` x3, manual groups and extra checklist) against the Task 0.5 baseline, then remove the helpers in their own commit: `git rm scripts/refactor-census.sh scripts/refactor-moved.sh && git commit -m "chore(refactor): remove refactor helper scripts"`. Repeat Task 11 Step 5 plus: Cmd+C / Cmd+V (and Ctrl+Shift+C / V on Linux), bracketed paste of text containing `\x1b[201~`, Cmd+T / Cmd+W, Cmd+D splits and navigation, Cmd+F search, Ctrl+R history, Telex IME typing, config reload, Quick Terminal toggle. Check idle RAM (< 50 MB) and idle CPU (0%) in Activity Monitor / `top`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add CLAUDE.md ROADMAP.md

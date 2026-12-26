@@ -1,4 +1,7 @@
 # Double-click Selection Implementation Plan
+
+> **Checklist status (2026-12-26):** done in `cc80d87`, shipped in v0.13.0. The boxes were
+> ticked afterwards, from that commit, its tests and the execution notes below.
 > **For agentic workers:** REQUIRED SUB-SKILL: executing-plans-strict.
 **Goal:** Exclude square brackets and quotes from double-clicked tokens and traverse soft wraps.
 **Architecture:** Reuse absolute selection coordinates and retained grid rows; no temporary flattened buffer.
@@ -23,7 +26,7 @@
 ## Task 1 — Token boundaries and wrapped selection
 **Files:** src/terminal/grid/selection.rs:284–327; src/terminal/grid/tests.rs:1481; README.md:27; src/app/window_event.rs:458 (review round 1).
 **Interfaces:** Keep select_block(&mut self, row: usize, col: usize) -> String and is_block_selected(&self, row: usize, col: usize) -> bool. Replace private block_range with block_selection(&self, row: usize, col: usize) -> Option<Selection> using absolute coordinates. Only callers are select_block and is_block_selected.
-- [ ] Add the following regression tests:
+- [x] Add the following regression tests:
 ```rust
 #[test]
 fn double_click_excludes_brackets_and_quotes() {
@@ -64,8 +67,8 @@ fn double_click_selects_entire_soft_wrapped_path() {
 }
 
 ```
-- [ ] Run `cargo test double_click_` outside sandbox: expect quoted/bracketed content and wrapped-path tests to fail because delimiters are included and selection stops at the physical row.
-- [ ] Replace the private block-range implementation and its two callers with:
+- [x] Run `cargo test double_click_` outside sandbox: expect quoted/bracketed content and wrapped-path tests to fail because delimiters are included and selection stops at the physical row.
+- [x] Replace the private block-range implementation and its two callers with:
 ```rust
     /// Absolute bounds of the token at `(row, col)`, across soft wraps only.
     fn block_selection(&self, row: usize, col: usize) -> Option<Selection> {
@@ -133,10 +136,10 @@ fn double_click_selects_entire_soft_wrapped_path() {
     }
 
 ```
-- [ ] Add boundary tests for hard newlines, scrollback, fractional viewport, wide cells, and invalid coordinates. Preserve existing block/line tests.
-- [ ] Add README bullet explaining quote/bracket exclusion and automatic-wrap traversal.
-- [ ] Run `cargo test double_click_`: expect all matching tests PASS; inspect selected coordinates and selected_text for the original examples.
-- [ ] Final verification: run all required commands above; review entire diff and untracked files; apply code-review-strict, address findings and repeat gates after any edit. Exercise GUI if available; otherwise report parser-to-selection tests as evidence and desktop verification as unverified.
+- [x] Add boundary tests for hard newlines, scrollback, fractional viewport, wide cells, and invalid coordinates. Preserve existing block/line tests.
+- [x] Add README bullet explaining quote/bracket exclusion and automatic-wrap traversal.
+- [x] Run `cargo test double_click_`: expect all matching tests PASS; inspect selected coordinates and selected_text for the original examples.
+- [x] Final verification: run all required commands above; review entire diff and untracked files; apply code-review-strict, address findings and repeat gates after any edit. Exercise GUI if available; otherwise report parser-to-selection tests as evidence and desktop verification as unverified.
 **Ready to commit:** selection.rs, tests.rs, window_event.rs, README.md, this plan — `fix(grid): select quoted tokens across soft wraps` (no commit authorized).
 
 ## Review

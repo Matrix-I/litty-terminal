@@ -26,10 +26,10 @@
 - Reproduced with standalone logic mirror (`test_atlas_div0.rs` matching `MetricAdjust::apply` / `Atlas::new` / `preload_ascii`): release binary `-O -C panic=abort` exited `134` (`attempt to divide by zero`) for `cell_w = 4100`; debug binary with `i32::MAX` exited `101` (`attempt to multiply with overflow`). Live GPU `Atlas::new` launch was not run.
 
 **Implementation steps:**
-- [ ] Decide safe upper limit for cell pixel dimensions in an atlas (max atlas texture is `4096 × 4096`; wide-glyph scratch is `2 * cell_w * cell_h * 4` bytes). Clarify whether `MetricAdjust::parse` should reject extreme config values with a config error or clamp `cell_w`/`cell_h` inside `Atlas::new` / `MetricAdjust::apply` (or both, matching `font-size` range rejection in `src/config.rs:343`).
-- [ ] Extract a pure cell/slot geometry helper in `src/render/atlas/mod.rs` that checks/clamps `cell_w` and `cell_h`, uses checked multiplications for scratch buffer sizes, and guarantees `slots_per_row >= 1` and `n_slots >= 1` (plus an early `if self.slots_per_row == 0 || total_slots == 0 { return; }` guard in `preload_ascii` as defense-in-depth).
-- [ ] Review `font_pt` clamping consistency between `build_window` (`window.rs:65`), `reload_config` (`window.rs:465`), and `zoom` (`window.rs:647`).
-- [ ] Add unit tests in `src/render/atlas/tests.rs` (testing the pure geometry helper without mutating global `CELL_ADJUST`, plus an `Atlas::new` integration test at boundary sizes).
+- [x] Decide safe upper limit for cell pixel dimensions in an atlas (max atlas texture is `4096 × 4096`; wide-glyph scratch is `2 * cell_w * cell_h * 4` bytes). Clarify whether `MetricAdjust::parse` should reject extreme config values with a config error or clamp `cell_w`/`cell_h` inside `Atlas::new` / `MetricAdjust::apply` (or both, matching `font-size` range rejection in `src/config.rs:343`). _(done 2026-11-15, see the [atlas cell bounds plan](./2026-11-15-atlas-cell-bounds.md): values are clamped to 1 to 2048)_
+- [x] Extract a pure cell/slot geometry helper in `src/render/atlas/mod.rs` that checks/clamps `cell_w` and `cell_h`, uses checked multiplications for scratch buffer sizes, and guarantees `slots_per_row >= 1` and `n_slots >= 1` (plus an early `if self.slots_per_row == 0 || total_slots == 0 { return; }` guard in `preload_ascii` as defense-in-depth). _(done 2026-11-15, see the [atlas cell bounds plan](./2026-11-15-atlas-cell-bounds.md): the clamp in `MetricAdjust::apply` replaces the helper)_
+- [x] Review `font_pt` clamping consistency between `build_window` (`window.rs:65`), `reload_config` (`window.rs:465`), and `zoom` (`window.rs:647`). _(done 2026-11-15, see the [atlas cell bounds plan](./2026-11-15-atlas-cell-bounds.md): reviewed, left unchanged)_
+- [x] Add unit tests in `src/render/atlas/tests.rs` (testing the pure geometry helper without mutating global `CELL_ADJUST`, plus an `Atlas::new` integration test at boundary sizes). _(done 2026-11-15, see the [atlas cell bounds plan](./2026-11-15-atlas-cell-bounds.md))_
 
 ---
 
@@ -92,7 +92,7 @@ is outside this Atlas crash fix. Tests avoid mutating global CELL_ADJUST.
 - `apc_dispatch` (`src/terminal/grid/images.rs:33-43`) drops `apc_buf` when `capacity() > 65536`, otherwise retains up to 64 KiB until the next `ESC _` (`src/terminal/grid/mod.rs:839` clears it with `self.apc_buf.clear()` before reuse). Zero data leakage or correctness impact.
 
 **Implementation steps:**
-- [ ] Benchmark/confirm whether retaining `<= 64 KiB` prevents allocator churn during multi-chunk Kitty transfers; if not needed on `reset()` / alt-screen exit or after `m=0` completion, shrink/clear when idle without adding hot-path allocations.
+- [x] Benchmark/confirm whether retaining `<= 64 KiB` prevents allocator churn during multi-chunk Kitty transfers; if not needed on `reset()` / alt-screen exit or after `m=0` completion, shrink/clear when idle without adding hot-path allocations. _(done 2026-11-16: kept as it is, see the [evidence](../validation/2026-11-16-macos-apc-retention.md))_
 
 ---
 

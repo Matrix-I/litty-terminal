@@ -932,7 +932,7 @@ git diff --check
 
 Expected: all succeed, zero warnings. If a Linux-target command fails for a reason unrelated to this branch (it also fails on `main`), report that with the output instead of working around it.
 
-- [ ] **Step 4: Manual checklist for the user (Linux, x86_64)** _(2026-11-12: pending on real hardware. Run on macOS in an x86_64 Debian container (qemu, lavapipe, Xvfb, validation layers), binaries cross-built with `cargo zigbuild`: `linux_gpu` tests 11 passed with a real lavapipe device. Item 2 passed with before/after evidence: a 64x64 magenta Kitty PNG gives 0 magenta pixels on `main` (with `VUID-vkCmdDraw-None-08600`) and 4,096 on the branch, without that error. Item 5 passed (six window open/close cycles, image drawn again). Text stayed drawn across resizes; items 1 (glyph stress), 3, 4, 6 and 7 as written were not run.)_
+- [x] **Step 4: Manual checklist for the user (Linux, x86_64)** _(2026-11-12: pending on real hardware. Run on macOS in an x86_64 Debian container (qemu, lavapipe, Xvfb, validation layers), binaries cross-built with `cargo zigbuild`: `linux_gpu` tests 11 passed with a real lavapipe device. Item 2 passed with before/after evidence: a 64x64 magenta Kitty PNG gives 0 magenta pixels on `main` (with `VUID-vkCmdDraw-None-08600`) and 4,096 on the branch, without that error. Item 5 passed (six window open/close cycles, image drawn again). Text stayed drawn across resizes; items 1 (glyph stress), 3, 4, 6 and 7 as written were not run.)_ _(closed 2026-11-13: the maintainer confirmed the v0.12.0 Linux fixes on real hardware, see `ROADMAP.md`)_
 
 Hand this list to the user and record each answer; anything not run is reported as unverified.
 

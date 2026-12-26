@@ -1,5 +1,11 @@
 # Split `grid/mod.rs` — Implementation Plan (Phase 2)
 
+> **Checklist status (2026-12-26):** done, shipped in v0.7.1, except Task 15, which was
+> dropped. The boxes were ticked afterwards, from the commit of each task on `main` and
+> the [v0.7.1 record](./0.7.1.md#structural-refactor-4-phases-zero-behavior-change-shipped-in-v071).
+> A ticked run step ("Verify", "baseline") means that its task landed, not that the
+> output of that run was kept. Steps without a record stay open and say so.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Break the 5499-line `src/grid/mod.rs` (one `Grid` struct with 88 fields, 128 inherent methods, ~25 free functions and a 1777-line test module) into cohesive submodules of `src/grid/`, and group four field families into owned sub-structs (`AiTrack`, `TerminalModes`, `ClusterTable`, `Ring`), with zero behavior change and no measurable performance change.
@@ -189,7 +195,7 @@ Moved lines show dimmed. The only bright `+`/`-` lines allowed are: `pub(super)`
 
 Why a new probe: `+bench-stress` drives `parser.advance(&mut grid, b)` directly and therefore skips `Grid::feed_byte` (the APC / OSC filter that `pty.rs` actually calls), and `app::latency_benchmarks::benchmark_before_vs_after` prints before/after numbers without asserting, mostly for non-grid code. Neither can gate this refactor alone.
 
-- [ ] **Step 1: Make sure the working tree is clean and Phase 1 is merged**
+- [x] **Step 1: Make sure the working tree is clean and Phase 1 is merged**
 
 ```bash
 git status --short
@@ -199,14 +205,14 @@ ls src/app/mod.rs
 
 Expected: no `git status` output; a non-zero count; `src/app/mod.rs` exists. Pause any other work that edits `src/grid/` until Task 15 lands — nearly every line of `mod.rs` moves.
 
-- [ ] **Step 2: Create the branch**
+- [x] **Step 2: Create the branch**
 
 ```bash
 git switch main
 git switch -c refactor/split-grid
 ```
 
-- [ ] **Step 3: Record the test baseline**
+- [x] **Step 3: Record the test baseline**
 
 ```bash
 cargo test 2>&1 | grep -E '^test result' > target/baseline-grid-tests.txt
@@ -218,7 +224,7 @@ cargo check --target x86_64-unknown-linux-gnu
 
 Expected: every line `0 failed`; `src/grid/mod.rs` is 5499 lines (if not, the file changed since this plan was written: re-check the item lists in each task with the grep commands above before starting). Clippy and the Linux check succeed; if not, fix that in a separate commit first.
 
-- [ ] **Step 4: Write the probe and the allocation test**
+- [x] **Step 4: Write the probe and the allocation test**
 
 `src/grid/perf_probe.rs`:
 
@@ -375,7 +381,7 @@ In `src/grid/mod.rs`, directly below `pub mod selection;`:
 mod perf_probe;
 ```
 
-- [ ] **Step 5: Run the new tests**
+- [x] **Step 5: Run the new tests**
 
 ```bash
 cargo test grid::perf_probe
@@ -384,11 +390,11 @@ cargo test --release grid::perf_probe -- --ignored --nocapture --test-threads=1
 
 Expected: first command `1 passed; 0 failed; 1 ignored`. Second command prints `GRID_SIZE <n>` and seven `GRID_PROBE` lines (at the time of writing on Apple Silicon: ascii_scroll ≈ 17.8, sgr_log ≈ 16.4, unicode_mixed ≈ 19.0, emoji_clusters ≈ 23.7, region_scroll ≈ 146, alt_redraw ≈ 13.1, osc8_links ≈ 396 ns/byte; `GRID_SIZE 1464`). Note the `GRID_SIZE` value as `S0`.
 
-- [ ] **Step 6: Record the structural baseline**
+- [x] **Step 6: Record the structural baseline**
 
 Run "V". Record: `M` = `passed` total, `I` = `ignored` total (both one higher than in Step 3), `F` = fn count (281 at the time of writing), `T` = `#[test]` count (92 at the time of writing). The `#[inline` count must be 23.
 
-- [ ] **Step 7: Commit the probe**
+- [x] **Step 7: Commit the probe**
 
 ```bash
 git add src/grid/perf_probe.rs src/grid/mod.rs
@@ -397,7 +403,7 @@ git commit -m "test(grid): add throughput probe and steady-state allocation test
 
 Commit body: "Adds a release-mode feed_byte throughput probe (ignored by default) and a zero-allocation test for steady-state printing, as the performance gate for the grid module split (plans/2026-11-01-split-grid.md)."
 
-- [ ] **Step 8: Create the gate scripts**
+- [x] **Step 8: Create the gate scripts**
 
 ```bash
 mkdir -p target/grid-gate
@@ -454,7 +460,7 @@ EOF
 chmod +x target/grid-gate/*.sh
 ```
 
-- [ ] **Step 9: Build and keep the baseline binaries**
+- [x] **Step 9: Build and keep the baseline binaries**
 
 ```bash
 cargo build --release
@@ -465,7 +471,7 @@ target/grid-gate/gate.sh 1 3
 
 Expected: seven probe lines all within ±1 % (same code on both sides), one `bench-stress` line within ±1 %, and `GRID_SIZE S0`. This proves the scripts work. Keep `target/grid-gate/` until Task 16; never `cargo clean` during this phase (it deletes the baseline).
 
-- [ ] **Step 10: Record the latency SLA baseline**
+- [x] **Step 10: Record the latency SLA baseline**
 
 ```bash
 cargo run --release -- +bench-perf > target/grid-gate/bench-perf-base.txt 2>&1; echo "exit=$?"
@@ -484,7 +490,7 @@ Expected: `exit=0` (all SLAs pass). This is compared again in Task 16.
 **Interfaces:**
 - Produces: `#[cfg(test)] mod tests;` — test paths stay `grid::tests::<name>`, so test filters in scripts keep working.
 
-- [ ] **Step 1: Move the module body**
+- [x] **Step 1: Move the module body**
 
 Cut everything from `#[cfg(test)]` / `mod tests {` (≈3722-3723) through the final `}` of the file (≈5498). Paste the **body** (from `use super::*;` through the last test, without the outer `mod tests { ... }` braces) into `src/grid/tests.rs`, de-indented by four spaces, under:
 
@@ -502,7 +508,7 @@ At the end of `src/grid/mod.rs` add:
 mod tests;
 ```
 
-- [ ] **Step 2: Verify** — run "V". Expected: `passed` == `M`, `ignored` == `I`, counts `23` / `F` / `T`. Also:
+- [x] **Step 2: Verify** — run "V". Expected: `passed` == `M`, `ignored` == `I`, counts `23` / `F` / `T`. Also:
 
 ```bash
 wc -l src/grid/mod.rs src/grid/tests.rs
@@ -512,7 +518,7 @@ Expected: `mod.rs` ≈ 3725, `tests.rs` ≈ 1778.
 
 No gate (test-only change).
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/grid/tests.rs src/grid/mod.rs
@@ -531,15 +537,15 @@ git commit -m "refactor(grid): move unit tests into grid/tests.rs"
 - Produces (re-exported from `grid`, signatures unchanged): `pub fn set_color_scheme_dark(dark: bool)`, `pub fn color_scheme_is_dark() -> bool`, `pub fn color_scheme_report() -> &'static [u8]`, `pub fn set_default_colors(fg: u32, bg: u32)`, `pub fn set_palette(pal: &[u32; 16])`. Also stays `pub` but is only used inside `grid`: `default_fg`, `default_bg`.
 - Produces (crate-internal, `pub(super)`): `fn ext_color`, `fn rgb`, `fn palette`, `fn palette_with`, `fn parse_x11_color`; methods `sgr`, `osc4`, `osc104`, `recolor_pairs`, `osc_dynamic_color`, `reply_color`. `pub fn fg_color`, `bg_color`, `cursor_color` stay `pub`.
 
-- [ ] **Step 1: Move the globals** (top of `mod.rs`)
+- [x] **Step 1: Move the globals** (top of `mod.rs`)
 
 `DEFAULT_FG_RGB` + `DEFAULT_BG_RGB` with their shared doc comment (≈50-54), `default_fg` (≈56), `default_bg` (≈61), `COLOR_SCHEME_DARK` (≈66), `set_color_scheme_dark` (≈69), `color_scheme_is_dark` (≈73), `color_scheme_report` (≈77), `set_default_colors` (≈86), `PALETTE_BASE` (≈91), `set_palette` (≈111). Delete the run of four blank lines that follows `set_palette`.
 
-- [ ] **Step 2: Move the methods** into `impl Grid` in `colors.rs`
+- [x] **Step 2: Move the methods** into `impl Grid` in `colors.rs`
 
 The `// SGR` banner and `sgr` (≈2787-2855), `fg_color` (≈2856), `bg_color` (≈2864), `cursor_color` (≈2872), `osc4` (≈2877), `osc104` (≈2911), `recolor_pairs` (≈2945), `osc_dynamic_color` (≈3002), `reply_color` (≈3019). **Do not move** `colors(&self) -> (u32, u32)` (≈2452): `put_char` calls it for every printed character.
 
-- [ ] **Step 3: Move the free functions**
+- [x] **Step 3: Move the free functions**
 
 `ext_color` (≈3413), `rgb` (≈3438, keep `#[inline]`), `palette` (≈3443), `palette_with` (≈3513, keep `#[inline]`), `parse_x11_color` (≈3525).
 
@@ -551,7 +557,7 @@ Header:
 //! dynamic colors with their xterm-style replies.
 ```
 
-- [ ] **Step 4: Wire it up**
+- [x] **Step 4: Wire it up**
 
 In `src/grid/mod.rs`:
 
@@ -564,7 +570,7 @@ use colors::palette_with;
 
 (`palette_with` is still used by `placeholder_ids` until Task 4.) Then `cargo check`; for every unresolved name add the import in the file that needs it (`images` code in mod.rs needs `palette_with`; tests need `default_fg`, `default_bg`, `rgb`, `parse_x11_color`, `palette` — add `use super::colors::{...};` at the top of `tests.rs` with exactly the names the compiler lists). Prune unused imports with clippy (`AtomicU32` leaves mod.rs).
 
-- [ ] **Step 5: Verify** — "V" (all counts unchanged), then G-std:
+- [x] **Step 5: Verify** — "V" (all counts unchanged), then G-std:
 
 ```bash
 target/grid-gate/gate.sh 3 3
@@ -572,7 +578,7 @@ target/grid-gate/gate.sh 3 3
 
 Expected: no `FAIL`, `GRID_SIZE S0` (no field moved).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/grid/colors.rs src/grid/mod.rs src/grid/tests.rs
@@ -592,7 +598,7 @@ git commit -m "refactor(grid): move colors and palette into grid/colors.rs"
 
 The OSC / DCS / APC collection **fields** (`osc_len`, `osc_discard`, `osc_start`, `dcs`, `dcs_buf`, `dcs_start`, `apc_state`, `apc_buf`, `apc_start`) stay on `Grid`: `feed_byte` reads them for every byte. `feed_byte` itself stays in mod.rs. `apc_dispatch` goes to `images.rs` (Task 4) because it only parses Kitty commands and queues image jobs.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 Methods: `reply_termcap` (≈3025), `reply_decrqss` (≈3049), `sgr_report` (≈3064). Top-level: `MAX_OSC_BYTES` with its `//` comment (≈154-155), `DcsRequest` (≈3460), `MAX_IMAGE_STRING` (≈3468), `decode_hex` (≈3471), `termcap` (≈3483), `lossy_join` (≈3507), `parse_osc7_path` (≈3629), `decode_base64` (≈3664).
 
@@ -603,7 +609,7 @@ Header:
 //! OSC payload decoders, and the size limits for OSC / DCS / APC strings.
 ```
 
-- [ ] **Step 2: Wire it up**
+- [x] **Step 2: Wire it up**
 
 `src/grid/mod.rs`:
 
@@ -621,9 +627,9 @@ use super::control::{decode_base64, lossy_join, parse_osc7_path};
 
 `cargo check`; add what the compiler lists (`tests.rs` uses `MAX_OSC_BYTES` through `use super::*`, which works because mod.rs imports it). Prune with clippy.
 
-- [ ] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
+- [x] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/control.rs src/grid/mod.rs src/grid/perform.rs src/grid/tests.rs
@@ -644,7 +650,7 @@ git commit -m "refactor(grid): move dcs replies and osc decoders into grid/contr
 - Produces (re-exported `pub(crate)`, unchanged): `enum ImageJob { Sixel(Vec<u8>, bool), Kitty(KittyCommand, Vec<u8>) }`, `enum ImageCompletion`, `fn ImageJob::decode(self) -> ImageCompletion` — `src/pty.rs` keeps using `crate::grid::{ImageJob, ImageCompletion}`.
 - Methods: `pub(crate) fn complete_image`, `pub fn prune_dead_virtuals`, `pub fn next_image_frame`, `pub fn visible_images` (unchanged); `pub(super)`: `apc_dispatch`, `queue_image`, `apply_kitty`, `place_image`, `image_cell_px`, `place_virtual`, `placeholder_ids`, `placeholder_images`, `placeholder_draw`.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 Top-level: `ImageJob` with its doc (≈129-135), `ImageCompletion` (≈137), `impl ImageJob` (≈142). Methods (≈2158-2433, contiguous): `apc_dispatch`, `queue_image`, `complete_image`, `apply_kitty`, `place_image` (keep `#[allow(clippy::too_many_arguments)]`), `image_cell_px`, `place_virtual`, `prune_dead_virtuals`, `next_image_frame`, `visible_images`, `placeholder_ids`, `placeholder_images`, `placeholder_draw`.
 
@@ -656,7 +662,7 @@ Header:
 //! Decoding runs off the grid lock (`ImageJob::decode`, see `pty::feed_output`).
 ```
 
-- [ ] **Step 2: Wire it up**
+- [x] **Step 2: Wire it up**
 
 ```rust
 mod images;
@@ -666,7 +672,7 @@ pub(crate) use images::{ImageCompletion, ImageJob};
 
 `images.rs` needs `use super::colors::palette_with;`; remove `use colors::palette_with;` from mod.rs if clippy now reports it unused. `cargo check`, prune.
 
-- [ ] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Also confirm the PTY image path is untouched:
+- [x] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Also confirm the PTY image path is untouched:
 
 ```bash
 git diff HEAD --stat -- src/pty.rs
@@ -674,7 +680,7 @@ git diff HEAD --stat -- src/pty.rs
 
 Expected: no output. Gate: no `FAIL`, `GRID_SIZE S0`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/images.rs src/grid/mod.rs
@@ -693,7 +699,7 @@ git commit -m "refactor(grid): move image placement into grid/images.rs"
 
 The `prompts` and `prompt_input_mark` fields stay on `Grid` (resize reflow remaps them; `in_line_editor`, which stays in mod.rs because `char_cell` calls it per wide pictograph, reads `prompt_input_mark`). `first_line` and `scroll_to_line` move with the viewport in Task 8.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 From mod.rs into a new `impl Grid` block at the end of `prompt.rs`: `prompt_ready` (≈512) through `calculate_delete_after_cursor` (≈803-819, contiguous), then `cursor_line` (≈3090), `record_prompt_mark` (≈3095), `jump_to_prompt` (≈3140), `select_last_output` (≈3164). Add `use super::*;` below the existing `//!` line. Extend the module doc:
 
@@ -704,9 +710,9 @@ From mod.rs into a new `impl Grid` block at the end of `prompt.rs`: `prompt_read
 
 `prompt.rs` is glob re-exported (`pub use prompt::*;`) — its `use super::*;` is private and does not leak back.
 
-- [ ] **Step 2: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
+- [x] **Step 2: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/grid/prompt.rs src/grid/mod.rs
@@ -723,7 +729,7 @@ git commit -m "refactor(grid): move prompt helpers into grid/prompt.rs"
 **Interfaces:**
 - Methods (unchanged `pub`): `set_selection`, `select_all`, `extend_selection`, `set_selection_end`, `is_selected` (keep `#[inline]` — the renderer calls it per cell), `select_smart_line`, `select_block`, `is_block_selected`, `select_line`, `selected_text`, `search_text`, `set_search_matches`, `clear_search`, `search_step`, `search_status`, `search_hits`; `pub(super)`: `is_blank` (keep `#[inline]`), `trim_col_range` (keep `#[inline]`), `block_range`, `reveal_search_current`.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 From mod.rs into an `impl Grid` block at the end of `selection.rs`: `set_selection` (≈918) through `is_selected` (≈971-979); skip `is_path_char` / `find_hyperlink_candidate_at` / `find_hyperlink_at` (≈980-1100, Task 7); then `is_blank` (≈1102) through `selected_text` (≈1268-1307); then the `// Find in terminal` banner and `search_text` (≈1309) through `search_hits` (≈1399-1408). `is_blank` and `trim_col_range` are associated functions called as `Self::is_blank(...)`; that still resolves from any `impl Grid` block. Add `use super::*;` to `selection.rs` and extend its doc:
 
@@ -732,9 +738,9 @@ From mod.rs into an `impl Grid` block at the end of `selection.rs`: `set_selecti
 //! methods that select text (click, word, line, block) and find in terminal.
 ```
 
-- [ ] **Step 2: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
+- [x] **Step 2: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add src/grid/selection.rs src/grid/mod.rs
@@ -755,7 +761,7 @@ git commit -m "refactor(grid): move selection and search into grid/selection.rs"
 
 The `extras`, `extras_dirty`, `extras_full` fields stay on `Grid` (`put_char`, `clear_cols`, `copy_row`, `scroll_up_in` set `extras_dirty` on the hot path).
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 Methods: `is_path_char` (≈980), `find_hyperlink_candidate_at` (≈994), `find_hyperlink_at` (≈1093); the `// Extra cell attributes` banner (≈3185) and `extra_at` (≈3189) through `osc8` (≈3392-3410), **except** `kitty_keyboard_flags` (≈3180, Task 13; it sits just above the banner). Free: `osc8_target` (≈3654), `trim_trailing_punctuation` (≈3692).
 
@@ -767,11 +773,11 @@ Header:
 //! table and its reclamation, and the inspector's cell description.
 ```
 
-- [ ] **Step 2: Wire it up** — `mod links;` in mod.rs; `cargo check`; tests calling `osc8_target` get `use super::links::osc8_target;` in `tests.rs`. Prune.
+- [x] **Step 2: Wire it up** — `mod links;` in mod.rs; `cargo check`; tests calling `osc8_target` get `use super::links::osc8_target;` in `tests.rs`. Prune.
 
-- [ ] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3` (watch `osc8_links`). Expected: no `FAIL`, `GRID_SIZE S0`.
+- [x] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 3 3` (watch `osc8_links`). Expected: no `FAIL`, `GRID_SIZE S0`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/links.rs src/grid/mod.rs src/grid/tests.rs
@@ -790,7 +796,7 @@ git commit -m "refactor(grid): move hyperlinks and cell extras into grid/links.r
 - `viewport.rs` methods (unchanged `pub`): `scroll_display`, `scroll_pixels`, `viewport_row`, `reset_display`, `clear_history`, `clear_screen_and_history`, `scroll_position`; `pub(super)`: `first_line`, `scroll_to_line`.
 - `resize.rs`: `pub fn resize(&mut self, cols: usize, rows: usize)` (unchanged).
 
-- [ ] **Step 1: `viewport.rs`**
+- [x] **Step 1: `viewport.rs`**
 
 Move `scroll_display` (≈819) through `clear_screen_and_history` (≈892-916, contiguous), `scroll_position` (≈3085), `first_line` (≈3124), `scroll_to_line` (≈3129). Header:
 
@@ -799,7 +805,7 @@ Move `scroll_display` (≈819) through `clear_screen_and_history` (≈892-916, c
 //! hit-testing rows, and clearing history / the screen (Cmd+K).
 ```
 
-- [ ] **Step 2: `resize.rs`**
+- [x] **Step 2: `resize.rs`**
 
 Move the `// Resize (the only place the grid allocates after startup)` banner and `resize` (≈2591-2786). Header:
 
@@ -809,9 +815,9 @@ Move the `// Resize (the only place the grid allocates after startup)` banner an
 //! the grid allocates after startup.
 ```
 
-- [ ] **Step 3: Wire up** — add `mod resize; mod viewport;` to mod.rs, then `cargo check`. `resize` calls `scrollback_lines`, `default_tab_stops`, `is_wide_cp`, `first_line`, `clamp_cursor`, `clear_search` and `prune_dead_virtuals`; all are either private items of mod.rs (visible through `use super::*`) or methods made `pub(super)` by earlier tasks, so no extra import is expected. Prune with clippy.
+- [x] **Step 3: Wire up** — add `mod resize; mod viewport;` to mod.rs, then `cargo check`. `resize` calls `scrollback_lines`, `default_tab_stops`, `is_wide_cp`, `first_line`, `clamp_cursor`, `clear_search` and `prune_dead_virtuals`; all are either private items of mod.rs (visible through `use super::*`) or methods made `pub(super)` by earlier tasks, so no extra import is expected. Prune with clippy.
 
-- [ ] **Step 4: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`. Also run the reflow tests explicitly:
+- [x] **Step 4: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`, `GRID_SIZE S0`. Also run the reflow tests explicitly:
 
 ```bash
 cargo test grid::tests:: 2>&1 | grep -E 'resize|reflow' | head
@@ -819,7 +825,7 @@ cargo test grid::tests:: 2>&1 | grep -E 'resize|reflow' | head
 
 Expected: every listed test `ok`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/grid/viewport.rs src/grid/resize.rs src/grid/mod.rs
@@ -838,7 +844,7 @@ git commit -m "refactor(grid): move viewport scrolling and resize reflow into mo
 - `width.rs` (re-exported, unchanged): `pub fn char_width(c: char) -> usize` (used by `renderer.rs`, `bidi.rs`), `#[inline] pub fn is_wide_cp(cp: u32) -> bool` (used by `renderer.rs`, `put_char`); `pub(super)`: `fn is_pictographic(cp: u32) -> bool`, `const FIRST_WIDE: u32`; macOS-only `pub(super)`: `fn is_spacing_mark_range`, `fn macos_wcwidth` (both keep `#[cfg(target_os = "macos")]`).
 - `visual.rs`: `thread_local! BIDI_SCRATCH`; methods (unchanged `pub`) `bidi_order`, `logical_col`, `cursor_visual_col`.
 
-- [ ] **Step 1: `width.rs`**
+- [x] **Step 1: `width.rs`**
 
 Move `char_width` (≈3557), `is_spacing_mark_range` (≈3574), `macos_wcwidth` (≈3582), `FIRST_WIDE` (≈3603), `is_wide_cp` (≈3606), `is_pictographic` (≈3622). Header:
 
@@ -849,7 +855,7 @@ Move `char_width` (≈3557), `is_spacing_mark_range` (≈3574), `macos_wcwidth` 
 
 The Linux build has no `is_spacing_mark_range` / `macos_wcwidth`; `char_width`'s `#[cfg(target_os = "macos")]` block keeps both targets compiling — `cargo check --target x86_64-unknown-linux-gnu` proves it.
 
-- [ ] **Step 2: `visual.rs`**
+- [x] **Step 2: `visual.rs`**
 
 Move the `thread_local!` `BIDI_SCRATCH` (≈313-316), `bidi_order` (≈1425), `logical_col` (≈1454), `cursor_visual_col` (≈1469). Header:
 
@@ -859,7 +865,7 @@ Move the `thread_local!` `BIDI_SCRATCH` (≈313-316), `bidi_order` (≈1425), `l
 //! thread-local, so nothing allocates per frame).
 ```
 
-- [ ] **Step 3: Wire up**
+- [x] **Step 3: Wire up**
 
 ```rust
 mod visual;
@@ -871,7 +877,7 @@ use width::is_pictographic;
 
 `cargo check`; tests may need nothing extra (they use `char_width` / `is_wide_cp` via the re-export). Prune.
 
-- [ ] **Step 4: Verify** — "V", then G-hot:
+- [x] **Step 4: Verify** — "V", then G-hot:
 
 ```bash
 target/grid-gate/gate.sh 5 3
@@ -879,7 +885,7 @@ target/grid-gate/gate.sh 5 3
 
 Expected: no `FAIL` — watch `unicode_mixed` and `emoji_clusters` (they call `char_width` / `is_wide_cp` per character); `GRID_SIZE S0`. `git diff HEAD -- src/grid | grep -c '^[-+].*#\[inline'` must be even (every removed attribute re-added).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/grid/width.rs src/grid/visual.rs src/grid/mod.rs src/grid/tests.rs
@@ -899,7 +905,7 @@ git commit -m "refactor(grid): move unicode width and bidi helpers into modules"
 
 `append_to_cell`, `wide_pictograph`, `extend_grapheme`, `combine_with_previous` stay in mod.rs: they are the print path, and they mutate cursor / wrap state, not just the table.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 `cluster` (≈1493) through `gc_clusters` (≈1561-1671, contiguous: `cluster`, `cell_char`, `push_cell_text`, `intern_cluster`, `cluster_count`, `seed_dead_clusters_for_bench`, `gc_clusters`). Header:
 
@@ -909,9 +915,9 @@ git commit -m "refactor(grid): move unicode width and bidi helpers into modules"
 //! fills or after a history-sized batch of evictions, remapping live cells.
 ```
 
-- [ ] **Step 2: Wire up** — `mod clusters;`; `cargo check`; prune.
+- [x] **Step 2: Wire up** — `mod clusters;`; `cargo check`; prune.
 
-- [ ] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 5 3`. Expected: no `FAIL` (watch `emoji_clusters`, `unicode_mixed`), `GRID_SIZE S0`. Also:
+- [x] **Step 3: Verify** — "V", then `target/grid-gate/gate.sh 5 3`. Expected: no `FAIL` (watch `emoji_clusters`, `unicode_mixed`), `GRID_SIZE S0`. Also:
 
 ```bash
 cargo test --release cluster -- --test-threads=1
@@ -919,7 +925,7 @@ cargo test --release cluster -- --test-threads=1
 
 Expected: all `ok` (includes `cluster_eviction_gc_is_amortized_and_preserves_live_text`, which asserts zero allocations while scrolling).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/clusters.rs src/grid/mod.rs
@@ -941,7 +947,7 @@ git commit -m "refactor(grid): move grapheme cluster table code into grid/cluste
 
 `linefeed` / `reverse_index` (callers of `scroll_up_in` / `scroll_down_in`), `mark`, `blank`, and `put_char` stay in mod.rs.
 
-- [ ] **Step 1: Move**
+- [x] **Step 1: Move**
 
 Top-level: `SCROLLBACK` (≈25-26), `MAX_SCROLLBACK` (≈27-28), `SCROLLBACK_BYTES` (≈30-32), `set_scrollback_limit` (≈34), `scrollback_lines` (≈38), `lines_for_bytes` (≈43). Methods: the `// Row addressing` banner and `row_start` (≈420) through `set_wrapped` (≈495-501, contiguous), then `clear_cols` (≈1905) through `scroll_down_in` (≈2033-2045, contiguous). **Not** `cursor_pos` (≈503), which sits between them and stays in mod.rs.
 
@@ -954,7 +960,7 @@ Header:
 //! allocates except `grow_capacity`.
 ```
 
-- [ ] **Step 2: Wire up**
+- [x] **Step 2: Wire up**
 
 ```rust
 mod storage;
@@ -965,7 +971,7 @@ use storage::scrollback_lines;
 
 `resize.rs` needs `use super::storage::scrollback_lines;` if mod.rs no longer uses it (it does — `Grid::new`), so likely nothing. Tests using `lines_for_bytes` / `SCROLLBACK` get explicit `use super::storage::{...};`. Prune.
 
-- [ ] **Step 3: Verify** — "V", then G-hot:
+- [x] **Step 3: Verify** — "V", then G-hot:
 
 ```bash
 target/grid-gate/gate.sh 5 3
@@ -979,7 +985,7 @@ grep -B1 -nE 'fn (row_start|buf_mut|row_mut|display_row|abs_line|set_wrapped)\b'
 
 Expected: `6`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/storage.rs src/grid/mod.rs src/grid/tests.rs
@@ -1022,11 +1028,11 @@ pub struct AiTrack {
 
 `prompt_epoch` and `last_exit` stay on `Grid` (OSC 133 data also read outside the AI path: `crate::ai::mod.rs:265` reads `last_exit`).
 
-- [ ] **Step 1: Add the struct and replace the fields** as above.
+- [x] **Step 1: Add the struct and replace the fields** as above.
 
-- [ ] **Step 2: Replace the initializer** in `Grid::new` — the six lines `ai_available: false,` … `ai_request: None,` become `ai: AiTrack::default(),` (every derived default equals the old literal: `false` / `None`).
+- [x] **Step 2: Replace the initializer** in `Grid::new` — the six lines `ai_available: false,` … `ai_request: None,` become `ai: AiTrack::default(),` (every derived default equals the old literal: `false` / `None`).
 
-- [ ] **Step 3: Rename accesses**
+- [x] **Step 3: Rename accesses**
 
 ```bash
 files=$(grep -rlE '\.ai_(available|direct|armed|track|command|request)\b' src --include='*.rs')
@@ -1037,7 +1043,7 @@ cargo check
 
 Expected `files`: `src/grid/perform.rs`, `src/grid/tests.rs`, `src/app/ai_bridge.rs`, `src/app/keyboard.rs` (or `src/main.rs` if the Phase 1 locations differ). `cargo check` clean.
 
-- [ ] **Step 4: Review the external diff**
+- [x] **Step 4: Review the external diff**
 
 ```bash
 git diff --stat
@@ -1046,9 +1052,9 @@ git diff -- src/app | grep '^[-+]' | grep -v '\.ai\.' | grep -vE '^(\+\+\+|---)'
 
 Expected: second command prints nothing (every changed app line is an `ai_*` → `ai.*` rename).
 
-- [ ] **Step 5: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`; `GRID_SIZE` may differ from `S0` by padding only (≤ 8 bytes); record the new value as `S1`.
+- [x] **Step 5: Verify** — "V", then `target/grid-gate/gate.sh 3 3`. Expected: no `FAIL`; `GRID_SIZE` may differ from `S0` by padding only (≤ 8 bytes); record the new value as `S1`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/grid/prompt.rs src/grid/mod.rs src/grid/perform.rs src/grid/tests.rs src/app/ai_bridge.rs src/app/keyboard.rs
@@ -1125,7 +1131,7 @@ impl Grid {
 
 These 17 fields keep their exact types; `MouseTracking` and `KittyKeyboard` come from `cell.rs` via `use super::*`. `cell_px`, `title`, `progress`, `pointer_shape` and the other host-request fields are **not** modes and stay on `Grid`.
 
-- [ ] **Step 1: Create `modes.rs`** with the content above, moving (not copying) `GRAPHEME_DEFAULT` (≈120-121), `set_grapheme_default` (≈123-126) and `kitty_keyboard_flags` (≈3180) out of mod.rs. In mod.rs:
+- [x] **Step 1: Create `modes.rs`** with the content above, moving (not copying) `GRAPHEME_DEFAULT` (≈120-121), `set_grapheme_default` (≈123-126) and `kitty_keyboard_flags` (≈3180) out of mod.rs. In mod.rs:
 
 ```rust
 mod modes;
@@ -1134,7 +1140,7 @@ pub use modes::{set_grapheme_default, TerminalModes};
 use modes::GRAPHEME_DEFAULT;
 ```
 
-- [ ] **Step 2: Replace the 17 fields in `Grid`**
+- [x] **Step 2: Replace the 17 fields in `Grid`**
 
 Delete from `struct Grid`: `insert_mode` (≈206-207), `cursor_visible` (≈211), `cursor_shape` (≈212-214), `app_cursor`, `bracketed_paste`, `sync_output`, `sync_started` (≈215-219), `autowrap` (≈220), `mouse_tracking` through `color_scheme_reports` (≈222-232), `modify_other_keys` (≈246-247), `kitty_keyboard` (≈248-249), `grapheme_mode` (≈308-309), each with its doc comment. Insert where `cursor_visible` was:
 
@@ -1143,7 +1149,7 @@ Delete from `struct Grid`: `insert_mode` (≈206-207), `cursor_visible` (≈211)
     pub modes: TerminalModes,
 ```
 
-- [ ] **Step 3: Replace the initializer** in `Grid::new` — delete the 17 field lines and add, where `cursor_visible: true,` was:
+- [x] **Step 3: Replace the initializer** in `Grid::new` — delete the 17 field lines and add, where `cursor_visible: true,` was:
 
 ```rust
             modes: TerminalModes {
@@ -1169,7 +1175,7 @@ Delete from `struct Grid`: `insert_mode` (≈206-207), `cursor_visible` (≈211)
 
 (These are exactly the old literals; check each one against the deleted lines before saving.)
 
-- [ ] **Step 4: Rename accesses**
+- [x] **Step 4: Rename accesses**
 
 ```bash
 fields='cursor_visible|cursor_shape|app_cursor|bracketed_paste|sync_output|sync_started|autowrap|insert_mode|mouse_tracking|mouse_sgr_pixels|mouse_sgr|focus_events|alt_scroll|color_scheme_reports|modify_other_keys|kitty_keyboard|grapheme_mode'
@@ -1181,7 +1187,7 @@ cargo check
 
 The regex skips method calls (`kitty_keyboard_flags()` is unaffected anyway: `\b` does not match inside `kitty_keyboard_flags`) and is idempotent (`(?<!\.modes)`). `full_reset` keeps its per-field assignments, now `self.modes.<field> = ...`, in the original order — do **not** collapse them into one struct assignment in this task.
 
-- [ ] **Step 5: Review the external diff**
+- [x] **Step 5: Review the external diff**
 
 ```bash
 git diff --stat
@@ -1190,7 +1196,7 @@ git diff -- src/app src/renderer.rs src/pty.rs | grep '^[-+]' | grep -vE '^(\+\+
 
 Expected: no output from the second command. `src/renderer.rs` has exactly one changed line (`g.modes.cursor_shape`), `src/pty.rs` one (`g.modes.sync_output` in `feed_output`, lock order unchanged).
 
-- [ ] **Step 6: Verify** — "V", then G-hot:
+- [x] **Step 6: Verify** — "V", then G-hot:
 
 ```bash
 target/grid-gate/gate.sh 5 3
@@ -1198,11 +1204,11 @@ target/grid-gate/gate.sh 5 3
 
 Expected: no `FAIL` (`put_char` now reads `self.modes.autowrap` / `self.modes.insert_mode`; watch `ascii_scroll`, `alt_redraw`), `GRID_SIZE` within 16 bytes of `S1`; record it as `S2`.
 
-- [ ] **Step 7: Manual smoke test** (mode flags drive input encoding)
+- [ ] **Step 7: Manual smoke test** (mode flags drive input encoding) _(2026-12-26: no record that this ran; left open)_
 
 `cargo run --release`, then: arrow keys in `vim` (DECCKM `app_cursor`), paste into zsh (bracketed paste), wheel in `less` (alt scroll), click in `htop` (mouse tracking + SGR), `printf '\e[?1004h'; cat -v` then focus another app and back (prints `^[[O` / `^[[I`; Ctrl+C, then `printf '\e[?1004l'`), `printf '\e[5 q'` (bar cursor shape), Kitty keyboard in `kitten show-key -m kitty`, and the inspector overlay shows the same mode values as on `main`.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add src/grid/modes.rs src/grid/mod.rs src/grid/perform.rs src/grid/tests.rs src/renderer.rs src/pty.rs
@@ -1249,9 +1255,9 @@ pub(super) struct ClusterTable {
 
 `ClusterTable` is data only. `intern_cluster`, `gc_clusters`, `cluster` stay `impl Grid` methods: GC must scan the ring cells and the alt screen, and interning triggers GC — the table cannot do either alone. No method signature changes.
 
-- [ ] **Step 1: Add the struct, replace the fields and the initializer** as above.
+- [x] **Step 1: Add the struct, replace the fields and the initializer** as above.
 
-- [ ] **Step 2: Rename accesses — grid files only** (`src/atlas.rs` has unrelated `clusters` / `cluster_ids` fields):
+- [x] **Step 2: Rename accesses — grid files only** (`src/atlas.rs` has unrelated `clusters` / `cluster_ids` fields):
 
 ```bash
 perl -pi -e 's/\.clusters\b(?!\.(texts|ids|buf|evictions|marks|remap)\b)/.clusters.texts/g; s/\.cluster_(ids|buf|evictions|marks|remap)\b/.clusters.$1/g' src/grid/*.rs
@@ -1261,7 +1267,7 @@ git diff --stat
 
 Expected `--stat`: only `src/grid/` files (`mod.rs`, `clusters.rs`, `storage.rs`, `viewport.rs`, `tests.rs`). In `gc_clusters`, `self.clusters.texts.retain(|text| { ... self.clusters.ids.insert(...) ... })` compiles because edition-2021+ closures capture disjoint field paths.
 
-- [ ] **Step 3: Verify** — "V", then G-hot:
+- [x] **Step 3: Verify** — "V", then G-hot:
 
 ```bash
 target/grid-gate/gate.sh 5 3
@@ -1270,7 +1276,7 @@ cargo test --release cluster -- --test-threads=1
 
 Expected: no `FAIL` (watch `emoji_clusters`), all cluster tests `ok` (including the zero-allocation eviction test and `mark storage is reused`), `GRID_SIZE` within 16 bytes of `S2`; record `S3`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/grid/clusters.rs src/grid/mod.rs src/grid/storage.rs src/grid/viewport.rs src/grid/tests.rs
@@ -1280,6 +1286,9 @@ git commit -m "refactor(grid): group cluster table fields in ClusterTable"
 ---
 
 ### Task 15: Group ring fields in `Ring` (strictest gate)
+
+> **Dropped, not open work:** `Ring` was tried and cost 1.7 to 4.1 % throughput against
+> a limit of 1.5 %. The fields stay on `Grid`; see [v0.7.1](./0.7.1.md).
 
 **Files:**
 - Modify: `src/grid/storage.rs` (new struct), `src/grid/mod.rs` (field + initializer), every `src/grid/*.rs` that touches the six fields (`perform.rs`, `resize.rs`, `viewport.rs`, `clusters.rs`, `images.rs`, `prompt.rs`, `selection.rs`, `links.rs`, `visual.rs`, `tests.rs` — the rename command lists them)
@@ -1381,7 +1390,7 @@ Commit body: probe numbers from the gate output (base / new per case) and the `G
 **Files:**
 - Modify: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` (same architecture line in all three), `ROADMAP.md`
 
-- [ ] **Step 1: Update the architecture line** in `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` (each has `` - `src/grid.rs`: 12-byte `Cell`, ring buffer, `vte::Perform`. ... ``). Replace it with:
+- [x] **Step 1: Update the architecture line** in `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` (each has `` - `src/grid.rs`: 12-byte `Cell`, ring buffer, `vte::Perform`. ... ``). Replace it with:
 
 ```markdown
 - `src/grid/`: `Grid` terminal state. `mod.rs` holds the struct and the print / parse hot path (`feed_byte`, `put_char`); `cell.rs` the 12-byte `Cell`; `storage.rs` the scrollback `Ring`; `perform.rs` the `vte::Perform` impl; `modes.rs`, `colors.rs`, `control.rs`, `images.rs`, `clusters.rs`, `links.rs`, `prompt.rs`, `selection.rs`, `viewport.rs`, `resize.rs`, `visual.rs`, `width.rs` one concern each; unit tests in `tests.rs`. Responses (DSR, DA) go to `Grid::response`.
@@ -1389,7 +1398,7 @@ Commit body: probe numbers from the gate output (base / new per case) and the `G
 
 In the same three files, extend the **Tests** bullet's "unit tests in the same file" with: "(`grid` keeps its tests in `src/grid/tests.rs`)".
 
-- [ ] **Step 2: Update `ROADMAP.md`**
+- [x] **Step 2: Update `ROADMAP.md`**
 
 Under `### Code Health & Hardening — Audit 2026-10-31` add:
 
@@ -1401,7 +1410,7 @@ Under `### Code Health & Hardening — Audit 2026-10-31` add:
 
 Replace `~780` with the `wc -l src/grid/mod.rs` result from Step 3, and add the worst per-case probe delta from Task 15's commit body.
 
-- [ ] **Step 3: Full verification and size check**
+- [x] **Step 3: Full verification and size check**
 
 ```bash
 cargo check && cargo check --target x86_64-unknown-linux-gnu && cargo test && cargo clippy --all-targets -- -D warnings && git diff --check
@@ -1412,7 +1421,7 @@ cat src/grid/*.rs | grep -c '#\[inline'
 
 Expected: all green; `tests.rs` largest, `mod.rs` ≈ 780, no other file above ~500; field count `57`; inline count `23`; `cargo test` totals `M` passed / `I` ignored.
 
-- [ ] **Step 4: Final performance and SLA check**
+- [x] **Step 4: Final performance and SLA check**
 
 ```bash
 target/grid-gate/gate.sh 5 3
@@ -1422,11 +1431,11 @@ grep -E 'Verdict|FAIL' target/grid-gate/bench-perf-base.txt target/grid-gate/ben
 
 Expected: gate passes against the Task 0 baseline (cumulative drift of the whole phase ≤ 3 %); `exit=0`; no `FAIL` lines in the final file.
 
-- [ ] **Step 5: Release-mode smoke test**
+- [ ] **Step 5: Release-mode smoke test** _(2026-12-26: no record that this ran; left open)_
 
 `cargo run --release`: `cat` a large log (scrollback, wheel and pixel scroll, Cmd+K / Ctrl+Shift+K clear), `vim` and `htop` (alt screen, mouse), resize the window with a long wrapped line (reflow), Vietnamese with NFD accents and an emoji ZWJ family (clusters), `printf '\e]8;;https://example.com\e\\link\e]8;;\e\\\n'` then Cmd/Ctrl-hover and click, `kitten icat` an image (Kitty graphics), Cmd+F search, select-to-copy, OSC 133 prompt jump, the AI `yo` flow at a prompt, the inspector overlay. Check idle RAM (< 50 MB) and idle CPU (0 %).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add CLAUDE.md AGENTS.md GEMINI.md ROADMAP.md

@@ -318,4 +318,4 @@ Type: docs + verification · Files: `docs/plans/2026-11-26-full-test-fix-backlog
   - X11 after a runtime DPI change;
   - a macOS pass (Retina rounding; `request_inner_size` is a no-op there).
 - [x] Final gate from `~/.claude/CLAUDE.md` (diff read, self-review, `code-review-strict`). — code-review-strict: Needs fixes (1 Important, 5 Minor) → fixed → Approved in re-review round 1; e2e re-run after the fixes: :0 `30 100` centred (678, 328), Wayland `30 100`
-- [ ] Ready to commit: `docs/plans/2026-11-26-full-test-fix-backlog.md`, `docs/plans/2026-12-02-x11-hidpi-columns.md` — "docs: close the x11 hidpi column shortfall"
+- [x] Ready to commit: `docs/plans/2026-11-26-full-test-fix-backlog.md`, `docs/plans/2026-12-02-x11-hidpi-columns.md` — "docs: close the x11 hidpi column shortfall" _(committed in #121)_

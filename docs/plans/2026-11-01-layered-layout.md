@@ -1,5 +1,13 @@
 # Layered Directory Layout and Platform Symmetry (Phase 4) — Implementation Plan
 
+> **Checklist status (2026-12-26):** done, shipped in v0.7.1, except the optional Task 9.
+> The boxes were ticked afterwards, from the commit of each task on `main` and the
+> [v0.7.1 record](./0.7.1.md#structural-refactor-4-phases-zero-behavior-change-shipped-in-v071).
+> A ticked run step ("Verify", "baseline") means that its task landed, not that the
+> output of that run was kept.
+> Boxes inside quoted `ROADMAP.md` text belong to that text; the state of those
+> follow-ups is in [v0.8.0](./0.8.0.md#structural-refactor-follow-ups).
+
 Current Linux status (2026-11-04): the user confirms all features have been tested
 on Linux and run stably. Earlier pending Linux feature checks and Linux-specific
 maintenance proposals below are historical, superseded by the
@@ -203,7 +211,7 @@ Locations are as of `d1d0c92`; `main.rs` lines live in `src/app/*.rs` after phas
 
 **Files:** none modified.
 
-- [ ] **Step 1: Phases 1–3 are merged and the tree is clean**
+- [x] **Step 1: Phases 1–3 are merged and the tree is clean**
 
 ```bash
 git switch main && git pull --ff-only
@@ -216,13 +224,13 @@ Expected: `git status` prints nothing; last line `phases-1-3-present`. If any pa
 
 Other branches that touch moved files must be merged first or paused until Task 6 lands: at the time of writing `feat/ai-live-validation` (edits `src/main.rs`, `src/shell/litty.nu`, `scripts/linux/run.sh`) and `refactor/yo-shells-test-rs` (adds `tests/yo_shells.rs`, which only reads `src/shell/*` and is unaffected). `src/macos.rs` and `src/hotkey.rs` are split (not just renamed) in Tasks 4–5: concurrent edits to them will not merge automatically.
 
-- [ ] **Step 2: Create the branch**
+- [x] **Step 2: Create the branch**
 
 ```bash
 git switch -c refactor/layered-layout
 ```
 
-- [ ] **Step 3: Record the baseline**
+- [x] **Step 3: Record the baseline**
 
 ```bash
 cargo test 2>&1 | grep -E '^test result' > "$TMPDIR/p4-baseline-tests.txt"
@@ -232,7 +240,7 @@ git ls-files src | sort > "$TMPDIR/p4-files-before.txt"
 
 Expected: every line `0 failed`. Sum the `passed` counts: call it `N`.
 
-- [ ] **Step 4: Clean lint baseline on both targets**
+- [x] **Step 4: Clean lint baseline on both targets**
 
 ```bash
 cargo clippy --all-targets -- -D warnings
@@ -242,7 +250,7 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
 Expected: all succeed. The Linux Clippy run needs `rustup target add x86_64-unknown-linux-gnu` (already required by `CLAUDE.md`'s cross `cargo check`). If the baseline has warnings, fix them in a separate commit first.
 
-- [ ] **Step 5: Re-run the dependency scan and diff it against the table above**
+- [x] **Step 5: Re-run the dependency scan and diff it against the table above**
 
 ```bash
 for f in $(git ls-files 'src/*.rs'); do
@@ -266,7 +274,7 @@ Expected: the only out-of-layer names are those in V1–V10. Write down any new 
 **Interfaces:**
 - Produces: `crate::terminal::{grid, pty, search, history, bidi, graphics, shell_integration, x11colors}` — contents unchanged.
 
-- [ ] **Step 1: Re-list**
+- [x] **Step 1: Re-list**
 
 ```bash
 ls src/grid
@@ -275,7 +283,7 @@ ls src/pty.rs src/search.rs src/history.rs src/bidi.rs src/graphics.rs src/shell
 
 Expected: the phase-2 grid submodules, and all seven files. If phase 2 added another root file that only the grid uses (check with `grep -rln 'crate::<name>' src`), move it here too.
 
-- [ ] **Step 2: Move**
+- [x] **Step 2: Move**
 
 ```bash
 mkdir -p src/terminal
@@ -284,7 +292,7 @@ git mv src/pty.rs src/search.rs src/history.rs src/bidi.rs src/graphics.rs \
        src/shell_integration.rs src/x11colors.rs src/terminal/
 ```
 
-- [ ] **Step 3: Layer root**
+- [x] **Step 3: Layer root**
 
 `src/terminal/mod.rs`:
 
@@ -307,7 +315,7 @@ pub(crate) mod x11colors;
 
 In `src/main.rs` delete `mod bidi;`, `mod graphics;`, `mod grid;`, `mod history;`, `mod pty;`, `mod search;`, `mod shell_integration;`, `mod x11colors;` and add `mod terminal;` (alphabetical, before `mod update;`).
 
-- [ ] **Step 4: Rewrite paths**
+- [x] **Step 4: Rewrite paths**
 
 ```bash
 perl -pi -e 's/\bcrate::(grid|pty|search|history|bidi|shell_integration|graphics|x11colors)\b/crate::terminal::$1/g' \
@@ -316,7 +324,7 @@ perl -pi -e 's/\bcrate::(grid|pty|search|history|bidi|shell_integration|graphics
 
 `\b` keeps `crate::search_ui` / `crate::history_insert_payload` untouched (`_` is a word character). Doc links such as ``[`crate::bidi::visual_order`]`` are rewritten too, which is wanted.
 
-- [ ] **Step 5: Fix the embedded shell scripts' relative path**
+- [x] **Step 5: Fix the embedded shell scripts' relative path**
 
 `shell_integration.rs` is now one directory deeper than `src/shell/`:
 
@@ -327,13 +335,13 @@ grep -n 'include_str!' src/terminal/shell_integration.rs
 
 Expected: six lines, each `include_str!("../shell/…")`. Its module doc ("the scripts under `src/shell/`") stays correct.
 
-- [ ] **Step 6: Compile, fix grouped imports, prune** — follow "How to Move a Module" steps 6–7. Typical fix in `src/app/mod.rs`:
+- [x] **Step 6: Compile, fix grouped imports, prune** — follow "How to Move a Module" steps 6–7. Typical fix in `src/app/mod.rs`:
 
 ```rust
 use crate::terminal::{grid, history, pty, search};
 ```
 
-- [ ] **Step 7: Verify** — the six Global Constraints commands. Expected: all pass; test total == `N`.
+- [x] **Step 7: Verify** — the six Global Constraints commands. Expected: all pass; test total == `N`.
 
 ```bash
 git add src/terminal src/main.rs
@@ -343,7 +351,7 @@ git diff --cached -M --summary | grep -c rename
 
 Expected: count == number of files under `src/terminal/` minus 1 (`mod.rs` is new), every line ≥ 90%.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git commit -m "refactor(terminal): move emulation core under src/terminal"
@@ -364,7 +372,7 @@ Expected: the second line is a commit older than this one (history crosses the r
 - Produces: `pub fn crate::terminal::text::strip_controls(text: &str) -> String` (body of today's `ai::markdown::clean`, unchanged); `crate::terminal::shell_integration::{ShellIntegration, ShellFeatures}` (moved from `config`, which re-exports them so `crate::config::ShellIntegration` keeps compiling).
 - Tests added: 2 (`crate_heads_reads_paths_and_nested_groups`, `terminal_layer_is_self_contained`).
 
-- [ ] **Step 1: Write the layering test**
+- [x] **Step 1: Write the layering test**
 
 `src/layering_tests.rs`:
 
@@ -482,7 +490,7 @@ In `src/main.rs`, next to `#[cfg(test)] mod security_poc;`, add:
 mod layering_tests;
 ```
 
-- [ ] **Step 2: Run it and watch it fail**
+- [x] **Step 2: Run it and watch it fail**
 
 Run: `cargo test layering_tests`
 Expected: `crate_heads_reads_paths_and_nested_groups ... ok`; `terminal_layer_is_self_contained ... FAILED` listing exactly (paths absolute; grid file name per phase 2):
@@ -495,7 +503,7 @@ Expected: `crate_heads_reads_paths_and_nested_groups ... ok`; `terminal_layer_is
 
 Any other line is an edge phases 2–3 introduced: fix it in this task if it is a pure move of a type/function into `terminal`, otherwise stop and ask.
 
-- [ ] **Step 3: Move `clean` into the terminal layer (V1)**
+- [x] **Step 3: Move `clean` into the terminal layer (V1)**
 
 Create `src/terminal/text.rs`, moving the body of `pub fn clean` from `src/ai/markdown.rs` verbatim:
 
@@ -525,7 +533,7 @@ grep -rn 'ai::markdown::clean' src/terminal
 
 and replace that call with `crate::terminal::text::strip_controls(&out)`.
 
-- [ ] **Step 4: Move the shell-integration kinds into the terminal layer (V2, V3)**
+- [x] **Step 4: Move the shell-integration kinds into the terminal layer (V2, V3)**
 
 Cut from `src/config.rs` (with their `#[derive(...)]` lines) and paste into `src/terminal/shell_integration.rs` directly below its `use` lines, unchanged:
 
@@ -561,14 +569,14 @@ In `src/terminal/pty.rs`:
 perl -pi -e 's/\bcrate::config::(ShellIntegration|ShellFeatures)\b/crate::terminal::shell_integration::$1/g' src/terminal/pty.rs
 ```
 
-- [ ] **Step 5: Run the test again**
+- [x] **Step 5: Run the test again**
 
 Run: `cargo test layering_tests`
 Expected: 2 passed.
 
-- [ ] **Step 6: Verify** — six commands; test total == `N + 2`. Call it `N2`.
+- [x] **Step 6: Verify** — six commands; test total == `N + 2`. Call it `N2`.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/layering_tests.rs src/terminal/text.rs src/terminal/mod.rs src/main.rs src/ai/markdown.rs \
@@ -590,7 +598,7 @@ Body (wrap at 72): explain the layer rule, that both moves are verbatim, and tha
 **Interfaces:**
 - Produces: `crate::platform::macos::*` (same 26 functions, still with the internal `imp` / `stub` split) and `crate::platform::control_socket::{socket_path, send_toggle, listen, set_global_hotkey}` — unchanged signatures.
 
-- [ ] **Step 1: Re-list**
+- [x] **Step 1: Re-list**
 
 ```bash
 git ls-files src | grep -E 'macos|hotkey'
@@ -599,7 +607,7 @@ grep -rn 'macos::\|hotkey::' src --include='*.rs' | grep -v '^src/macos.rs\|^src
 
 Expected: `src/macos.rs`, `src/hotkey.rs` (plus `src/atlas/coretext.rs`, which is not moved). Note the caller count.
 
-- [ ] **Step 2: Move**
+- [x] **Step 2: Move**
 
 ```bash
 mkdir -p src/platform/macos
@@ -607,7 +615,7 @@ git mv src/macos.rs src/platform/macos/mod.rs
 git mv src/hotkey.rs src/platform/control_socket.rs
 ```
 
-- [ ] **Step 3: Declare**
+- [x] **Step 3: Declare**
 
 `src/platform/mod.rs` becomes (keep the phase-1 doc comment):
 
@@ -620,7 +628,7 @@ pub(crate) mod process;
 
 `macos` is **not** `cfg`-gated yet: the file still carries its own non-macOS `stub`. Delete `mod hotkey;` and `mod macos;` from `src/main.rs`.
 
-- [ ] **Step 4: Fix the Dock icon include**
+- [x] **Step 4: Fix the Dock icon include**
 
 `src/platform/macos/mod.rs` is two directories deeper than `src/macos.rs`:
 
@@ -631,7 +639,7 @@ grep -n 'include_bytes' src/platform/macos/mod.rs
 
 Expected: `include_bytes!("../../../resources/icon.png")`.
 
-- [ ] **Step 5: Rewrite paths**
+- [x] **Step 5: Rewrite paths**
 
 ```bash
 perl -pi -e 's/\bcrate::macos\b/crate::platform::macos/g; s/\bcrate::hotkey\b/crate::platform::control_socket/g' \
@@ -646,7 +654,7 @@ grep -rn '\bhotkey::' src | grep -v '^src/platform/'
 
 Replace each `hotkey::` with `control_socket::` and import `use crate::platform::control_socket;` in that file. For `macos::…` call sites, change the import (`use crate::{…, macos, …}` or `use crate::macos;`) to `use crate::platform::macos;`; the `macos::name(..)` calls stay as they are in this task. Do **not** touch `winit::platform::macos::…` paths.
 
-- [ ] **Step 6: Compile, prune, verify** — "How to Move a Module" steps 6–8; six commands; test total == `N2`.
+- [x] **Step 6: Compile, prune, verify** — "How to Move a Module" steps 6–8; six commands; test total == `N2`.
 
 Expected rename summary:
 
@@ -655,7 +663,7 @@ rename src/{macos.rs => platform/macos/mod.rs} (99%)
 rename src/{hotkey.rs => platform/control_socket.rs} (9x%)
 ```
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/platform src/main.rs
@@ -681,7 +689,7 @@ Line numbers below are from `src/macos.rs` at `d1d0c92`; phase 1–3 do not edit
 grep -nE '^    (pub )?(unsafe )?(extern "C" )?(fn|static|const|struct|enum|type|macro_rules!|mod) |^    #\[link|^    unsafe extern' src/platform/macos/mod.rs
 ```
 
-- [ ] **Step 1: Cut the `imp` body into files**
+- [x] **Step 1: Cut the `imp` body into files**
 
 Everything inside `mod imp { … }` goes to exactly one file below; the `stub` module and the two `pub use` lines stay in `mod.rs` for now. De-indent moved code by 4 spaces (`perl -pi -e 's/^    //' <new file>` is safe here: the file has no multi-line string literals). Line 1298 (inside `test_saved_frames_cycle`) is whitespace-only: make it empty, or `git diff --check` fails on the moved lines.
 
@@ -709,7 +717,7 @@ Each file also needs the `std` imports the moved code uses (`use std::ffi::{c_vo
 
 Cross-file private uses the compiler will report (make exactly these `pub(super)`): `REOPEN_PROXY` in `app.rs` (used by `hotkey.rs`'s `on_hotkey` and by `menu.rs`'s `on_menu`). If it reports another, make that item `pub(super)` too and note it in the commit body.
 
-- [ ] **Step 2: Rewrite `mod.rs`**
+- [x] **Step 2: Rewrite `mod.rs`**
 
 `src/platform/macos/mod.rs` (the `stub` module below stays byte-for-byte as it is, including its `#[cfg(not(target_os = "macos"))]` and `#[allow(dead_code)]`):
 
@@ -746,7 +754,7 @@ pub use stub::*;
 // `mod stub { ... }` unchanged below.
 ```
 
-- [ ] **Step 3: Verify** — six commands; test total == `N2`. `cargo test platform::macos` must still run `test_default_unzoomed_frame` and `test_saved_frames_cycle` (now `platform::macos::window::tests::…`).
+- [x] **Step 3: Verify** — six commands; test total == `N2`. `cargo test platform::macos` must still run `test_default_unzoomed_frame` and `test_saved_frames_cycle` (now `platform::macos::window::tests::…`).
 
 ```bash
 grep -c '^pub fn' src/platform/macos/*.rs | awk -F: '{s+=$2} END {print s}'
@@ -758,7 +766,7 @@ Expected: `26`.
 
 `cargo run --release`, then: menu bar items (including Secure Keyboard Entry check mark), double-click the title bar (zoom / restore), change `background-opacity` / blur in the config and reload, Quick Terminal global hotkey, native tab switching, quit with a running program (confirm dialog), Cmd+Q, reopen from the Dock, toggle system dark/light mode, Cmd+C / Cmd+V.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/platform/macos
@@ -803,7 +811,7 @@ Body: `git log --follow` stays on `mod.rs`; use `git blame -C -C -M <file>` to t
 
 - Tests added: 1 (`platform_layer_is_self_contained`).
 
-- [ ] **Step 1: Create the Linux files from `stub` and the X11 grab**
+- [x] **Step 1: Create the Linux files from `stub` and the X11 grab**
 
 Copy each `stub` function **verbatim** (same body, same `_`-prefixed parameters, full paths such as `winit::window::Window`) into the file of the same concern as its macOS twin:
 
@@ -878,7 +886,7 @@ mod window;
 pub use self::{app::*, dialog::*, hotkey::*, input::*, menu::*, native_clipboard::*, tabs::*, window::*};
 ```
 
-- [ ] **Step 2: macOS side**
+- [x] **Step 2: macOS side**
 
 In `src/platform/macos/mod.rs`: delete the `stub` module and the `#[cfg(not(target_os = "macos"))] pub use stub::*;` line; delete every per-line `#[cfg(target_os = "macos")]` (the whole module is gated next); change the third doc line to `//! The Linux twins of every public function live in \`platform::linux\`.` In `src/platform/macos/window.rs` rename `apply_macos_window_config` → `apply_window_config`. In `src/platform/macos/hotkey.rs` add:
 
@@ -888,7 +896,7 @@ In `src/platform/macos/mod.rs`: delete the `stub` module and the `#[cfg(not(targ
 pub fn listen_for_toggle(_proxy: winit::event_loop::EventLoopProxy<crate::AppEvent>) {}
 ```
 
-- [ ] **Step 3: The API in `src/platform/mod.rs`**
+- [x] **Step 3: The API in `src/platform/mod.rs`**
 
 ```rust
 pub(crate) mod clipboard;
@@ -922,7 +930,7 @@ pub(crate) use imp::set_window_represented_filename;
 pub(crate) use control_socket::send_toggle;
 ```
 
-- [ ] **Step 4: Point every caller at `platform::`**
+- [x] **Step 4: Point every caller at `platform::`**
 
 ```bash
 files=$(git ls-files 'src/*.rs' | grep -vE '^src/platform/(macos|linux)/')
@@ -972,7 +980,7 @@ Then the four control-socket / hotkey call sites, by hand:
 
 3. CLI in `src/main.rs`: `control_socket::send_toggle()` → `platform::send_toggle()`.
 
-- [ ] **Step 5: Delete redundant call-site gates**
+- [x] **Step 5: Delete redundant call-site gates**
 
 ```bash
 grep -rn -A1 'cfg(target_os = "macos")' src/app src/renderer src/platform/clipboard.rs | grep -B1 'platform::'
@@ -986,7 +994,7 @@ Delete `#[cfg(target_os = "macos")]` when the statement or block it gates contai
 - `confirm_close`'s `return platform::confirm(…)` and its Linux `zenity` fallback (different fallback result);
 - the `cmd_pressed` pairs, the `cfg!(target_os = "macos")` expression in `hide_or_exit_last_window`, and every `#[cfg]` on tests.
 
-- [ ] **Step 6: Guard the platform layer**
+- [x] **Step 6: Guard the platform layer**
 
 Append to `src/layering_tests.rs`:
 
@@ -1011,7 +1019,7 @@ const TOLERATED: &[(&str, &str, &str)] = &[
 
 Run again: 3 passed (`crate_heads_…`, `terminal_…`, `platform_…`). Any other reported edge (for example from phase-1 `process.rs`): fix if it is a pure move, otherwise stop and ask.
 
-- [ ] **Step 7: Parity check**
+- [x] **Step 7: Parity check**
 
 ```bash
 diff <(ls src/platform/macos) <(ls src/platform/linux)
@@ -1020,7 +1028,7 @@ diff <(grep -rhoE '^pub fn [a-z_]+' src/platform/macos | sort) <(grep -rhoE '^pu
 
 Expected: first diff prints only `< objc.rs`; second prints nothing (27 names on each side).
 
-- [ ] **Step 8: Verify** — six commands (the Linux Clippy run matters most here); test total == `N2 + 1`. Call it `N3`.
+- [x] **Step 8: Verify** — six commands (the Linux Clippy run matters most here); test total == `N2 + 1`. Call it `N3`.
 
 ```bash
 grep -rn 'cfg(target_os = "macos")' src/app | wc -l
@@ -1028,7 +1036,7 @@ grep -rn 'cfg(target_os = "macos")' src/app | wc -l
 
 Record the count in the commit body (it should drop by ≈ 20 from Task 4's tree).
 
-- [ ] **Step 9: Linux runtime check**
+- [x] **Step 9: Linux runtime check** _(Not run for v0.7.1. `scripts/linux/test.sh` passed on 2026-11-13, see [v0.13.0](./0.13.0.md))_
 
 ```bash
 bash scripts/linux/test.sh
@@ -1038,7 +1046,7 @@ Expected: native Linux `cargo check`, Clippy, `cargo test` pass and `PASS X11 Qu
 
 Repeat the Task 4 macOS smoke test, with extra attention to the Quick Terminal hotkey (startup and after editing `keybind = global:…` in the config) and the Dock reopen.
 
-- [ ] **Step 10: Commit**
+- [x] **Step 10: Commit**
 
 ```bash
 git add src/platform src/layering_tests.rs src/main.rs
@@ -1061,7 +1069,7 @@ Body: the explicit re-export list makes parity a build error; `reload_config` no
 - Produces: `crate::render::{renderer, atlas, fontdb, postfx, image_layer, frame_metrics}` — contents unchanged.
 - Tests added: 1 (`render_layer_uses_only_terminal`).
 
-- [ ] **Step 1: Re-list**
+- [x] **Step 1: Re-list**
 
 ```bash
 ls src/renderer src/atlas
@@ -1073,7 +1081,7 @@ diff <(grep -hoE '^\s*pub(\(crate\))? (unsafe )?fn [a-z_]+' src/atlas/coretext.r
 
 Expected: phase-3 files; the two shaders (wherever phase 3 left them); their includes; and an empty last diff (phase 3's CoreText / Linux rasterizer files expose the same entry points). If the last diff is not empty, list the missing twins in the commit body and in `ROADMAP.md` (Task 8) — do not add code here.
 
-- [ ] **Step 2: Move**
+- [x] **Step 2: Move**
 
 ```bash
 mkdir -p src/render/shaders
@@ -1085,7 +1093,7 @@ git mv src/shader.wgsl src/image.wgsl src/render/shaders/
 
 (Adjust the last line to the paths Step 1 printed.)
 
-- [ ] **Step 3: Layer root**
+- [x] **Step 3: Layer root**
 
 `src/render/mod.rs`:
 
@@ -1107,14 +1115,14 @@ pub(crate) mod renderer;
 
 In `src/main.rs` delete `mod atlas;`, `mod fontdb;`, `mod frame_metrics;`, `mod image_layer;`, `mod postfx;`, `mod renderer;`; add `mod render;` (alphabetical).
 
-- [ ] **Step 4: Rewrite paths**
+- [x] **Step 4: Rewrite paths**
 
 ```bash
 perl -pi -e 's/\bcrate::(renderer|atlas|fontdb|postfx|image_layer|frame_metrics)\b/crate::render::$1/g' \
   $(git ls-files 'src/*.rs')
 ```
 
-- [ ] **Step 5: Shader includes**
+- [x] **Step 5: Shader includes**
 
 Every file under `src/render/renderer/` includes `../shaders/shader.wgsl`; `src/render/image_layer.rs` includes `shaders/image.wgsl`:
 
@@ -1127,9 +1135,9 @@ grep -rnE 'include_wgsl!|include_str!\("[^"]*\.wgsl' src
 
 Expected: every include now names `shaders/…` relative to its file. A wrong path is a compile error; `test_shader_wgsl_syntax` additionally parses `shader.wgsl`.
 
-- [ ] **Step 6: Compile, prune** — "How to Move a Module" steps 6–7.
+- [x] **Step 6: Compile, prune** — "How to Move a Module" steps 6–7.
 
-- [ ] **Step 7: Guard the render layer**
+- [x] **Step 7: Guard the render layer**
 
 Append to `src/layering_tests.rs`:
 
@@ -1151,9 +1159,9 @@ Expected: FAILED listing only `crate::split` (renderer, `PaneRect`) and `crate::
 
 Run again: 4 passed. Any other edge from phase 3 (for example `crate::config` or `crate::keymap` in `renderer/ui`): fix if it is a pure move, otherwise stop and ask.
 
-- [ ] **Step 8: Verify** — six commands; test total == `N3 + 1`. Call it `N4`. Rename summary: one `rename` per moved file, ≥ 90%.
+- [x] **Step 8: Verify** — six commands; test total == `N3 + 1`. Call it `N4`. Rename summary: one `rename` per moved file, ≥ 90%.
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add src/render src/main.rs src/layering_tests.rs
@@ -1170,7 +1178,7 @@ git commit -m "refactor(render): move gpu, glyph and font code under src/render"
 
 `poc_dead_windows_shell_code_removed` reads `include_str!("main.rs")`. Since phase 1 the URL / file opener lives in `src/platform/process.rs` and `src/app/`, so the test still compiles but checks almost nothing. `include_str!("update.rs")` in `poc_cwe321_…` stays correct (`update.rs` did not move).
 
-- [ ] **Step 1: Show the gap**
+- [x] **Step 1: Show the gap**
 
 ```bash
 grep -n 'include_str!' src/security_poc.rs
@@ -1179,7 +1187,7 @@ wc -l src/main.rs
 
 Expected: `include_str!("main.rs")` and `main.rs` around 120 lines (phase 1).
 
-- [ ] **Step 2: Replace the test body**
+- [x] **Step 2: Replace the test body**
 
 ```rust
 #[test]
@@ -1206,7 +1214,7 @@ fn poc_dead_windows_shell_code_removed() {
 
 The `concat!` keeps the needle out of this file's own text, as before.
 
-- [ ] **Step 3: Verify** — six commands; test total == `N4` (one test changed, none added).
+- [x] **Step 3: Verify** — six commands; test total == `N4` (one test changed, none added).
 
 ```bash
 cargo test poc_dead_windows_shell_code_removed
@@ -1214,7 +1222,7 @@ cargo test poc_dead_windows_shell_code_removed
 
 Expected: 1 passed.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add src/security_poc.rs
@@ -1230,7 +1238,7 @@ git commit -m "test(security): scan the whole source tree for removed shell code
 
 No other file hard-codes a moved path: `Cargo.toml` (`src/main.rs`), `scripts/bench-scroll.rs` (`../src/scroll.rs`), `scripts/test-yo-shells.py` and `tests/yo_shells.rs` (`src/shell/*`), `scripts/pre-release-check.sh` (`src/bench.rs`), `docs/release.md` (`src/update.rs`) all name files that stay. `README.md` has no source paths and no user-visible change. There is no `.github/` and no `build.rs`. `ROADMAP.md`'s `src/grid.rs`, `src/atlas.rs`, `src/macos.rs`, … mentions are in completed (`[x]`) audit entries: historical, leave them. `plans/yosh_implementation_plan.md` and `plans/2026-11-01-split-main-rs.md` are historical plans: leave them.
 
-- [ ] **Step 1: Re-check for stale paths**
+- [x] **Step 1: Re-check for stale paths**
 
 ```bash
 grep -rnE 'src/(grid|renderer|atlas|macos|hotkey|x11colors|pty|search|history|bidi|graphics|shell_integration|fontdb|postfx|image_layer|frame_metrics)\b|src/[a-z_]+\.wgsl' \
@@ -1239,7 +1247,7 @@ grep -rnE 'src/(grid|renderer|atlas|macos|hotkey|x11colors|pty|search|history|bi
 
 Expected: only `CLAUDE.md` lines (fixed next). Anything else (a script added since this plan was written): update it in this commit.
 
-- [ ] **Step 2: `CLAUDE.md` → Architecture & Modules**
+- [x] **Step 2: `CLAUDE.md` → Architecture & Modules**
 
 Replace the whole bullet list under `## Architecture & Modules` with:
 
@@ -1260,7 +1268,7 @@ Under `### Implement`, replace the **Platform code** bullet with:
 - **Platform code**: OS integration goes in `src/platform/{macos,linux}/` with the same `pub fn` in both (an explicit no-op is fine) and is exported by name from `src/platform/mod.rs`. Elsewhere, gate with `#[cfg(target_os = ...)]`; every platform-specific path needs a counterpart (or an explicit no-op) on the other platform so both targets compile.
 ```
 
-- [ ] **Step 3: `ROADMAP.md`**
+- [x] **Step 3: `ROADMAP.md`**
 
 Add a section at the end:
 
@@ -1281,7 +1289,7 @@ Add a section at the end:
 
 If Task 6 Step 1 found CoreText entry points without a Linux twin, add one line per missing function here.
 
-- [ ] **Step 4: Full verification and layout check**
+- [x] **Step 4: Full verification and layout check**
 
 ```bash
 cargo check && cargo check --target x86_64-unknown-linux-gnu \
@@ -1294,11 +1302,11 @@ diff "$TMPDIR/p4-files-before.txt" "$TMPDIR/p4-files-after.txt" | grep -c '^>'
 
 Expected: all green; total test count == `N4` (== `N + 4`); `ls src` shows `ai app bench.rs cli.rs config.rs event.rs keymap.rs layering_tests.rs main.rs mouse.rs paste.rs platform render scroll.rs security_poc.rs shell split.rs tab.rs terminal test_alloc.rs update.rs`.
 
-- [ ] **Step 5: Release smoke test**
+- [x] **Step 5: Release smoke test** _(v0.7.1 records the manual macOS smoke test as passed on 2026-11-02, without a list of its items)_
 
 `cargo build --release && ./target/release/litty`, then the Task 4 Step 4 list plus: `vim` (alt screen), wheel scroll, Cmd+F search, Ctrl+R history popup, an inline image (`kitten icat` or a Sixel file), split panes, `+bench-stress 200` (exits 0), `+list-themes`. Check idle RAM (< 50 MB) and idle CPU (0%) in Activity Monitor. On Linux, `bash scripts/linux/test.sh` (or state that it could not run).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add CLAUDE.md ROADMAP.md
@@ -1308,6 +1316,8 @@ git commit -m "docs(arch): describe layered layout and platform api"
 ---
 
 ### Task 9 (optional, separate decision): introduce a lib target
+
+> **Not started:** descoped from v0.13.0 on 2026-11-13, as nothing needs a lib target yet.
 
 **Recommendation: do not do this in phase 4.** Revisit when a concrete consumer exists (for example criterion benches in `benches/`, or an integration test that needs `Grid`).
 

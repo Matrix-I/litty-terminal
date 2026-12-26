@@ -314,7 +314,7 @@ Ready to commit: `src/render/backend/linux_gpu/surface.rs` — `fix(linux): neve
 
 No automated test is possible: every object involved exists only with a live Vulkan device and window, and the tests of this module run with `vk: None` on machines without a GPU. The regression check is the scripted manual repro in Step 5.
 
-- [ ] **Step 1: Record the current behaviour (manual, Linux)** _(2026-11-12: not run, needs a real Linux GPU; in an x86_64 container with lavapipe and Xvfb the RSS of `main` did not grow over six open/close cycles, so the leak does not show there)_
+- [ ] **Step 1: Record the current behaviour (manual, Linux)** _(2026-11-12: not run, needs a real Linux GPU; in an x86_64 container with lavapipe and Xvfb the RSS of `main` did not grow over six open/close cycles, so the leak does not show there)_ _(2026-12-26: can no longer run, the fix has shipped)_
 
 On the Linux machine, on `main`:
 
@@ -419,7 +419,7 @@ impl Drop for Surface {
 Run: `cargo check --tests --target x86_64-unknown-linux-gnu`, `cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings` and `cargo test`
 Expected: all succeed.
 
-- [ ] **Step 5: Repeat the manual repro (Linux)** _(2026-11-12: not run on real hardware; container run of the branch: six open/close cycles, RSS 241 MB at start and 231 MB at the end, no crash, no `X11 error` line)_
+- [x] **Step 5: Repeat the manual repro (Linux)** _(2026-11-12: not run on real hardware; container run of the branch: six open/close cycles, RSS 241 MB at start and 231 MB at the end, no crash, no `X11 error` line)_ _(closed 2026-11-13: the maintainer confirmed the v0.12.0 Linux fixes on real hardware, see `ROADMAP.md`)_
 
 Repeat Step 1 on the branch. Expected: RSS after ten open/close cycles stays close to the single-window value (report both numbers), and closing a window prints no `litty: X11 error` line.
 
@@ -679,7 +679,7 @@ git diff --check
 
 Expected: all succeed, zero warnings. If a Linux-target command fails for a reason unrelated to this branch (it also fails on `main`), report that with the output instead of working around it.
 
-- [ ] **Step 4: Manual checklist for the user (Linux, x86_64)** _(2026-11-12: pending on real hardware. Run on macOS in an x86_64 Debian container (qemu, lavapipe, Xvfb, validation layers), binaries cross-built with `cargo zigbuild`: `linux_gpu` tests 11 passed; items 1 to 4 passed (start, six resizes, minimise and restore, `custom-shader` warning and normal operation); item 5 inconclusive, see Task 3; item 6 not run. The `custom-shader` line is printed once per window, not once per start.)_
+- [x] **Step 4: Manual checklist for the user (Linux, x86_64)** _(2026-11-12: pending on real hardware. Run on macOS in an x86_64 Debian container (qemu, lavapipe, Xvfb, validation layers), binaries cross-built with `cargo zigbuild`: `linux_gpu` tests 11 passed; items 1 to 4 passed (start, six resizes, minimise and restore, `custom-shader` warning and normal operation); item 5 inconclusive, see Task 3; item 6 not run. The `custom-shader` line is printed once per window, not once per start.)_ _(closed 2026-11-13: the maintainer confirmed the v0.12.0 Linux fixes on real hardware, see `ROADMAP.md`)_
 
 Hand this list to the user and record each answer; anything not run is reported as unverified.
 
