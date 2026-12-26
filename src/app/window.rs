@@ -207,7 +207,9 @@ fn build_window(
         held_shortcut: Default::default(),
         locks: 0,
         cursor_blink_epoch: std::time::Instant::now(),
-        focused: true,
+        // Only the window's focus report sets it: one that opens behind another
+        // app gets none, and must not blink or take bells as seen.
+        focused: false,
         focused_at: None,
         history_search: HistorySearch::new(waker.clone()),
         search: SearchBar::new(),
