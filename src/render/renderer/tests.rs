@@ -224,7 +224,7 @@ fn test_tab_bar_action_variants() {
 
 /// Tab bar geometry of an 80-column window with 10x20 px cells and no title bar band (macOS).
 fn strip_only(tabs: usize) -> super::TabBarHit {
-    super::TabBarHit { titlebar: false, tabs, bar_h: 20.0 * super::TAB_BAR_CELLS, strip_top: 0.0, cols: 80 }
+    super::TabBarHit { titlebar: false, tabs, bar_h: 20.0 * super::TAB_BAR_CELLS, strip_top: 0.0, cols: 80, shifts: [0; super::MAX_SHIFTED_TABS], dragged: None }
 }
 
 #[test]
@@ -798,7 +798,7 @@ mod custom_shader_pixels {
 
         use base64_payload::{clear, payload};
 
-        use super::super::super::{ui, RenderPane, Renderer, TabBarView};
+        use super::super::super::{ui, HistoryPopupHit, RenderPane, Renderer, TabBarAction, TabBarView};
         use super::{objc_getClass, objc_release, read_back, send, watch_layer, Id};
         use crate::render::window::{RawHandle, RenderWindow};
         use crate::render::{HistoryView, PaneRect};
@@ -1778,6 +1778,62 @@ mod custom_shader_pixels {
                     assert!(below.chunks(4).any(|p| p[..3] != bar[..3]), "pane {active}: the bar grew, scrolled by {part} rows");
                 }
             }
+        }
+
+        /// A dropped tab slides into its slot for a few frames: a click in one
+        /// of them is on the tab that shows there, not on the slot's owner.
+        #[test]
+        fn a_click_on_a_sliding_tab_is_on_the_tab_as_drawn() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let cols = stage.renderer.grid_size().0;
+            let (c0, _) = crate::render::renderer::tab_span(cols, 2, 1);
+            let panes = stage.full_pane("");
+            let titles = ["one".to_string(), "two".to_string()];
+            // Tab 1, on its way out of slot 0, still covers most of it.
+            let shifts = [0, 10 - c0 as i32];
+            let view = TabBarView { shifts: &shifts, ..TabBarView::new(&titles, 0) };
+            assert!(stage.renderer.render_panes(&panes, Some(view), None, true, None, &SearchBar::new(), "", None, &[], &[]));
+            let cw = f64::from(stage.renderer.cell_size().0);
+            let x = |col: usize| stage.renderer.cell_origin_px(0, col, 1).0 + cw / 2.0;
+            let at = |col| stage.renderer.hit_test_tab_bar(x(col), 5.0, &titles);
+            assert_eq!(at(20), Some(TabBarAction::Select(1)), "the tab drawn over slot 0");
+            assert_eq!(at(11), Some(TabBarAction::CloseTab(1)), "its close button");
+            assert_eq!(at(5), Some(TabBarAction::Select(0)), "the part of tab 0 left in sight");
+        }
+
+        /// The inspector is drawn over the history popup: a click on it must not
+        /// reach a command of the list it hides.
+        #[test]
+        fn a_click_on_the_inspector_is_not_a_click_on_the_list_under_it() {
+            let _gpu = crate::render::backend::TEST_GPU.lock();
+            let mut stage = Stage::new();
+            let panes = stage.full_pane("");
+            let items = VecDeque::new();
+            let history = HistoryView {
+                is_open: true, query: "", selected: 0, scroll_offset: 0,
+                sort_mode: SortMode::Relevance, items: &items, filtered: &[], notice: None,
+            };
+            let lines: Vec<String> = std::iter::once("Inspector".to_string())
+                .chain((0..stage.rows - 8).map(|_| "x".repeat(30)))
+                .collect();
+            let draw = |stage: &mut Stage, inspector| {
+                stage.renderer.invalidate();
+                assert!(stage.renderer.render_panes(&panes, None, None, true, Some(history), &SearchBar::new(), "", inspector, &[], &[]));
+            };
+            let (x0, y0, w, ..) = stage.renderer.history_popup_geometry(&history, 0).expect("popup fits");
+            let (ix, iy, ..) = ui::inspector::geometry(&lines, stage.cols, 0, stage.rows).expect("inspector fits");
+            // In the list, inside both boxes.
+            let (col, row) = (x0 + w - 2, iy.max(y0 + 3) + 1);
+            assert!(col >= ix && row >= iy, "the inspector does not cover the list");
+            let (cw, ch) = stage.renderer.cell_size();
+            let (x, y) = stage.renderer.cell_origin_px(row, col, 0);
+            let (x, y) = (x + f64::from(cw) / 2.0, y + f64::from(ch) / 2.0);
+            let hit = |stage: &Stage| stage.renderer.history_popup_hit(&history, 0, x, y);
+            draw(&mut stage, Some(&lines[..]));
+            assert_eq!(hit(&stage), Some(HistoryPopupHit::Inside), "under the inspector");
+            draw(&mut stage, None);
+            assert_eq!(hit(&stage), Some(HistoryPopupHit::Row(row - y0 - 3)), "the inspector is gone");
         }
 
         /// The find box draws a glyph a full atlas has no room for, while the
