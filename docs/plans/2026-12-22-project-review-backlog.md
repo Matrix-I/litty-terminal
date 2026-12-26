@@ -898,8 +898,8 @@ Found while fixing RV-15, RV-21, RV-27 and RV-30:
   and lavapipe handed back freed memory, so the result depended on what had
   run before. The atlases are now zeroed (`backend::blank_texture`). CI had
   not run these tests on lavapipe: its full run is before the driver is
-  installed. Left: none of the three is in CI's lavapipe list; all three
-  passed on arm64, x86-64 was not run.
+  installed. Left: nothing to add to CI; its lavapipe step (x86-64) runs
+  all three since this change, after they had passed only on arm64.
 
 Found while fixing RV-70:
 
