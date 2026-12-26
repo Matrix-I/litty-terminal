@@ -45,6 +45,10 @@ pub(crate) fn play_sound(path: &std::path::Path, volume: f32) {
 pub(crate) fn show_notification(title: &str, body: &str) {
     let title = title.trim_start_matches('-');
     let body = body.trim_start_matches('-');
+    #[cfg(test)]
+    if record_notification(title, body) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let res = spawn_detached_with_input(&mut osascript_notification(), notification_input(title, body));
     #[cfg(not(target_os = "macos"))]
@@ -93,6 +97,28 @@ fn notification_input(title: &str, body: &str) -> Vec<u8> {
     format!("{}\0{}", title.replace('\0', ""), body.replace('\0', "")).into_bytes()
 }
 
+#[cfg(test)]
+thread_local! {
+    static SHOWN_NOTIFICATIONS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REFUSE_HELPERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test builds record a notification instead of showing it on the desktop of
+/// whoever runs them. Always `true`: an unconditional `return` in the caller
+/// would leave the code that starts the helper unreachable.
+#[cfg(test)]
+fn record_notification(title: &str, body: &str) -> bool {
+    SHOWN_NOTIFICATIONS.with_borrow_mut(|shown| shown.push((title.to_owned(), body.to_owned())));
+    true
+}
+
+/// The title and body of each notification this thread would have shown since
+/// the last call, oldest first.
+#[cfg(test)]
+pub(crate) fn take_notifications_for_test() -> Vec<(String, String)> {
+    SHOWN_NOTIFICATIONS.take()
+}
+
 static IN_FLIGHT_DETACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_CONCURRENT_DETACHED: usize = 16;
 
@@ -121,6 +147,10 @@ fn write_input(child: &mut std::process::Child, input: &[u8]) -> std::io::Result
 
 /// `before_wait` runs on the background thread.
 fn spawn_and_reap(cmd: &mut std::process::Command, before_wait: impl FnOnce(&mut std::process::Child) + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_HELPERS.get() {
+        return Err(std::io::Error::other("helpers are refused on this test thread"));
+    }
     if IN_FLIGHT_DETACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONCURRENT_DETACHED {
         IN_FLIGHT_DETACHED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "too many concurrent detached processes"));
@@ -390,6 +420,16 @@ mod tests {
         let mut wanted = wanted.to_vec();
         wanted.sort();
         assert_eq!(seen, wanted, "executable/script paths must open their containing directory");
+    }
+
+    #[test]
+    fn a_test_build_records_a_notification_instead_of_showing_it() {
+        super::take_notifications_for_test();
+        // A helper that is started all the same is refused, so this shows nothing.
+        super::REFUSE_HELPERS.set(true);
+        super::show_notification("-Title", "--Body");
+        super::REFUSE_HELPERS.set(false);
+        assert_eq!(super::take_notifications_for_test(), [("Title".to_string(), "Body".to_string())]);
     }
 
     #[cfg(target_os = "macos")]
