@@ -1559,6 +1559,30 @@ mod tests {
         }
     }
 
+    /// Keys typed while a command runs do not hide the prompts after the next one.
+    #[test]
+    fn a_question_is_taken_after_keys_typed_ahead_behind_such_a_theme() {
+        for (theme, lines) in LATE_THEMES {
+            let Some(shell) = RealShell::start("zsh", &late_theme(lines)) else { return };
+            shell.run("mkfifo $HOME/go");
+            shell.send(b"read held <$HOME/go\r");
+            shell.send(b"ec");
+            std::fs::write(shell.home.join("go"), "\n").expect("release the command");
+            shell.wait_for("the prompt with the keys", |g| g.shell_prompt_ready() && g.full_prompt_input() == "ec");
+            shell.quiet();
+            shell.run("ho hi");
+            for _ in 0..2 {
+                shell.wait_for("a prompt", |g| g.shell_prompt_ready());
+                shell.send(b"yo why");
+                let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");
+                assert_eq!(decision.intercept.map(|i| i.query).as_deref(), Some("why"), "{theme}: {:?}", decision.input);
+                shell.send(b"\r");
+                shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch == decision.epoch + 1);
+                assert_eq!(shell.pane.grid.lock().ai.request.take().as_deref().map(str::trim), Some("why"), "{theme}");
+            }
+        }
+    }
+
     #[test]
     fn the_history_gets_what_was_entered_behind_a_theme_that_rebuilds_the_prompt() {
         for (theme, lines) in LATE_THEMES {
