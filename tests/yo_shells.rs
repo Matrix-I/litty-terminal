@@ -373,6 +373,12 @@ fn launch(shell: &str, env: &[(&str, &Path)]) -> Option<(Session, Vec<u8>)> {
 /// loaded when they run, as in Litty: zsh and fish source it first, and Bash
 /// reads them from `.bash_profile` before it installs its hooks.
 fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session, Vec<u8>)> {
+    launch_behind(shell, env, "", rc)
+}
+
+/// `launch_with` with the lines `before` in front of the integration, where zsh
+/// reads the startup file of the system.
+fn launch_behind(shell: &str, env: &[(&str, &Path)], before: &str, rc: &str) -> Option<(Session, Vec<u8>)> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let binary = find_shell(shell)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -388,7 +394,7 @@ fn launch_with(shell: &str, env: &[(&str, &Path)], rc: &str) -> Option<(Session,
     let args: Vec<String> = match shell {
         "zsh" => {
             let script = shell_quote(&root.join("src/shell/litty-integration.zsh"));
-            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\nsource {script}\n{rc}")).expect("write .zshrc");
+            fs::write(home.join(".zshrc"), format!("PROMPT='test> '\n{before}\nsource {script}\n{rc}")).expect("write .zshrc");
             vec!["-i".into()]
         }
         "fish" => {
@@ -1054,16 +1060,41 @@ fn a_theme_that_rebuilds_the_prompt_is_marked_once_zsh() {
     assert!(!has(&shown, b"_litty_look:") && !has(&shown, TOKEN.as_bytes()), "{}", text(&output));
 }
 
-/// Themes whose prompt keeps the marks are drawn once, and nothing is hooked to
-/// the user's widgets.
+/// The widgets of Ubuntu's /etc/zsh/zshrc, which count their calls here.
+const SYSTEM_WIDGETS: &str = "zle-line-init() { emulate -L zsh; (( ++inits )); printf '%s' ${terminfo[smkx]} }\n\
+    zle-line-finish() { emulate -L zsh; (( ++finishes )); printf '%s' ${terminfo[rmkx]} }\n\
+    zle -N zle-line-init\nzle -N zle-line-finish\n";
+
+/// Themes whose prompt keeps the marks are drawn once, and the widgets of the
+/// startup files stay as they were before Litty's script.
 #[test]
 fn a_theme_that_keeps_the_marks_is_left_alone_zsh() {
-    let Some((mut session, initial)) = launch_with("zsh", &[], "precmd() { PROMPT='test> ' }\n") else { return };
-    let start = [initial, session.settle()].concat();
-    assert_eq!((count(&start, b"test> "), count(&start, b"133;A"), count(&start, b"133;B")), (1, 1, 1), "{}", text(&start));
-    session.write(b"print HOOKED=$+widgets[zle-line-finish]$+widgets[zle-line-pre-redraw]$_litty_late$_litty_look_fd.\r");
+    let hooks = "\"$widgets[zle-line-init]|$widgets[zle-line-finish]|$widgets[zle-line-pre-redraw]\"";
+    for (widgets, called) in [("", None), (SYSTEM_WIDGETS, Some("CALLED=1,1."))] {
+        let before = format!("{widgets}was={hooks}\n");
+        let Some((mut session, initial)) = launch_behind("zsh", &[], &before, "precmd() { PROMPT='test> ' }\n") else { return };
+        let start = [initial, session.settle()].concat();
+        assert_eq!((count(&start, b"test> "), count(&start, b"133;A"), count(&start, b"133;B")), (1, 1, 1), "{}", text(&start));
+        session.write(format!("[[ {hooks} == \"$was\" ]]; print SAME=$?,$_litty_hooked,$_litty_late,$_litty_look_fd. CALLED=$inits,$finishes.\r").as_bytes());
+        let output = session.read_command();
+        assert!(has(&output, b"SAME=0,,0,.") && count(&output, b"133;B") == 1, "{}", text(&output));
+        assert!(called.is_none_or(|called| has(&output, called.as_bytes())), "{}", text(&output));
+    }
+}
+
+/// Behind a theme that needs Litty's own widgets, those of the system still run
+/// at each line.
+#[test]
+fn widgets_of_the_system_run_behind_a_late_theme_zsh() {
+    let rc = late_theme(TALL_LATE);
+    let Some((session, initial)) = launch_behind("zsh", &[], SYSTEM_WIDGETS, &rc) else { return };
+    run_round("zsh", session, &initial);
+    let Some((mut session, _)) = launch_behind("zsh", &[], SYSTEM_WIDGETS, &rc) else { return };
+    session.write(b"true\r");
+    session.read_command();
+    session.write(b"print HOOKED=$_litty_hooked. CALLED=$inits,$finishes.\r");
     let output = session.read_command();
-    assert!(has(&output, b"HOOKED=000.") && count(&output, b"133;B") == 1, "{}", text(&output));
+    assert!(has(&output, b"HOOKED=1. CALLED=2,2."), "{}", text(&output));
 }
 
 /// The lines behind the first one of a command are no questions.
