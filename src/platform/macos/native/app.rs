@@ -276,10 +276,11 @@ enum EventWait {
     Forever,
 }
 
-/// The wait after a cycle's handlers ran. `leftover` user events start the
-/// next cycle at once, and so does `exiting`: a nested AppKit loop (an alert)
-/// may have consumed the wake-up event either one posted, and an exit that
-/// waits leaves the caller of `litty -e` without its status.
+/// The wait after a cycle's handlers ran. `leftover` work (user events, view
+/// events, redraws) starts the next cycle at once, and so does `exiting`: a
+/// nested AppKit loop (an alert) may have consumed the wake-up event any of
+/// them posted, and an exit that waits leaves the caller of `litty -e` without
+/// its status.
 fn event_wait(flow_mode: u8, deadline: Option<Instant>, leftover: bool, exiting: bool, now: Instant) -> EventWait {
     if leftover || exiting {
         return EventWait::No;
@@ -450,9 +451,11 @@ fn deliver_redraws(pending: &Mutex<Vec<WindowId>>, mut deliver: impl FnMut(Windo
 /// layer, which pin its last full-size drawable) would otherwise live in the
 /// cycle pool until the next event, and with no window left that may never come.
 /// `timer_fired` when the wait before this cycle reached its deadline.
-/// Returns whether user events sent meanwhile are left for the next cycle,
-/// which must then start without waiting: a handler that ran a nested AppKit
-/// loop (an alert) may have consumed their wake-up event there.
+/// Returns whether user events, view events or redraws are left for the next
+/// cycle, which must then start without waiting: a handler that ran a nested
+/// AppKit loop (an alert) may have consumed their wake-up event there. This
+/// cannot spin on a covered window: its redraw is taken from the queue and
+/// dropped, not asked for again.
 #[must_use]
 fn run_handlers<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_ctx: &LoopCtx, events: &UserEvents<T>, timer_fired: bool) -> bool {
     let mut more = false;
@@ -476,7 +479,7 @@ fn run_handlers_unpooled<T: 'static, H: EventHandler<T>>(handler: &mut H, loop_c
 
     handler.about_to_wait(loop_ctx);
 
-    events.has_queued()
+    events.has_queued() || !PENDING_EVENTS.lock().is_empty() || !PENDING_REDRAWS.lock().is_empty()
 }
 
 pub fn run_native<T: 'static, H: EventHandler<T>>(make: impl FnOnce(EventProxy<T>) -> H) {
@@ -668,6 +671,42 @@ pub(crate) fn assert_a_commit_precedes_the_user_event_of_its_cycle() {
     assert!(!more);
     // What the user event caused must not wait for the next event either.
     assert_eq!(handler.0, ["commit", "user event", "focused", "cycle"]);
+}
+
+/// Asks for a redraw, or queues a view event, as the loop is about to wait, as
+/// AppKit does under an alert opened from there.
+#[cfg(test)]
+struct LeavesPending(Option<WindowEvent>);
+
+#[cfg(test)]
+impl EventHandler<()> for LeavesPending {
+    fn cycle_started(&mut self, _timer_fired: bool) {}
+    fn resumed(&mut self, _ctx: &LoopCtx) {}
+    fn user_event(&mut self, _ctx: &LoopCtx, _event: ()) {}
+    fn window_event(&mut self, _ctx: &LoopCtx, _id: WindowId, _event: WindowEvent) {}
+    fn about_to_wait(&mut self, _ctx: &LoopCtx) {
+        match self.0.take() {
+            Some(WindowEvent::RedrawRequested) => request_redraw(WindowId::from_raw(1)),
+            Some(event) => queue_event(WindowId::from_raw(1), event),
+            None => {}
+        }
+    }
+}
+
+/// Run by the `native_activation` executable, as
+/// `assert_a_commit_precedes_the_user_event_of_its_cycle`.
+#[cfg(test)]
+pub(crate) fn assert_what_is_left_pending_starts_the_next_cycle() {
+    let native_ctx = NativeLoopCtx::new();
+    let loop_ctx = LoopCtx::from_native(&native_ctx);
+    let (_tx, rx) = channel();
+    let events = UserEvents::new(rx);
+    for left in [WindowEvent::RedrawRequested, WindowEvent::Focused(true)] {
+        let what = format!("{left:?}");
+        let mut handler = LeavesPending(Some(left));
+        assert!(run_handlers(&mut handler, &loop_ctx, &events, false), "{what} is pending: do not wait");
+        assert!(!run_handlers(&mut handler, &loop_ctx, &events, false), "{what} was delivered: wait");
+    }
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ struct VsOut {
     float3 bg [[flat]];
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
     uint flags [[flat]];
     uint col [[flat]];
     float3 ul [[flat]];
@@ -262,7 +262,8 @@ vertex VsOut vs_main(
     float2 clip_y = float2(0.0f, u.screen.y);
     uint divider = 0u;
     // The row below a pane scrolled by part of a row. It shares its window row with the pane
-    // below, whose cursor and progress bar are not drawn in it.
+    // below, whose cursor is not drawn in it; the progress bar stays out by the
+    // row's clip rectangle, which ends where that pane starts.
     bool below_pane = false;
     // The neighbours in the same pane, whose glyphs may reach into this cell.
     bool has_left = false;
@@ -385,7 +386,6 @@ vertex VsOut vs_main(
         | (((bg & 64u) != 0u) ? 4096u : 0u)
         | (((fg & 4u) != 0u) ? 8192u : 0u)
         | (is_tab_row ? 128u : 0u)
-        | (below_pane ? 32768u : 0u)
         | (divider_flags << 4u)
         | cursor_flag
         | divider
@@ -729,11 +729,18 @@ fragment float4 fs_main(
         }
     }
 
+    // Placed by pixel, not by cell: the cells of a pane scrolled by part of a
+    // row move under the bar, which stays at the top of the pane.
     uint p_state = u.progress >> 8u;
-    if (p_state != 0u && (v.flags & (128u | 32768u)) == 0u && v.row == u.progress_row
+    uint bands = (u.tab_flags >> 1u) & 3u;
+    if (bands == 0u && (u.tab_info & 0xFFFFu) > 0u) {
+        bands = 1u;
+    }
+    float bar_y = fp.y - (float(u.progress_row + bands) * u.cell.y + u.offset.y);
+    if (p_state != 0u && (v.flags & 128u) == 0u
         && u.progress_cols > 0u
         && v.col >= u.progress_col && v.col < u.progress_col + u.progress_cols
-        && local.y * u.cell.y < max(2.0f, floor(u.cell.y / 8.0f))) {
+        && bar_y >= 0.0f && bar_y < max(2.0f, floor(u.cell.y / 8.0f))) {
         float x = (float(v.col - u.progress_col) + local.x) / float(max(u.progress_cols, 1u));
         bool filled = p_state == 3u || x * 100.0f < float(u.progress & 255u);
         float3 bar = float3(0.36f, 0.56f, 0.98f);

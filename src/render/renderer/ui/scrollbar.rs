@@ -17,12 +17,23 @@ pub fn scrollbar_thumb(track_height: f64, rows: usize, history: usize, offset: u
     (y, height)
 }
 
+/// Left edge of the scrollbar of a track whose right edge is `right`.
+fn left(right: f64) -> f64 {
+    right - SCROLLBAR_WIDTH
+}
+
+/// Whether the pixel `(x, y)` is on the scrollbar of the track `(right, top,
+/// bottom)`: anywhere along it, not only on the thumb.
+pub fn scrollbar_hit((right, top, bottom): (f64, f64, f64), x: f64, y: f64) -> bool {
+    x <= right && x >= left(right) && y >= top && y < bottom
+}
+
 /// The pane's scrollbar instance: x / y as f32 bits in `glyph` / `fg`, the
 /// thumb height above the 0x30 tag in `bg` (0 = hidden at the bottom).
 #[inline]
 pub(in crate::render::renderer) fn instance(right: f64, y: f64, height: f64, offset: usize) -> Instance {
     Instance {
-        glyph: ((right - SCROLLBAR_WIDTH) as f32).to_bits(),
+        glyph: (left(right) as f32).to_bits(),
         fg: (y as f32).to_bits(),
         bg: SCROLLBAR_OVERLAY | (if offset > 0 { (height as u32).min(0xFF_FFFF) } else { 0 } << 8),
     }
@@ -39,6 +50,17 @@ mod tests {
         assert_eq!(f32::from_bits(i.fg), 20.0);
         assert_eq!(i.bg, SCROLLBAR_OVERLAY | (40 << 8));
         assert_eq!(instance(100.0, 20.0, 40.0, 0).bg, SCROLLBAR_OVERLAY, "no thumb when not scrolled back");
+    }
+
+    #[test]
+    fn the_whole_track_is_hit_across_the_width_the_thumb_is_drawn_in() {
+        let track = (100.0, 20.0, 60.0);
+        let drawn = f64::from(f32::from_bits(instance(100.0, 20.0, 40.0, 3).glyph));
+        assert!(scrollbar_hit(track, drawn, 20.0) && scrollbar_hit(track, 100.0, 59.9));
+        assert!(!scrollbar_hit(track, drawn - 0.1, 30.0));
+        assert!(!scrollbar_hit(track, 100.1, 30.0));
+        assert!(!scrollbar_hit(track, 95.0, 19.9));
+        assert!(!scrollbar_hit(track, 95.0, 60.0));
     }
 
     #[test]

@@ -41,6 +41,14 @@ fi
 cargo build --release
 
 
+# A registered build that is not installed shares the installed app's bundle id,
+# so macOS may open it for a click on that app's notification. On exit, so that
+# a later failing step unregisters it too; the failure to do so is ignored.
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ "$INSTALL" = false ]; then
+    trap '"$LSREGISTER" -u "$APP_DIR" >/dev/null 2>&1 || true' EXIT
+fi
+
 echo "==> Packaging $APP_NAME..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS" "$RESOURCES"

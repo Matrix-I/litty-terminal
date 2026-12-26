@@ -81,7 +81,7 @@ struct VsOut {
     @location(3) @interpolate(flat) bg: vec3<f32>,
     // bits 0..3 = underline style, bit 3 = strikethrough, bits 4..7 = dividers, bit 7 = tab_bar_row,
     // bits 8..10 = cursor style, bit 11 = fixed bottom divider, bit 12 = unfocused split,
-    // bit 13 = color glyph, bit 14 = scrollbar overlay, bit 15 = row below a scrolled pane, bits 16..31 = sxy.y
+    // bit 13 = color glyph, bit 14 = scrollbar overlay, bits 16..31 = sxy.y
     @location(4) @interpolate(flat) flags: u32,
     @location(5) @interpolate(flat) col: u32,
     @location(6) @interpolate(flat) ul: vec3<f32>,
@@ -267,7 +267,8 @@ fn vs_main(
     var clip_y = vec2<f32>(0.0, u.screen.y);
     var divider = 0u;
     // The row below a pane scrolled by part of a row. It shares its window row with the pane
-    // below, whose cursor and progress bar are not drawn in it.
+    // below, whose cursor is not drawn in it; the progress bar stays out by the
+    // row's clip rectangle, which ends where that pane starts.
     var below_pane = false;
     // The neighbours in the same pane, whose glyphs may reach into this cell.
     var has_left = false;
@@ -392,7 +393,7 @@ fn vs_main(
     out.ul = select(f, vec3<f32>(f32(ul >> 8u), f32((ul >> 4u) & 15u), f32(ul & 15u)) / 15.0, (glyph >> 31u) != 0u);
     let cursor_flag = select(0u, (u.cursor_style + 1u) << 8u, is_cursor);
     let divider_flags = (glyph >> 16u) & 7u;
-    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (select(0u, 32768u, below_pane)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
+    out.flags = (bg & 15u) | (select(0u, 4096u, (bg & 64u) != 0u)) | (select(0u, 8192u, (fg & 4u) != 0u)) | (select(0u, 128u, is_tab_row)) | (divider_flags << 4u) | cursor_flag | divider | ((slot / u.slots_per_row) << 16u);
     out.col = col;
     out.row = row;
     return out;
@@ -752,12 +753,19 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // OSC 9;4 progress: a thin bar along the top of the active pane.
+    // OSC 9;4 progress: a thin bar along the top of the active pane. Placed by
+    // pixel, not by cell: the cells of a pane scrolled by part of a row move
+    // under the bar, which stays at the top of the pane.
     let p_state = u.progress >> 8u;
-    if ((p_state != 0u) & ((v.flags & (128u | 32768u)) == 0u) & (v.row == u.progress_row)
+    var bands = (u.tab_flags >> 1u) & 3u;
+    if ((bands == 0u) & ((u.tab_info & 0xFFFFu) > 0u)) {
+        bands = 1u;
+    }
+    let bar_y = fp.y - (f32(u.progress_row + bands) * u.cell.y + u.offset.y);
+    if ((p_state != 0u) & ((v.flags & 128u) == 0u)
         & (u.progress_cols > 0u)
         & (v.col >= u.progress_col) & (v.col < u.progress_col + u.progress_cols)
-        & (local.y * u.cell.y < max(2.0, floor(u.cell.y / 8.0)))) {
+        & (bar_y >= 0.0) & (bar_y < max(2.0, floor(u.cell.y / 8.0)))) {
         let x = (f32(v.col - u.progress_col) + local.x) / f32(max(u.progress_cols, 1u));
         // Indeterminate (3) has no percentage: a full, dimmer bar (no animation, 0% idle CPU).
         let filled = (p_state == 3u) | (x * 100.0 < f32(u.progress & 255u));
