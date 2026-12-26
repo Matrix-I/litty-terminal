@@ -130,17 +130,28 @@ _litty_prompt_marks() {
   return $ret
 }
 
-# Puts Litty's functions before and after the user's prompt hooks; `$1` is what
-# comes last. Bash runs all of an array from 5.1 on, before that its first entry,
-# which is also what the plain variable names. In a string each part gets a line
-# of its own: a `;` after a hook that ends in one is a syntax error.
+# An exported `PROMPT_COMMAND` reaches a Bash started from here, which has none of
+# Litty's functions: there its entries have to be empty. The mark of this shell is
+# an array, which neither `export` nor `set -a` passes on.
+_litty_here=('')
+# The first entry keeps the status for the user's hooks there too. `&& :` keeps
+# `set -e` and an ERR trap away from it, and leaves every status as it is.
+_litty_first_entry='${_litty_here[0]+_litty_prompt_command}${_litty_here[0]-$(exit $?)} && :'
+# No hook of the user's comes behind the last entry, and Bash restores `$?`.
+_litty_marks_entry='${_litty_here[0]+_litty_prompt_marks}'
+_litty_arm_entry='${_litty_here[0]+_litty_arm}'
+
+# Puts Litty's functions before and after the user's prompt hooks; `$1` is the
+# entry that comes last. Bash runs all of an array from 5.1 on, before that its
+# first entry, which is also what the plain variable names. In a string each part
+# gets a line of its own: a `;` after a hook that ends in one is a syntax error.
 _litty_wrap_prompt_command() {
   local nl=$'\n'
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
     && [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    PROMPT_COMMAND=(_litty_prompt_command "${PROMPT_COMMAND[@]}" "$1")
+    PROMPT_COMMAND=("$_litty_first_entry" "${PROMPT_COMMAND[@]}" "$1")
   else
-    PROMPT_COMMAND="_litty_prompt_command$nl${PROMPT_COMMAND-}$nl$1"
+    PROMPT_COMMAND="$_litty_first_entry$nl${PROMPT_COMMAND-}$nl$1"
   fi
 }
 
@@ -150,7 +161,7 @@ if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )
   if _litty_has cursor; then _litty_ps0='\[\e[0 q\e]133;C\a\]'; fi
   if _litty_has title; then _litty_ps0+='${_litty_cmd_title-}'; fi
   PS0="$_litty_ps0${PS0-}"
-  _litty_wrap_prompt_command _litty_prompt_marks
+  _litty_wrap_prompt_command "$_litty_marks_entry"
 elif [[ -z "$(trap -p DEBUG)" ]]; then
   # Older bash (macOS /bin/bash 3.2) has no PS0: a DEBUG trap armed at the end
   # of PROMPT_COMMAND marks the first command the user runs. Skipped when
@@ -192,7 +203,7 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     return 1
   }
   _litty_debug() {
-    if [[ $BASH_COMMAND == _litty_prompt_command* ]]; then
+    if [[ $BASH_COMMAND == *+_litty_prompt_command\}* ]]; then
       [[ -n ${FUNCNAME[1]-} ]] || _litty_own_trap=1
       return 0
     fi
@@ -206,11 +217,11 @@ elif [[ -z "$(trap -p DEBUG)" ]]; then
     # A non-zero DEBUG trap status skips the command under `shopt -s extdebug`.
     if _litty_has title; then _litty_history_title; fi
   }
-  _litty_arm_last=_litty_arm
+  _litty_arm_last=$_litty_arm_entry
   _litty_wrap_prompt_command "$_litty_arm_last"
   trap '_litty_debug' DEBUG
 else
-  _litty_wrap_prompt_command _litty_prompt_marks
+  _litty_wrap_prompt_command "$_litty_marks_entry"
   # Nothing tells Litty when a command starts, so it could take what a program
   # prints for the input at the prompt: no AI assistant here.
   _litty_token=

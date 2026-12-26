@@ -752,6 +752,34 @@ fn prompt_command_hooks_see_the_status_bash() {
     assert!(has(command_span(&output), b"STATUS=7"), "{}", text(&output));
 }
 
+/// An exported `PROMPT_COMMAND` reaches a Bash started from the shell, which has
+/// none of Litty's functions. The user's hook runs there as before, and sees the
+/// status of the command.
+#[test]
+fn an_exported_prompt_command_works_in_a_nested_bash() {
+    let hook = "PROMPT_COMMAND='printf \"HOOK=%s;\" $?'";
+    // Exported before Litty's hooks are added, and after.
+    for (rc, typed) in [(format!("export {hook}\n"), None), (format!("{hook}\n"), Some("export PROMPT_COMMAND"))] {
+        let Some((mut session, _)) = launch_with("bash", &[], &rc) else { return };
+        if let Some(typed) = typed {
+            session.write(format!("{typed}\n").as_bytes());
+            session.read_command();
+        }
+        session.write(b"bash --norc -i\n");
+        let mut output = session.read_until("the nested prompt", |data| has(data, b"HOOK=0;"));
+        session.write(b"sh -c 'exit 7'\n");
+        output.extend(session.read_until("the status", |data| has(data, b"HOOK=7;")));
+        // The nested shell stays: no status of Litty's entries counts for `set -e`.
+        for line in ["NESTED=42", "set -ue", "trap 'echo ERR-TRAP' ERR", "false && true", "echo STILL=${NESTED-gone}"] {
+            session.write(format!("{line}\n").as_bytes());
+            output.extend(session.settle());
+        }
+        assert!(has(&output, b"STILL=42") && !has(&output, b"ERR-TRAP\r"), "{rc:?}: {}", text(&output));
+        let shown = text(&strip_ansi(&output));
+        assert!(!shown.contains("not found") && !shown.contains("unbound"), "{rc:?}: {shown}");
+    }
+}
+
 /// Whether the shell sees `yo` as a question or as an unknown command.
 fn run_without_token(shell: &str) {
     let Some(binary) = find_shell(shell) else { return };
