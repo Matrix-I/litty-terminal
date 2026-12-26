@@ -1750,7 +1750,8 @@ mod tests {
 
     /// A theme that keeps the marks at the prompt draws the entered line anew
     /// without them. The line was read at the Enter, so the mark of that time is
-    /// good for all that is asked of it when the command starts.
+    /// good for all that is asked of it when the command starts. From the second
+    /// line on the script marks the shortened prompt, so the command is whole.
     #[test]
     fn a_line_read_at_the_enter_stays_read_when_its_prompt_is_shortened() {
         let finish = "zle-line-finish() { PS1='> '; zle .reset-prompt }\nzle -N zle-line-finish\n";
@@ -1774,7 +1775,8 @@ mod tests {
                     shell.quiet();
                     let mut g = shell.pane.grid.lock();
                     let got = (g.ai.entered.take(), g.ai.command.take());
-                    assert_eq!((got.0.as_deref(), got.1.as_deref()), (history, Some(command)), "{widget} {prompt:?} {round}: {:#?}", screen(&g));
+                    let expected = if round == 0 { (history, command) } else { (Some("true a"), "true a") };
+                    assert_eq!((got.0.as_deref(), got.1.as_deref()), (expected.0, Some(expected.1)), "{widget} {prompt:?} {round}: {:#?}", screen(&g));
                 }
             }
         }

@@ -752,6 +752,34 @@ fn prompt_command_hooks_see_the_status_bash() {
     assert!(has(command_span(&output), b"STATUS=7"), "{}", text(&output));
 }
 
+/// An exported `PROMPT_COMMAND` reaches a Bash started from the shell, which has
+/// none of Litty's functions. The user's hook runs there as before, and sees the
+/// status of the command.
+#[test]
+fn an_exported_prompt_command_works_in_a_nested_bash() {
+    let hook = "PROMPT_COMMAND='printf \"HOOK=%s;\" $?'";
+    // Exported before Litty's hooks are added, and after.
+    for (rc, typed) in [(format!("export {hook}\n"), None), (format!("{hook}\n"), Some("export PROMPT_COMMAND"))] {
+        let Some((mut session, _)) = launch_with("bash", &[], &rc) else { return };
+        if let Some(typed) = typed {
+            session.write(format!("{typed}\n").as_bytes());
+            session.read_command();
+        }
+        session.write(b"bash --norc -i\n");
+        let mut output = session.read_until("the nested prompt", |data| has(data, b"HOOK=0;"));
+        session.write(b"sh -c 'exit 7'\n");
+        output.extend(session.read_until("the status", |data| has(data, b"HOOK=7;")));
+        // The nested shell stays: no status of Litty's entries counts for `set -e`.
+        for line in ["NESTED=42", "set -ue", "trap 'echo ERR-TRAP' ERR", "false && true", "echo STILL=${NESTED-gone}"] {
+            session.write(format!("{line}\n").as_bytes());
+            output.extend(session.settle());
+        }
+        assert!(has(&output, b"STILL=42") && !has(&output, b"ERR-TRAP\r"), "{rc:?}: {}", text(&output));
+        let shown = text(&strip_ansi(&output));
+        assert!(!shown.contains("not found") && !shown.contains("unbound"), "{rc:?}: {shown}");
+    }
+}
+
 /// Whether the shell sees `yo` as a question or as an unknown command.
 fn run_without_token(shell: &str) {
     let Some(binary) = find_shell(shell) else { return };
@@ -1030,6 +1058,22 @@ fn yo_behind_a_theme_with_two_rows_zsh() {
 fn yo_behind_a_transient_prompt_zsh() {
     let finish = "finish() { RPROMPT= PROMPT='%# ' redraw }\nredraw() { zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
     run_with("zsh", &[], &(late_theme(TALL_LATE) + finish));
+}
+
+/// A theme that keeps the marks in `precmd()`, with a widget that draws a shorter
+/// prompt without them for the entered line. Litty reads the command from the
+/// mark that the line gets then. The first line shows that it is needed.
+#[test]
+fn a_widget_that_shortens_the_entered_prompt_is_marked_zsh() {
+    let rc = "precmd() { PROMPT='long test> ' }\nfinish() { PROMPT='%# '; zle .reset-prompt; zle -R }\nzle -N zle-line-finish finish\n";
+    let Some((mut session, _)) = launch_with("zsh", &[], rc) else { return };
+    enter(&mut session, "true");
+    for line in ["echo one", "echo two"] {
+        let output = enter(&mut session, line);
+        let entered = &output[..find(&output, b"\x1b]133;C").expect("command start mark")];
+        let short = entered.windows(2).rposition(|window| window == b"% ").expect("the short prompt");
+        assert!(has(&entered[short..], b"\x1b]133;B"), "{line}: {}", text(&output));
+    }
 }
 
 /// Holds a program in front of a prompt until all keys for it are typed.

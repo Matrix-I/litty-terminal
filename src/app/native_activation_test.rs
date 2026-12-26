@@ -139,6 +139,9 @@ impl EventHandler<AppEvent> for Lifecycle {
         gui_bench::set_pane_program(vec!["/bin/cat".into()]);
         self.app.resumed(ctx);
         assert_eq!(self.app.windows.len(), 1, "notification cold launch must create one fresh window");
+        // AppKit reports no focus to a window that opens behind another app, so
+        // one that starts as focused would blink its cursor until clicked.
+        assert!(!self.app.windows[0].focused, "a new window claims the focus before reporting it");
         let pane = self.app.windows[0].tabs[0].active_pane().expect("cold-start pane");
         let stale_id = pane.id;
         assert!(pane.pty.pid > 0);
@@ -1219,6 +1222,7 @@ pub(crate) fn run() {
     platform::macos::native::window::assert_the_ime_candidate_rect_follows_the_cursor();
     platform::macos::native::app::assert_a_commit_precedes_the_click_that_follows_it();
     platform::macos::native::app::assert_a_commit_precedes_the_user_event_of_its_cycle();
+    platform::macos::native::app::assert_what_is_left_pending_starts_the_next_cycle();
     platform::macos::native::events::assert_a_press_outside_the_content_view_is_not_delivered();
     assert_terminate_keeps_the_exec_status();
     assert_terminate_calls_exiting();
