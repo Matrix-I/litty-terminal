@@ -1111,6 +1111,24 @@ fn continued_lines_are_no_questions_fish() {
     run_continued_lines("fish", "");
 }
 
+/// These options warn of a function that sets a global variable without saying so.
+#[test]
+fn no_warning_of_a_global_variable_zsh() {
+    for theme in [String::new(), late_theme("typeset -g PROMPT='test> '")] {
+        let rc = format!("{theme}setopt warn_create_global warn_nested_var\n");
+        let Some((mut session, initial)) = launch_with("zsh", &[], &rc) else { return };
+        let mut output = [initial, session.settle()].concat();
+        for line in ["true\r", "yo why\r", "true\r", "\x1b[24;8~"] {
+            session.write(line.as_bytes());
+            output.extend(session.settle());
+        }
+        let shown = text(&strip_ansi(&output));
+        let warnings: Vec<_> = shown.lines().filter(|line| line.contains("_litty_") && line.contains("parameter")).collect();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        assert!(has(&output, b"\x1b]778;t0k;yo;"), "{shown}");
+    }
+}
+
 /// A keymap the user deleted is left alone, without an error at every prompt.
 #[test]
 fn a_deleted_keymap_zsh() {
