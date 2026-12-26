@@ -3,7 +3,9 @@
 // - vs_corner / fs_corner: rounded window corner cutout pass
 // - vs_corner / fs_premultiply: translucent frame to premultiplied alpha
 // - vs_image / fs_image: inline images (Kitty graphics, Sixel)
-// - vs_postfx: full-screen triangle vertex shader for custom post-processing passes
+//
+// The passes of a `custom-shader` are compiled on their own, with the vertex
+// shader `_litty_vs` (`POSTFX_VERTEX_MSL` in `backend/metal/device.rs`).
 
 #include <metal_stdlib>
 using namespace metal;

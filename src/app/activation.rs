@@ -41,8 +41,9 @@ impl App {
         if !std::path::Path::new(cwd).is_dir() {
             return Err("activation directory is unavailable".into());
         }
-        let created = create_activation_window(event_loop, &self.waker, cwd);
-        self.reload_all_windows();
+        let shaders_by = crate::render::postfx::load_deadline();
+        let created = create_activation_window(event_loop, &self.waker, cwd, shaders_by);
+        self.reload_all_windows(shaders_by);
         let state = created.map_err(|e| format!("cannot create activation window: {}", e.kind()))?;
         state.window.focus_window();
         platform::activate_app();

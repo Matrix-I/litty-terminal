@@ -1,5 +1,5 @@
-//! The box that lists the config lines Litty skipped, or says why a tab, split
-//! or window did not open: someone who starts it from the Dock never sees stderr.
+//! The box that lists the config lines and shaders Litty skipped, or says why a
+//! tab, split or window did not open: someone who starts it from the Dock never sees stderr.
 
 use crate::input::KeyInput;
 use crate::platform::gui::Ime;
@@ -87,6 +87,19 @@ fn lines_for(problems: &[String]) -> Vec<String> {
     }
     lines.push(CLOSE_HINT.into());
     lines
+}
+
+/// The problems of every window's last load, each once; `None` without a load.
+/// The windows load the same files, but a shader can run out of time in the
+/// first one and be done for the next.
+pub(super) fn merged(mut loads: impl Iterator<Item = Vec<String>>) -> Option<Vec<String>> {
+    let mut problems = loads.next()?;
+    for problem in loads.flatten() {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    Some(problems)
 }
 
 /// The problems shown last in any window, so that a new window or a reload
@@ -245,6 +258,16 @@ mod tests {
         assert!(notice.clear_problems(), "there was a box to remove");
         notice.show(&[]);
         assert!(notice.lines().is_empty());
+    }
+
+    #[test]
+    fn a_problem_of_one_window_is_not_lost_among_the_others() {
+        let merge = |loads: &[Vec<String>]| merged(loads.iter().cloned());
+        assert_eq!(merge(&[]), None, "nothing was loaded");
+        assert_eq!(merge(&[vec![], vec![]]), Some(vec![]), "all loads were clean");
+        assert_eq!(merge(&[problems(2), problems(2)]), Some(problems(2)));
+        assert_eq!(merge(&[problems(2), problems(1)]), Some(problems(2)), "the second window got the slow shader");
+        assert_eq!(merge(&[vec![], problems(1)]), Some(problems(1)));
     }
 
     #[test]

@@ -15,16 +15,20 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The hidden command-line action that runs [`run_child`].
 pub(crate) const ACTION: &str = "+translate-shader";
-/// A translation takes milliseconds; the rest is room for a loaded machine.
-const PER_SHADER: Duration = Duration::from_secs(2);
-/// Shaders load on the UI thread: the longest all of them may hold it up.
+/// For one shader's translation and its pipeline (`render::shader_builds`),
+/// which take milliseconds; the rest is room for a loaded machine.
+pub(crate) const PER_SHADER: Duration = Duration::from_secs(2);
+/// Shaders load on the UI thread: the longest they may hold it up, those of
+/// all windows that load in one turn of the event loop together.
 pub(crate) const PER_LOAD: Duration = Duration::from_secs(4);
+/// The child's own limit, for when Litty ends before it: past the one Litty
+/// kills it at.
+const CHILD_SECS: libc::c_uint = 2 * PER_SHADER.as_secs() as libc::c_uint;
 const MAX_OUTPUT: usize = 4 << 20;
 const MAX_ERRORS: usize = 64 << 10;
 /// Exit status for a shader that does not translate.
@@ -37,7 +41,7 @@ const CRASHED: i32 = 70;
 const PANICKED: i32 = 101;
 /// How `cli` of a version without [`ACTION`] exits on it.
 const UNKNOWN_ACTION: i32 = 2;
-const GONE: &str = "Litty was updated, moved or deleted while it was running: restart it to load custom shaders";
+pub(crate) const GONE: &str = "restart Litty to load custom shaders: it was updated, moved or deleted while it was running";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The child's side of [`in_child`]; returns its exit status. `version` is the
@@ -45,6 +49,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// whose output the running app could not use.
 pub(crate) fn run_child(version: &str) -> i32 {
     exit_instead_of_crashing();
+    limit_run_time();
     if version != VERSION {
         eprint!("{GONE}");
         return UNABLE;
@@ -99,6 +104,18 @@ fn exit_instead_of_crashing() {
         for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL, libc::SIGTRAP] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
+    }
+}
+
+/// End this process at [`CHILD_SECS`], whatever naga is doing: Litty, which
+/// ends it earlier, may be gone.
+fn limit_run_time() {
+    // SAFETY: both only set this process's timer and signal action. The
+    // default one ends it without a crash report; a launcher may have left
+    // the signal ignored, which an exec keeps.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(CHILD_SECS);
     }
 }
 
@@ -157,7 +174,6 @@ impl Cache {
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
-static RETRY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The process's cache. Only the UI thread loads shaders.
 pub(crate) fn cache() -> MutexGuard<'static, Cache> {
@@ -167,13 +183,6 @@ pub(crate) fn cache() -> MutexGuard<'static, Cache> {
 /// On a config reload: try again what timed out or could not be started.
 pub(crate) fn retry_failures() {
     cache().forget_retries();
-    RETRY_GENERATION.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Changes with every [`retry_failures`], so that a window knows that what it
-/// is missing may be had now.
-pub(crate) fn retry_generation() -> u64 {
-    RETRY_GENERATION.load(Ordering::Relaxed)
 }
 
 /// This binary. Linux can start the running one even after a self-update
@@ -182,24 +191,24 @@ fn executable() -> std::io::Result<std::path::PathBuf> {
     if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { std::env::current_exe() }
 }
 
-/// Translate `glsl` in a child process, within [`PER_SHADER`] and before
-/// `load_deadline`.
-pub(crate) fn in_child(glsl: &str, load_deadline: Instant) -> Result<Vec<u8>, Failure> {
+/// Translate `glsl` in a child process by `deadline`, at most [`PER_SHADER`]
+/// away.
+pub(crate) fn in_child(glsl: &str, deadline: Instant) -> Result<Vec<u8>, Failure> {
     let exe = executable().map_err(|e| Failure::Retry(format!("cannot locate Litty to translate it: {e}")))?;
-    let now = Instant::now();
-    let deadline = load_deadline.min(now + PER_SHADER);
+    let allowed = deadline.saturating_duration_since(Instant::now());
     run(Command::new(exe).args([ACTION, VERSION]), glsl.as_bytes(), deadline).map_err(|failure| match failure {
         // Cut short by the shaders before it: it may well be a good one.
-        Failure::Retry(message) if message == out_of_time() && deadline - now < PER_SHADER / 2 => {
+        Failure::Retry(message) if message == out_of_time() && allowed < PER_SHADER / 2 => {
             Failure::NotTried(message)
         }
         failure => failure,
     })
 }
 
-fn out_of_time() -> String {
+/// The advice comes first: the box in the window cuts a long line.
+pub(crate) fn out_of_time() -> String {
     format!(
-        "translating it ran out of time ({} s for one shader, {} s for all)",
+        "ran out of time; reload the config to try again ({} s for one shader, {} s for all)",
         PER_SHADER.as_secs(),
         PER_LOAD.as_secs()
     )

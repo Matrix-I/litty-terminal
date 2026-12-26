@@ -1,4 +1,4 @@
-//! Box listing the config lines Litty skipped, centred in the window until a
+//! Box listing the config lines and shaders Litty skipped, centred in the window until a
 //! key closes it.
 
 use super::{cells_of, clusters, fit, Cells, DirtyRows};

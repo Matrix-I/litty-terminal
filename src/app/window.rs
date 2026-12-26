@@ -39,19 +39,20 @@ pub(super) fn apply_font_settings(cfg: &config::Config) {
     atlas::set_font_features(&font_features(cfg));
 }
 
-/// Create a window with one tab whose shell starts in `cwd`.
-pub(super) fn create_window(event_loop: &LoopCtx, waker: &Waker, cwd: Option<&str>) -> std::io::Result<State> {
-    build_window(event_loop, waker, cwd, &mut None, false)
+/// Create a window with one tab whose shell starts in `cwd`. Its shaders must
+/// load by `shaders_by` (`postfx::load_deadline`).
+pub(super) fn create_window(event_loop: &LoopCtx, waker: &Waker, cwd: Option<&str>, shaders_by: std::time::Instant) -> std::io::Result<State> {
+    build_window(event_loop, waker, cwd, &mut None, false, shaders_by)
 }
 
 /// Open a window around a tab torn off another one. `torn` is emptied only once
 /// the window exists, so on failure the caller can still put the tab back.
-pub(super) fn create_window_for_tab(event_loop: &LoopCtx, waker: &Waker, torn: &mut Option<TornTab>) -> std::io::Result<State> {
-    build_window(event_loop, waker, None, torn, false)
+pub(super) fn create_window_for_tab(event_loop: &LoopCtx, waker: &Waker, torn: &mut Option<TornTab>, shaders_by: std::time::Instant) -> std::io::Result<State> {
+    build_window(event_loop, waker, None, torn, false, shaders_by)
 }
 
-pub(super) fn create_activation_window(event_loop: &LoopCtx, waker: &Waker, cwd: &str) -> std::io::Result<State> {
-    build_window(event_loop, waker, Some(cwd), &mut None, true)
+pub(super) fn create_activation_window(event_loop: &LoopCtx, waker: &Waker, cwd: &str, shaders_by: std::time::Instant) -> std::io::Result<State> {
+    build_window(event_loop, waker, Some(cwd), &mut None, true, shaders_by)
 }
 
 fn build_window(
@@ -60,8 +61,12 @@ fn build_window(
     cwd: Option<&str>,
     adopt: &mut Option<TornTab>,
     strict_cwd: bool,
+    shaders_by: std::time::Instant,
 ) -> std::io::Result<State> {
     let (cfg, mut problems) = config::Config::load_with_problems();
+    // Before the shaders load, which can take seconds: an edit saved meanwhile
+    // is a new one.
+    let mut config_mtime = config::config_mtime();
     grid::set_default_colors(cfg.foreground, cfg.background, cfg.cursor_color);
     grid::set_palette(&cfg.palette);
     grid::set_scrollback_limit(cfg.scrollback_limit);
@@ -106,6 +111,7 @@ fn build_window(
     // `theme = light:X,dark:Y` was parsed before the appearance was known.
     let cfg = if !dark && cfg.theme.as_deref().is_some_and(config::theme_is_conditional) {
         let second = config::Config::load_with_problems();
+        config_mtime = config::config_mtime();
         let cfg = second.0;
         problems = second.1;
         grid::set_default_colors(cfg.foreground, cfg.background, cfg.cursor_color);
@@ -130,7 +136,7 @@ fn build_window(
     renderer.set_colors(cfg.cursor_color, cfg.selection_background, cfg.selection_foreground);
     renderer.set_contrast(cfg.unfocused_split_opacity, cfg.unfocused_split_fill, cfg.minimum_contrast);
     // Also without shaders: that drops the translations kept for an old config.
-    renderer.set_custom_shaders(&cfg.custom_shaders, cfg.custom_shader_animation);
+    problems.extend(renderer.set_custom_shaders(&cfg.custom_shaders, cfg.custom_shader_animation, shaders_by).problems);
 
     let sz = window.inner_size();
     renderer.resize(sz.width, sz.height);
@@ -159,7 +165,6 @@ fn build_window(
     let title = tab_title(&mut tab, std::time::Instant::now() + REFRESH_WAIT);
     let bar_title = if csd { let (user, host) = user_host(); title_with_host(&title, user, host) } else { String::new() };
 
-    let config_mtime = config::config_mtime();
     let mut state = State {
         ai,
         window,
@@ -592,17 +597,20 @@ fn load_installed_fonts(s: &mut State) {
     s.window.request_redraw();
 }
 
-pub(super) fn reload_config(s: &mut State) {
+pub(super) fn reload_config(s: &mut State, shaders_by: std::time::Instant) {
     let old = s.config.clone();
-    let (new, problems) = config::Config::load_with_problems();
-    s.config_problems = Some(problems);
+    let (new, mut problems) = config::Config::load_with_problems();
+    // Before the shaders load, as for a new window.
     s.config_mtime = config::config_mtime();
-    let retry_shaders = s.renderer.custom_shaders_to_retry();
+    // Also when the config is the same: a shader file may have changed, or be
+    // done compiling after it ran out of time.
+    let shaders = s.renderer.set_custom_shaders(&new.custom_shaders, new.custom_shader_animation, shaders_by);
+    problems.extend(shaders.problems);
+    s.config_problems = Some(problems);
+    if shaders.changed {
+        s.window.request_redraw();
+    }
     if new == old {
-        if retry_shaders {
-            s.renderer.set_custom_shaders(&new.custom_shaders, new.custom_shader_animation);
-            s.window.request_redraw();
-        }
         load_installed_fonts(s);
         return;
     }
@@ -617,11 +625,6 @@ pub(super) fn reload_config(s: &mut State) {
     s.renderer.set_cursor_style(new.cursor_style.shader_id());
     s.renderer.set_colors(new.cursor_color, new.selection_background, new.selection_foreground);
     s.renderer.set_contrast(new.unfocused_split_opacity, new.unfocused_split_fill, new.minimum_contrast);
-    if retry_shaders
-        || (&new.custom_shaders, new.custom_shader_animation) != (&old.custom_shaders, old.custom_shader_animation)
-    {
-        s.renderer.set_custom_shaders(&new.custom_shaders, new.custom_shader_animation);
-    }
     // Applies to terminals created or resized from now on.
     grid::set_scrollback_limit(new.scrollback_limit);
     grid::set_grapheme_default(new.grapheme_unicode);

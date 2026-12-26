@@ -242,6 +242,7 @@ vertex _LittyVsOut _litty_vs(uint i [[vertex_id]]) {
 /// Runs naga, so only in the translator process (see `render::translator`).
 pub fn translate_postfx(glsl_src: &str) -> Result<Vec<u8>, String> {
     use naga::back::msl;
+    use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
     use naga::{ResourceBinding, ShaderStage};
     let user = crate::render::glsl::user_lines(glsl_src);
     let (module, info) = crate::render::glsl::parse(glsl_src, ShaderStage::Fragment, user)?;
@@ -254,7 +255,21 @@ pub fn translate_postfx(glsl_src: &str) -> Result<Vec<u8>, String> {
         ResourceBinding { group: 0, binding: 2 },
         msl::BindTarget { sampler: Some(msl::BindSamplerTarget::Resource(0)), ..Default::default() },
     );
-    let mut options = msl::Options { lang_version: (2, 0), fake_missing_bindings: false, ..Default::default() };
+    let mut options = msl::Options {
+        lang_version: (2, 0),
+        fake_missing_bindings: false,
+        // Metal checks no index: a wrong one would reach other memory of the
+        // GPU thread. It stays in the array; a texel outside the source reads
+        // as zero, which is what Metal gave shaders that look past the edge.
+        bounds_check_policies: BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Restrict,
+            buffer: BoundsCheckPolicy::Restrict,
+            image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+            // A pass has no arrays of bindings.
+            binding_array: BoundsCheckPolicy::Unchecked,
+        },
+        ..Default::default()
+    };
     options.per_entry_point_map.insert("main".to_string(), resources);
     let (source, translation) =
         msl::write_string(&module, &info, &options, &msl::PipelineOptions::default()).map_err(|e| e.to_string())?;
@@ -279,7 +294,13 @@ impl Device {
     pub fn destroy_postfx_pipeline(&self, _pipeline: &ObjPtr) {}
 
     /// Compile a custom Metal fragment shader library & pipeline (`PostFx`).
+    /// Can take minutes (see `render::shader_builds`); works on any thread.
     pub fn create_postfx_pipeline(&self, code: &[u8], format: TextureFormat) -> Result<ObjPtr, String> {
+        // Its strings and errors are autoreleased, and its thread has no pool.
+        autoreleasepool(|| self.compile_postfx(code, format))
+    }
+
+    fn compile_postfx(&self, code: &[u8], format: TextureFormat) -> Result<ObjPtr, String> {
         let (fragment, msl_src) =
             std::str::from_utf8(code).ok().and_then(|text| text.split_once('\n')).ok_or("invalid translation")?;
         unsafe {

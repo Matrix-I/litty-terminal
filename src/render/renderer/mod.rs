@@ -134,6 +134,14 @@ struct Viewport {
     _pad: u32,
 }
 
+/// What [`Renderer::set_custom_shaders`] did.
+pub struct ShaderLoad {
+    /// The window needs a new frame.
+    pub changed: bool,
+    /// A line per shader that was left out, for the window's box.
+    pub problems: Vec<String>,
+}
+
 pub struct Renderer {
     frame_capture: Option<crate::render::frame_metrics::Capture>,
     /// Frames handed to the GPU so far; benchmarks compare it across a draw.
@@ -209,8 +217,6 @@ pub struct Renderer {
     last_composing_at: Option<(usize, usize)>,
     /// `custom-shader` passes, if any.
     postfx: Option<crate::render::postfx::PostFx>,
-    /// `translator::retry_generation` of a load that left a shader to retry.
-    shader_retry: Option<u64>,
     /// Shaders animate (`iTime`) and `custom-shader-animation` allows it.
     animate: bool,
     /// Mouse position in px, for the shaders' `iMouse`.
@@ -329,7 +335,6 @@ impl Renderer {
             covers: Vec::new(),
             last_composing_at: None,
             postfx: None,
-            shader_retry: None,
             animate: false,
             mouse_px: (0.0, 0.0),
             unfocused_dim: 0.3,
@@ -495,25 +500,38 @@ impl Renderer {
         self.force_full = true;
     }
 
-    /// Load `custom-shader` files (checked, broken ones reported and skipped).
+    /// Load `custom-shader` files (checked, broken ones skipped and reported on
+    /// stderr). Unchanged ones only have their files read, and keep running.
     /// `animation`: `None` never, `Some(false)` when a shader uses time,
-    /// `Some(true)` always.
-    pub fn set_custom_shaders(&mut self, paths: &[std::path::PathBuf], animation: Option<bool>) {
-        use crate::render::{postfx, translator};
+    /// `Some(true)` always. `load_by`: see `postfx::load_deadline`.
+    pub fn set_custom_shaders(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        animation: Option<bool>,
+        load_by: std::time::Instant,
+    ) -> ShaderLoad {
+        use crate::render::postfx::{self, PostFx};
         let mut problems = Vec::new();
-        let generation = translator::retry_generation();
-        let loaded = postfx::load(paths, &mut problems);
-        self.shader_retry = loaded.retry.then_some(generation);
-        self.postfx = postfx::PostFx::new(&self.device, self.config.format, &loaded.sources, &mut problems);
+        let loaded = postfx::load(&self.device, self.config.format, paths, load_by, &mut problems);
         postfx::report(&problems);
-        self.animate = self.postfx.is_some() && animation.is_some_and(|always| always || loaded.animated);
-        self.force_full = true;
+        let animate = !loaded.pipelines.is_empty() && animation.is_some_and(|always| always || loaded.animated);
+        let current = self.postfx.as_ref().map_or(&[][..], PostFx::pipelines);
+        let same_passes = current.len() == loaded.pipelines.len()
+            && current.iter().zip(&loaded.pipelines).all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        let changed = !same_passes || animate != self.animate;
+        if !same_passes {
+            self.postfx = PostFx::new(self.config.format, loaded.pipelines);
+            self.force_full = true;
+        }
+        self.animate = animate;
+        ShaderLoad { changed, problems: problems.iter().map(postfx::Problem::short).collect() }
     }
 
-    /// A shader left out for want of time or a translator, and a config
-    /// reload since: loading again may get it.
-    pub fn custom_shaders_to_retry(&self) -> bool {
-        self.shader_retry.is_some_and(|at| at != crate::render::translator::retry_generation())
+    /// The `custom-shader` passes this window draws; equal for the same ones.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn shader_passes(&self) -> Vec<*const ()> {
+        let passes = self.postfx.as_ref().map_or(&[][..], crate::render::postfx::PostFx::pipelines);
+        passes.iter().map(|pass| std::sync::Arc::as_ptr(pass).cast()).collect()
     }
 
     /// A custom shader wants a new frame on its own (`iTime`).

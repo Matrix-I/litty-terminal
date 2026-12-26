@@ -518,7 +518,7 @@ mod custom_shader_pixels {
 
     use super::super::{RenderPane, Renderer};
     use crate::render::window::{RawHandle, RenderWindow};
-    use crate::render::{postfx, PaneRect};
+    use crate::render::PaneRect;
     use crate::terminal::grid::Grid;
     use crate::terminal::search::SearchBar;
 
@@ -753,7 +753,7 @@ mod custom_shader_pixels {
         }];
         let mut with = |shaders: &[&PathBuf]| {
             let paths: Vec<PathBuf> = shaders.iter().map(|p| (*p).clone()).collect();
-            renderer.set_custom_shaders(&paths, None);
+            renderer.set_custom_shaders(&paths, None, crate::render::postfx::load_deadline());
             draw(&mut renderer, &panes)
         };
 
@@ -776,9 +776,10 @@ mod custom_shader_pixels {
         with(&[&dim]).assert_maps(&plain, "inout dim", |_, c| f32::from(c) * 0.5);
         with(&[&unknown, &mistyped, &invert]).assert_maps(&plain, "broken then invert", |_, c| inverse(c));
 
-        let mut problems = Vec::new();
-        let sources = postfx::load(&[unknown.clone(), mistyped.clone(), invert.clone()], &mut problems).sources;
-        assert!(postfx::PostFx::new(&renderer.device, renderer.config.format, &sources, &mut problems).is_some());
+        let load = renderer.set_custom_shaders(&[unknown.clone(), mistyped.clone(), invert.clone()], None, crate::render::postfx::load_deadline());
+        assert!(!load.changed, "the same pass again");
+        assert_eq!(renderer.shader_passes().len(), 1);
+        let problems = load.problems;
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("unknown.glsl") && problems[0].contains("nope"), "{problems:?}");
         assert!(problems[1].contains("mistyped.glsl"), "{problems:?}");
