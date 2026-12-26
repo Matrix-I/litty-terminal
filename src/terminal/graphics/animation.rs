@@ -335,7 +335,7 @@ impl Store {
         if compose {
             COMPOSES.set(COMPOSES.get() + 1);
         }
-        self.evict();
+        self.evict(cmd.id);
         Ok(())
     }
 

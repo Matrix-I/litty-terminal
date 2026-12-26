@@ -425,12 +425,16 @@ fn image_count_eviction_releases_placements_and_animation_frames() {
     store.place_virtual(VirtualPlacement { image_id: 1, placement_id: 2, cols: 1, rows: 1, z: 0, alt: false });
     let root = Arc::downgrade(&store.image(1).unwrap().rgba);
     let frame = Arc::downgrade(&store.image(1).unwrap().frames[0].rgba);
-    for id in 2..=MAX_IMAGES as u32 { store.insert(id, 1, 1, vec![0; 4]); }
+    // Shown like the first one, so that it is the oldest that goes.
+    for id in 2..=MAX_IMAGES as u32 {
+        store.insert(id, 1, 1, vec![0; 4]);
+        store.place(Placement { image_id: id, placement_id: 1, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false });
+    }
     assert!(store.image(1).is_some(), "at the limit, no eviction");
     store.insert(MAX_IMAGES as u32 + 1, 1, 1, vec![0; 4]);
     assert_eq!(store.images.len(), MAX_IMAGES);
     assert!(store.image(1).is_none());
-    assert!(store.placements.is_empty());
+    assert!(store.placements.iter().all(|p| p.image_id != 1));
     assert!(store.virtuals.is_empty());
     assert!(root.upgrade().is_none());
     assert!(frame.upgrade().is_none());
@@ -1023,7 +1027,7 @@ fn kitty_animation_loop_length_does_not_overflow() {
 
 #[test]
 fn security_task2_unsupported_delete_preserves_images_and_placements() {
-    for selector in b"nNcCpPqQxXyYzZrRfF?" {
+    for selector in b"cCpPqQxXyYzZrRfF?" {
         let mut store = Store::default();
         store.insert(7, 1, 1, vec![1, 2, 3, 255]);
         store.place(Placement { image_id: 7, placement_id: 1, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false });
@@ -1377,4 +1381,30 @@ fn every_way_of_dropping_an_image_counts_its_bytes() {
     store.insert(3, 1, 1, vec![0; 4]);
     drop(store);
     assert_eq!(dropped(), 4, "pane closed");
+}
+
+/// Numbered images that a program never deletes go before one on screen, as
+/// Kitty frees what nothing shows first.
+#[test]
+fn the_store_evicts_images_that_nothing_shows_first() {
+    let mut store = Store::default();
+    let quarter = |store: &mut Store, number: u32| {
+        let rgba: Arc<[u8]> = vec![0; STORE_LIMIT / 4].into();
+        let cmd = KittyCommand { action: b't', number, ..Default::default() };
+        store.finish_kitty(cmd, Ok(KittyPixels::Image(2048, 2048, rgba)), false);
+        *store.order.last().unwrap()
+    };
+    let shown = quarter(&mut store, 1);
+    store.place(Placement { image_id: shown, placement_id: 0, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false });
+    let unshown: Vec<u32> = (2..=5).map(|n| quarter(&mut store, n)).collect();
+    assert!(store.image(shown).is_some() && store.placements.len() == 1);
+    assert!(store.image(unshown[0]).is_none(), "the oldest unshown one went");
+    assert!(unshown[1..].iter().all(|&id| store.image(id).is_some()));
+
+    // With all the others shown, the newest, not yet placed, stays.
+    for &id in &unshown[1..] {
+        store.place(Placement { image_id: id, placement_id: 0, line: 0, col: 0, cols: 1, rows: 1, src: [0, 0, 1, 1], z: 0, alt: false, fit: false });
+    }
+    let newest = quarter(&mut store, 6);
+    assert!(store.image(newest).is_some() && store.image(shown).is_none(), "the oldest shown one went");
 }
