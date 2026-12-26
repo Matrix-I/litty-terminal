@@ -1816,7 +1816,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Default, PartialEq, Debug)]
-    enum Before { #[default] Typing, ViNormal, Resize, Answer }
+    enum Before { #[default] Typing, ViNormal, Resize, Answer, OpenQuote }
 
     /// Types a `yo` line at nushell's prompt and presses Enter as Litty does:
     /// the line is taken over with the exact query and never run.
@@ -1838,6 +1838,7 @@ mod tests {
             ("wrapped", String::new(), &long, Before::Typing),
             ("resized", String::new(), "", Before::Resize),
             ("after an answer", String::new(), "", Before::Answer),
+            ("after an open quote", String::new(), "", Before::OpenQuote),
             ("own hook", "$env.config.hooks.pre_prompt = {|| $env.OWN = 'kept' }".into(), "", Before::Typing),
         ];
         let mut failed = Vec::new();
@@ -1867,6 +1868,20 @@ mod tests {
             write(b"cd ~\r");
             wait_for("prompt at home", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.last_exit.is_some());
             quiet();
+            if *before == Before::OpenQuote {
+                let epoch = pane.grid.lock().prompt_epoch;
+                write(b"print 'first\r");
+                quiet();
+                write(b"yo why");
+                quiet();
+                let continued = super::super::keyboard::inspect_enter(&mut pane.grid.lock(), false, "yo");
+                if continued.intercept.is_some() {
+                    failed.push(format!("{name}: a continued line was taken: {:?}", continued.input));
+                }
+                write(b"\x03");
+                wait_for("the next prompt", &|g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
+                quiet();
+            }
             if *before == Before::Resize {
                 let epoch = pane.grid.lock().prompt_epoch;
                 pane.grid.lock().resize(50, 24);

@@ -47,7 +47,10 @@ pub struct AiTrack {
     /// Litty asked for the prompt to be drawn anew. Old Bash starts a row of its
     /// own for that, so one line feed before the new mark is no entered line.
     pub repaint_asked: bool,
-    /// Whether the input mark is the shell's own.
+    /// The last prompt is one for a line that continues a command (`133;A;k=s`):
+    /// what is typed there is part of that command.
+    pub(super) secondary: bool,
+    /// Whether the input mark is the shell's own, at the first line of a command.
     pub(super) at_prompt: bool,
     /// The prompt indicators of a shell that prints them after `133;B` (nushell
     /// up to 0.117), as they show on screen.
