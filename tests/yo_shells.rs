@@ -1066,6 +1066,51 @@ fn a_theme_that_keeps_the_marks_is_left_alone_zsh() {
     assert!(has(&output, b"HOOKED=000.") && count(&output, b"133;B") == 1, "{}", text(&output));
 }
 
+/// The lines behind the first one of a command are no questions.
+/// Their prompt is no place for an input mark either.
+fn run_continued_lines(shell: &str, rc: &str) {
+    let Some((mut session, _)) = launch_with(shell, &[], rc) else { return };
+    let mut commands = vec![("printf '%s;' 'first", "last'")];
+    if shell != "fish" {
+        commands.push(("cat <<EOF | tr '\\n' ';'", "EOF"));
+    }
+    for (start, end) in commands {
+        for line in [start, "yo delete the old logs"] {
+            session.write(format!("{line}\r").as_bytes());
+            let shown = session.settle();
+            assert!(!has(&shown, b"\x1b]778;t0k;yo;"), "{shell}: {}", text(&shown));
+            // fish edits all lines as one input behind one prompt.
+            assert!(line == start || shell == "fish" || !has(&shown, b"\x1b]133;B"), "{shell}: {}", text(&shown));
+        }
+        session.write(format!("{end}\r").as_bytes());
+        let output = session.read_command();
+        let shown = strip_ansi(command_span(&output)).into_iter().map(|byte| if byte == b'\n' { b';' } else { byte }).collect::<Vec<u8>>();
+        let kept = [&b"yo delete the old logs\r;last;"[..], b"yo delete the old logs;"];
+        assert!(kept.iter().any(|kept| has(&shown, kept)), "{shell}: {}", text(&output));
+    }
+    // The next command can be one again.
+    session.write(b"yo why\r");
+    if shell == "zsh" {
+        session.read_ai_query();
+    }
+}
+
+#[test]
+fn continued_lines_are_no_questions_zsh() {
+    run_continued_lines("zsh", "");
+    run_continued_lines("zsh", &late_theme("PROMPT='test> '"));
+}
+
+#[test]
+fn continued_lines_are_no_questions_bash() {
+    run_continued_lines("bash", "");
+}
+
+#[test]
+fn continued_lines_are_no_questions_fish() {
+    run_continued_lines("fish", "");
+}
+
 /// A keymap the user deleted is left alone, without an error at every prompt.
 #[test]
 fn a_deleted_keymap_zsh() {

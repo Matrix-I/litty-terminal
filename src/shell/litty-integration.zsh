@@ -181,7 +181,9 @@ if [[ -n $_litty_trigger ]]; then
   eval "$_litty_trigger() { _litty_yo_emit \"\$*\"; }"
 fi
 _litty_accept_line() {
-  if [[ -n $_litty_trigger && ( $BUFFER == $_litty_trigger || $BUFFER == ${_litty_trigger}[[:space:]]* ) ]]; then
+  # Only the first line of a command can be a question: behind it `yo` is text of
+  # a heredoc or a quote, and in `vared` the value of a variable.
+  if [[ $CONTEXT == start && -n $_litty_trigger && ( $BUFFER == $_litty_trigger || $BUFFER == ${_litty_trigger}[[:space:]]* ) ]]; then
     local query=${BUFFER#$_litty_trigger}
     query=${query##[[:space:]]#}
     builtin print -s -- "$BUFFER"
