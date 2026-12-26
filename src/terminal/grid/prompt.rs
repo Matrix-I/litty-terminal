@@ -35,6 +35,9 @@ pub struct AiTrack {
     /// `prompt_epoch` when `request` came from a shell that may have marked the
     /// line anew since the Enter: the next prompt is one after that.
     pub request_epoch: Option<u64>,
+    /// The next prompt came without a command for a line that Litty could not
+    /// read: it was empty, or the shell dropped it.
+    pub unread_line_dropped: bool,
     pub track: bool,
     pub command: Option<String>,
     pub request: Option<String>,
@@ -80,7 +83,8 @@ pub struct EnteredLine {
     /// A line feed came since: the shell has drawn all that was typed.
     ended: bool,
     /// The input mark was stale. The shell draws and marks the line anew before it
-    /// starts the command, and only what is read from that mark is the line.
+    /// starts the command. What is read from that mark is the line if `text`, the
+    /// whole row with its prompt, shows it: any program can print a mark.
     unread: bool,
 }
 
@@ -89,7 +93,10 @@ impl EnteredLine {
     /// was drawn anew since, with a shorter prompt for one, `command` was read
     /// from the wrong column.
     fn can_start(&self, command: &str) -> bool {
-        self.unread || !self.text.is_empty()
+        if self.unread {
+            return self.text.contains(command);
+        }
+        !self.text.is_empty()
             && command.starts_with(&self.text[..self.before_cursor])
             && (self.text.starts_with(command) || !self.ended && self.can_grow_to(command))
     }
@@ -257,12 +264,17 @@ impl Grid {
             b"prompt" => {
                 self.ai.prompting = true;
                 self.ai.awaits_line = false;
+                if self.drop_unread_line() {
+                    self.ai.track = false;
+                    self.ai.unread_line_dropped = true;
+                }
                 self.ai.typed_ahead &= !std::mem::take(&mut self.ai.input_dropped);
             }
             b"indicator" => self.ai.set_indicators(&message[1..]),
             b"yo" if (self.ai.armed || self.ai.awaits_line) && !self.alt_active => {
                 let unread = !std::mem::take(&mut self.ai.armed);
                 self.ai.awaits_line = false;
+                self.drop_unread_line();
                 if let Some(payload) = message.get(1).filter(|payload| payload.len() <= MAX_QUESTION_BASE64)
                     && let Some(bytes) = super::control::decode_base64(payload)
                     && let Ok(question) = String::from_utf8(bytes)
@@ -297,6 +309,7 @@ impl Grid {
     /// Ctrl+C is on its way to the pane's program.
     pub fn interrupt_sent(&mut self) {
         self.ai.awaits_line = false;
+        self.drop_unread_line();
         // At a prompt it is a signal; a program may read it as a key.
         self.ai.input_dropped |= self.ai.enter_ends_prompt && self.shell_prompt_ready();
     }
@@ -314,10 +327,11 @@ impl Grid {
     /// The echo of the last keys can come after the Enter, but not after the
     /// line feed that ends the line.
     fn end_entered_line(&mut self) {
+        self.keep_mark_of_read_line();
         let shown = self.read_prompt_input().text;
         if let Some(line) = &mut self.ai.entered_line {
             line.ended = true;
-            if line.can_grow_to(&shown) {
+            if !line.unread && line.can_grow_to(&shown) {
                 line.text = shown;
             }
         }
@@ -510,13 +524,48 @@ impl Grid {
     pub fn note_entered_line(&mut self) {
         self.ai.entered_line = self.shell_prompt_ready().then(|| {
             let PromptInput { text, before_cursor, .. } = self.read_prompt_input();
-            EnteredLine { text, before_cursor, ended: false, unread: self.input_mark_stale() }
+            let unread = self.input_mark_stale();
+            let text = if unread { self.row_with_cursor() } else { text };
+            EnteredLine { text, before_cursor, ended: false, unread }
         });
+    }
+
+    /// The text of the cursor's row, with those it wraps from and to.
+    fn row_with_cursor(&self) -> String {
+        let mut line = self.cursor_line();
+        while line > self.first_line() && self.line_wrapped(line - 1) {
+            line -= 1;
+        }
+        let mut text = String::new();
+        while let Some(cells) = self.line_cells(line).filter(|_| text.len() <= MAX_INPUT) {
+            self.push_line_text(line, cells, 0, cells.len(), &mut text);
+            if !self.line_wrapped(line) {
+                break;
+            }
+            line += 1;
+        }
+        text
+    }
+
+    /// Litty has read the entered line, or it did not see the Enter. Then the mark
+    /// of that time stays good for this line, also when a theme since drew a
+    /// shorter prompt for it without marks.
+    fn keep_mark_of_read_line(&mut self) {
+        if !self.ai.entered_line.as_ref().is_some_and(|line| line.unread) {
+            self.ai.input_mark_stale = false;
+        }
+    }
+
+    /// Forgets an entered line that Litty could not read, as no command follows
+    /// it. Returns whether there was one.
+    fn drop_unread_line(&mut self) -> bool {
+        self.ai.entered_line.take_if(|line| line.unread).is_some()
     }
 
     /// Notes the input of the command that the shell starts (`133;C`), when an
     /// Enter at its prompt asked for that.
     pub(super) fn record_entered_command(&mut self) {
+        self.keep_mark_of_read_line();
         if let Some(line) = self.ai.entered_line.take().filter(|_| !self.alt_active) {
             self.ai.entered = self.entered_command().filter(|command| line.can_start(command));
         }

@@ -189,6 +189,14 @@ fn yo_line(init: &str, line: &str) -> String {
     format!("\x1b[2J\x1b[H\x1b]778;t0k;{init}\x07\x1b]133;A\x07P> \x1b]778;t0k;prompt\x07\x1b]133;B\x07{line}")
 }
 
+/// `feed_local` sets the entered line aside, as Litty's own text does not end it.
+fn shell_sends(grid: &parking_lot::Mutex<crate::terminal::grid::Grid>, bytes: &str) {
+    let (mut grid, mut parser) = (grid.lock(), vte::Parser::new());
+    for byte in bytes.bytes() {
+        grid.feed_byte(&mut parser, byte);
+    }
+}
+
 #[path = "native_tabs_test.rs"]
 mod native_tabs_test;
 
@@ -750,6 +758,52 @@ impl ConfigBox {
         *self.ai(pane) = Default::default();
     }
 
+    /// A suggested step waits on the prompt and Enter runs it, whatever the theme
+    /// draws without marks: a shorter prompt behind the Enter, or, in front of it,
+    /// a prompt behind which Litty cannot read the line.
+    fn assert_a_plan_goes_on_behind_a_prompt_drawn_anew(&mut self, ctx: &LoopCtx) {
+        let (pane, grid) = self.active_pane();
+        let shown = yo_line("init;marks-at-enter", "echo hi");
+        let suggest = |test: &mut Self, shown: &str| {
+            *test.ai(pane) = Default::default();
+            test.ai(pane).suggestion = Some(("echo hi".into(), true));
+            shell_sends(&grid, shown);
+            grid.lock().ai.track = true;
+            test.press(ctx, Key::Named(NamedKey::Enter), false);
+        };
+        let over = "\r\x1b[J> echo hi";
+        let marked = "\r\x1b[J\x1b]133;A\x07> \x1b]133;B\x07echo hi";
+        // At the end of the output: a new prompt would send the next question.
+        for (before, after) in [("", ""), ("", "\r\x1b[JP> echo hi"), (over, marked)] {
+            suggest(self, &format!("{shown}{before}"));
+            let ai = self.ai(pane);
+            assert!(before.is_empty() || ai.suggestion.is_some(), "settled by a line that Litty could not read");
+            shell_sends(&grid, &format!("{after}\r\n\x1b]133;C\x07"));
+            self.app.user_event(ctx, AppEvent::WakeUp);
+            let ai = self.ai(pane);
+            let state = (ai.awaiting, ai.suggestion.is_some(), ai.executed.as_deref());
+            assert_eq!(state, (true, false, Some("echo hi")), "{before:?} {after:?}");
+        }
+        // No command: the user emptied the line, and the plan ends there.
+        suggest(self, &format!("{shown}\r\x1b[J> "));
+        shell_sends(&grid, "\r\n\x1b]778;t0k;prompt\x07\x1b]133;A\x07P> \x1b]133;B\x07");
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        assert!(self.ai(pane).suggestion.is_none() && !grid.lock().ai.track);
+        assert!(!self.ai(pane).awaiting && !self.ai(pane).busy);
+
+        // A report that comes while a request runs starts no other.
+        let ai = self.ai(pane);
+        ai.busy = true;
+        ai.generation = 7;
+        let epoch = grid.lock().prompt_epoch;
+        ai.prompt_epoch = epoch;
+        grid.lock().ai.late_question = Some(("other".into(), epoch));
+        self.app.user_event(ctx, AppEvent::WakeUp);
+        let ai = self.ai(pane);
+        assert_eq!((ai.busy, ai.generation, ai.submitted.as_deref()), (true, 7, None));
+        *self.ai(pane) = Default::default();
+    }
+
     fn pane_count(&self) -> usize {
         let s = &self.app.windows[0];
         s.tabs[s.active].panes.len()
@@ -944,6 +998,7 @@ impl EventHandler<AppEvent> for ConfigBox {
         self.assert_ctrl_c_ends_the_wait_for_the_first_prompt(ctx);
         self.assert_a_suggestion_run_without_an_input_mark_is_recorded(ctx);
         self.assert_a_question_that_cannot_be_read_is_taken_from_the_shell(ctx);
+        self.assert_a_plan_goes_on_behind_a_prompt_drawn_anew(ctx);
         self.assert_every_return_takes_a_yo_line_over(ctx);
         self.assert_cmd_enter_takes_nothing_over(ctx);
         self.assert_ctrl_c_sends_the_abort_key_again(ctx);

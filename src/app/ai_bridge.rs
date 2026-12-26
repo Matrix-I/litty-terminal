@@ -423,10 +423,14 @@ pub(super) fn handle_ai_requests(s: &mut State, waker: &Waker) {
     // Iteration does not allocate on ordinary PTY wakeups or idle frames.
     for tab in &mut s.tabs {
         for pane in &mut tab.panes {
-            let (entered, late) = {
+            let (entered, late, dropped) = {
                 let mut g = pane.grid.lock();
-                (g.ai.entered.take(), g.ai.late_question.take())
+                (g.ai.entered.take(), g.ai.late_question.take(), std::mem::take(&mut g.ai.unread_line_dropped))
             };
+            // As an empty line does at the Enter where Litty can read it.
+            if dropped && let Some(ai) = s.ai.get_mut(&pane.id).filter(|ai| !ai.busy && ai.suggestion.is_some()) {
+                ai.submitted("", s.config.ai.trigger());
+            }
             if let Some(command) = entered {
                 s.history_search.add_session_command(&command);
             }
@@ -1618,8 +1622,8 @@ mod tests {
             // The entered line gets marks of its own, one more if a widget shortens
             // its prompt. The next one comes behind the report or the command.
             self.wait_for("the next prompt", |g| {
-                let asked = g.ai.late_question.as_ref().is_some_and(|(_, epoch)| g.prompt_epoch != *epoch);
-                g.shell_prompt_ready() && (asked || g.ai.entered_line.is_none())
+                let over = g.ai.late_question.as_ref().map_or(g.ai.entered_line.is_none(), |(_, epoch)| g.prompt_epoch != *epoch);
+                g.shell_prompt_ready() && over
             });
             self.quiet();
         }
@@ -1742,6 +1746,38 @@ mod tests {
         shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch);
         let g = shell.pane.grid.lock();
         assert!(g.ai.late_question.is_none() && g.ai.request.is_none(), "vared: {:#?}", screen(&g));
+    }
+
+    /// A theme that keeps the marks at the prompt draws the entered line anew
+    /// without them. The line was read at the Enter, so the mark of that time is
+    /// good for all that is asked of it when the command starts.
+    #[test]
+    fn a_line_read_at_the_enter_stays_read_when_its_prompt_is_shortened() {
+        let finish = "zle-line-finish() { PS1='> '; zle .reset-prompt }\nzle -N zle-line-finish\n";
+        let edit = "zle-line-init() { [[ $CONTEXT == start ]] || return 0; zle .recursive-edit; local ret=$?; PS1='> '; zle .reset-prompt\n\
+            if (( ret )); then zle .send-break; else zle .accept-line; fi }\nzle -N zle-line-init\n";
+        for (widget, lines) in [("line-finish", finish), ("line-init", edit)] {
+            for (prompt, history, command) in [("$ ", Some("true a"), "true a"), ("$$$ ", None, "ue a"), ("top\\n$ ", None, "")] {
+                let rc = format!("source \"$HOME/script\"\nprecmd() {{ PS1=$'{prompt}' }}\n{lines}");
+                let Some(shell) = RealShell::start("zsh", &rc) else { return };
+                for round in 0..2 {
+                    shell.send(b"true a");
+                    let epoch = {
+                        let mut g = shell.pane.grid.lock();
+                        assert_eq!(g.full_prompt_input(), "true a", "{widget} {prompt:?} {round}");
+                        g.ai.track = true;
+                        g.note_entered_line();
+                        g.prompt_epoch
+                    };
+                    write_pty(&shell.pane, b"\r");
+                    shell.wait_for("the next prompt", |g| g.shell_prompt_ready() && g.prompt_epoch != epoch && g.ai.entered_line.is_none());
+                    shell.quiet();
+                    let mut g = shell.pane.grid.lock();
+                    let got = (g.ai.entered.take(), g.ai.command.take());
+                    assert_eq!((got.0.as_deref(), got.1.as_deref()), (history, Some(command)), "{widget} {prompt:?} {round}: {:#?}", screen(&g));
+                }
+            }
+        }
     }
 
     /// Keys typed while a command runs do not hide the prompts after the next one.
