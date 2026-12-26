@@ -1510,7 +1510,8 @@ mod tests {
     /// Themes that rebuild the prompt behind Litty's hook at each prompt, as
     /// powerlevel10k does: plain, with two rows and a right prompt, with a short
     /// prompt drawn over an entered line, and with one that changes at idle.
-    const LATE_THEMES: [(&str, &str); 4] = [
+    /// The last one's hook is behind Litty's at the first prompt only.
+    const LATE_THEMES: [(&str, &str); 5] = [
         ("plain", "theme() { PROMPT='P> ' }"),
         ("tall", "theme() { PROMPT=$'top\\nP> '; RPROMPT='right' }"),
         ("transient", "theme() { PROMPT=$'top\\nP> '; RPROMPT='right' }\n\
@@ -1518,10 +1519,14 @@ mod tests {
           zle -N zle-line-finish finish"),
         ("async", "theme() { PROMPT='wait P> '; exec {fd}</dev/null; zle -F $fd ready }\n\
           ready() { zle -F $1; exec {1}<&-; PROMPT='P> '; zle .reset-prompt; zle -R }"),
+        ("hooked later", "theme() { PROMPT='P> ' }\nadd-zsh-hook precmd theme"),
     ];
 
     /// The startup file for one of them, which Litty's script comes before.
     fn late_theme(lines: &str) -> String {
+        if lines.contains("add-zsh-hook") {
+            return format!("source \"$HOME/script\"\n{lines}\n");
+        }
         format!(
             "source \"$HOME/script\"\n{lines}\nlate() {{ theme; precmd_functions=(${{precmd_functions:#late}} late) }}\n\
              precmd_functions+=(late)\n"
@@ -1530,9 +1535,11 @@ mod tests {
 
     #[test]
     fn a_question_is_taken_behind_a_theme_that_rebuilds_the_prompt() {
-        for (theme, lines) in LATE_THEMES {
+        for (theme, lines, first) in LATE_THEMES.into_iter().flat_map(|(theme, lines)| [(theme, lines, true), (theme, lines, false)]) {
             let Some(shell) = RealShell::start("zsh", &late_theme(lines)) else { return };
-            shell.run("echo KEPT");
+            if !first {
+                shell.run("echo KEPT");
+            }
             shell.send(b"yo why; echo RAN");
             let before = screen(&shell.pane.grid.lock());
             let decision = super::super::keyboard::inspect_enter(&mut shell.pane.grid.lock(), false, "yo");

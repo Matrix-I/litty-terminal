@@ -1007,6 +1007,13 @@ fn yo_behind_a_theme_that_rebuilds_the_prompt_zsh() {
     run_with("zsh", &[], &late_theme("PROMPT='test> '"));
 }
 
+/// A hook added after Litty's is behind it at the first prompt only, where the
+/// question is asked.
+#[test]
+fn yo_at_the_first_prompt_of_a_theme_hooked_later_zsh() {
+    run_with("zsh", &[], &format!("theme() {{ {TALL_LATE} }}\nadd-zsh-hook precmd theme\n"));
+}
+
 #[test]
 fn yo_behind_a_theme_with_two_rows_zsh() {
     run_with("zsh", &[], &late_theme(TALL_LATE));
