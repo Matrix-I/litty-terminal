@@ -4,10 +4,10 @@
 //! well-known secret shapes (private keys, AWS access key ids, GitHub tokens,
 //! `Bearer` tokens, `password=`-style assignments, the second half of a key
 //! pair such as `AKIA...:<secret>`, passwords in a URL, `Basic` credentials,
-//! cookies, tokens with the prefix of a vendor, `.netrc` and `.pgpass`). Secrets in
-//! any other form pass through unchanged, and an assignment whose value is shorter than
-//! four characters is left alone to avoid rewriting ordinary prose such as
-//! `tokens: 5`.
+//! cookies, tokens with the prefix of a vendor, `.netrc` and `.pgpass`, and passwords
+//! in the options of `mysql`, `curl`, `sshpass` and `wget`). Secrets in any other form
+//! pass through unchanged, and an assignment whose value is shorter than four
+//! characters is left alone to avoid rewriting ordinary prose such as `tokens: 5`.
 //!
 //! Implemented as a zero-dependency linear scanner so no `regex` DFA engine or
 //! heap tables are needed in the binary.
@@ -1619,7 +1619,11 @@ const LAST_FORMS: [FormFinder; 1] = [shaped_token];
 type CommandReader = fn(&str, usize, &mut Vec<Replacement>) -> usize;
 
 /// The commands of rule 12, which can have more than one password each. They run last, too.
-const COMMANDS: [CommandReader; 2] = [curl_passwords, sshpass_passwords];
+const COMMANDS: [CommandReader; 3] = [curl_passwords, sshpass_passwords, wget_passwords];
+
+/// The names of rule 12 that end in `pwd`. They run behind the commands: their value can be empty
+/// or a whole word, and the program in or behind it (`MYSQL_PWD= mysql -p...`) must be read first.
+const PWD_FORMS: [FormFinder; 1] = [pwd_name_value];
 
 /// Shortest secret of these forms, as in rule 5.
 const MIN_SECRET_CHARS: usize = 4;
@@ -1629,8 +1633,24 @@ fn redact_known_forms(text: &str) -> Option<(String, usize)> {
 }
 
 fn redact_last_forms(text: &str) -> Option<(String, usize)> {
-    let mut out = redact_forms(text, &LAST_FORMS);
-    for read in COMMANDS {
+    let out = redact_forms(text, &LAST_FORMS);
+    let current = out.as_ref().map_or(text, |(text, _)| text);
+    let out = add_hits(redact_commands(current, &COMMANDS), out);
+    let current = out.as_ref().map_or(text, |(text, _)| text);
+    add_hits(redact_forms(current, &PWD_FORMS), out)
+}
+
+/// `next` with the replacements of the stage before it.
+fn add_hits(next: Option<(String, usize)>, before: Option<(String, usize)>) -> Option<(String, usize)> {
+    match (next, before) {
+        (Some((text, hits)), Some((_, earlier))) => Some((text, hits + earlier)),
+        (next, before) => next.or(before),
+    }
+}
+
+fn redact_commands(text: &str, commands: &[CommandReader]) -> Option<(String, usize)> {
+    let mut out: Option<(String, usize)> = None;
+    for read in commands {
         let current = out.as_ref().map_or(text, |(text, _)| text);
         let mut spans: Vec<Replacement> = Vec::new();
         let mut at = 0;
@@ -1909,12 +1929,7 @@ fn weak_name_value(text: &str, at: usize) -> Result<(usize, usize), usize> {
     if !is_password && !names_a_key(name) {
         return Err(name_end);
     }
-    let start = typed_value_start(text, name_end)
-        .or_else(|| quoted_name_value_start(bytes, at, name_end, false))
-        .or_else(|| set_name_value_start(bytes, at, name_end))
-        .or_else(|| separated_value_start(bytes, name_end).map(|(start, _)| start))
-        .filter(|&start| start < bytes.len() && !bytes[name_end..start].contains(&b'\n'));
-    let Some(start) = start.map(|start| skip_string_prefix(bytes, start)) else { return Err(name_end) };
+    let Some(start) = weak_value_start(text, at, name_end) else { return Err(name_end) };
     if let Some((start, end)) = quoted_value(text, start) {
         return if is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(end) };
     }
@@ -1931,6 +1946,101 @@ fn weak_name_value(text: &str, at: usize) -> Result<(usize, usize), usize> {
         Some(end) if is_weak_secret(name, &text[start..end], false) => Ok((start, end)),
         _ => Err(word_end),
     }
+}
+
+/// Start of the value of the name at `at..name_end`, on the same line.
+fn weak_value_start(text: &str, at: usize, name_end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    typed_value_start(text, name_end)
+        .or_else(|| quoted_name_value_start(bytes, at, name_end, false))
+        .or_else(|| set_name_value_start(bytes, at, name_end))
+        .or_else(|| separated_value_start(bytes, name_end).map(|(start, _)| start))
+        .filter(|&start| start < bytes.len() && !bytes[name_end..start].contains(&b'\n'))
+        .map(|start| skip_string_prefix(bytes, start))
+}
+
+/// The value of a name that ends in `pwd`: `MYSQL_PWD=...`. A path, a variable, a command and a
+/// marker are kept up to the first of `;`, `&`, `,` and `|`, and the word is read on from there.
+/// Any other value is judged as a whole word, as behind `DB_PASS`: it can hold these characters.
+fn pwd_name_value(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    // How far the word of a name that is not in capitals is read, which can be done for each name in it.
+    const MAX_WORD: usize = 128;
+    let bytes = text.as_bytes();
+    if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
+        return Err(at + 1);
+    }
+    let name_end = run_end(bytes, at, is_ident_char);
+    let name = &bytes[at..name_end];
+    if name.eq_ignore_ascii_case(b"name") {
+        return value_beside_pwd_name(text, at);
+    }
+    // `MYSQL_PWD= mysql`: an empty value for a command.
+    if !ends_in_pwd(name) || matches!(bytes[name_end..], [b'=', b' ' | b'\t', ..]) {
+        return Err(name_end);
+    }
+    let Some(start) = weak_value_start(text, at, name_end) else { return Err(name_end) };
+    if let Some((start, end)) = quoted_value(text, start) {
+        return if is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(end) };
+    }
+    let is_in_word = |b: u8| !b.is_ascii_whitespace() && b != b'"' && b != b'\'';
+    let part_end = run_end(bytes, start, |b| is_in_word(b) && !is_joint(b));
+    let part = &text[start..part_end];
+    let is_variable = part.starts_with('$') && is_placeholder(part);
+    if marker_len(part) == Some(part.len()) || starts_with_path(part) || is_variable || opens_placeholder(&text[start..]) {
+        return Err(part_end);
+    }
+    let is_constant = is_constant_name(name);
+    let near = if is_constant { text } else { &text[..text.floor_char_boundary(start + MAX_WORD)] };
+    let mut end = start;
+    let is_marked = loop {
+        end = run_end(near.as_bytes(), end, |b| is_in_word(b) && b != b'[');
+        if !near[end..].starts_with('[') {
+            break false;
+        }
+        if marker_len(&text[end..]).is_some() {
+            break true;
+        }
+        end += 1;
+    };
+    if is_marked {
+        let word_end = run_end(near.as_bytes(), end, is_in_word);
+        end = end_before_marked_name(text, start, end, word_end).unwrap_or(if is_constant { word_end } else { end });
+    }
+    if is_constant {
+        // Code behind a password does not make it code: `FAKEhorse;f(x)`.
+        let is_secret = is_weak_secret(name, &text[start..end], false)
+            || !part.contains(['(', '<']) && is_weak_secret(name, part, false);
+        return if is_secret { Ok((start, end)) } else { Err(end) };
+    }
+    let is_cut = end == near.len() && end < text.len();
+    let generated = |end: usize| {
+        generated_value_end(&text[..end], start).filter(|&end| is_weak_secret(name, &text[start..end], false))
+    };
+    let whole = if is_cut { None } else { generated(end) };
+    whole.or_else(|| generated(part_end)).map(|end| (start, end)).ok_or(part_end)
+}
+
+/// Whether `b` can join two assignments or commands in one word.
+fn is_joint(b: u8) -> bool {
+    matches!(b, b';' | b'&' | b',' | b'|')
+}
+
+/// Where the value at `start..end` ends if the marker at `marker` is the value of another name of a
+/// secret joined to it: before the `;` in `FAKE;DB_PASS=<marker>`. The marker must end the value, as
+/// more text behind it can be a part of the password.
+fn end_before_marked_name(text: &str, start: usize, marker: usize, end: usize) -> Option<usize> {
+    #[cfg(test)]
+    crate::test_cost::charge(end - start);
+    let behind = marker + marker_len(&text[marker..])?;
+    if !text.get(behind..end)?.bytes().all(|b| matches!(b, b')' | b'}')) {
+        return None;
+    }
+    let before = text[start..marker].strip_suffix(['=', ':'])?;
+    let value = before.trim_end_matches(|c: char| c.is_ascii() && is_ident_char(c as u8));
+    let is_known = names_a_secret(&before.as_bytes()[value.len()..]);
+    let value = value.trim_ascii_end();
+    let first = value.trim_end_matches(|c: char| c.is_ascii() && is_joint(c as u8));
+    (is_known && first.len() < value.len()).then_some(start + first.len())
 }
 
 /// Start of the value behind a common type: `db_pass: &str = "..."`.
@@ -1955,6 +2065,25 @@ fn quoted_value(text: &str, start: usize) -> Option<(usize, usize)> {
 /// The value in `name: DB_PASSWORD` and `value: ...`, on the next line or behind a comma, as for
 /// the variables of a container in Kubernetes.
 fn value_beside_name(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    value_beside(text, at, names_a_secret, false)
+}
+
+fn names_a_secret(name: &[u8]) -> bool {
+    has_secret_keyword(name) || names_a_password(name) || names_a_key(name)
+}
+
+/// The same for a name that ends in `pwd`. What another rule has replaced stays.
+fn value_beside_pwd_name(text: &str, at: usize) -> Result<(usize, usize), usize> {
+    let (start, end) = value_beside(text, at, ends_in_pwd, true)?;
+    let marker = text[start..end].find("[REDACTED:").map(|len| start + len);
+    if marker == Some(start) {
+        return Err(end);
+    }
+    Ok((start, marker.and_then(|marker| end_before_marked_name(text, start, marker, end)).unwrap_or(end)))
+}
+
+/// With `reads_on` a value that is kept is looked at again: a directory can have an assignment behind it.
+fn value_beside(text: &str, at: usize, is_known: impl Fn(&[u8]) -> bool, reads_on: bool) -> Result<(usize, usize), usize> {
     let bytes = text.as_bytes();
     if !at_word_start(bytes, at) || !is_ident_char(bytes[at]) {
         return Err(at + 1);
@@ -1972,7 +2101,7 @@ fn value_beside_name(text: &str, at: usize) -> Result<(usize, usize), usize> {
     let start = start + opening_quote_len(&bytes[start..]);
     let end = run_end(bytes, start, is_ident_char);
     let name = &bytes[start..end];
-    if !has_secret_keyword(name) && !names_a_password(name) && !names_a_key(name) {
+    if !is_known(name) {
         return Err(start.max(name_end));
     }
     let separator = end + opening_quote_len(&bytes[end..]);
@@ -1996,7 +2125,8 @@ fn value_beside_name(text: &str, at: usize) -> Result<(usize, usize), usize> {
         (start, start + without_comment(line).len())
     });
     let is_open_quote = opening_quote_len(&bytes[start..]) > 0;
-    if !is_open_quote && is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(end) }
+    let next = if reads_on { start } else { end };
+    if !is_open_quote && is_weak_secret(name, &text[start..end], true) { Ok((start, end)) } else { Err(next) }
 }
 
 /// Whether `value` of `name` can be a secret. The name of a key alone says little: the value must
@@ -2012,6 +2142,9 @@ fn is_weak_secret(name: &[u8], value: &str, is_quoted: bool) -> bool {
     }
     if !is_quoted && is_expression(name, value) {
         return false;
+    }
+    if ends_in_pwd(name) {
+        return !starts_with_path(value);
     }
     if !names_a_password(name) {
         return looks_generated && (names_a_secret_key(name) || looks_random(value.as_bytes(), MIN_PART));
@@ -2037,6 +2170,24 @@ fn names_a_password(name: &[u8]) -> bool {
     ];
     let (rest, last) = split_last_word(name);
     is_one_of(last, &["pass"]) && !rest.is_empty() && !is_one_of(split_last_word(rest).1, &STEPS)
+}
+
+/// Whether `name` ends in the word `pwd` behind another word: `MYSQL_PWD`, `dbPwd`. Not `PWD` or
+/// `OLDPWD`. It can also be the name of a directory: `INIT_PWD`.
+fn ends_in_pwd(name: &[u8]) -> bool {
+    let (rest, last) = split_last_word(name);
+    is_one_of(last, &["pwd"]) && !rest.is_empty()
+}
+
+/// Whether `value` starts like a path, also behind a variable, or like a command that prints one:
+/// `/a`, `~/a`, `$HOME/a`, `${PWD}/a`, `` `pwd` ``. Unlike `is_reference` this does
+/// not ask whether it can be base64.
+fn starts_with_path(value: &str) -> bool {
+    let after_variable = value.strip_prefix('$').map(|name| match name.strip_prefix('{') {
+        Some(name) => name.trim_start_matches(is_word_char).trim_start_matches('}'),
+        None => name.trim_start_matches(|c| is_word_char(c) && !c.is_ascii_lowercase()),
+    });
+    after_variable.unwrap_or(value).starts_with('/') || ["./", "../", "~/", "`"].iter().any(|start| value.starts_with(start))
 }
 
 /// Whether `name` can be that of a secret key: a constant such as `STRIPE_KEY` unless the word
@@ -2460,6 +2611,15 @@ fn add_password(text: &str, spans: &mut Vec<Replacement>, (start, end): (usize, 
     }
 }
 
+/// What ends the command at `at`, if it started in backticks or brackets.
+fn command_closer(bytes: &[u8], at: usize) -> Option<u8> {
+    match bytes[..at].last() {
+        Some(b'`') => Some(b'`'),
+        Some(b'(') => Some(b')'),
+        _ => None,
+    }
+}
+
 /// Whether the option, without its `-`, is `-u` or `-U`, maybe behind flags that take no
 /// argument. Returns where an argument joined to it starts in it.
 fn curl_user_option(option: &[u8]) -> Option<usize> {
@@ -2475,12 +2635,7 @@ fn curl_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize 
     if !starts_command(bytes, at, PROGRAM) {
         return at + 1;
     }
-    // Only a command that started in backticks or brackets ends with them.
-    let closer = match bytes[..at].last() {
-        Some(b'`') => Some(b'`'),
-        Some(b'(') => Some(b')'),
-        _ => None,
-    };
+    let closer = command_closer(bytes, at);
     let mut pos = at + PROGRAM.len();
     let mut takes_user = false;
     while let Some(start) = next_word(bytes, pos) {
@@ -2605,6 +2760,51 @@ fn sshpass_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usi
             if from < to {
                 add_password(text, spans, (from, to), is_single || is_single_inside);
             }
+        }
+    }
+    pos.max(at + 1)
+}
+
+/// `wget --password <password>`, also with `=` and for one protocol or the proxy. Options can stand
+/// behind the address, too.
+fn wget_passwords(text: &str, at: usize, spans: &mut Vec<Replacement>) -> usize {
+    const PROGRAM: &[u8] = b"wget";
+    const OPTIONS: [&[u8]; 4] = [b"--password", b"--http-password", b"--ftp-password", b"--proxy-password"];
+    let bytes = text.as_bytes();
+    if !starts_command(bytes, at, PROGRAM) {
+        return at + 1;
+    }
+    let closer = command_closer(bytes, at);
+    let mut pos = at + PROGRAM.len();
+    let mut takes_password = false;
+    while let Some(start) = next_word(bytes, pos) {
+        let word = match command_word(bytes, start, PROGRAM) {
+            Ok(word) => word,
+            Err(NextCommand(next)) => return next,
+        };
+        if word.end == word.start {
+            if Some(bytes[start]) == closer {
+                return start;
+            }
+            // What is behind a closing quote or a bracket is not the argument of the option.
+            takes_password = false;
+            pos = start + 1;
+            continue;
+        }
+        pos = word.end;
+        let (mut from, to, is_single) = unquoted(bytes, &word);
+        let mut is_value = takes_password;
+        takes_password = false;
+        if !is_value && let Some(rest) = OPTIONS.iter().find_map(|option| bytes[from..to].strip_prefix(*option)) {
+            takes_password = rest.is_empty();
+            is_value = rest.starts_with(b"=");
+            from = to - rest.len() + usize::from(is_value);
+        }
+        if is_value {
+            // Rule 5 has already hidden a value in quotes behind the `=`, unless it is too short.
+            let inner = Word { start: from, end: to, quote: quote_around(bytes, from, to) };
+            let (start, end, _) = unquoted(bytes, &inner);
+            add_password(text, spans, (start, end), is_single);
         }
     }
     pos.max(at + 1)
@@ -6393,6 +6593,233 @@ mod tests {
     }
 
     #[test]
+    fn values_of_names_that_end_in_pwd_are_covered() {
+        check_forms(&[
+            ("MYSQL_PWD=FAKEhorse mysql -u root", "MYSQL_PWD=<S> mysql -u root"),
+            ("export MYSQL_PWD='FAKE one' x", "export MYSQL_PWD='<S>' x"),
+            ("docker run -e MYSQL_PWD=FAKEhorse mysql", "docker run -e MYSQL_PWD=<S> mysql"),
+            ("DB_PWD: 4711", "DB_PWD: <S>"),
+            ("TEST_PWD=FAKEhorse", "TEST_PWD=<S>"),
+            ("MYSQL_PWD=FAKE/horse", "MYSQL_PWD=<S>"),
+            ("MYSQL_PWD='$fake/horse'", "MYSQL_PWD='<S>'"),
+            ("MYSQL_PWD=é\u{1f511}é\u{1f511}\nls", "MYSQL_PWD=<S>\nls"),
+            ("$db_pwd = 'FAKEhorse';", "$db_pwd = '<S>';"),
+            ("dbPwd=FAKE1234", "dbPwd=<S>"),
+            (r#"{"dbPwd": "FAKEhorse"}"#, r#"{"dbPwd": "<S>"}"#),
+            ("- name: MYSQL_PWD\n  value: FAKEhorse", "- name: MYSQL_PWD\n  value: <S>"),
+            ("INIT_PWD=/Users/me/app DB_PWD=FAKEhorse", "INIT_PWD=/Users/me/app DB_PWD=<S>"),
+        ]);
+        check_kept(&[
+            "PWD=/Users/me/app",
+            "PWD=FAKEhorse",
+            "OLDPWD=/Users/me/app",
+            "OLDPWD=FAKEhorse",
+            "pwd: FAKE1234",
+            "INIT_CWD=/Users/me/app",
+            "INIT_CWD=some_dir",
+            "INIT_PWD=/Users/me/app",
+            "INIT_PWD=\"/Users/me/my app\"",
+            // One part with a digit looks like base64, which can start with a `/`.
+            "INIT_PWD=/workspace1",
+            "initPwd = '/workspace1'",
+            "BUILD_PWD=~/src",
+            "BUILD_PWD=./src",
+            "BUILD_PWD=../src",
+            "BUILD_PWD=$HOME/src",
+            "BUILD_PWD=\"${HOME}/src\"",
+            "OLD_PWD=$PWD",
+            "OLD_PWD=$(pwd)",
+            "OLD_PWD=`pwd`",
+            "old_pwd=\"$(pwd)\"",
+            "- name: INIT_PWD\n  value: /workspace1",
+            "MYSQL_PWD=$PASS",
+            "MYSQL_PWD=${X}",
+            "MYSQL_PWD=<password>",
+            "MYSQL_PWD=<your password>",
+            "MYSQL_PWD=abc",
+            "MYSQL_PWD=",
+            "db_pwd=horse",
+            "db_pwd: str",
+        ]);
+    }
+
+    /// The rule for these names runs last, so what stands behind or in their value is still found.
+    #[test]
+    fn a_name_that_ends_in_pwd_does_not_hide_what_follows_from_the_other_rules() {
+        check_forms(&[
+            ("MYSQL_PWD= mysql -u root -pFAKEhorse db", "MYSQL_PWD= mysql -u root -p<S> db"),
+            ("MYSQL_PWD=\tmysqldump -u root -pFAKEhorse db", "MYSQL_PWD=\tmysqldump -u root -p<S> db"),
+            ("MYSQL_PWD= curl -u bob:FAKEhorse h", "MYSQL_PWD= curl -u bob:<S> h"),
+            ("MYSQL_PWD= sshpass -p FAKEhorse ssh h", "MYSQL_PWD= sshpass -p <S> ssh h"),
+            ("MYSQL_PWD= wget --password FAKEhorse h", "MYSQL_PWD= wget --password <S> h"),
+            ("MYSQL_PWD=;mysql -u root -pFAKEhorse db", "MYSQL_PWD=<S> -u root -p<S> db"),
+            ("MYSQL_PWD=;DB_PASS=FAKEhorse db", "MYSQL_PWD=;DB_PASS=<S> db"),
+            ("MYSQL_PWD=FAKEmule mysql -u root -pFAKEhorse db", "MYSQL_PWD=<S> mysql -u root -p<S> db"),
+            // The word goes as a whole, since a password in `.env` can hold these characters.
+            ("MYSQL_PWD=FAKEmule;mysql -u root -pFAKEhorse db", "MYSQL_PWD=<S> -u root -p<S> db"),
+            ("MYSQL_PWD=FAKEmule&&curl -u bob:FAKEhorse h", "MYSQL_PWD=<S> -u bob:<S> h"),
+            ("MYSQL_PWD=FAKE&mule;x,y|z ls", "MYSQL_PWD=<S> ls"),
+            ("db_pwd=FA1&KEmule ls", "db_pwd=<S> ls"),
+            ("db_pwd=FAKE1234;f(x)", "db_pwd=<S>;f(x)"),
+            ("DB_PWD=FAKEhorse;f(x) ls", "DB_PWD=<S> ls"),
+            ("DB_PWD = FAKEhorse", "DB_PWD = <S>"),
+            // The value is kept, and the word is read on.
+            ("INIT_PWD=/app;DB_PASS=FAKEhorse", "INIT_PWD=/app;DB_PASS=<S>"),
+            ("OLD_PWD=`pwd`;DB_PASS=FAKEhorse", "OLD_PWD=`pwd`;DB_PASS=<S>"),
+            ("OLD_PWD=$(pwd);DB_PASS=FAKEhorse", "OLD_PWD=$(pwd);DB_PASS=<S>"),
+            ("{INIT_PWD:/app,DB_PASS:FAKEhorse}", "{INIT_PWD:/app,DB_PASS:<S>"),
+            ("?INIT_PWD=/app&DB_PASS=FAKEhorse", "?INIT_PWD=/app&DB_PASS=<S>"),
+            ("INIT_PWD=/app;DB_PWD=FAKEhorse", "INIT_PWD=/app;DB_PWD=<S>"),
+            ("BUILD_PWD=./src;DB_PWD=FAKEhorse", "BUILD_PWD=./src;DB_PWD=<S>"),
+            ("BUILD_PWD=../src;DB_PWD=FAKEhorse", "BUILD_PWD=../src;DB_PWD=<S>"),
+            ("OLD_PWD=$PWD&&DB_PWD=FAKEhorse", "OLD_PWD=$PWD&&DB_PWD=<S>"),
+            ("INIT_PWD=/app|DB_PWD=FAKEhorse", "INIT_PWD=/app|DB_PWD=<S>"),
+            ("db_pwd=mule;DB_PWD=FAKEhorse", "db_pwd=mule;DB_PWD=<S>"),
+            // What another rule has replaced stays as it is.
+            ("MYSQL_PWD=FAKEmule;DB_PASS=FAKEhorse ls", "MYSQL_PWD=<S>;DB_PASS=<S> ls"),
+            ("db_pwd=FAKE1234;DB_PASS=FAKEhorse ls", "db_pwd=<S>;DB_PASS=<S> ls"),
+            ("- name: MYSQL_PWD\n  value: FAKEmule; DB_PASS=FAKEhorse", "- name: MYSQL_PWD\n  value: <S>; DB_PASS=<S>"),
+            ("{DB_PWD:FAKEmule,DB_PASS:[REDACTED:secret]}", "{DB_PWD:<S>,DB_PASS:[REDACTED:secret]}"),
+            ("f(DB_PWD=FAKEmule,DB_PASS=[REDACTED:secret])", "f(DB_PWD=<S>,DB_PASS=[REDACTED:secret])"),
+            (concat!("MYSQL_PWD=sk", "-FAKEfake0123FAKEfake0123;ls"), "MYSQL_PWD=<S>;ls"),
+        ]);
+        check_kept(&["MYSQL_PWD= mysql -u root", "MYSQL_PWD=; mysql -u root", "DB_PWD=load(a,b)", "DB_PWD: Map<abc,def>", "db_pwd=self1234.db_pwd", "DB_PWD=null", "db_pwd=null,b"]);
+    }
+
+    #[test]
+    fn a_password_can_start_with_what_joins_two_commands() {
+        check_forms(&[
+            ("DB_PWD=&FAKEhorse42", "DB_PWD=<S>"),
+            ("DB_PWD=,FAKEhorse42", "DB_PWD=<S>"),
+            ("DB_PWD: ,FAKEhorse42", "DB_PWD: <S>"),
+            ("MYSQL_PWD=;FAKEhorse42 mysql", "MYSQL_PWD=<S> mysql"),
+            ("DB_PWD=FAKE4(&horse42", "DB_PWD=<S>"),
+            ("DB_PWD=x&FAKEhorse42", "DB_PWD=<S>"),
+            ("DB_PWD=null&FAKEhorse42", "DB_PWD=<S>"),
+            ("db_pwd=x&FAKEhorse42", "db_pwd=<S>"),
+            ("DB_PWD=$fake&horse42", "DB_PWD=<S>"),
+            // A marker is only the value of another name if it ends the word behind such a name.
+            ("DB_PWD=x;STRIPE_KEY=[REDACTED:secret]FAKEhorse42", "DB_PWD=<S>"),
+            ("DB_PWD=FAKE;horse=[REDACTED:secret]", "DB_PWD=<S>"),
+            ("DB_PWD=x/DB_PASS=[REDACTED:secret]", "DB_PWD=<S>"),
+        ]);
+    }
+
+    /// What starts like a path or a variable, or in backticks, is no part of this: it can be a
+    /// directory.
+    #[test]
+    fn a_name_in_pwd_hides_all_that_the_same_name_in_pass_hides() {
+        const VALUES: u64 = 5_000;
+        const MAX_PARTS: usize = 5;
+        let parts = [
+            "FAKE", "FAKE", "&", "&", ";", ",", "|", "x", "null", "true", "none", "*", "(", ")", "<", ">", "{", "}", "[", "]", "@", ":", "::", "=", "!", "#", "-", "é", "\u{1f511}",
+            "http://", "/", "$", ".", "\\", "\\n", "B=", "string", "[REDACTED:secret]",
+        ];
+        let mut rng = crate::test_rng::Rng::new(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..crate::test_rng::rounds(VALUES) {
+            let mut value = String::new();
+            for number in 0..1 + rng.below(MAX_PARTS) {
+                let part = *rng.pick(&parts);
+                value.push_str(part);
+                if part == "FAKE" {
+                    value.push_str(&format!("horse{number}"));
+                }
+            }
+            // `=>` and `:=` are separators, too.
+            let start = value.trim_start_matches(['=', '>', ':']);
+            // A value can start behind one character, as in `&[...]`, and a marker there is kept.
+            let is_marked = start.get(1..).is_some_and(|rest| rest.starts_with("[REDACTED:"));
+            if is_marked || start.starts_with(['$', '/', '`', '[']) || start.starts_with("./") {
+                continue;
+            }
+            for (pwd, pass) in [("DB_PWD=", "DB_PASS="), ("DB_PWD: ", "DB_PASS: "), ("db_pwd=", "db_pass="), ("- name: DB_PWD\n  value: ", "- name: DB_PASS\n  value: ")] {
+                let (new, known) = (clean(&format!("{pwd}{value} ls")).0, clean(&format!("{pass}{value} ls")).0);
+                for number in 0..MAX_PARTS {
+                    let secret = format!("FAKEhorse{number}");
+                    assert!(!new.contains(&secret) || known.contains(&secret), "{pwd}{value}\n{new}\n{known}");
+                }
+            }
+        }
+    }
+
+    /// The word of a name that is not in capitals is read up to a limit, which can lie inside a
+    /// character.
+    #[test]
+    fn a_character_across_the_limit_of_a_long_word_never_panics() {
+        for name in ["db_pwd=", "dbPwd: ", "DB_PWD=", "- name: db_pwd\n  value: "] {
+            for long in ["é", "数", "\u{1f511}"] {
+                for offset in 120..=136 {
+                    for behind in ["", ";", ";b=c", "[REDACTED:secret]", ";B=[REDACTED:secret]", " b", "\"", "\n"] {
+                        for repeats in [1, 50] {
+                            let start = format!("FAKE1234{}", "b".repeat(offset - 8));
+                            let text = format!("{name}{start}{}{behind}", long.repeat(repeats));
+                            let (once, hits) = clean(&text);
+                            // As behind `db_pass`, a marker joined to a long word that is not in capitals.
+                            let is_known = behind.starts_with('[') && offset + long.len() * repeats >= 128 && !name.contains("DB");
+                            assert!(is_known || hits > 0 && !once.contains("FAKE1234"), "{text}\n{once}");
+                            // The same with no value that is hidden, from the first character on.
+                            let text = format!("{name}{}{}{behind}", "b".repeat(offset % 4), long.repeat(repeats + offset / long.len()));
+                            clean(&text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `redact` as it was before the rule for `wget` and the one for names that end in `pwd`.
+    fn clean_without_new_rules(text: &str) -> String {
+        let (out, _) = redact_all_but_last_forms(text);
+        let out = redact_forms(&out, &LAST_FORMS).map_or_else(|| out.to_string(), |(out, _)| out);
+        redact_commands(&out, &COMMANDS[..2]).map_or(out, |(out, _)| out)
+    }
+
+    /// A name can end in `pwd` and hold a word such as `secret`. The earlier rule for `name:` and
+    /// `value:` must read it as before, or the one for `mysql` misses the password behind it.
+    #[test]
+    fn a_secret_name_in_pwd_changes_nothing_for_the_earlier_rules() {
+        let text = "- name: SECRET_PWD, value: $(pwd)- name: SECRET_PWD\n  value: \"a mysql -p'b \"FAKEhorse' x";
+        assert!(!clean_without_new_rules(text).contains("horse"), "{}", clean_without_new_rules(text));
+        assert!(!clean(text).0.contains("horse"), "{}", clean(text).0);
+    }
+
+    /// Whatever the value of the name is, no secret behind it is shown.
+    #[test]
+    fn the_rules_for_pwd_and_wget_only_add() {
+        const SECRET: &str = "FAKEhorse42zebra";
+        let token = concat!("sk", "-FAKEfake0123FAKEfake0123");
+        let followers = [
+            format!("mysql -u root -p{SECRET} db"),
+            format!("curl -u bob:{SECRET} h"),
+            format!("sshpass -p {SECRET} ssh h"),
+            format!("wget --password {SECRET} h"),
+            format!("DB_PASS={SECRET}"),
+            format!("DB_PASSWORD={SECRET}"),
+            format!("DB_PWD={SECRET}"),
+            format!("STRIPE_KEY={SECRET}"),
+            format!("{token} x"),
+        ];
+        let values = ["", "/app", "~/src", "/workspace1", "$PWD", "$HOME/a", "${X}", "`pwd`", "$(pwd)", "FAKEmule", "FAKE1234", "abc", "true", "f(a", "<password>", "'/a b'", "\"FAKE mule\"", "'cut"];
+        for name in ["MYSQL_PWD=", "db_pwd=", "dbPwd: ", "\"DB_PWD\": ", "- name: A_PWD\n  value: ", "PWD=", "wget --password ", "wget --password="] {
+            for value in values {
+                for separator in [" ", ";", "&&", "|", ",", "\n", "; ", " && "] {
+                    for follower in &followers {
+                        let text = format!("{name}{value}{separator}{follower}");
+                        let (new, old) = (clean(&text).0, clean_without_new_rules(&text));
+                        for secret in [SECRET, token] {
+                            assert!(!new.contains(secret) || old.contains(secret), "{text}\nold {old}\nnew {new}");
+                            // The rule for `password=` takes the program too, behind a blank or a line break and
+                            // also behind `;`, `&&`, `|` and `,`.
+                            let is_known = name == "wget --password=";
+                            assert!(is_known || !new.contains(secret), "{text}\n{new}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_value_beside_a_secret_name_is_covered() {
         check_forms(&[
             (
@@ -6698,6 +7125,92 @@ mod tests {
     }
 
     #[test]
+    fn the_password_of_wget_is_covered() {
+        for option in ["--password", "--http-password", "--ftp-password", "--proxy-password"] {
+            for (value, expected) in [("FAKEhorse", "<S>"), ("'FAKE; horse'", "'<S>'"), ("\"FAKE horse\"", "\"<S>\"")] {
+                let row = |separator: &str, value: &str| format!("wget -q --user bob {option}{separator}{value} https://h/a && ls -la");
+                // The rule for `password=` comes first and takes the quotes, too.
+                for (separator, expected) in [(" ", expected), ("\t", expected), ("=", "<S>")] {
+                    check_forms(&[(&row(separator, value), &row(separator, expected))]);
+                }
+            }
+        }
+        check_forms(&[
+            ("wget https://h/a --password FAKEhorse", "wget https://h/a --password <S>"),
+            ("wget https://h/a -O b --password FAKEhorse c", "wget https://h/a -O b --password <S> c"),
+            ("wget --password FAKEhorse; ls", "wget --password <S>; ls"),
+            ("wget --password FAKEhorse | sh", "wget --password <S> | sh"),
+            ("wget --password FAKEhorse\nls -la", "wget --password <S>\nls -la"),
+            ("wget --password \\\n  FAKEhorse \\\r\n  h", "wget --password \\\n  <S> \\\r\n  h"),
+            ("wget --password --passwordFAKE h", "wget --password <S> h"),
+            ("wget --password -FAKEhorse h", "wget --password <S> h"),
+            ("wget --password '$FAKEhorse' h", "wget --password '<S>' h"),
+            ("wget '--password' FAKEhorse h", "wget '--password' <S> h"),
+            ("wget --password='$FAKE_HORSE' h", "wget --password=<S> h"),
+            ("wget --password é\u{1f511}é\u{1f511} h", "wget --password <S> h"),
+            ("wget --ftp-password FAKEhorse --http-password FAKEmule h", "wget --ftp-password <S> --http-password <S> h"),
+            ("wget --password FAKEhorse a; wget --password FAKEmule b", "wget --password <S> a; wget --password <S> b"),
+            ("wget --ask-password --proxy-password FAKEhorse h", "wget --ask-password --proxy-password <S> h"),
+            ("sudo -E wget --password FAKEhorse h", "sudo -E wget --password <S> h"),
+            ("/usr/bin/wget --password FAKEhorse h", "/usr/bin/wget --password <S> h"),
+            ("x=$(wget --password FAKEhorse) ls", "x=$(wget --password <S>) ls"),
+            ("echo `wget --password FAKEhorse` ls", "echo `wget --password <S>` ls"),
+            ("sh -c 'wget --password FAKEhorse' x", "sh -c 'wget --password <S>' x"),
+            ("sh -c \"wget --password \\\"FAKE horse\\\" h\"", "sh -c \"wget --password \\\"<S>\\\" h\""),
+            (r#"{"cmd": "wget --password FAKEhorse"}"#, r#"{"cmd": "wget --password <S>"}"#),
+            // The quote is cut off.
+            ("wget --password \"FAKE horse…", "wget --password \"<S>"),
+            ("wget --password 'FAKE horsé\r\nls -la", "wget --password '<S>\r\nls -la"),
+            ("wget --password=\"FAKE horse…\nls -la", "wget --password=<S>\nls -la"),
+            (r#""cmd": "wget --password \"FAKEhors…""#, r#""cmd": "wget --password \"<S>""#),
+        ]);
+        // The rule for `password=` takes the first word, and the one for `wget` the rest.
+        assert_eq!(clean("wget '--password=FAKE horse' h"), (format!("wget '--password={SECRET_MARKER}' h"), 2));
+        check_kept(&[
+            "wget --ask-password https://h/a",
+            // The command ends with its brackets or backticks.
+            "x=$(wget h) tool --password horse",
+            "x=$(wget h ) tool --password horse",
+            "Run `wget h` with --password horse",
+            "wget --user bob --ask-password https://h/a",
+            "wget --password $PASS h",
+            "wget --password \"${PASS}\" h",
+            "wget --password $(cat file1234) h",
+            "wget --password `cat file1234` h",
+            "wget --password <password> h",
+            "wget --password <your password> h",
+            "wget --password **** h",
+            "wget --password abc h",
+            "wget --password='abc' h",
+            "wget --password '' https://h/a",
+            "wget --password; ls -la",
+            "wget --password\nls -la",
+            "wget h; tool --password horse",
+            "wget -U '--password horse' h",
+            "wget-log --password horse",
+            "apt install wget && tool --password horse",
+            "Run 'wget --password' without quotes",
+            "Run `wget --password` without quotes",
+            "Run `sudo wget --password` without quotes",
+        ]);
+    }
+
+    /// A command that is cut off anywhere shows no part of its password from four characters on.
+    #[test]
+    fn a_cut_wget_command_never_shows_its_password() {
+        for quote in ["", "\"", "'", "\\\""] {
+            for separator in [" ", "="] {
+                let start = format!("wget h --password{separator}{quote}");
+                let text = format!("{start}FAKEé\u{1f511}horse{quote} --user bob");
+                for (cut, _) in text.char_indices().skip(start.len() + MIN_SECRET_CHARS) {
+                    let (out, hits) = clean(&text[..cut]);
+                    assert!(hits == 1 && !out.contains("FAKE") && !out.contains("horse"), "{}: {out}", &text[..cut]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_token_in_a_name_does_not_shorten_what_the_name_hides() {
         let hf = concat!("hf", "_FAKEfakeFAKEfakeFAKEfakeFAKEfakeFA");
         let (once, _) = clean(&format!("{hf}-passphrase: FAKE horse mule"));
@@ -6815,7 +7328,7 @@ mod tests {
         let (out, _) = clean(r#"curl -u \'bob' && sshpass -p"front1:back22"'"#);
         assert_eq!(out, format!(r#"curl -u \'bob' && sshpass -p"{SECRET_MARKER}"#));
         // A long line is cut at a number of bytes, which can be inside a character.
-        for option in ["sshpass -p\"", "sshpass -vp\"", "curl --user='bob:", "curl -u bob:\"", "curl -u bob:'a"] {
+        for option in ["sshpass -p\"", "sshpass -vp\"", "curl --user='bob:", "curl -u bob:\"", "curl -u bob:'a", "wget --password \""] {
             for long in ["é", "\u{1f511}"] {
                 let (out, hits) = clean(&format!("{option}{}", long.repeat(MAX_QUOTED)));
                 assert!(hits == 1 && out.contains(&format!("{SECRET_MARKER}{long}")), "{option}");
@@ -6862,7 +7375,7 @@ mod tests {
         let parts = [
             "", " ", "\n", "\\", "\\n", "\"", "'", "é", "\u{1f511}", "@", ":", "=", "/", ";", ",", "$", "(", "-p", "abcd1234", "://", "https://u:",
             "Basic ", "Authorization: ", "Cookie: a=", "Set-Cookie: a=", token, "DB_PASS", "MY_KEY=", "name: ", "value: ", "machine a.b ",
-            "login ", "password ", "h:5432:d:u:", "mysql ", "curl ", "-u a:", "--user=", "\\\"", "sshpass ", "hf_", "SG.", "[REDACTED:secret]", "[REDACTED:keep-",
+            "login ", "password ", "h:5432:d:u:", "mysql ", "curl ", "-u a:", "--user=", "\\\"", "sshpass ", "wget ", "--password ", "A_PWD=", "hf_", "SG.", "[REDACTED:secret]", "[REDACTED:keep-",
         ];
         for a in parts {
             for b in parts {
@@ -6894,8 +7407,10 @@ mod tests {
     fn quotes_and_long_characters_behind_every_opener_never_panic() {
         const TEXTS_PER_OPENER: u64 = 400;
         const MAX_TAIL: usize = 8;
+        const MAX_REPEATS: usize = 120;
         let openers = [
             "curl -u ", "curl -u", "curl -u a:", "curl --user=", "curl --proxy-user a:", "sshpass -p ", "sshpass -p", "mysql -p", "mysql -u a -p",
+            "wget --password ", "wget --password=", "wget h --http-password ", "MYSQL_PWD=", "db_pwd: ", "dbPwd=", "name: A_PWD\nvalue: ",
             "password=", "\"token\": ", "\\\"token\\\": ", "token: |\n  ", "token = [", "token=\\\n", "Bearer ", "https://u:", "Authorization: Basic ",
             "Cookie: a=", "Set-Cookie: a=", "machine a.b password ", "machine a.b login c password ", "h:5432:d:u:", "API key: ", "cfg['token'] = ",
             "define('token', ", "password: str = ", "password!: string = ", "**token:** ", "**token**: `", "token:\n  - ", "token:\n  a: ",
@@ -6910,6 +7425,11 @@ mod tests {
             for _ in 0..crate::test_rng::rounds(TEXTS_PER_OPENER) {
                 let mut text = rng.pick(&["", "\"cmd\": \"", "é "]).to_string();
                 text.push_str(opener);
+                // Some rules read a word only up to a limit.
+                if rng.below(4) == 0 {
+                    text.push_str(rng.pick(&["", "FAKE1234", "a"]));
+                    text.push_str(&rng.pick(&["b", "é", "数", "\u{1f511}"]).repeat(30 + rng.below(MAX_REPEATS)));
+                }
                 for _ in 0..2 + rng.below(MAX_TAIL - 1) {
                     text.push_str(rng.pick(&tail));
                 }
@@ -6937,7 +7457,10 @@ mod tests {
             "name:", "name: token\n", "name: token,", "name: token,value:", "name: token\nvalue: abc\n", "name: token\nvalue: $(", "name: token,value: *",
             "machine ", "machine a.b ", "machine a.b login ", "machine login ", "default login ", "password ", "a:1234:", "a:1234:b:c:", "*:",
             "mysql ", "mysql -p", "mysql -p$", "mysql -p'", "mysql -p\"", "mysql -e '", "mysql \\", "/mysql", "-- mysql ", "mysql -pa ",
-            "curl ", "curl -u ", "curl -u a:", "curl \"", "curl '", "curl \\", "curl -d \"a\" ", "curl a'b ", "curl $( ", "curl \\\"a ", "-u a:", "-u'a:", "curl -u'", "curl -u a:\"", "sshpass ", "sshpass -p ", "sshpass -p '", "sshpass -p\"", "sshpass -e ", "sshpass -f ", "hf_", "hf_a.", "SG.", "SG.a.",
+            "curl ", "curl -u ", "curl -u a:", "curl \"", "curl '", "curl \\", "curl -d \"a\" ", "curl a'b ", "curl $( ", "curl \\\"a ", "-u a:", "-u'a:", "curl -u'", "curl -u a:\"", "sshpass ", "sshpass -p ", "sshpass -p '", "sshpass -p\"", "sshpass -e ", "sshpass -f ",
+            "wget ", "wget --password ", "wget --password '", "wget --password \"", "wget --password \\\"", "wget --password=", "wget --password='", "wget \\", "wget $( ", "wget --password <", "--password ", "A_PWD=", "A_PWD=\"", "A_PWD=/", "A_PWD=$A", "a_pwd=",
+            "A_PWD=/a;", "A_PWD=$A&", "A_PWD=`a`,", "a_pwd=horse;", "a_pwd=FAKE1234;", "a_pwd=FAKE1234(;", "a_pwd=é数\u{1f511};", "a_pwd=é数1", "A_PWD=é数\u{1f511};", "A_PWD=;", "A_PWD=&f(", "A_PWD=null;", "A_PWD=x,B=[REDACTED:secret],", "a_pwd=x,B=[REDACTED:secret],", "A_PWD=x,A_PASS=[REDACTED:secret] ", "A_PWD=x,A_PWD=x,A_PASS=[REDACTED:secret])", "A_PWD=f(a,", "A_PWD=f(a;)", "A_PWD=abcd;B=[REDACTED:secret];", "A_PWD=[REDACTED:secret];", "A_PWD=;", "A_PWD= ",
+            "A_PWD=abcd[", "A_PWD=/a[REDACTED:a", "A_PWD='/a", "'A_PWD':", "name: A_PWD\nvalue: /a;", "hf_", "hf_a.", "SG.", "SG.a.",
         ] {
             let cost = |repeats: usize| {
                 let text = unit.repeat(repeats);
