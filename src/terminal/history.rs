@@ -528,8 +528,27 @@ fn decode_history_bytes(bytes: &[u8], zsh: bool) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Split a bash / zsh history file into entries. A line ending in `\` continues
-/// onto the next line (zsh multi-line commands); the backslash is dropped.
+/// `line` without its last `\` when that joins it to the line below, which starts
+/// `rest`. zsh marks every line of an entry but the last one like that and tells
+/// it from a command that ends in `\` itself. Bash marks nothing: there the
+/// command goes on only if the `\` is not escaped, and never into a timestamp.
+fn strip_continuation<'a>(line: &'a [u8], rest: &[u8], zsh: bool) -> Option<&'a [u8]> {
+    let stripped = line.strip_suffix(b"\\")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if !zsh {
+        let is_escaped = stripped.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1;
+        let below = rest.split(|&b| b == b'\n').next().unwrap_or_default();
+        if is_escaped || is_bash_timestamp(&String::from_utf8_lossy(below)) {
+            return None;
+        }
+    }
+    Some(stripped)
+}
+
+/// Split a bash / zsh history file into entries. A line that continues onto the
+/// next one (see `strip_continuation`) is joined to it; the backslash is dropped.
 fn split_line_entries(bytes: &[u8], zsh: bool) -> Vec<RawEntry> {
     let mut entries = Vec::new();
     let mut start = 0;
@@ -542,12 +561,11 @@ fn split_line_entries(bytes: &[u8], zsh: bool) -> Vec<RawEntry> {
         if !content.is_empty() {
             content.push(b'\n');
         }
-        if let Some(stripped) = line.strip_suffix(b"\\")
-            && next < bytes.len() {
-                content.extend_from_slice(stripped);
-                pos = next;
-                continue;
-            }
+        if let Some(stripped) = strip_continuation(line, &bytes[next..], zsh) {
+            content.extend_from_slice(stripped);
+            pos = next;
+            continue;
+        }
         content.extend_from_slice(line);
         entries.push(line_entry(start..next, &content, zsh));
         content.clear();
@@ -560,11 +578,17 @@ fn split_line_entries(bytes: &[u8], zsh: bool) -> Vec<RawEntry> {
 fn line_entry(span: std::ops::Range<usize>, content: &[u8], zsh: bool) -> RawEntry {
     let text = decode_history_bytes(content, zsh);
     let command = extract_line_command(&text).map(str::to_owned);
-    RawEntry { span, command, is_timestamp: is_bash_timestamp(text.trim()) }
+    RawEntry { span, command, is_timestamp: is_bash_timestamp(&text) }
 }
 
+/// Whether the untrimmed `line` is a comment that Bash writes above an entry when
+/// `HISTTIMEFORMAT` is set. A shorter number is a comment the user typed. The line
+/// of a file with CRLF line ends still has its `\r`.
 fn is_bash_timestamp(line: &str) -> bool {
-    line.strip_prefix('#').is_some_and(|time| !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit()))
+    /// Digits of the seconds since 1970, from 2001 to 2286.
+    const MIN_DIGITS: usize = 10;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.strip_prefix('#').is_some_and(|time| time.len() >= MIN_DIGITS && time.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The command of a line in zsh's extended format, `: <start>:<duration>;<command>`.
@@ -671,10 +695,10 @@ fn decode_history_cow(bytes: &[u8], zsh: bool) -> std::borrow::Cow<'_, str> {
 }
 
 fn extract_line_command(text: &str) -> Option<&str> {
-    let line = text.trim();
-    if is_bash_timestamp(line) {
+    if is_bash_timestamp(text) {
         return None;
     }
+    let line = text.trim();
     let cmd = strip_zsh_timestamp(line).unwrap_or(line).trim();
     (!cmd.is_empty()).then_some(cmd)
 }
@@ -729,12 +753,11 @@ fn parse_history_file_dedup(
         if !content.is_empty() {
             content.push(b'\n');
         }
-        if let Some(stripped) = line.strip_suffix(b"\\")
-            && next < bytes.len() {
-                content.extend_from_slice(stripped);
-                pos = next;
-                continue;
-            }
+        if let Some(stripped) = strip_continuation(line, &bytes[next..], zsh) {
+            content.extend_from_slice(stripped);
+            pos = next;
+            continue;
+        }
         if content.is_empty() {
             raw_lines.push(LineSlice::Borrowed(line));
         } else {
@@ -772,7 +795,7 @@ fn parse_history_file(path: &Path, out: &mut Vec<String>) {
 enum NotEditable {
     /// See `is_binary_ksh_history`.
     BinaryKsh,
-    /// See `is_line_of_a_longer_entry`.
+    /// See `may_hold_another_command`.
     UnclearEntry,
 }
 
@@ -793,20 +816,23 @@ impl From<NotEditable> for std::io::Error {
     }
 }
 
-/// Whether `cmd` is a line that may belong to a longer entry. With
-/// `HISTTIMEFORMAT` set, Bash writes a command of several lines as they are, and
-/// only the timestamp above them marks where it starts. The same lines can be
-/// commands of their own, added while the variable was not set. They are taken
-/// for that only when each one is a whole command.
-fn is_line_of_a_longer_entry(entries: &[RawEntry], cmd: &str) -> bool {
-    entries
-        .split(|entry| entry.is_timestamp)
-        // What is above the first timestamp has none.
-        .skip(1)
-        .any(|group| {
-            let lines = || group.iter().filter_map(|entry| entry.command.as_deref());
-            lines().nth(1).is_some() && lines().any(|line| line == cmd) && lines().any(may_be_part_of_a_command)
-        })
+/// `entries` cut above each Bash timestamp. What is above the first one has none,
+/// and there each line is an entry. Below one, the lines up to the next can be one
+/// entry. Known limit: a comment of ten or more digits inside an entry of several
+/// lines still splits it.
+fn split_at_timestamps(entries: &[RawEntry]) -> impl Iterator<Item = &[RawEntry]> {
+    entries.chunk_by(|_, below| !below.is_timestamp)
+}
+
+/// Whether deleting `cmd`, a line of `group`, with everything below the timestamp
+/// that `group` starts with could take something else along. Bash writes a command
+/// of several lines, or several commands that are one entry, as they are, and only
+/// the timestamp above marks where the entry starts. The same lines can be
+/// commands of their own, added while `HISTTIMEFORMAT` was not set: the file does
+/// not say which, so they are never taken apart.
+fn may_hold_another_command(group: &[RawEntry], cmd: &str) -> bool {
+    let lines = || group.iter().filter_map(|entry| entry.command.as_deref());
+    lines().any(|line| line != cmd) || (lines().nth(1).is_some() && may_be_part_of_a_command(cmd))
 }
 
 /// `line` with everything quoted or escaped replaced by `"`, so that `'done'`
@@ -921,25 +947,37 @@ fn has_command(path: &Path, bytes: &[u8], cmd: &str) -> bool {
 /// Return `bytes` with every entry equal to `cmd` removed (each along with a bash
 /// timestamp comment directly preceding it), or `None` if nothing matched.
 /// The popup lists a command once, so deleting it must leave no copy behind: when
-/// one of them may be a line of a longer entry, none is removed.
+/// one of them may be a line of a longer Bash entry, none is removed.
 /// All other entries are kept byte-for-byte, so metafied zsh data is never re-encoded.
 fn strip_command_entries(path: &Path, bytes: &[u8], cmd: &str) -> Result<Option<Vec<u8>>, NotEditable> {
     let entries = split_history_entries(path, bytes);
     // zsh marks the lines of an entry, and fish escapes them.
-    if !is_zsh_history(path) && !is_fish_history(path) && is_line_of_a_longer_entry(&entries, cmd) {
-        return Err(NotEditable::UnclearEntry);
-    }
+    let is_marked = is_zsh_history(path) || is_fish_history(path);
+    let is_cmd = |entry: &RawEntry| entry.command.as_deref() == Some(cmd);
     let mut kept: Vec<&RawEntry> = Vec::with_capacity(entries.len());
     let mut removed = false;
-    for entry in &entries {
-        if entry.command.as_deref() == Some(cmd) {
-            if kept.last().is_some_and(|e| e.is_timestamp) {
-                kept.pop();
+    for group in split_at_timestamps(&entries) {
+        if !is_marked && group.first().is_some_and(|entry| entry.is_timestamp) {
+            if !group.iter().any(is_cmd) {
+                kept.extend(group);
+            } else if may_hold_another_command(group, cmd) {
+                return Err(NotEditable::UnclearEntry);
+            } else {
+                // Its blank lines go too: Bash would add them to the entry above.
+                removed = true;
             }
-            removed = true;
             continue;
         }
-        kept.push(entry);
+        for entry in group {
+            if is_cmd(entry) {
+                if kept.last().is_some_and(|e| e.is_timestamp) {
+                    kept.pop();
+                }
+                removed = true;
+                continue;
+            }
+            kept.push(entry);
+        }
     }
     if !removed {
         return Ok(None);
@@ -1841,10 +1879,10 @@ mod tests {
 
     #[test]
     fn deleting_another_shells_entry_reports_that_it_stays() {
-        let deleted = delete_with_zsh_active(b": 1:0;ls\n", b"#1\necho other shell\n", "echo other shell");
+        let deleted = delete_with_zsh_active(b": 1:0;ls\n", b"#1798172541\necho other shell\n", "echo other shell");
         assert_eq!(deleted.error, None, "nothing failed");
         assert_eq!(deleted.notice, Some(DeletionNotice::StillElsewhere), "the entry is still on disk");
-        assert_eq!(deleted.bash, b"#1\necho other shell\n", "another shell's file is never changed");
+        assert_eq!(deleted.bash, b"#1798172541\necho other shell\n", "another shell's file is never changed");
         assert_eq!(deleted.zsh, b": 1:0;ls\n");
     }
 
@@ -2151,7 +2189,7 @@ mod tests {
     #[test]
     fn a_line_of_a_bash_entry_with_nested_quotes_is_not_cut_out() {
         // As written by Bash 3.2.
-        let content = b"#1\nx=\"$(echo \"p\nq\")\"\n#2\ngit commit -m \"$(printf \"subject\nbody\")\"\n#3\nls\n";
+        let content = b"#1798172541\nx=\"$(echo \"p\nq\")\"\n#1798172542\ngit commit -m \"$(printf \"subject\nbody\")\"\n#1798172543\nls\n";
         for cmd in ["x=\"$(echo \"p", "q\")\"", "git commit -m \"$(printf \"subject", "body\")\""] {
             let path = temp_history(".bash_history", content);
             assert!(remove_command_from_file(&path, cmd).is_err(), "{cmd}");
@@ -2161,10 +2199,134 @@ mod tests {
     }
 
     #[test]
+    fn a_command_of_a_bash_entry_with_several_is_not_cut_out() {
+        // As written by Bash 3.2 for one entry of three commands (`history -s`),
+        // also with a blank line or a comment that looks like a timestamp in it.
+        // `echo b` is also an entry of its own, which stays too.
+        for entries in [
+            "#1798277961\necho b\n#1798277961\necho a\necho b\necho c\n",
+            "#1798277980\necho b\n#1798277981\necho a\n\necho b\n",
+            "#1798277988\necho b\n#1798277988\necho a\n#5\necho b\n",
+            "#1798278060\necho b\n#1798278060\necho \"a\n#5\necho b\n#6\n\"\n",
+        ] {
+            let content = format!("{entries}#1798278061\necho last\n");
+            let path = temp_history(".bash_history", content.as_bytes());
+            let result = delete_command("echo b", DeletionFiles { edit: vec![path.clone()], ..DeletionFiles::default() }, Vec::new);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(result, Err(UNCLEAR_ENTRY));
+            assert!(remove_command_from_file(&path, "echo last").unwrap(), "the entry below is not affected");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), entries);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_bash_entry_is_deleted_with_its_blank_lines_and_copies() {
+        // The first and the last one as written by Bash 3.2. A blank line left behind
+        // would join the entry above.
+        for entry in ["echo a\n\n", "\necho a\n", "echo a\necho a\n"] {
+            let path = temp_history(".bash_history", format!("#1798277972\necho b\n#1798277973\n{entry}#1798277974\necho last\n").as_bytes());
+            assert!(remove_command_from_file(&path, "echo a").unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "#1798277972\necho b\n#1798277974\necho last\n", "{entry:?}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_comment_of_a_few_digits_is_a_command_and_not_a_timestamp() {
+        // The Bash files are as Bash 3.2 writes them without `HISTTIMEFORMAT`.
+        for (name, content, cmd, kept) in [
+            (".bash_history", "echo one\n#1234\necho two\necho three\n", "echo three", "echo one\n#1234\necho two\n"),
+            (".bash_history", "echo one\n#1234\necho two\n", "echo two", "echo one\n#1234\n"),
+            (".bash_history", "echo one\n#1234\necho two\n", "#1234", "echo one\necho two\n"),
+            (".zsh_history", "echo one\n#1234\necho two\n", "echo two", "echo one\n#1234\n"),
+        ] {
+            let path = temp_history(name, content.as_bytes());
+            let (mut seen, mut listed) = (HashSet::new(), VecDeque::new());
+            parse_history_file_dedup(&path, &mut seen, &mut listed, 100).unwrap();
+            assert!(remove_command_from_file(&path, cmd).unwrap(), "{cmd}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+            assert!(listed.iter().any(|line| line == "#1234"), "the popup lists it: {listed:?}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_bash_timestamp_can_end_in_a_carriage_return() {
+        let content = "#1798277961\r\nfor i in 1; do\r\necho $i\r\ndone\r\n#1798277962\r\nls\r\n";
+        let path = temp_history(".bash_history", content.as_bytes());
+        let (mut seen, mut listed) = (HashSet::new(), VecDeque::new());
+        parse_history_file_dedup(&path, &mut seen, &mut listed, 100).unwrap();
+        let refused = remove_command_from_file(&path, "echo $i").is_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        assert!(refused);
+        assert_eq!(listed, ["ls", "done", "echo $i", "for i in 1; do"], "no timestamp is listed");
+        assert!(remove_command_from_file(&path, "ls").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "#1798277961\r\nfor i in 1; do\r\necho $i\r\ndone\r\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_a_whole_line_is_a_bash_timestamp() {
+        // The first line goes on in the blank one.
+        let path = temp_history(".bash_history", b"#1798277972\\\n\necho a\necho b\n");
+        assert!(remove_command_from_file(&path, "echo b").unwrap());
+        assert!(remove_command_from_file(&path, "echo a").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"#1798277972\\\n\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_long_number_in_a_comment_does_not_hide_the_timestamps_below() {
+        let path = temp_history(".bash_history", b"#12345678901234\necho a\n#1798277972\necho b\n#1798277973\necho c\n");
+        assert!(remove_command_from_file(&path, "echo b").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"#12345678901234\necho a\n#1798277973\necho c\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_bash_command_that_ends_in_an_escaped_backslash_does_not_take_the_next_one_along() {
+        // As written by Bash 3.2 with and without `HISTTIMEFORMAT`.
+        for (content, kept) in [
+            (&b"#1798278004\necho a \\\\\n#1798278005\necho last\n"[..], &b"#1798278005\necho last\n"[..]),
+            (b"echo a \\\\\necho last\n", b"echo last\n"),
+        ] {
+            let path = temp_history(".bash_history", content);
+            let mut out = Vec::new();
+            parse_history_file(&path, &mut out);
+            assert_eq!(out, ["echo last", "echo a \\\\"]);
+            let (mut seen, mut listed) = (HashSet::new(), VecDeque::new());
+            parse_history_file_dedup(&path, &mut seen, &mut listed, 100).unwrap();
+            assert_eq!(listed, out, "the popup lists what a deletion looks for");
+            assert!(remove_command_from_file(&path, "echo a \\\\").unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), kept);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_continued_line_of_a_bash_entry_is_deleted_with_the_rest() {
+        // As written by Bash 3.2 for `history -s` of a command over two lines.
+        let path = temp_history(".bash_history", b"#1798277996\necho a \\\necho b\n#1798277997\necho last\n");
+        assert!(remove_command_from_file(&path, "echo a \necho b").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"#1798277997\necho last\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn harmless_words_do_not_block_the_commands_around_them() {
-        let path = temp_history(".bash_history", b"#1\necho :)\nmake do\ngit log for me\necho secret\n");
-        assert!(remove_command_from_file(&path, "echo secret").unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b"#1\necho :)\nmake do\ngit log for me\n");
+        for word in ["echo :)", "make do", "git log for me"] {
+            let path = temp_history(".bash_history", format!("#1798172541\necho a\n#1798172542\n{word}\n{word}\n#1798172543\necho secret\n").as_bytes());
+            assert!(remove_command_from_file(&path, "echo secret").unwrap());
+            assert!(remove_command_from_file(&path, word).unwrap(), "{word}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"#1798172541\necho a\n");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        // Below one timestamp these can be one entry.
+        let content = b"#1798172541\necho :)\nmake do\ngit log for me\necho secret\n";
+        let path = temp_history(".bash_history", content);
+        assert!(remove_command_from_file(&path, "echo secret").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), content);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -2179,29 +2341,29 @@ mod tests {
     #[test]
     fn bash_lines_without_a_timestamp_are_entries_of_their_own() {
         // Bash itself reads each line of such a file as one entry.
-        let path = temp_history(".bash_history", b"for i in 1 2; do\necho $i\ndone\n#1\nls\n");
+        let path = temp_history(".bash_history", b"for i in 1 2; do\necho $i\ndone\n#1798172541\nls\n");
         assert!(remove_command_from_file(&path, "echo $i").unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b"for i in 1 2; do\ndone\n#1\nls\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"for i in 1 2; do\ndone\n#1798172541\nls\n");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn zsh_marks_the_lines_of_an_entry_so_none_is_unclear() {
-        let content = b": 1:0;#5\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 3:0;echo $i\n: 4:0;ls (\n";
+        let content = b": 1:0;#1798172545\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 3:0;echo $i\n: 4:0;ls (\n";
         let path = temp_history(".zsh_history", content);
         assert!(remove_command_from_file(&path, "echo $i").unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#5\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 4:0;ls (\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#1798172545\n: 2:0;for i in 1; do\\\necho $i\\\ndone\n: 4:0;ls (\n");
         assert!(remove_command_from_file(&path, "for i in 1; do\necho $i\ndone").unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#5\n: 4:0;ls (\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b": 1:0;#1798172545\n: 4:0;ls (\n");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn a_lone_comment_sign_is_not_a_bash_timestamp() {
-        let path = temp_history(".bash_history", b"#\necho a\n#1\nif x; then\n#\nfi\n");
+        let path = temp_history(".bash_history", b"#\necho a\n#1798172541\nif x; then\n#\nfi\n");
         assert!(remove_command_from_file(&path, "echo a").unwrap());
         assert!(remove_command_from_file(&path, "fi").is_err(), "it belongs to the `if` above the comment");
-        assert_eq!(std::fs::read(&path).unwrap(), b"#\n#1\nif x; then\n#\nfi\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#\n#1798172541\nif x; then\n#\nfi\n");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -2243,10 +2405,10 @@ mod tests {
     #[test]
     fn removal_drops_bash_timestamp_and_keeps_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let path = temp_history(".bash_history", b"#100\ncargo check\n#200\ngit status\n");
+        let path = temp_history(".bash_history", b"#1798172500\ncargo check\n#1798172600\ngit status\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(remove_command_from_file(&path, "cargo check").expect("remove"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"#200\ngit status\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#1798172600\ngit status\n");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!remove_command_from_file(&path, "not there").expect("no-op"));
@@ -2305,10 +2467,10 @@ mod tests {
 
     #[test]
     fn removal_deletes_every_occurrence_with_its_timestamp() {
-        let content = b"#1\necho repeated\necho first\n#2\necho repeated\necho middle\necho repeated\n";
+        let content = b"echo repeated\necho first\necho repeated\n#1798172541\necho repeated\n#1798172542\necho middle\n#1798172543\necho repeated\necho repeated\n";
         let path = temp_history(".bash_history", content);
         assert!(remove_command_from_file(&path, "echo repeated").expect("remove"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"echo first\necho middle\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"echo first\n#1798172542\necho middle\n");
         assert!(!remove_command_from_file(&path, "echo repeated").expect("no-op"), "nothing left to remove");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
