@@ -7,27 +7,27 @@ collection reclaims unused entries.
 
 ## macOS
 
-Measured on 2026-12-26: v0.16.2 tree (`07a8027` plus version/docs), Apple
+Measured on 2026-12-26: v0.17.0 tree (`b95e954` plus version/docs), Apple
 Silicon, macOS 27.3, fresh `HOME`. The full pre-release suite passed (one run).
 The closed-window samples launched the packaged app directly with an empty
 environment and `SHELL=/usr/bin/true`; the shell exited before sampling.
 
 | Metric | Result | How it was measured |
 | :--- | :---: | :--- |
-| Idle footprint, 1 window / 1 tab | **71 MB** (one run) | `+bench-ram`, 100x30 window at scale 2; includes GPU surfaces; budget 85 MB |
-| 1 window / 3 tabs | 72 MB | Pre-release run |
-| 2 windows / 6 tabs | 85 MB | Same run |
-| After benchmark cleanup | 60 MB | Returns to one window / one tab; not the closed-window measurement |
-| Idle footprint, all windows closed | **21 MB** | Packaged app; `footprint`, about 85 s after launch; the same in two runs |
+| Idle footprint, 1 window / 1 tab | **75 MB** (one run) | `+bench-ram`, 100x30 window at scale 2; includes GPU surfaces; budget 85 MB |
+| 1 window / 3 tabs | 76 MB | Pre-release run |
+| 2 windows / 6 tabs | 90 MB | Same run |
+| After benchmark cleanup | 67 MB | Returns to one window / one tab; not the closed-window measurement |
+| Idle footprint, all windows closed | **24 MB** | Packaged app; `footprint`, 85 s after launch; the higher of two runs (23 and 24 MB) |
 | Closed-window idle CPU | **0.0%** | No CPU time over 35 s, 2 runs |
-| PTY DSR roundtrip | Mean 0.009 ms | Median of ten runs of the release build; excludes shell/rendering |
-| 20k-line stress | 10.6M lines/s | Median of ten runs, in alternation with v0.16.1 (10.7M), on the path the app runs; see [CLI benchmark limits](#cli-benchmark-limits-d8) |
-| Release binary size | macOS **2,752,640 bytes** (app binary 2,736,784); Linux x86_64 4,901,376 | Local builds; both below 5,000,000 bytes, which the release workflow checks |
+| PTY DSR roundtrip | Mean 0.008 ms | Median of ten runs of the release build; excludes shell/rendering |
+| 20k-line stress | 6.5M lines/s | Median of 60 runs, in alternation with v0.16.2 (6.5M in the same conditions); see [CLI benchmark limits](#cli-benchmark-limits-d8) |
+| Release binary size | macOS **3,684,368 bytes**; Linux x86_64 5,083,392 in v0.16.2 | Local macOS build and the published Linux one; the release workflow checks that both stay below 10,000,000 bytes |
 
 README idle RAM/CPU badges use the closed-window packaged-app sample above.
 Startup, keystroke-to-frame, Linux runtime memory/CPU and PTY throughput were
 not re-measured. Their dated historical evidence below is retained separately.
-See [v0.16.2 validation](../validation/release-0.16.2.md) for coverage and gaps.
+See [v0.17.0 validation](../validation/release-0.17.0.md) for coverage and gaps.
 
 After its four memory steps, step 5 of 6 of `+bench-ram` checks one idle window
 with one tab: the window floats above other apps and lets the pointer through,

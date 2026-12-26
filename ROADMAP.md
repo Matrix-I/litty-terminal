@@ -9,7 +9,8 @@ optimization candidates are identified separately from reproduced failures.
 
 | Version | Record |
 | --- | --- |
-| [v0.17.0](./docs/plans/0.17.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.18.0](./docs/plans/0.18.0.md) | Planned — Linux/Wayland desktop acceptance carried from v0.14.0; unscheduled |
+| [v0.17.0](./docs/plans/0.17.0.md) | Release preparation — MINOR: macOS custom shaders translated by naga, with limits and errors in the window; history deletion keeps what shells save meanwhile; more passwords hidden from the AI provider; marks, selection and links move with their text; whole italic glyphs |
 | [v0.16.2](./docs/plans/0.16.2.md) | Release record (2026-12-26) — PATCH: current AI models, the assistant and the history popup follow only the shell's own prompt, more secrets hidden from the AI provider, words in composition stay in their pane, memory of closed panes given back |
 | [v0.16.1](./docs/plans/0.16.1.md) | Release record (2026-12-25) — PATCH: `yo` lines never run by the shell, more secrets hidden from the AI provider, safer history popup, no freeze on a dead network mount, image, find and escape sequence fixes |
 | [v0.16.0](./docs/plans/0.16.0.md) | Release record (2026-12-24) — MINOR: non-US keyboard fixes and `macos-option-as-alt`, `toggle_fullscreen`, config problems shown in the window, links across rows, safer history deletion and AI redaction, macOS custom shaders |
@@ -63,7 +64,7 @@ cross-UID runtime checks move to [v0.14.0](./docs/plans/0.14.0.md#macos-app-acti
 macOS is the primary usage platform and the active v0.14.0 focus. The
 maintainer reports Linux is not yet stable; Linux-specific fixes and remaining
 Wayland acceptance/integration are deferred and unscheduled in the
-[v0.17.0 backlog](./docs/plans/0.17.0.md).
+[v0.18.0 backlog](./docs/plans/0.18.0.md).
 Historical Linux results below describe their original tested scope and do
 not establish current Linux stability. Shared-code changes still follow the
 project's platform compatibility and verification rules.
@@ -141,7 +142,7 @@ project's platform compatibility and verification rules.
 From [the 2026-11-11 review](./docs/reviews/2026-11-11-linux-history-ai-graphics.md). Not scheduled.
 
 - [x] **Linux: native Wayland backend preview.** All seven backend phases are implemented and merged (`129dc36`); opt in with `LITTY_BACKEND=wayland`. X11 remains the default.
-  - Moved to its own plan and branch (decided 2026-11-13): [Wayland backend](./docs/plans/wayland-backend.md). The merged preview ships in v0.13.0; unfinished acceptance is deferred in the [v0.17.0 backlog](./docs/plans/0.17.0.md).
+  - Moved to its own plan and branch (decided 2026-11-13): [Wayland backend](./docs/plans/wayland-backend.md). The merged preview ships in v0.13.0; unfinished acceptance is deferred in the [v0.18.0 backlog](./docs/plans/0.18.0.md).
   - [x] Phase 1 (window and surface) done on `feat/wayland-window` (2026-11-13), opt-in with `LITTY_BACKEND=wayland`: an `xdg_toplevel` (app id `litty`) on one shared connection, Vulkan surface, configure, resize, title, close, and redraws paced by frame callbacks. Checked on Ubuntu GNOME (mutter): the window opens and draws, idle costs 1 CPU tick per 5 s (cursor blink), and a headless Weston smoke test (`scripts/linux/wayland_smoke.py`) checks open, a compositor-driven resize, frame callbacks and close. Terminal output is paced too: `yes` in the window presents ~60 frames/s, each after its frame callback. Known cost: each presented frame allocates the `wl_callback` proxy wayland-rs creates for the frame request (no way to reuse one). The remaining backend phases have since landed; X11 stays the default.
   - [x] Phase 2 (input) done on `feat/wayland-input` (2026-11-14): keyboard through the compositor's xkb keymap (libxkbcommon loaded at run time with `xkbcommon-dl`, so the binary still links only libc), keys named by keysym so remaps such as `caps:escape` apply, client key repeat on a timerfd (and the compositor's own, `wl_keyboard` v10), pointer motion, buttons and wheel/touchpad scroll, and cursors through `wp_cursor_shape_v1` with a cursor-theme fallback. Checked on Ubuntu GNOME (mutter): the keymap compiles and the cursor shape is set on enter; a headless sway smoke test (`scripts/linux/wayland_sway_smoke.py`, `wtype`/`wlrctl`) checks shifted text, Ctrl, client key repeat and cursor-shape binding. Dead keys and Compose landed in phase 5; horizontal scroll remains unsupported.
   - [x] Phase 3 (scale and outputs) done on `feat/wayland-scale` (2026-11-14): `wp_fractional_scale_v1` through a `wp_viewport` (integer scale as the fallback, scale 1 without a viewporter), pointer and touchpad positions in buffer pixels, and `current_monitor` from the output the window is on (current mode size and refresh rate). Checked on Ubuntu GNOME at 125%: a 968x620 window draws a 1210x775 buffer and reports 60 Hz; the sway smoke test checks a 150% output (682x426 logical, 1023x639 buffer). Integrated checks passed scale changes 100–200% and moves between virtual sway outputs at 200% and 125%, plus KWin startup scales 100–200%. Live KDE 6.6.6 scale changes 100–200% also passed on the physical panel; physical mixed-DPI moves remain unchecked.
