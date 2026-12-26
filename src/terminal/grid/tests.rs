@@ -1133,7 +1133,7 @@ fn csi_with_an_unknown_marker_or_intermediate_does_nothing() {
         ("=", "", "cu"),
         ("<", "", "u"),
         ("", " ", "q"),
-        ("", "!", ""),
+        ("", "!", "p"),
         ("", "$", ""),
         ("", "'", ""),
         ("", "\"", ""),
@@ -6493,4 +6493,372 @@ fn a_prompt_indicator_after_the_input_mark_is_not_input() {
     g.ai.set_token("t0k");
     g.feed_local(&format!("{INDICATORS}\x1b]778;t0k;init\x07{mark}> yo why"));
     assert_eq!(g.full_prompt_input(), "> yo why");
+}
+
+/// Region scrolls and line edits that stay inside the screen move text without
+/// new line numbers: what is tied to a line follows its row.
+#[test]
+fn marks_and_selection_follow_their_rows_in_region_scrolls_and_line_edits() {
+    // Prompts on rows 0, 2 and 5 of six; the one on row 2 is selected.
+    let start = "p0\r\n\r\nrow2\r\n\r\n\r\n\x1b]133;A\x07p5";
+    let cases: [(&str, &str, &[usize], Option<usize>); 6] = [
+        ("region scrolls up", "\x1b[2;4r\x1b[4;1H\n", &[0, 1, 5], Some(1)),
+        ("region scrolls down", "\x1b[2;4r\x1b[2;1H\x1bM", &[0, 3, 5], Some(3)),
+        ("DL above", "\x1b[2;1H\x1b[M", &[0, 1, 4], Some(1)),
+        ("IL above", "\x1b[2;1H\x1b[L", &[0, 3], Some(3)),
+        ("DL of the line itself", "\x1b[3;1H\x1b[M", &[0, 4], None),
+        ("DL at the first row", "\x1b[1;1H\x1b[M", &[1, 4], Some(1)),
+    ];
+    for (name, edit, prompts, selected) in cases {
+        let mut g = Grid::new(10, 6);
+        feed(&mut g, "\x1b]133;A\x07");
+        feed(&mut g, &start.replace("row2", "\x1b]133;A\x07row2"));
+        g.set_selection(Some(Selection { start: (2, 0), end: (2, 3) }));
+        g.set_search_matches(vec![Selection { start: (2, 0), end: (2, 3) }]);
+        feed(&mut g, edit);
+        assert_eq!(g.prompts.iter().map(|p| p.prompt).collect::<Vec<_>>(), prompts, "{name}");
+        assert_eq!(g.selected_text().as_deref(), selected.map(|_| "row2"), "{name}");
+        for r in 0..6 {
+            assert_eq!(g.is_selected(r, 0), selected == Some(r), "{name}: row {r}");
+            assert_eq!(g.search_hits(r).at(0) != SearchHit::None, selected == Some(r), "{name}: hit on row {r}");
+        }
+    }
+}
+
+#[test]
+fn a_selection_keeps_the_part_that_a_line_edit_leaves() {
+    let select = |edit: &str| {
+        let mut g = Grid::new(10, 4);
+        feed(&mut g, "a\r\nb\r\nc\r\nd");
+        g.set_selection(Some(Selection { start: (2, 0), end: (1, 0) }));
+        feed(&mut g, edit);
+        g.selected_text()
+    };
+    // The first selected line goes, and the last one.
+    assert_eq!(select("\x1b[2;1H\x1b[M").as_deref(), Some("c"));
+    assert_eq!(select("\x1b[1;3r\x1b[1;1H\x1b[L").as_deref(), Some("b"));
+    // Both go.
+    assert_eq!(select("\x1b[2;1H\x1b[2M"), None);
+}
+
+/// The marks of the line that is typed on move with it, and a command's output
+/// is still found after the region around it has scrolled.
+#[test]
+fn input_and_output_marks_follow_their_rows_in_a_region() {
+    let mut g = Grid::new(10, 6);
+    feed(&mut g, "\r\n\x1b]133;A\x07$ c\r\n\x1b]133;C\x07one\r\ntwo\r\n\x1b]133;D\x07\x1b]133;A\x07$ \x1b]133;B\x07typed");
+    feed(&mut g, "\x1b[1;1H\x1b[M\x1b[5;8H");
+    assert_eq!(g.full_prompt_input(), "typed");
+    assert_eq!(g.prompt_rows_above_cursor(), 1);
+    assert_eq!(g.select_last_output().as_deref(), Some("one\ntwo"));
+    // Its input line is deleted: there is no input to read.
+    feed(&mut g, "\x1b[4;1H\x1b[M");
+    assert!(!g.prompt_ready());
+}
+
+/// The main screen's marks stay while the alternate screen scrolls, and a
+/// selection made on the alternate screen follows its text there.
+#[test]
+fn alternate_screen_scrolls_move_its_selection_and_no_prompt_mark() {
+    let mut g = Grid::new(10, 3);
+    feed(&mut g, "x\r\n\x1b]133;A\x07\x1b]133;B\x07\x1b[?1049h\x1b[3;1Halt");
+    g.set_selection(Some(Selection { start: (2, 0), end: (2, 2) }));
+    feed(&mut g, "\n");
+    assert_eq!(g.selected_text().as_deref(), Some("alt"));
+    assert!(g.is_selected(1, 0));
+    assert_eq!((g.prompts[0].prompt, g.prompt_input_mark.map(|m| m.0)), (1, Some(1)));
+}
+
+/// A region scroll does not walk the marks that are in the scrollback for good.
+#[test]
+fn a_region_scroll_passes_over_the_marks_in_the_scrollback() {
+    let mut g = Grid::new(10, 5);
+    feed(&mut g, &"\x1b]133;A\x07\r\n".repeat(500));
+    for region in ["\x1b[2;3r\x1b[3;1H\n", "\x1b[1;2r\x1b[2;1H\n"] {
+        feed(&mut g, region);
+        let ((), cost) = crate::test_cost::measure(|| feed(&mut g, "\n\n\n"));
+        assert!(cost < 100, "{region:?}: {cost}");
+    }
+}
+
+/// Marks come back to the screen when it grows, and then move again.
+#[test]
+fn a_mark_that_a_resize_brings_back_from_the_scrollback_follows_its_row() {
+    let mut g = Grid::new(10, 3);
+    feed(&mut g, "\x1b]133;A\x07a\r\n\x1b]133;A\x07b\r\n\r\n\r\n\x1b]133;A\x07c");
+    // A region scroll while both older marks are in the scrollback.
+    feed(&mut g, "\x1b[2;3r\x1b[3;1H\n\x1b[r");
+    g.resize(10, 8);
+    let top = g.lines_pushed;
+    let row = |g: &Grid| g.prompts.iter().map(|p| p.prompt - top).collect::<Vec<_>>();
+    assert_eq!(row(&g), [0, 1, 3]);
+    feed(&mut g, "\x1b[1;1H\x1b[M");
+    assert_eq!(screen(&g)[0], "b");
+    assert_eq!(row(&g), [0, 2]);
+}
+
+/// A resize renumbers the lines. The links made after it, and after a clear,
+/// still find the slots of the links that the clear dropped.
+#[test]
+fn new_links_work_after_a_resize_and_a_clear() {
+    let link = |i: usize| format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\");
+    let on_screen = (0..300).map(link).collect::<String>();
+    let mut dropped = Vec::new();
+    for (name, cols, rows, clear) in [
+        ("narrower", 70, 24, "\x1b[H\x1b[2J"),
+        ("wider", 100, 24, "\x1b[H\x1b[J"),
+        ("shorter", 80, 20, "\x1b[H\x1b[2J"),
+        ("taller", 80, 30, "\x1b[H\x1b[2J"),
+    ] {
+        let mut g = Grid::new(80, 24);
+        feed_fast(&mut g, "y\r\n".repeat(9000).as_bytes());
+        feed(&mut g, &on_screen);
+        g.resize(cols, rows);
+        // What a program draws for its new size, with the table still full.
+        feed(&mut g, &link(300));
+        feed(&mut g, clear);
+        feed(&mut g, &"z\r\n".repeat(60));
+        let mut shown = 0;
+        for i in 0..200 {
+            feed(&mut g, &format!("\x1b]8;;https://new.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+            shown += usize::from(g.find_hyperlink_at(rows - 2, 0, None).is_some_and(|l| l.url == format!("https://new.test/{i}")));
+        }
+        if shown < 200 {
+            dropped.push((name, 200 - shown));
+        }
+    }
+    assert!(dropped.is_empty(), "links dropped of 200: {dropped:?}");
+}
+
+/// The slots of links that stay in the scrollback are kept through a resize.
+#[test]
+fn links_in_the_scrollback_keep_their_target_through_a_resize_and_a_clear() {
+    for (cols, rows) in [(1, 24), (7, 24), (80, 10), (200, 40)] {
+        let mut g = Grid::new(80, 24);
+        for i in 0..100 {
+            feed(&mut g, &format!("\x1b]8;;https://kept.test/{i}\x1b\\漢\x1b]8;;\x1b\\"));
+        }
+        feed(&mut g, &"\r\n".repeat(40));
+        for i in 0..300 {
+            feed(&mut g, &format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\"));
+        }
+        g.resize(cols, rows);
+        feed(&mut g, "\x1b[H\x1b[2J");
+        for i in 0..400 {
+            feed(&mut g, &format!("\x1b]8;;https://new.test/{i}\x1b\\x\x1b]8;;\x1b\\\r\n"));
+        }
+        let kept: std::collections::BTreeSet<String> = (g.first_line()..g.lines_pushed + g.rows)
+            .filter_map(|l| g.line_cells(l))
+            .flatten()
+            .filter_map(|c| g.cell_link(c))
+            .map(|link| link.uri.to_string())
+            .filter(|uri| uri.contains("kept"))
+            .collect();
+        assert_eq!(kept.len(), 100, "{cols}x{rows}");
+    }
+}
+
+/// A blank row that was cut from a blank line still marked wrapped trims to
+/// nothing: what is renumbered from it must not land below the lines after it.
+#[test]
+fn links_keep_their_target_when_a_resize_renumbers_a_line_trimmed_to_nothing() {
+    let link = |i: usize| format!("\x1b]8;;https://old.test/{i}\x1b\\x\x1b]8;;\x1b\\");
+    let links = |g: &Grid| -> Vec<String> {
+        (g.first_line()..g.lines_pushed + g.rows)
+            .filter_map(|l| g.line_cells(l))
+            .flatten()
+            .filter_map(|c| g.cell_link(c))
+            .map(|l| l.uri.to_string())
+            .filter(|uri| uri.contains("old"))
+            .collect()
+    };
+    let mut g = Grid::new(80, 10);
+    feed(&mut g, &"\r\n".repeat(12));
+    feed(&mut g, &(0..255).map(link).collect::<String>());
+    feed(&mut g, "\x1b[H\x1b[2J");
+    feed(&mut g, &format!("{}漢x\x1b[1;79H\x1b[1K\x1b[2;1H\x1b[2K", "a".repeat(78)));
+    feed(&mut g, "\x1b[10;1H\n\x1b[2;1H");
+    feed(&mut g, &(255..260).map(link).collect::<String>());
+    feed(&mut g, "\r\n");
+    feed(&mut g, &(260..510).map(link).collect::<String>());
+    feed(&mut g, "\x1b[10;1H");
+    feed(&mut g, &"\r\n".repeat(60));
+    let before = links(&g);
+    g.resize(4, 10);
+    feed(&mut g, &(600..603).map(link).collect::<String>().replace("old", "new"));
+    assert_eq!(links(&g), before);
+}
+
+/// Whatever is drawn, erased and resized, a cell that carries a link carries
+/// the one it was printed with. Each link goes on its own character.
+#[test]
+fn random_resizes_never_change_the_link_of_a_cell() {
+    use crate::terminal::grid::storage::set_scrollback_limit;
+    // U+0100..U+0250 takes one column, U+4E00 onwards two.
+    let link = |ch: char| format!("\x1b]8;;https://t.test/{}\x1b\\{ch}\x1b]8;;\x1b\\", u32::from(ch));
+    // Characters in turn, so that a burst is new links that fill the table.
+    let next = std::cell::Cell::new(0);
+    let (narrow, wide) = ((0x100, 0x150), (0x4E00, 0x3000));
+    let burst = |(base, pool): (usize, usize), count: usize| -> String {
+        let first = next.replace(next.get() + count);
+        (first..first + count).map(|i| link(char::from_u32((base + i % pool) as u32).unwrap())).collect()
+    };
+    for seed in 1..=crate::test_rng::rounds(80) {
+        let mut rng = crate::test_rng::Rng::new(seed);
+        next.set(0);
+        // Small, so that the scrollback is often full.
+        set_scrollback_limit(Some(*rng.pick(&[4_000, 40_000, 1_000_000])));
+        let (mut cols, mut rows) = (60 + rng.below(60), 6 + rng.below(8));
+        let mut g = Grid::new(cols, rows);
+        let mut done = Vec::new();
+        for _ in 0..60 {
+            let (row, col, n) = (1 + rng.below(rows), 1 + rng.below(cols), 1 + rng.below(cols));
+            let op = match rng.below(14) {
+                0 => burst(*rng.pick(&[narrow, wide]), 1 + rng.below(8)),
+                // More than the table holds.
+                1 => burst(*rng.pick(&[narrow, wide]), 256 + rng.below(40)),
+                2 => "\r\n".repeat(1 + rng.below(6 * rows)),
+                3 => "a".repeat(rng.below(cols * rows)) + "漢x",
+                4 => format!("\x1b[{row};{col}H"),
+                5 => format!("\x1b[{row};{col}H\x1b[{}K", rng.below(3)),
+                6 => format!("\x1b[{n}{}", rng.pick(&['X', '@', 'P'])),
+                7 => format!("\x1b[4h{}{}\x1b[4l", link('\u{100}'), "b".repeat(n)),
+                8 => rng.pick(&["\x1b[H\x1b[2J", "\x1b[J", "\x1b[L", "\x1b[M"]).to_string(),
+                9 => rng.pick(&["\x1b[?1049h", "\x1b[?1049l"]).to_string(),
+                // Links made while a blank row, wrapped into by a blank one,
+                // is at the top, then more than the table holds below them.
+                10 => {
+                    // Wide enough that the burst below does not scroll.
+                    (cols, rows) = (80 + rng.below(40), 8 + rng.below(6));
+                    g.resize(cols, rows);
+                    // The wide character lets `EL 1` empty the row from one column
+                    // short of its end, which keeps the row marked as wrapped.
+                    let text = "a".repeat(cols - 2);
+                    let setup = format!("\x1b[H{text}漢x\x1b[1;{}H\x1b[1K\x1b[2;1H\x1b[2K", cols - 1);
+                    // A screen of links that is cleared, so that its slots come free.
+                    let cleared = burst(narrow, 255);
+                    let (few, many) = (burst(narrow, 1 + rng.below(8)), burst(narrow, 250 + rng.below(20)));
+                    let (clear, away) = ("\x1b[H\x1b[2J", "\r\n".repeat(6 * rows));
+                    done.push(format!("resize {cols}x{rows}"));
+                    format!("{clear}{cleared}{clear}{setup}\x1b[{rows};1H\n\x1b[2;1H{few}\r\n{many}{away}")
+                }
+                // One line into the scrollback.
+                11 => format!("\x1b[{rows};1H\n\x1b[{row};1H"),
+                _ => {
+                    // Wide to very narrow moves a line furthest.
+                    let widest = *rng.pick(&[6, 60, 100]);
+                    (cols, rows) = (1 + rng.below(widest), 2 + rng.below(10));
+                    g.resize(cols, rows);
+                    let after = burst(narrow, rng.below(4));
+                    format!("resize {cols}x{rows}, then {after}")
+                }
+            };
+            // The words of a resize print as plain text, which is harmless.
+            feed(&mut g, &op);
+            done.push(op);
+            for l in g.first_line()..g.lines_pushed + g.rows {
+                for cell in g.line_cells(l).into_iter().flatten() {
+                    if cell.extra() == 0 || cell.codepoint == 0 {
+                        continue;
+                    }
+                    let uri = g.cell_link(cell).map(|l| l.uri.to_string());
+                    let want = format!("https://t.test/{}", cell.codepoint);
+                    assert!(uri.as_deref() == Some(&want), "seed {seed}, line {l}, want {want}, got {uri:?}: {done:?}");
+                }
+            }
+        }
+    }
+    set_scrollback_limit(None);
+}
+
+/// xterm saves the cursor of mode 1049 as DECSC does, wrap flag included.
+#[test]
+fn leaving_the_alternate_screen_restores_a_pending_wrap() {
+    let mut g = Grid::new(4, 3);
+    feed(&mut g, "abcd\x1b[?1049h\x1b[3;1Hz\x1b[?1049le");
+    assert_eq!(screen(&g), ["abcd", "e", ""]);
+    // A resize ends a pending wrap, on the hidden screen as on the shown one.
+    let mut g = Grid::new(4, 3);
+    feed(&mut g, "abcd\x1b[?1049h");
+    g.resize(4, 4);
+    feed(&mut g, "\x1b[?1049le");
+    assert_eq!(screen(&g)[0], "abce");
+    // Also when the main screen was shown at the resize, and `?47h` leaves the
+    // cursor saved before it in place.
+    let mut g = Grid::new(4, 3);
+    feed(&mut g, "abcd\x1b[?1049h\x1b[?1049l");
+    g.resize(3, 3);
+    feed(&mut g, "\x1b[?47h\x1b[?1049le");
+    assert_eq!(screen(&g), ["abe", "d", ""]);
+}
+
+/// `CSI ! p`, as xterm does it: modes, margins, pen and saved cursor start
+/// over. The text, the scrollback and the cursor stay.
+#[test]
+fn decstr_resets_modes_and_keeps_the_screen() {
+    let mut g = Grid::new(10, 4);
+    feed(&mut g, "a\r\nb\r\nc\r\nd\r\ne\x1b7\x1b[?25l\x1b[?7l\x1b[?1h\x1b[4h\x1b[5 q\x1b[>4;2m");
+    feed(&mut g, "\x1b[1;38;5;1;4;58;5;2m\x1b(0\x1b[2;3r\x1b[?6h\x1b[2;3H\x1b7");
+    let text = screen(&g);
+    feed(&mut g, "\x1b[!p");
+    assert_eq!((screen(&g), g.history), (text, 1));
+    assert_eq!(g.cursor_pos(), Some((2, 2)), "visible, where it was");
+    assert!(g.modes.autowrap && !g.modes.app_cursor && !g.modes.insert_mode && !g.cur.origin_mode);
+    assert_eq!((g.modes.cursor_shape, g.modes.modify_other_keys), (0, 0));
+    assert_eq!((g.scroll_top, g.scroll_bot), (0, 3));
+    assert_eq!((g.cur.pen.fg, g.cur.pen.bg, g.cur.pen.attrs, g.cur.pen.underline, g.cur.pen.extra), (0, 0, 0, 0, 0));
+    assert!(!g.cur.line_drawing);
+    feed(&mut g, "\x1b8q");
+    assert_eq!(g.cursor_pos(), Some((1, 0)), "the saved cursor is at home");
+    assert_eq!(line(&g, 0), "q");
+}
+
+/// The soft reset is no full one, and other `p` sequences are not it.
+#[test]
+fn decstr_keeps_the_alternate_screen_and_the_application_modes() {
+    let mut g = Grid::new(10, 4);
+    feed(&mut g, "main\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[2;3r\x1b[\"p\x1b[p");
+    assert_eq!((g.scroll_top, g.scroll_bot), (1, 2));
+    feed(&mut g, "\x1b[!p");
+    assert!(g.alt_active && g.modes.bracketed_paste && g.modes.mouse_tracking == MouseTracking::Click);
+    assert_eq!((g.scroll_top, g.scroll_bot), (0, 3));
+    feed(&mut g, "\x1b[?1049l");
+    assert_eq!(line(&g, 0), "main");
+}
+
+/// Kitty `d=n` / `d=N` with `I=`: the placements of the newest image with that
+/// number on the current screen go, and with `N` its data too.
+#[test]
+fn delete_by_number_takes_the_newest_image_with_it() {
+    let send = |g: &mut Grid, cmd: &str| {
+        feed(g, &format!("\x1b_G{cmd}\x1b\\"));
+        String::from_utf8(std::mem::take(&mut g.response)).unwrap()
+    };
+    for (selector, frees) in [("n", false), ("N", true)] {
+        let mut g = Grid::new(20, 10);
+        send(&mut g, "a=T,f=24,s=1,v=1,I=5,p=1;/wAA");
+        send(&mut g, "a=T,f=24,s=1,v=1,I=5,p=1;AP8A");
+        send(&mut g, "a=p,I=5,p=2");
+        let shown = |g: &Grid| g.graphics.placements.iter().map(|p| (p.image_id, p.placement_id)).collect::<Vec<_>>();
+        let (older, newer) = (shown(&g)[0].0, shown(&g)[1].0);
+        assert_ne!(older, newer);
+
+        // Nothing to delete: no number, or one that no image has.
+        assert_eq!(send(&mut g, &format!("a=d,d={selector}")) + &send(&mut g, &format!("a=d,d={selector},I=6")), "");
+        // The alternate screen keeps the main screen's images.
+        feed(&mut g, "\x1b[?1049h");
+        assert_eq!(send(&mut g, &format!("a=d,d={selector},I=5")), "");
+        feed(&mut g, "\x1b[?1049l");
+        assert_eq!(shown(&g), [(older, 1), (newer, 1), (newer, 2)], "{selector}");
+
+        // One placement of the newest.
+        assert_eq!(send(&mut g, &format!("a=d,d={selector},I=5,p=2")), "");
+        assert_eq!(shown(&g), [(older, 1), (newer, 1)], "{selector}");
+        assert!(g.graphics.image(newer).is_some(), "still shown, {selector}");
+
+        send(&mut g, &format!("a=d,d={selector},I=5"));
+        assert_eq!(shown(&g), [(older, 1)], "{selector}");
+        assert_eq!(g.graphics.image(newer).is_none(), frees, "{selector}");
+        assert!(g.graphics.image(older).is_some(), "{selector}");
+    }
 }

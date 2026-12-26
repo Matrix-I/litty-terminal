@@ -64,6 +64,7 @@ impl Grid {
         self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
         self.image_epoch = self.image_epoch.wrapping_add(1);
         self.prompts.clear();
+        self.settled_prompts = 0;
         self.graphics.prune(self.lines_pushed);
         self.history = 0;
         self.display_offset = 0;

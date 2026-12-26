@@ -145,6 +145,13 @@ pub struct PromptMark {
     pub asked: bool,
 }
 
+impl PromptMark {
+    /// Whether the prompt and its output are all on lines before `line`.
+    pub(super) fn lies_before(&self, line: usize) -> bool {
+        self.prompt < line && self.output.is_none_or(|(start, end)| start < line && end.is_none_or(|end| end <= line))
+    }
+}
+
 impl AiTrack {
     /// Whether the chord is what throws away a line that may still be there.
     /// Otherwise it is Ctrl+C, which also reaches a shell stuck in a hook.
@@ -915,6 +922,7 @@ impl Grid {
                 }
                 if self.prompts.len() == MAX_PROMPTS {
                     self.prompts.remove(0);
+                    self.settled_prompts = self.settled_prompts.saturating_sub(1);
                 }
                 self.prompts.push(PromptMark { prompt: line, output: None, asked: false });
             }

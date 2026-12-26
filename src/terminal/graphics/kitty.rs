@@ -305,7 +305,7 @@ impl Store {
                 }
             }
             b'd' => {
-                if !matches!(cmd.delete, 0 | b'a' | b'A' | b'i' | b'I') {
+                if !matches!(cmd.delete, 0 | b'a' | b'A' | b'i' | b'I' | b'n' | b'N') {
                     return (KittyOutcome::None, kitty_reply(cmd, "EINVAL:unsupported delete selector"));
                 }
                 self.kitty_delete(cmd, alt);
@@ -324,9 +324,14 @@ impl Store {
     /// placements go, and only that screen's images that nothing shows any
     /// more are freed.
     fn kitty_delete(&mut self, cmd: &KittyCommand, alt: bool) {
-        let (selector, id, pid) = (cmd.delete, cmd.id, cmd.placement_id);
+        let (selector, pid) = (cmd.delete, cmd.placement_id);
+        // `n` names the image by its number, as `a=p` does.
+        let id = match selector {
+            b'n' | b'N' => self.id_of_number(cmd.number),
+            _ => cmd.id,
+        };
         let hit = |image_id: u32, placement_id: u32| match selector {
-            b'i' | b'I' => image_id == id && (pid == 0 || placement_id == pid),
+            b'i' | b'I' | b'n' | b'N' => image_id == id && (pid == 0 || placement_id == pid),
             // Only `a`/`A` (and the omitted default) reach this arm;
             // unsupported selectors are rejected before any mutation.
             _ => true,
@@ -336,7 +341,7 @@ impl Store {
         // Lowercase leaves auto-id images for the next scroll to collect.
         self.orphans = true;
         if selector.is_ascii_uppercase() {
-            self.free_unshown(alt, (selector == b'I').then_some(id));
+            self.free_unshown(alt, matches!(selector, b'I' | b'N').then_some(id));
         }
     }
 }
