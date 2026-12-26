@@ -162,6 +162,8 @@ pub struct Grid {
     prompts: Vec<PromptMark>,
     /// OSC 133;B: absolute line and column where the command input starts.
     prompt_input_mark: Option<(usize, usize)>,
+    /// How many of `prompts`, from the first on, a scroll no longer moves.
+    settled_prompts: usize,
 
     /// Active mouse text selection (rows are absolute line numbers).
     selection: Option<Selection>,
@@ -204,7 +206,7 @@ pub struct Grid {
     /// and still refers to it, so a stale entry just means a scan.
     extras_witness: [u32; 256],
     /// Per slot, `lines_pushed` when its extra was made: no line before that
-    /// one uses it. 0 once a resize has renumbered the lines.
+    /// one uses it. A resize renumbers these with the lines.
     extras_since: [usize; 256],
     /// Scrollback cells the last full scan read, less what new extras paid off
     /// since, and `lines_pushed` at that scan (see `reclaim_extra_slot`).
@@ -317,6 +319,7 @@ impl Grid {
             pointer_shape: String::new(),
             prompt_input_mark: None,
             prompts: Vec::new(),
+            settled_prompts: 0,
             selection: None,
             search_matches: Vec::new(),
             search_current: None,
@@ -1308,7 +1311,7 @@ impl Grid {
         self.scrollback_epoch = self.scrollback_epoch.wrapping_add(1);
         if on {
             if save_cursor {
-                self.saved_main = self.cur;
+                self.saved_main = Cursor { wrap_pending: self.wrap_pending, ..self.cur };
             }
             self.alt_active = true;
             self.cur.row = 0;
@@ -1330,7 +1333,8 @@ impl Grid {
             }
             self.graphics.leave_alt();
         }
-        self.wrap_pending = false;
+        // The wrap saved with the cursor comes back with it, as with DECRC.
+        self.wrap_pending = !on && save_cursor && self.saved_main.wrap_pending && self.cur.col + 1 == self.cols;
         self.selection = None;
         self.all_dirty = true;
     }

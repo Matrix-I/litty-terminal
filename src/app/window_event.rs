@@ -37,7 +37,7 @@ use crate::terminal::grid::Selection;
 use crate::paste::{paste_payload, shell_quote};
 use crate::platform::clipboard::{copy_to_clipboard, copy_to_primary, paste_from_primary};
 use crate::platform::process::open_target;
-use crate::render::renderer::{TabBarAction, WindowControl};
+use crate::render::renderer::{HistoryPopupHit, TabBarAction, WindowControl};
 use super::csd::{update_corner_radius, edge_at_pointer, left_press_target, LeftPress, run_control, set_server_decorations, follow_window_state, toggle_maximized, update_edge_cursor};
 
 
@@ -350,51 +350,38 @@ impl App {
         }
         if s.history_search.is_open {
             if btn_state == ButtonState::Pressed
-                && let Some((x0, y0, popup_w, popup_h, visible_rows)) =
-                    s.renderer.history_popup_geometry(&s.history_search.view(), s.bands())
-                {
-                    let bands = s.bands();
-                    let (cols, rows) = s.renderer.grid_size_for_tabs(bands);
-                    if let Some((cell_row, cell_col)) =
-                        s.renderer.pixel_to_cell(s.pointer.mouse_pos.0, s.pointer.mouse_pos.1, bands, cols, rows)
-                    {
-                        let r = cell_row + bands;
-                        let c = cell_col;
-                        if c < x0 || c >= x0 + popup_w || r < y0 || r >= y0 + popup_h {
-                            s.history_search.close();
-                            drop_composition(s);
-                            s.renderer.invalidate();
-                            s.window.request_redraw();
-                            return;
-                        }
-                        if r >= y0 + 3 && r < y0 + 3 + visible_rows {
-                            let item_idx = s.history_search.scroll_offset + (r - (y0 + 3));
-                            if item_idx < s.history_search.filtered.len() {
-                                let now = std::time::Instant::now();
-                                let quick = s.pointer.last_click_time.is_some_and(|t| now.duration_since(t).as_millis() <= 400);
-                                s.pointer.last_click_time = Some(now);
-                                if let Some(cmd) = s.history_search.click(item_idx, quick) {
-                                    // The next click is the first one in the pane.
-                                    s.pointer.last_click_time = None;
-                                    drop_composition(s);
-                                    if let Some(pane) = s.tabs[s.active].active_pane() {
-                                        let payload = history_payload(&cmd, true, s.config.ai.trigger(), &pane.grid.lock());
-                                        write_pane_input(pane,&mut s.ai,&payload);
-                                    }
-                                }
-                                s.renderer.invalidate();
-                                s.window.request_redraw();
-                                return;
-                            }
-                        }
-                    } else {
+                && let Some(hit) = s.renderer.history_popup_hit(
+                    &s.history_search.view(), s.bands(), s.pointer.mouse_pos.0, s.pointer.mouse_pos.1)
+            {
+                match hit {
+                    HistoryPopupHit::Outside => {
                         s.history_search.close();
                         drop_composition(s);
                         s.renderer.invalidate();
                         s.window.request_redraw();
-                        return;
                     }
+                    HistoryPopupHit::Row(row) => {
+                        let item_idx = s.history_search.scroll_offset + row;
+                        if item_idx < s.history_search.filtered.len() {
+                            let now = std::time::Instant::now();
+                            let quick = s.pointer.last_click_time.is_some_and(|t| now.duration_since(t).as_millis() <= 400);
+                            s.pointer.last_click_time = Some(now);
+                            if let Some(cmd) = s.history_search.click(item_idx, quick) {
+                                // The next click is the first one in the pane.
+                                s.pointer.last_click_time = None;
+                                drop_composition(s);
+                                if let Some(pane) = s.tabs[s.active].active_pane() {
+                                    let payload = history_payload(&cmd, true, s.config.ai.trigger(), &pane.grid.lock());
+                                    write_pane_input(pane,&mut s.ai,&payload);
+                                }
+                            }
+                            s.renderer.invalidate();
+                            s.window.request_redraw();
+                        }
+                    }
+                    HistoryPopupHit::Inside => {}
                 }
+            }
             return;
         }
         match btn_state {

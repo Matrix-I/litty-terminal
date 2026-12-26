@@ -87,6 +87,11 @@ impl Grid {
             });
         }
 
+        let (old_first, new_first) = (self.first_line(), new_lines_pushed - new_hist);
+        self.remap_extra_lines(new_lines_pushed, |l| {
+            (new_lines_pushed + l.saturating_sub(old_first)).saturating_sub(screen_start).max(new_first)
+        });
+
         self.top = ring(screen_start);
         self.history = new_hist;
         self.scrollback = scrollback;
@@ -102,7 +107,8 @@ impl Grid {
         let main_cur = if self.alt_active { self.saved_main } else { self.cur };
         let total = self.history + self.rows;
         let cursor_row = self.history + main_cur.row.min(self.rows - 1);
-        let remap = self.needs_line_remap();
+        // Also for the lines that `reclaim_extra_slot` goes by.
+        let remap = self.needs_line_remap() || self.extras.len() > 1;
         let mut row_pos: Vec<(usize, usize)> = Vec::with_capacity(if remap { total } else { 0 });
 
         let mut logical_cells: Vec<Cell> = Vec::with_capacity(total * self.cols);
@@ -219,6 +225,19 @@ impl Grid {
                 if i >= total && i > 0 { map_row(total - 1).map(|r| r + i - total + 1) } else { map_row(i) }
             };
             self.remap_lines(map_line);
+            // The row an old line starts in, or one above it: lower is safe, the
+            // slot just counts as used for longer. At one column a wide
+            // character takes one row for two cells. An offset in the blanks
+            // trimmed from a line must not pass the start of the next one. No
+            // next one, for lines cut below the cursor, gives the first line.
+            let new_first = new_lines_pushed - new_hist;
+            self.remap_extra_lines(new_lines_pushed, |l| {
+                let row = row_pos.get(l.saturating_sub(old_first)).and_then(|&(li, off)| {
+                    let (start, next) = (*line_rows.get(li)?, *line_rows.get(li + 1)?);
+                    Some((start + if cols > 1 { off / cols } else { 0 }).min(next))
+                });
+                (new_lines_pushed + row.unwrap_or(0)).saturating_sub(screen_start).max(new_first)
+            });
         }
 
         self.cells = cells;
@@ -239,6 +258,8 @@ impl Grid {
     /// Move prompt marks and main-screen images to their new absolute lines,
     /// dropping those whose line `map_line` no longer keeps.
     fn remap_lines(&mut self, map_line: impl Fn(usize) -> Option<usize>) {
+        // Lines of the scrollback can be on the screen again.
+        self.settled_prompts = 0;
         self.prompts.retain_mut(|m| {
             let Some(prompt) = map_line(m.prompt) else { return false };
             m.prompt = prompt;
@@ -254,6 +275,15 @@ impl Grid {
             true
         });
         self.graphics.prune_dead_auto_ids();
+    }
+
+    /// Renumber the lines that `reclaim_extra_slot` goes by. `new_line` must
+    /// not give a line below the one the old text is on now, so that no cell
+    /// is above its slot's line; neither is anything drawn from now on.
+    fn remap_extra_lines(&mut self, new_lines_pushed: usize, new_line: impl Fn(usize) -> usize) {
+        for line in self.extras_since.iter_mut().chain([&mut self.extras_searched_at]) {
+            *line = new_line(*line).min(new_lines_pushed);
+        }
     }
 
     /// State every resize resets once the main screen is laid out at the new
@@ -296,13 +326,14 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bot = rows - 1;
         self.wrap_pending = false;
+        // Kept past `?1049l`, and `?47h` can bring the screen it is restored on back.
+        self.saved_main.wrap_pending = false;
         self.selection = None;
         self.prompt_input_mark = None;
         self.dirty.fill_ones(rows);
         self.all_dirty = true;
         self.extras_dirty = true;
         self.pages_released_at = 0;
-        self.extras_since = [0; 256];
         self.extras_scan_debt = 0;
         if !self.graphics.virtuals.is_empty() {
             self.prune_dead_virtuals();

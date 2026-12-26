@@ -145,17 +145,36 @@ impl Store {
         self.order.push(id);
         // Nothing shows it yet, and it may never be placed.
         self.orphans |= is_auto;
-        self.evict();
+        self.evict(id);
         id
     }
 
     /// Enforce both pixel bytes and object count, including transmit-only
-    /// images. Removing an image also releases its frames and placements.
-    pub(super) fn evict(&mut self) {
-        while (self.bytes > STORE_LIMIT || self.images.len() > MAX_IMAGES) && !self.order.is_empty() {
+    /// images. As in Kitty, what nothing shows goes first, oldest first, sparing
+    /// `keep`, which has just come in and may yet be placed. If that is not
+    /// enough, the oldest go, shown or not, `keep` among them. Removing an image
+    /// also releases its frames and placements.
+    pub(super) fn evict(&mut self, keep: u32) {
+        if !self.over_limits() {
+            return;
+        }
+        let shown = self.shown_ids();
+        let unshown: Vec<u32> =
+            self.order.iter().copied().filter(|&id| id != keep && shown.binary_search(&id).is_err()).collect();
+        for id in unshown {
+            if !self.over_limits() {
+                return;
+            }
+            self.remove_image(id, false);
+        }
+        while self.over_limits() && !self.order.is_empty() {
             let oldest = self.order[0];
             self.remove_image(oldest, true);
         }
+    }
+
+    fn over_limits(&self) -> bool {
+        self.bytes > STORE_LIMIT || self.images.len() > MAX_IMAGES
     }
 
     /// When an animation placed in lines `top..top + rows` next changes frame.

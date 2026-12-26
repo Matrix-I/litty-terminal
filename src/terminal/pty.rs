@@ -270,11 +270,36 @@ impl StrictSetup {
     }
 }
 
+/// macOS redrives an open of `/dev/ptmx` that loses a race with other openers,
+/// and after ten tries of its own returns this kernel code to the caller.
+const EREDRIVEOPEN: i32 = -6;
+
+/// Waits between the attempts after that code. This may run on the UI thread,
+/// so their sum stays small.
+const REDRIVE_WAITS_MS: [u64; 3] = [1, 4, 10];
+
 /// `openpty`, with both descriptors close-on-exec from the moment they exist:
 /// a process started meanwhile on another thread must not inherit the terminal
 /// of a pane it has nothing to do with. Both are above stdio, so that `dup2` in
 /// the child makes real copies, which survive its exec.
 fn open_pty(ws: &libc::winsize) -> io::Result<(OwnedFd, OwnedFd)> {
+    retry_redriven(|| open_pty_once(ws), std::thread::sleep)
+}
+
+/// Tries `open` again only while it loses that race: any other error, such as
+/// no descriptor or terminal left, is returned at once.
+fn retry_redriven<T>(mut open: impl FnMut() -> io::Result<T>, mut sleep: impl FnMut(std::time::Duration)) -> io::Result<T> {
+    for wait in REDRIVE_WAITS_MS {
+        match open() {
+            Err(error) if error.raw_os_error() == Some(EREDRIVEOPEN) => sleep(std::time::Duration::from_millis(wait)),
+            result => return result,
+        }
+    }
+    open()
+}
+
+/// One attempt; whatever it opened is closed again when it fails.
+fn open_pty_once(ws: &libc::winsize) -> io::Result<(OwnedFd, OwnedFd)> {
     const FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
     // SAFETY: plain FFI; every fresh descriptor goes straight into an `OwnedFd`.
     unsafe {
@@ -2001,6 +2026,43 @@ pub(crate) fn pid_cwd(pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `retry_redriven` over `errnos`, one per attempt (0 succeeds):
+    /// the outcome as an errno, the attempts made and the waits asked for.
+    fn redrive(errnos: &[i32]) -> (Option<i32>, usize, Vec<u64>) {
+        let (mut attempts, mut waits) = (0, Vec::new());
+        let result = super::retry_redriven(
+            || {
+                let errno = errnos[attempts];
+                attempts += 1;
+                if errno == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(errno)) }
+            },
+            |wait| waits.push(wait.as_millis() as u64),
+        );
+        (result.err().and_then(|e| e.raw_os_error()), attempts, waits)
+    }
+
+    #[test]
+    fn a_redriven_pty_open_is_tried_again() {
+        const R: i32 = super::EREDRIVEOPEN;
+        assert_eq!(redrive(&[0]), (None, 1, vec![]));
+        assert_eq!(redrive(&[R, 0]), (None, 2, vec![1]));
+        assert_eq!(redrive(&[R, R, R, 0]), (None, 4, vec![1, 4, 10]));
+    }
+
+    #[test]
+    fn a_pty_open_that_stays_redriven_gives_up_with_its_error() {
+        const R: i32 = super::EREDRIVEOPEN;
+        assert_eq!(redrive(&[R; 5]), (Some(R), 4, vec![1, 4, 10]));
+    }
+
+    #[test]
+    fn other_pty_open_errors_are_reported_at_once() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENXIO, libc::ENOMEM, libc::EAGAIN] {
+            assert_eq!(redrive(&[errno, 0]), (Some(errno), 1, vec![]));
+        }
+        assert_eq!(redrive(&[super::EREDRIVEOPEN, libc::EMFILE, 0]), (Some(libc::EMFILE), 2, vec![1]));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

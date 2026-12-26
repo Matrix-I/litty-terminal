@@ -28,6 +28,7 @@ fn is_known_csi(intermediates: &[u8], action: char) -> bool {
         b"=" => matches!(action, 'c' | 'u'),
         b"<" => action == 'u',
         b" " => action == 'q',
+        b"!" => action == 'p',
         b"?$" => action == 'p',
         _ => false,
     }
@@ -61,6 +62,28 @@ impl Grid {
         self.clamp_cursor();
         // A wider screen since the save has room after the cursor again.
         self.wrap_pending = self.saved.wrap_pending && self.cur.col + 1 == self.cols;
+    }
+}
+
+impl Grid {
+    /// DECSTR (`CSI ! p`), as xterm does it: the screen, the scrollback and the
+    /// cursor position stay. Unlike a VT510, autowrap goes back to its default,
+    /// which is on.
+    fn soft_reset(&mut self) {
+        self.modes.cursor_visible = true;
+        self.modes.cursor_shape = 0;
+        self.modes.app_cursor = false;
+        self.modes.insert_mode = false;
+        self.modes.autowrap = true;
+        self.modes.modify_other_keys = 0;
+        self.scroll_top = 0;
+        self.scroll_bot = self.rows - 1;
+        self.sgr_flat(&[0]);
+        self.cur.origin_mode = false;
+        self.cur.line_drawing = false;
+        // What DECRC restores is now the home position with a plain pen.
+        self.saved = Cursor::default();
+        self.mark(self.cur.row);
     }
 }
 
@@ -371,6 +394,7 @@ impl Perform for Grid {
                 };
                 let _ = write!(self.response, "\x1b[?{mode};{state}$y");
             }
+            'p' if intermediates == b"!" => self.soft_reset(),
             'q' if intermediates == b" " => {
                 // DECSCUSR: set cursor style.
                 let shape = raw(0).min(6) as u8;

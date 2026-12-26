@@ -46,7 +46,7 @@ use tabs::drag_tab;
 use window::create_window;
 use window::create_window_for_tab;
 use window::cursor_blinks;
-use window::held_frame_deadline;
+use window::{frame_deadline, held_frame_deadline, take_due_frame};
 use window::reload_config;
 use window::sync_all_tabs;
 
@@ -425,6 +425,11 @@ impl EventHandler<AppEvent> for App {
             for s in self.windows.iter().filter(|s| !s.tabs.is_empty() && !s.occluded) {
                 s.window.request_redraw();
             }
+            let now = std::time::Instant::now();
+            for s in &mut self.windows {
+                take_due_frame(&mut s.held_frame_due, now);
+                take_due_frame(&mut s.shader_due, now);
+            }
         }
     }
 
@@ -623,7 +628,7 @@ impl EventHandler<AppEvent> for App {
             if let Some(hide) = s.resize_overlay.deadline() {
                 deadline = Some(deadline.map_or(hide, |d| d.min(hide)));
             }
-            if let Some(sync) = held_frame_deadline(s.sync_pending, s.occluded, now) {
+            if let Some(sync) = held_frame_deadline(&mut s.held_frame_due, s.sync_pending, s.occluded, now) {
                 deadline = Some(deadline.map_or(sync, |d| d.min(sync)));
             }
             // An AI request stops waiting for a prompt that does not come.
@@ -633,8 +638,8 @@ impl EventHandler<AppEvent> for App {
             if s.occluded { continue; }
             // An animated custom shader: about 60 frames per second.
             let always = s.config.custom_shader_animation == Some(true);
-            if !s.tabs.is_empty() && s.renderer.animating() && (s.focused || always) {
-                let frame = now + std::time::Duration::from_millis(16);
+            let shading = !s.tabs.is_empty() && s.renderer.animating() && (s.focused || always);
+            if let Some(frame) = frame_deadline(&mut s.shader_due, shading, now) {
                 deadline = Some(deadline.map_or(frame, |d| d.min(frame)));
             }
             // Kitty animations on screen: wake for their next frame.

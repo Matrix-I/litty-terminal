@@ -50,6 +50,63 @@ pub(super) fn lines_for_bytes(bytes: usize, cols: usize) -> usize {
     (bytes / (cols.max(1) * std::mem::size_of::<Cell>())).min(MAX_SCROLLBACK)
 }
 
+/// The text of the lines `first..=last` moves by `n` lines, `up` or down, and
+/// what leaves them is gone.
+#[derive(Clone, Copy)]
+struct RowShift {
+    first: usize,
+    last: usize,
+    n: usize,
+    up: bool,
+}
+
+impl RowShift {
+    /// Where the text of line `l` is now, or `None` if it is gone.
+    fn line(self, l: usize) -> Option<usize> {
+        if l < self.first || l > self.last {
+            Some(l)
+        } else if self.up {
+            (l >= self.first + self.n).then(|| l - self.n)
+        } else {
+            (l + self.n <= self.last).then(|| l + self.n)
+        }
+    }
+
+    /// The first line that holds what is left of the text from line `l` on.
+    fn start(self, l: usize) -> usize {
+        if l < self.first || l > self.last {
+            l
+        } else if self.up {
+            l.saturating_sub(self.n).max(self.first)
+        } else {
+            (l + self.n).min(self.last + 1)
+        }
+    }
+
+    /// The same for the text in front of line `end`: the line behind it.
+    fn end(self, end: usize) -> usize {
+        if end <= self.first || end > self.last + 1 {
+            end
+        } else if self.up {
+            end.saturating_sub(self.n).max(self.first)
+        } else {
+            (end + self.n).min(self.last + 1)
+        }
+    }
+
+    /// What is left of the selected text, `None` if nothing is.
+    fn range(self, sel: Selection, last_col: usize) -> Option<Selection> {
+        let (from, to) = sel.ordered();
+        let (start, end) = (self.start(from.0), self.end(to.0 + 1));
+        if end <= start {
+            return None;
+        }
+        let start = (start, if self.line(from.0).is_some() { from.1 } else { 0 });
+        let end = (end - 1, if self.line(to.0).is_some() { to.1 } else { last_col });
+        Some(if sel.start <= sel.end { Selection { start, end } } else { Selection { start: end, end: start } })
+    }
+}
+
 impl Grid {
     // ------------------------------------------------------------------
     // Row addressing
@@ -250,32 +307,58 @@ impl Grid {
         }
 
         let below = self.lines_pushed - n + b + 1;
-        let follow = |line: &mut usize| {
-            if *line >= below {
-                *line += n;
+        // As if `n` lines were inserted in front of them: none of theirs is lost.
+        let shift = RowShift { first: below, last: self.lines_pushed + self.rows - 1, n, up: false };
+        for p in self.graphics.placements.iter_mut().filter(|p| !p.alt) {
+            p.line = shift.start(p.line);
+        }
+        self.follow_rows(shift);
+    }
+
+    /// The text of some lines of the screen moved: move what is tied to them,
+    /// and drop what is tied to lines that are gone. Images are moved by their
+    /// own scrolls, which clip them.
+    fn follow_rows(&mut self, shift: RowShift) {
+        // Prompt marks belong to the main screen, which does not move while the
+        // alternate one does.
+        if !self.alt_active {
+            // A mark wholly in the scrollback never moves again: pass over the
+            // ones in front. The last one can still be given its output.
+            let history_end = shift.first.min(self.lines_pushed);
+            while self.settled_prompts + 1 < self.prompts.len() && self.prompts[self.settled_prompts].lies_before(history_end) {
+                self.settled_prompts += 1;
             }
-        };
-        for p in &mut self.prompts {
-            follow(&mut p.prompt);
-            if let Some((start, end)) = &mut p.output {
-                follow(start);
-                // The line after the last one: output that fills the region
-                // still ends there.
-                if let Some(end) = end.as_mut().filter(|end| **end > below) {
-                    *end += n;
+            let mut gone = false;
+            for p in &mut self.prompts[self.settled_prompts..] {
+                #[cfg(test)]
+                crate::test_cost::charge(1);
+                let Some(line) = shift.line(p.prompt) else {
+                    p.prompt = usize::MAX;
+                    gone = true;
+                    continue;
+                };
+                p.prompt = line;
+                if let Some((start, end)) = &mut p.output {
+                    *start = shift.start(*start);
+                    *end = end.map(|end| shift.end(end).max(*start));
                 }
             }
+            if gone {
+                self.prompts.retain(|p| p.prompt != usize::MAX);
+                self.settled_prompts = self.settled_prompts.min(self.prompts.len().saturating_sub(1));
+            }
+            if let Some((line, col)) = self.prompt_input_mark {
+                self.prompt_input_mark = shift.line(line).map(|line| (line, col));
+            }
         }
-        if let Some((line, _)) = &mut self.prompt_input_mark {
-            follow(line);
-        }
-        for p in self.graphics.placements.iter_mut().filter(|p| !p.alt) {
-            follow(&mut p.line);
-        }
-        let first_hit = self.search_matches.partition_point(|m| m.end.0 < below);
-        for m in self.search_matches[first_hit..].iter_mut().chain(&mut self.selection) {
-            follow(&mut m.start.0);
-            follow(&mut m.end.0);
+        let last_col = self.cols - 1;
+        self.selection = self.selection.and_then(|s| shift.range(s, last_col));
+        let first_hit = self.search_matches.partition_point(|m| m.end.0 < shift.first);
+        for m in &mut self.search_matches[first_hit..] {
+            // A match whose text is gone keeps its place in the list, so that
+            // the focused one stays focused, on a column that no cell has.
+            let gone = if shift.up { shift.first } else { shift.last };
+            *m = shift.range(*m, last_col).unwrap_or(Selection { start: (gone, usize::MAX), end: (gone, usize::MAX) });
         }
     }
 
@@ -354,6 +437,7 @@ impl Grid {
                 }
                 self.clear_rows(b + 1 - n, b + 1);
             }
+            self.follow_rows(RowShift { first: self.lines_pushed + t, last: self.lines_pushed + b, n, up: true });
             if !self.graphics.placements.is_empty() {
                 self.graphics.scroll_up(self.lines_pushed + t, self.lines_pushed + b, n, self.alt_active);
             }
@@ -373,6 +457,7 @@ impl Grid {
             }
             self.clear_rows(t, t + n);
         }
+        self.follow_rows(RowShift { first: self.lines_pushed + t, last: self.lines_pushed + b, n, up: false });
         if !self.graphics.placements.is_empty() {
             self.graphics.scroll_down(self.lines_pushed + t, self.lines_pushed + b, n, self.alt_active);
         }

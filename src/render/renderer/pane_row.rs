@@ -2,7 +2,7 @@
 //! selection / find highlights, decorations, split divider flags.
 
 use super::ui::Cells;
-use super::{Instance, Renderer, COLOR_GLYPH, UNFOCUSED};
+use super::{Instance, Renderer, COLOR_GLYPH, PANE_TEXT, SPILLS, UNFOCUSED};
 use crate::render::atlas::GlyphStyle;
 use crate::terminal::grid::{char_width, Grid, Hyperlink, SearchHit, BG_EXTRA, BG_SET, BG_STRIKE, BG_UNDERLINE_MASK, FG_BOLD, FG_EXTRA, FG_ITALIC, FG_SET, UNDERLINE_SINGLE};
 use crate::render::PaneRect;
@@ -188,6 +188,10 @@ pub(super) fn build_pane_row(
         }
         if cells.atlas.is_color(slot) {
             dst.fg |= COLOR_GLYPH;
+        }
+        dst.fg |= PANE_TEXT;
+        if cells.atlas.has_spill(slot) {
+            dst.fg |= SPILLS;
         }
         if !pane.is_active {
             dst.bg |= UNFOCUSED;

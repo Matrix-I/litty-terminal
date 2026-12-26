@@ -15,7 +15,8 @@ mod pane_row;
 use pane_row::RowScratch;
 mod ui;
 use gpu::{make_instance_buf, make_viewport_buffer};
-pub use ui::scrollbar::{scrollbar_thumb, SCROLLBAR_WIDTH};
+pub use ui::history_popup::PopupHit as HistoryPopupHit;
+pub use ui::scrollbar::{scrollbar_hit, scrollbar_thumb};
 pub use ui::tab_bar::{slot_at as tab_slot_at, span as tab_span, strip_columns, TabBarView, WindowControl, MAX_SHIFTED_TABS};
 #[cfg(test)]
 pub use ui::tab_bar::shifted_span as tab_shifted_span;
@@ -39,12 +40,19 @@ pub struct RenderPane {
 const UNFOCUSED: u32 = 0x40;
 /// Instance `fg` bit: the slot is a color glyph (emoji) in the color atlas.
 const COLOR_GLYPH: u32 = 0x04;
+/// Instance `fg` bit: the glyph reaches into the neighbouring cells.
+const SPILLS: u32 = 0x08;
+/// Instance `fg` bit: a cell of a pane's text, where a neighbour's overhang is
+/// drawn. Boxes and labels drawn over the text do not have it.
+const PANE_TEXT: u32 = 0x10;
 
 /// Per-cell GPU instance: 12 bytes, mirrors `Cell` with codepoint → atlas slot.
 ///
 /// `glyph`: bits 0..16 atlas slot, 16..19 pane divider flags, 19..31 underline
 /// color as 4-bit RGB, bit 31 set when that color is used. `bg` low byte: bits 0..3
 /// underline style, bit 3 strikethrough, bit 4 preview row, bit 7 explicit color.
+/// `fg` low byte: bit 2 [`COLOR_GLYPH`], bit 3 [`SPILLS`], bit 4 [`PANE_TEXT`],
+/// bit 7 explicit color.
 /// Extra scrollbar instances use low byte 0x30 and pack pixel height above it;
 /// their `glyph` and `fg` fields hold the x/y position as f32 bits.
 #[repr(C)]
@@ -170,6 +178,12 @@ pub struct Renderer {
     /// Open bar's query caret `(col, grid row)` on the last frame, where the
     /// IME candidate window goes; `None` without an open bar.
     ime_bar_anchor: Option<(usize, usize)>,
+    /// Cells `(x0, y0, w, h)` of the inspector in the last frame drawn: a click
+    /// there is not on what it covers.
+    inspector_drawn: Option<(usize, usize, usize, usize)>,
+    /// Tab shifts and dragged tab of the last tab bar drawn, for its hit test.
+    drawn_tab_shifts: [i32; MAX_SHIFTED_TABS],
+    drawn_tab_dragged: Option<usize>,
     /// `cursor-color` (`0xRRGGBB00 | 1`, 0 = built-in), used when no OSC 12 is set.
     config_cursor_color: u32,
     /// `selection-background` / `selection-foreground` as instance colors.
@@ -301,6 +315,9 @@ impl Renderer {
             last_hovered_link: None,
             last_preedit: String::new(),
             ime_bar_anchor: None,
+            inspector_drawn: None,
+            drawn_tab_shifts: [0; MAX_SHIFTED_TABS],
+            drawn_tab_dragged: None,
             last_defaults: (0, 0),
             last_active_pane: 0,
             last_progress: None,
@@ -344,6 +361,9 @@ struct TabBarHit {
     bar_h: f64,
     strip_top: f64,
     cols: usize,
+    /// Where the tabs were drawn: see `ui::tab_bar::tab_at`.
+    shifts: [i32; MAX_SHIFTED_TABS],
+    dragged: Option<usize>,
 }
 
 impl TabBarHit {
@@ -364,12 +384,8 @@ impl TabBarHit {
         if col >= ui::tab_bar::strip_columns(self.cols) {
             return Some(TabBarAction::NewTab);
         }
-        let tab_i = ui::tab_bar::slot_at(self.cols, self.tabs, col);
-        let (c0, c1) = ui::tab_bar::span(self.cols, self.tabs, tab_i);
-        let span = c1.saturating_sub(c0);
-
-        // Click close button ('✕') at left corner of tab (c0..=c0+2)
-        if ui::tab_bar::shows_close(span) && col <= c0 + 2 {
+        let (tab_i, c0, c1) = ui::tab_bar::tab_at(self.cols, self.tabs, col, &self.shifts, self.dragged)?;
+        if ui::tab_bar::on_close(c0, c1, col) {
             return Some(TabBarAction::CloseTab(tab_i));
         }
 
@@ -647,6 +663,17 @@ impl Renderer {
         ui::history_popup::geometry(cols, bands, rows + bands)
     }
 
+    /// What of the history popup is under the pointer at the pixel `(x, y)`;
+    /// `None` when the popup is closed or too large for the window.
+    pub fn history_popup_hit(&self, search: &HistoryView<'_>, bands: usize, x: f64, y: f64) -> Option<HistoryPopupHit> {
+        let popup = self.history_popup_geometry(search, bands)?;
+        let (cols, rows) = self.grid_size_for_tabs(bands);
+        // The bands are never part of the popup.
+        Some(self.pixel_to_cell(x, y, bands, cols, rows).map_or(HistoryPopupHit::Outside, |(row, col)| {
+            ui::history_popup::hit(popup, col, row + bands, self.inspector_drawn)
+        }))
+    }
+
     /// Whether a frame drawn now shows the notice line of the history popup: the
     /// popup is open, fits, and the inspector is not over that line.
     pub fn history_notice_seen(&self, search: &HistoryView<'_>, bands: usize, inspector: Option<&[String]>) -> bool {
@@ -691,6 +718,8 @@ impl Renderer {
             bar_h: self.tab_bar_height(),
             strip_top: self.tab_strip_top(),
             cols: self.grid_size().0,
+            shifts: self.drawn_tab_shifts,
+            dragged: self.drawn_tab_dragged,
         }
         .action(col, y_px)
     }
