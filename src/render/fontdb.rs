@@ -23,6 +23,8 @@ struct FontDb {
     scan: Option<Scan>,
     faces: Faces,
     families: HashMap<String, FaceRef>,
+    /// Times a walk was found outdated: a font was installed or removed.
+    generation: u64,
 }
 
 /// One walk of the font directories.
@@ -47,7 +49,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 impl FontDb {
     fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots, scan: None, faces: HashMap::new(), families: HashMap::new() }
+        Self { roots, scan: None, faces: HashMap::new(), families: HashMap::new(), generation: 0 }
     }
 
     fn forget(&mut self) {
@@ -56,22 +58,35 @@ impl FontDb {
         self.families.clear();
     }
 
-    /// See [`find_family`]. Walks the directories again when a font was added
-    /// or removed since the last lookup.
-    fn find(&mut self, family: &str) -> Option<FaceRef> {
+    /// The walk of the directories, made anew when a font was added or removed
+    /// since the last one.
+    fn scan(&mut self) -> &Scan {
         if self.scan.as_ref().is_some_and(Scan::is_outdated) {
             self.forget();
+            self.generation += 1;
         }
-        if let Some(face) = self.families.get(family) {
-            return Some(face.clone());
-        }
-        let scan = self.scan.get_or_insert_with(|| {
+        self.scan.get_or_insert_with(|| {
             let mut scan = Scan::default();
             for dir in &self.roots {
                 collect_font_files(dir, 0, &mut scan);
             }
             scan
-        });
+        })
+    }
+
+    /// See [`generation`].
+    fn generation(&mut self) -> u64 {
+        self.scan();
+        self.generation
+    }
+
+    /// See [`find_family`].
+    fn find(&mut self, family: &str) -> Option<FaceRef> {
+        self.scan();
+        if let Some(face) = self.families.get(family) {
+            return Some(face.clone());
+        }
+        let scan = self.scan.as_ref()?;
         let face = resolve_family(&scan.files, &mut self.faces, family)?;
         self.families.insert(family.to_string(), face.clone());
         Some(face)
@@ -111,6 +126,12 @@ pub fn find_family(family: &str) -> Option<FaceRef> {
         return Path::new(family).is_file().then(|| FaceRef { path: family.to_string(), index: 0 });
     }
     DB.lock().find(family)
+}
+
+/// A number that changes when a font was installed or removed since the last
+/// call or lookup. Reads no font file.
+pub fn generation() -> u64 {
+    DB.lock().generation()
 }
 
 fn resolve_family(files: &[PathBuf], faces: &mut Faces, family: &str) -> Option<FaceRef> {
@@ -492,6 +513,24 @@ mod tests {
         assert_eq!(db.scan.as_ref().unwrap().files.last(), Some(&marker));
         std::fs::remove_file(&copied).unwrap();
         assert_eq!(db.find("Copied Mono"), None, "removed");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_generation_changes_only_when_a_font_is_installed_or_removed() {
+        let root = std::env::temp_dir().join(format!("litty-fontgen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut db = FontDb::new(vec![root.join("fonts")]);
+        let first = db.generation();
+        assert_eq!(db.generation(), first);
+        std::fs::create_dir_all(root.join("fonts")).unwrap();
+        let installed = db.generation();
+        assert_ne!(installed, first);
+        // A lookup by name in between does not hide the change from a caller.
+        std::fs::remove_dir(root.join("fonts")).unwrap();
+        assert_eq!(db.find("Missing Mono"), None);
+        assert_ne!(db.generation(), installed);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -2,15 +2,19 @@
 //! installed Nerd Fonts) and symbol-font fallbacks, cached per family list.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use super::system::NativeFont;
 use super::FontSet;
-use crate::render::fontdb::{find_family, FaceRef};
+use crate::render::fontdb::{self, find_family, FaceRef};
 
 pub(super) static FONT_CACHE: Mutex<Option<CachedFonts>> = Mutex::new(None);
+/// The newest [`fontdb::generation`] the missing glyphs were forgotten for.
+/// Apart from the set cache, which a changed font setting empties.
+static FORGOTTEN_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The last font set loaded, and what it was loaded for.
 pub(super) struct CachedFonts {
@@ -24,14 +28,16 @@ pub(super) struct CachedFonts {
 /// set anew.
 #[derive(PartialEq)]
 struct Installed {
+    /// [`fontdb::generation`]: also a font the system only falls back to.
+    generation: u64,
     /// Each configured family's face; `None` when there is none.
     families: Vec<Option<FaceRef>>,
     symbols: Vec<String>,
 }
 
 impl Installed {
-    fn find(families: &[String]) -> Self {
-        Installed { families: families.iter().map(|f| find_family(f)).collect(), symbols: symbol_fonts() }
+    fn find(families: &[String], generation: u64) -> Self {
+        Installed { generation, families: families.iter().map(|f| find_family(f)).collect(), symbols: symbol_fonts() }
     }
 }
 
@@ -42,8 +48,18 @@ impl Installed {
 /// fallbacks before the auto-discovered symbol fonts. Without configured
 /// families, `LITTY_FONT=/path/to/font.ttf` or the platform defaults apply.
 pub fn load_font(families: &[String]) -> Arc<FontSet> {
+    load_font_at(families, fontdb::generation())
+}
+
+/// [`load_font`], with the installed fonts at `generation`.
+fn load_font_at(families: &[String], generation: u64) -> Arc<FontSet> {
+    // A new font may have what no font had so far. The set returned then
+    // differs too, so every window builds its atlas anew.
+    if FORGOTTEN_AT.fetch_max(generation, Ordering::Relaxed) < generation {
+        super::system::forget_missing_glyphs();
+    }
     let mut cache = FONT_CACHE.lock();
-    let installed = Installed::find(families);
+    let installed = Installed::find(families, generation);
     if let Some(cached) = &*cache
         && cached.families == families
         && cached.installed == installed
@@ -222,4 +238,26 @@ fn discover_nerd_fonts() -> (Vec<String>, Vec<String>) {
     mono_nerd.sort();
     symbols.sort();
     (mono_nerd, symbols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A character no font had is looked up again once a font was installed.
+    #[test]
+    fn a_newly_installed_font_clears_the_missing_characters() {
+        // Unassigned, so no system font has it.
+        const UNASSIGNED: char = '\u{0378}';
+        let _gpu = crate::render::backend::TEST_GPU.lock();
+        let generation = fontdb::generation();
+        load_font_at(&[], generation);
+        let _ = super::super::system::lookup_fallback(UNASSIGNED);
+        super::super::system::resolve_deferred_fallbacks();
+        assert_eq!(super::super::system::lookup_fallback(UNASSIGNED), "missing");
+        load_font_at(&[], generation);
+        assert_eq!(super::super::system::lookup_fallback(UNASSIGNED), "missing", "nothing was installed");
+        load_font_at(&[], generation + 1);
+        assert_eq!(super::super::system::lookup_fallback(UNASSIGNED), "pending", "looked up again");
+    }
 }
