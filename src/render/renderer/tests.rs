@@ -777,7 +777,7 @@ mod custom_shader_pixels {
         with(&[&unknown, &mistyped, &invert]).assert_maps(&plain, "broken then invert", |_, c| inverse(c));
 
         let mut problems = Vec::new();
-        let (sources, _) = postfx::load(&[unknown.clone(), mistyped.clone(), invert.clone()], &mut problems);
+        let sources = postfx::load(&[unknown.clone(), mistyped.clone(), invert.clone()], &mut problems).sources;
         assert!(postfx::PostFx::new(&renderer.device, renderer.config.format, &sources, &mut problems).is_some());
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("unknown.glsl") && problems[0].contains("nope"), "{problems:?}");

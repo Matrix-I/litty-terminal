@@ -27,6 +27,9 @@ unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+# `custom-shader`: GLSL is translated to Metal source at load time, in a child
+# process (`render::translator`).
+naga = { version = "30", default-features = false, features = ["glsl-in", "msl-out"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Wayland clipboard on the app's own connection (no wl-copy window flash on GNOME).
@@ -39,8 +42,8 @@ smithay-client-toolkit = { version = "0.20", default-features = false }
 # and libwayland are, so the binary still links nothing but libc; sctk's own
 # `xkbcommon` feature would link it.
 xkbcommon-dl = "0.4"
-# `custom-shader`: Vulkan takes SPIR-V only, so GLSL is compiled at load time
-# (Metal compiles shader source itself).
+# `custom-shader`: Vulkan takes SPIR-V only, so GLSL is compiled at load time,
+# in a child process (`render::translator`).
 naga = { version = "30", default-features = false, features = ["glsl-in", "spv-out"] }
 
 [dev-dependencies]
@@ -84,8 +87,8 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keeps the Linux binary small; naga runs only when a
-# custom shader is loaded, so it can trade speed for size.
+# Keeps the binary small; naga runs only when a custom shader is loaded, so it
+# can trade speed for size.
 [profile.release.package.naga]
 opt-level = "z"
 

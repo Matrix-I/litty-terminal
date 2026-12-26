@@ -11,11 +11,13 @@ pub(crate) mod backend;
 pub(crate) mod cg;
 pub(crate) mod fontdb;
 pub(crate) mod frame_metrics;
+pub(crate) mod glsl;
 pub(crate) mod image_layer;
 pub(crate) mod postfx;
 pub(crate) mod renderer;
 #[cfg(test)]
 mod shader_tests;
+pub(crate) mod translator;
 pub(crate) mod window;
 
 /// Everything the renderer draws of the history search popup, borrowed from

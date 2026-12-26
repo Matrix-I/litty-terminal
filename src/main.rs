@@ -70,6 +70,7 @@ fn main() {
             let code = cli::print_text(&mut std::io::stdout(), &mut std::io::stderr(), cli::HELP);
             std::process::exit(code);
         }
+        cli::Command::TranslateShader { version } => std::process::exit(render::translator::run_child(&version)),
         cli::Command::Reuse => {
             if let Err(error) = app::run_reuse() {
                 eprintln!("litty: reuse failed: {error}");

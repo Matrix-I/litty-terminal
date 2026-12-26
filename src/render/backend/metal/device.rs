@@ -226,10 +226,45 @@ pub fn shared_pipelines(device: &Device, format: TextureFormat) -> RenderPipelin
     pipes
 }
 
-/// Nothing beyond `postfx`'s own check: Metal compiles the source when the
-/// pipeline is built (the Vulkan backend compiles it here).
-pub fn validate_postfx(_msl_src: &str) -> Result<(), String> {
-    Ok(())
+/// Vertex stage of a `custom-shader` pass, appended to the translated source.
+const POSTFX_VERTEX_MSL: &str = "
+struct _LittyVsOut { metal::float4 pos [[position]]; };
+vertex _LittyVsOut _litty_vs(uint i [[vertex_id]]) {
+    metal::float2 p = metal::float2(float((i << 1u) & 2u), float(i & 2u));
+    _LittyVsOut out;
+    out.pos = metal::float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+    return out;
+}
+";
+
+/// Translate a wrapped `custom-shader` for [`Device::create_postfx_pipeline`]:
+/// the name its fragment function got, a line end, then the Metal source.
+/// Runs naga, so only in the translator process (see `render::translator`).
+pub fn translate_postfx(glsl_src: &str) -> Result<Vec<u8>, String> {
+    use naga::back::msl;
+    use naga::{ResourceBinding, ShaderStage};
+    let user = crate::render::glsl::user_lines(glsl_src);
+    let (module, info) = crate::render::glsl::parse(glsl_src, ShaderStage::Fragment, user)?;
+    let mut resources = msl::EntryPointResources { immediates_buffer: Some(0), ..Default::default() };
+    resources.resources.insert(
+        ResourceBinding { group: 0, binding: 1 },
+        msl::BindTarget { texture: Some(0), ..Default::default() },
+    );
+    resources.resources.insert(
+        ResourceBinding { group: 0, binding: 2 },
+        msl::BindTarget { sampler: Some(msl::BindSamplerTarget::Resource(0)), ..Default::default() },
+    );
+    let mut options = msl::Options { lang_version: (2, 0), fake_missing_bindings: false, ..Default::default() };
+    options.per_entry_point_map.insert("main".to_string(), resources);
+    let (source, translation) =
+        msl::write_string(&module, &info, &options, &msl::PipelineOptions::default()).map_err(|e| e.to_string())?;
+    let fragment = translation
+        .entry_point_names
+        .into_iter()
+        .next()
+        .ok_or("no entry point")?
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{fragment}\n{source}{POSTFX_VERTEX_MSL}").into_bytes())
 }
 
 impl Device {
@@ -244,7 +279,9 @@ impl Device {
     pub fn destroy_postfx_pipeline(&self, _pipeline: &ObjPtr) {}
 
     /// Compile a custom Metal fragment shader library & pipeline (`PostFx`).
-    pub fn create_postfx_pipeline(&self, msl_src: &str, format: TextureFormat) -> Result<ObjPtr, String> {
+    pub fn create_postfx_pipeline(&self, code: &[u8], format: TextureFormat) -> Result<ObjPtr, String> {
+        let (fragment, msl_src) =
+            std::str::from_utf8(code).ok().and_then(|text| text.split_once('\n')).ok_or("invalid translation")?;
         unsafe {
             let src_ns = ns_string(msl_src).ok_or("invalid MSL source")?;
             let mut err: Id = std::ptr::null_mut();
@@ -262,8 +299,8 @@ impl Device {
             let res = build_pipeline(
                 self.raw.as_ptr(),
                 lib,
-                "vs_postfx",
-                "fs_postfx",
+                "_litty_vs",
+                fragment,
                 format,
                 BlendMode::None,
             );
