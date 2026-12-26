@@ -1,6 +1,6 @@
 # v0.16.2 Release Validation
 
-Status: in preparation, not tagged.
+Status: released, tagged `v0.16.2` at `7620bb7`.
 Source: `5dd47f2` plus v0.16.2 version metadata, documentation and the binary
 size budget of the release workflow.
 
@@ -70,3 +70,33 @@ macOS binary of this build: 2,901,872 bytes (budget 10,000,000).
   are the maintainer's and were not done when this was written.
 - No request went to a real AI provider.
 - Linux: type check, and tests in CI; no window was opened on a Linux desktop.
+
+## Final CI and published-release verification
+
+[CI run 51909838591](https://github.com/Matrix-I/litty-terminal/actions/runs/51909838591)
+on `main` at `7620bb7`: Ubuntu and macOS passed.
+
+[Release workflow 51910531831](https://github.com/Matrix-I/litty-terminal/actions/runs/51910531831)
+completed at tag `v0.16.2`: version check, macOS aarch64 (1815 + 1 + 88 tests
+passed on the runner, 26 ignored), Linux x86_64, Debian and Fedora packages,
+signing and draft creation.
+
+Checked on macOS arm64 after downloading every asset of the draft:
+
+- All eight assets present; all six SHA-256 hashes verify; the manifest has
+  exactly one `# litty-release: v0.16.2` marker.
+- The minisign signature verifies against `resources/minisign.pub`.
+- The macOS and Linux binaries contain version 0.16.2 and the pinned public
+  key; the app ZIP's `CFBundleShortVersionString` is 0.16.2, its signature is
+  valid, and its executable has the build UUID of `litty-macos-aarch64`, which
+  prints `litty 0.16.2`.
+- CI binaries: macOS 2,885,392 bytes; Linux x86_64 5,083,392 bytes (budget
+  10,000,000).
+
+After publication: the draft's generated notes had been replaced with the
+written release notes; the release is the repository's latest, not a
+prerelease; the manifest, its signature and the app ZIP were downloaded again
+and verify.
+
+Not checked: the update check and `litty +update` from an older installed
+version, and installing the `.dmg`, `.deb` or `.rpm` from the release.
