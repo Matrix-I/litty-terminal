@@ -54,12 +54,14 @@ Covered:
 - **HTTP headers:** `Basic` credentials; in `Cookie:` everything after the first `name=`, and in `Set-Cookie:` the value of the cookie.
 - **Passphrases with spaces:** when the first word of an unquoted passphrase is replaced, the rest of its line goes too, in two forms: `GPG_PASSPHRASE=...` in capitals at the start of a line, also after `export` or `declare -x`, and `passphrase: ...` at the start of a line, also after `- `, up to a comment. In `MY_PASSPHRASE=... ./deploy.sh` this takes the command as well.
 - **Names that end in `pass`** behind another word (`DB_PASS`, `dbPass`), except steps and results such as `render_pass` and `TEST_PASS`: any value after a name in capitals with `_`, otherwise values in quotes and ones that look generated.
+- **Names that end in `pwd`** behind another word (`MYSQL_PWD`, `DB_PWD`, `dbPwd`), in the same way, but not a value that starts behind a blank right after the `=` (`MYSQL_PWD= mysql`). Since `PWD` also stands for a directory, values that start like a path are kept (`/`, `~/`, `./`, `../`, also behind a variable: `$HOME/src`), and so is a command in backticks. Other directories (`src/app`, `C:\...`, `${PWD:-/tmp/a}`) are replaced. Of the variables, names in capitals (`$PASS`) and `${...}` stay.
 - **Names that end in `key`:** values that look generated, after names such as `private_key`, `encryption_key` and `SIGNING_KEY`, and if they also look random after other names in capitals with `_` (`STRIPE_KEY`), except names such as `PUBLIC_KEY`, `PRIMARY_KEY` and `CACHE_KEY`.
 - **`name:` with `value:`** on the next line or after a comma, as for the variables of a Kubernetes container: the value, when the name is one of those above.
 - **Password files:** the password of an entry of `.netrc` (`machine ... login ... password ...`) and of `.pgpass` (`host:port:database:user:...`, with a port of four or five digits or `*`).
 - **MySQL and MariaDB clients:** the password joined to `-p` (`mysql -u root -p...`).
 - **curl:** the password in `-u user:password`, `--user`, `-U` and `--proxy-user`, also joined (`-uuser:...`, `-su user:...`, `--user=...`) and in quotes. The user name stays, and so do variables (`$TOKEN`) and placeholders.
 - **sshpass:** the password of `-p`, but not what `-f`, `-e` or `-P` are given.
+- **wget:** the password of `--password`, `--http-password`, `--ftp-password` and `--proxy-password`, behind a space or `=`, also in quotes and behind the address. Variables and placeholders behind a space stay. In a sentence the word behind `wget --password` is replaced, too.
 - **AWS CLI:** the answer to `AWS Secret Access Key [None]:` and the value in `aws configure set aws_secret_access_key ...`.
 
 Kept, although the name contains one of these words:
@@ -74,13 +76,17 @@ Otherwise, and except in YAML below a name, such values are replaced, since a PI
 
 Not covered, among others:
 
-- other secret shapes, short values, and values passed as `--flag value`, also `curl -b ...` and `wget --password ...`
-- with `curl` and `sshpass`: a password of less than four characters, one joined from pieces whose last quote is cut off (`-p abcd"efgh`), the command as a list of strings (`["curl", "-u", ...]`), `curl.exe`, and an option behind a string in quotes of more than 4096 bytes
-- `MYSQL_PWD=...` and other names that end in `PWD`
+- other secret shapes, short values, and values passed as `--flag value` to other programs than those above, also `curl -b ...`
+- with `curl`, `sshpass` and `wget`: a password of less than four characters, one joined from pieces whose last quote is cut off (`-p abcd"efgh`), the command as a list of strings (`["curl", "-u", ...]`), `curl.exe`, `wget.exe` and `wget2`, and an option behind a string in quotes of more than 4096 bytes
+- with `wget`: shortened options (`--http-pass ...`), the old `--http-passwd ...` with a space, and the words behind the first one in `"... --password=\"two words"`, where a tool has cut off the escaped quote at the end
+- with `curl` and `wget`: an option behind an address without quotes that holds `&`, a password in quotes that holds the name of the program and a blank (`wget --password "my wget horse"`), and the second of two joined strings when it starts with a blank, `;`, `|` or `&` (`"abcd"" efgh"`)
+- after a name that ends in `pass` or `pwd`: a value in quotes whose closing quote is missing (`DB_PASS="abcd efgh`), and what stands behind a blank or a quote in a value that is not all in quotes (`DB_PASS=abcd\ efgh`, `DB_PASS="abcd"efgh`)
+- after a name that ends in `pwd`: a password that starts like a path (`MYSQL_PWD=/abcd1234`) or with a backtick, what stands behind `;`, `&`, `,` or `|` after a path, a variable or a command (`MYSQL_PWD=$ABCD&efgh`), another such name inside a path in quotes or a command (`INIT_PWD="/app;DB_PWD=..."`, `DB_PWD=$(MYSQL_PWD=... mysql)`), text right before the name of another secret (`DB_PWD=&abcdDB_PASS=...`), and the names `PWD`, `OLDPWD` and `pwd` alone
+- after a name that ends in `pwd` and is not in capitals with `_`: a password without quotes that holds `;`, `&`, `,` or `|`, in a word longer than 128 bytes; only the text before the first of them is replaced, if it looks generated
 - a token given as the user name of a URL (`https://<token>@host`) if it has no known start, and a password in a URL that holds a space, a quote, `<` or `>`, or that starts with digits and then has `/`, `?` or `#` (`https://user:12/ab@host`), which looks like a port
 - `Basic` credentials that are written out before they are encoded (`$(echo -n user:... | base64)`), other schemes than `Basic` and `Bearer`, and cookies outside of these headers
 - `value:` that stands before its `name:`, or whose value is a YAML block (`value: |`)
-- names that end in `pass` or `key` in Markdown (`**DB_PASS:** ...`), as the first line of a list or a block, or with more behind the word (`DB_PASS_1`), the names `pass` and `key` alone, and after a name that ends in `pass` and is not in capitals with `_` (`db_pass`, `db-pass`) a value without quotes that does not look generated: shorter than eight characters, without a letter or a digit (`db-pass: aHVudGVyMg==`), or with a bracket or `$`
+- names that end in `pass`, `pwd` or `key` in Markdown (`**DB_PASS:** ...`), as the first line of a list or a block, or with more behind the word (`DB_PASS_1`), the names `pass` and `key` alone, and after a name that ends in `pass` or `pwd` and is not in capitals with `_` (`db_pass`, `db-pass`) a value without quotes that does not look generated: shorter than eight characters, without a letter or a digit (`db-pass: aHVudGVyMg==`), or with a bracket or `$`
 - the words after the first one of an unquoted passphrase in other forms (`wpa_passphrase=two words`), and all of it when its first word has less than four characters
 - a password joined to `-p` behind a quote inside the word (`mysql -pab"cd"`), and the command as a list of strings (`["mysql", "-p..."]`)
 - entries of `.netrc` in one string with a literal `\n`, and of `.pgpass` with a `\:`, a user with an `@`, a socket directory or a port of up to three digits
