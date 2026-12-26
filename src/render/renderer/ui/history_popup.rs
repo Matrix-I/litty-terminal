@@ -8,6 +8,40 @@ use crate::render::HistoryView;
 /// Warm gold for matched characters.
 const MATCH_FG: u32 = 0xF9E2_AF80;
 
+/// Rows of the popup above its list: the border, the query and the separator.
+const LIST_TOP: usize = 3;
+
+/// What of the popup a cell of the frame belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupHit {
+    Outside,
+    /// Row of the list, from the first one shown; it may hold no entry.
+    Row(usize),
+    /// Somewhere a click does nothing.
+    Inside,
+}
+
+/// The part of the popup at the frame cell `(col, row)`. `cover`, the cells
+/// `(x0, y0, w, h)` of a box drawn over it, takes the clicks on the list there.
+pub(in crate::render::renderer) fn hit(
+    geometry: (usize, usize, usize, usize, usize),
+    col: usize,
+    row: usize,
+    cover: Option<(usize, usize, usize, usize)>,
+) -> PopupHit {
+    let (x0, y0, popup_w, popup_h, visible_rows) = geometry;
+    if !(x0..x0 + popup_w).contains(&col) || !(y0..y0 + popup_h).contains(&row) {
+        return PopupHit::Outside;
+    }
+    if cover.is_some_and(|(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row)) {
+        return PopupHit::Inside;
+    }
+    match row.checked_sub(y0 + LIST_TOP) {
+        Some(row) if row < visible_rows => PopupHit::Row(row),
+        _ => PopupHit::Inside,
+    }
+}
+
 /// Position and size of the popup `(x0, y0, width, height, visible_rows)` in a
 /// grid of `cols × total_rows`, of which the first `top_rows` are bands.
 pub(in crate::render::renderer) fn geometry(cols: usize, top_rows: usize, total_rows: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -64,7 +98,7 @@ pub(in crate::render::renderer) fn selection_seen(
     let (x0, y0, popup_w, _, visible_rows) = popup;
     let Some(command) = search.selected_command() else { return true };
     let Some(row) = search.selected.checked_sub(search.scroll_offset).filter(|&row| row < visible_rows) else { return false };
-    let row = y0 + 3 + row;
+    let row = y0 + LIST_TOP + row;
     let (shown, is_truncated) = fit(command, popup_w.saturating_sub(6));
     let left = x0 + 4;
     let right = left + cells_of(shown) + usize::from(is_truncated);
@@ -240,7 +274,7 @@ pub(in crate::render::renderer) fn build(
     let s_ellipsis = cells.atlas.slot(queue, '…' as u32) as u32;
 
     for row_i in 0..visible_rows {
-        let dst_r = y0 + 3 + row_i;
+        let dst_r = y0 + LIST_TOP + row_i;
         if dst_r >= total_rows {
             break;
         }
@@ -303,7 +337,7 @@ pub(in crate::render::renderer) fn build(
     // 6. Command Preview Section (if popup is tall enough)
     let has_preview = popup_h >= 13;
     if has_preview {
-        let prev_sep_r = y0 + 3 + visible_rows;
+        let prev_sep_r = y0 + LIST_TOP + visible_rows;
         let r_sep = prev_sep_r * cols;
         cells.instances[r_sep + x0] = Instance { glyph: s_ml, fg: BORDER_FG, bg: POPUP_BG };
         cells.instances[r_sep + x0 + popup_w - 1] = Instance { glyph: s_mr, fg: BORDER_FG, bg: POPUP_BG };
@@ -410,6 +444,25 @@ mod tests {
     use super::{geometry, notice_seen, query_caret, selection_seen};
     use crate::render::HistoryView;
     use crate::terminal::history::{MatchResult, SortMode};
+
+    #[test]
+    fn a_cell_of_the_popup_is_a_list_row_only_between_its_separators() {
+        use super::{hit, PopupHit};
+        let popup = geometry(100, 0, 30).expect("fits");
+        let (x0, y0, w, h, visible) = popup;
+        let at = |col, row| hit(popup, col, row, None);
+        assert_eq!(at(x0, y0 + 3), PopupHit::Row(0));
+        assert_eq!(at(x0 + w - 1, y0 + 2 + visible), PopupHit::Row(visible - 1));
+        assert_eq!(at(x0, y0 + 2), PopupHit::Inside, "the query's separator");
+        assert_eq!(at(x0, y0 + 3 + visible), PopupHit::Inside, "the preview's separator");
+        assert_eq!(at(x0 - 1, y0 + 3), PopupHit::Outside);
+        assert_eq!(at(x0 + w, y0 + 3), PopupHit::Outside);
+        assert_eq!(at(x0, y0 - 1), PopupHit::Outside);
+        assert_eq!(at(x0, y0 + h), PopupHit::Outside);
+        let cover = Some((x0 + 5, y0 + 3, 2, 1));
+        assert_eq!(hit(popup, x0 + 5, y0 + 3, cover), PopupHit::Inside);
+        assert_eq!(hit(popup, x0 + 7, y0 + 3, cover), PopupHit::Row(0));
+    }
 
     #[test]
     fn geometry_centers_and_sizes_popup() {
